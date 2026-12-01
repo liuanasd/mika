@@ -82,6 +82,10 @@ class ScreenDiagnosisTest {
         assertEquals("login", ScreenDiagnosis.classify(facts(password = true)).takeoverReason)
         assertEquals("login", ScreenDiagnosis.classify(facts(texts = listOf("手机号", "获取验证码"))).takeoverReason)
         assertTrue(ScreenDiagnosis.classify(facts(texts = listOf("Verify you are human"))).needsHuman)
+        // BOSS直聘一键登录/微信登录墙与风控异常提示应识别为需要用户亲自处理
+        assertEquals("login", ScreenDiagnosis.classify(facts(texts = listOf("BOSS直聘", "微信登录", "本机号码一键登录"))).takeoverReason)
+        assertEquals("captcha", ScreenDiagnosis.classify(facts(texts = listOf("提示", "您的环境存在异常，请稍后再试"))).takeoverReason)
+        assertEquals("captcha", ScreenDiagnosis.classify(facts(texts = listOf("访问频繁，请稍后重试"))).takeoverReason)
         // 普通设置页里的「密码」字样不算
         assertFalse(ScreenDiagnosis.classify(facts(texts = listOf("密码与安全", "隐私"))).needsHuman)
     }

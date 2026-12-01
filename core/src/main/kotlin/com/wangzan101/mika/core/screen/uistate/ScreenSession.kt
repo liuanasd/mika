@@ -7,6 +7,8 @@ import com.wangzan101.mika.core.screen.visual.FrameGrid
 import com.wangzan101.mika.core.screen.visual.Recall
 import com.wangzan101.mika.core.screen.visual.Shots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -36,10 +38,16 @@ import com.wangzan101.mika.core.tool.okObj
 import com.wangzan101.mika.core.net.UrlHost
 
 internal const val MAX_ELEMENTS = 200
+/** 手机端元素表上限: 优先交互元素, 严控单步 screen JSON 体积(避免每步膨胀 8K-15K 字符)。 */
+internal const val PHONE_MAX_ELEMENTS = ScreenJson.DEFAULT_COMPACT_MAX_ELEMENTS
+internal const val PHONE_MAX_ELEMENTS_CHARS = ScreenJson.DEFAULT_COMPACT_MAX_CHARS
 /** 一次全量屏幕之后最多接几次差异。 */
 private const val MAX_CHAIN_DIFFS = 5
-/** 写操作后读屏前等界面稳定的上限。 */
+/** 写操作后读屏前等界面稳定的上限; 端口动作已等过变化时缩短至 250ms 避免双重长等。 */
 private const val INLINE_SETTLE_MS = 1500L
+private const val FAST_INLINE_SETTLE_MS = 250L
+/** 截图与 UI 树并行采集单次超时上限; 超时后降级为纯视觉模式。 */
+internal const val CAPTURE_TIMEOUT_MS = 2_500L
 /** OCR 是读屏补充，不能无限期挡住下一次模型调用。 */
 private const val OCR_WAIT_MS = 2000L
 /** 树不够用时屏上文字就是主要材料:多等一会儿(端口要先等画面停稳再认)。 */
@@ -71,8 +79,8 @@ internal class ScreenSession(
     vision: VisionService? = null,
     private val adaptiveVision: Boolean = false,
 ) {
-    /** 手机模型结果不按元素数量截断;网页仍沿用自己的输出预算。 */
-    private val modelElementsLimit get() = if (surface.id == "phone") Int.MAX_VALUE else MAX_ELEMENTS
+    /** 手机模型结果按精简预算截断(优先保留可交互控件);网页沿用原有预算。 */
+    private val modelElementsLimit get() = if (surface.id == "phone") PHONE_MAX_ELEMENTS else MAX_ELEMENTS
     val screen: ScreenPort get() = surface.screen
     private var textOnlyDepth = 0
 
@@ -164,6 +172,33 @@ internal class ScreenSession(
         while (recentSnapshots.size > RECENT_SNAPSHOTS) recentSnapshots.removeFirst().snapshotId.let { id -> readAt.remove(id) }
     }
 
+    /** 已观察到正常登录态界面的手机 App 包名: 任务中途若突然跳回登录墙, 说明大概率被风控踢登。 */
+    private val seenLoggedInApps = mutableSetOf<String>()
+
+    /** 检测手机 App 是否遭遇风控提示或任务中途意外掉线回登录页, 防止自动循环一键登录/短信登录加重风控。 */
+    internal fun sessionKickHint(s: ScreenSnapshot, ocr: List<VisibleTextLine>?): String? {
+        if (surface.id != "phone" || s.protected) return null
+        val pkg = s.packageName ?: return null
+        val texts = buildList {
+            for (e in s.elements) if (e.name.isNotBlank()) add(e.name)
+            ocr?.forEach { if (it.text.isNotBlank()) add(it.text) }
+        }
+        if (texts.isEmpty()) return null
+        val notice = ScreenDiagnosis.loginOrRiskNotice(texts)
+        if (notice == null) {
+            if (s.elements.count { it.name.isNotBlank() } >= 5) seenLoggedInApps += pkg
+            return null
+        }
+        val (reason, hit) = notice
+        if (reason == "captcha") {
+            return "Risk-control or verification challenge detected ($hit) in $pkg. Stop automated actions immediately and call hand_to_user(reason=\"captcha\") instead of retrying in a loop."
+        }
+        if (reason == "login" && pkg in seenLoggedInApps) {
+            return "Unexpected mid-task logout detected ($hit) in $pkg after it was already logged in (likely triggered by app anti-bot/risk control). Do NOT retry one-tap login, phone_sms_login, or relaunching in a loop; call hand_to_user(reason=\"login\") immediately so the user can sign in safely."
+        }
+        return null
+    }
+
     /** 这一屏的树里一个带名字的元素都没有:多半是刚切走/正在重绘/节点还没吐出来,值得再读一次。 */
     private fun blankTree(s: ScreenSnapshot): Boolean {
         if (s.protected) return false
@@ -179,13 +214,60 @@ internal class ScreenSession(
     suspend fun peek(): ScreenSnapshot? = screenAttempt { screen.peek() }
 
     suspend fun observe(withImage: Boolean, adaptiveImage: Boolean = false, recordFrame: Boolean = true): ToolExecution {
-        val s = snapshot()
-        val (tree, ocr, ocrStatus) = readTree(s)
-        val imageReason = if (adaptiveImage && tree.poor) tree.reason else null
-        val sendImage = withImage || imageReason != null
+        val wantPrefetchImage = textOnlyDepth == 0 && (withImage || adaptiveImage || (recordFrames && recordFrame))
+        var captureDegraded = false
+        var prefetchedImage: ByteArray? = null
+        val s: ScreenSnapshot = if (wantPrefetchImage) {
+            coroutineScope {
+                val treeDeferred = async {
+                    withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { screenAttempt { snapshot() } }
+                }
+                val shotDeferred = async {
+                    withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { screenAttempt { screen.screenshotPng() } }
+                }
+                val snap = treeDeferred.await()
+                val shot = shotDeferred.await()
+                prefetchedImage = shot
+                if (snap != null) {
+                    snap
+                } else if (shot != null) {
+                    // UI tree capture timed out (>2.5s) or failed: degrade cleanly to pure-vision mode.
+                    captureDegraded = true
+                    val prev = lastSnapshot
+                    ScreenSnapshot(
+                        snapshotId = "v${shots.step}_${shots.next()}",
+                        packageName = prev?.packageName,
+                        elements = emptyList(),
+                        width = prev?.width ?: 720,
+                        height = prev?.height ?: 1600,
+                        hasWindow = true,
+                    ).also {
+                        reads++
+                        stale = false
+                        lastSnapshot = it
+                        issued[it.snapshotId] = Unit
+                    }
+                } else {
+                    snapshot()
+                }
+            }
+        } else {
+            snapshot()
+        }
+        val (tree, ocr, ocrStatus) = if (captureDegraded) TreeRead(TreeAdequacy.ofTree(s), null, null) else readTree(s)
+        val imageReason = when {
+            captureDegraded -> "tree_timeout_vision_fallback"
+            adaptiveImage && tree.poor -> tree.reason
+            else -> null
+        }
+        val sendImage = withImage || imageReason != null || captureDegraded
         stabilizer?.latest?.let { shown = it; chain.clear(); chain += it.snapshotId }
         val seen = interfaceRead(s, ocr.orEmpty())
-        val (elements, hidden) = ScreenJson.elements(s, modelElementsLimit)
+        val (elements, hidden) = if (surface.id == "phone") {
+            ScreenJson.elementsCompact(s, PHONE_MAX_ELEMENTS, PHONE_MAX_ELEMENTS_CHARS)
+        } else {
+            ScreenJson.elements(s, modelElementsLimit)
+        }
         val shotId = shots.next()
         val content = okObj {
             val w = s.web
@@ -194,6 +276,7 @@ internal class ScreenSession(
             w?.dialog?.let { put("dialog", dialogJson(it)) }
             put("snapshotId", s.snapshotId)
             put("screenshotId", shotId)
+            if (captureDegraded) put("captureDegraded", "vision_only")
             imageReason?.let { put("imageReason", it) }
             quality(tree)?.let { put("treeQuality", it) }
             ocrStatus?.let { put("ocr", it) }
@@ -211,10 +294,10 @@ internal class ScreenSession(
                 put("hint", unreadableHint(s, tree, ocrStatus))
             }
             else if (s.packageName == null && s.elements.isEmpty() && !s.hasWindow) put("hint", Feedback[surface.family.emptyHint])
-            else treeHint(tree, ocrStatus)?.let { put("hint", it) }
+            else (sessionKickHint(s, ocr) ?: treeHint(tree, ocrStatus))?.let { put("hint", it) }
             put("viewport", buildJsonObject { put("width", s.width); put("height", s.height) })
             put("elements", elements)
-            if (surface.id == "phone" && s.windows.isNotEmpty()) put("tree", UiTreeJson.windows(s))
+            if (surface.id == "phone" && s.windows.isNotEmpty()) put("tree", UiTreeJson.compactWindows(s))
             ocr?.let { put("visibleText", VisibleText.json(it)) }
             if (surface.id == "phone") ScreenMap.json(s, ocr.orEmpty())?.let { put("screenMap", it) }
             val omitted = s.web?.omitted ?: 0
@@ -222,10 +305,12 @@ internal class ScreenSession(
             if (omitted > 0) put("omitted", hidden + omitted)
         }
         // 受保护或持续全黑的帧都不给视觉模型;后者仍保留可读控件供降级操作。
-        val png = if ((sendImage && textOnlyDepth == 0 || (recordFrames && recordFrame && textOnlyDepth == 0)) &&
-            !s.protected && s.captureError == null) screen.screenshotPng() else null
+        val needFrame = (sendImage && textOnlyDepth == 0) || (recordFrames && recordFrame && textOnlyDepth == 0)
+        val png = if (needFrame && !s.protected && s.captureError == null) {
+            prefetchedImage ?: withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { screenAttempt { screen.screenshotPng() } }
+        } else null
         // 只有主模型能看图才留图；付款页和普通页面按同一规则处理
-        val kept = png?.takeIf { visionEnabled }
+        val kept = png?.takeIf { visionEnabled || captureDegraded }
         shots.remember(Recall(shotId, shots.step, s.packageName, kept, observationText(s, ocr.orEmpty())))
         val image = png.takeIf { sendImage }
         return ToolExecution(content, image = image, frame = png, imageIds = listOfNotNull(image?.let { shotId }), observations = listOf(seen))
@@ -301,7 +386,8 @@ internal class ScreenSession(
      */
     suspend fun withScreen(r: ToolExecution): ToolExecution {
         val cur = try {
-            StepTimer.settle { screen.waitStable(INLINE_SETTLE_MS) }
+            val settleCap = if (r.changed != null) FAST_INLINE_SETTLE_MS else INLINE_SETTLE_MS
+            StepTimer.settle { screen.waitStable(settleCap) }
             snapshot()
             stabilizer!!.latest!!
         } catch (e: CancellationException) {
@@ -326,7 +412,7 @@ internal class ScreenSession(
                 put("screenshotId", shotId)
             }
         } else {
-            val d = InterfaceUpdate.between(shown, cur, seen, modelElementsLimit)
+            val d = InterfaceUpdate.between(shown, cur, seen, modelElementsLimit, compact = surface.id == "phone")
             shown = cur
             if (d["full"] == JsonPrimitive(true)) chain.clear()
             chain += cur.snapshotId
@@ -341,7 +427,7 @@ internal class ScreenSession(
                 (s.captureError?.let { mapOf("captureError" to JsonPrimitive(it), "hint" to JsonPrimitive(HINT_DISPLAY_CAPTURE)) } ?:
                     (unreadable(s)?.takeIf { ocr.isNullOrEmpty() }?.let {
                         mapOf("readable" to JsonPrimitive(false), "hint" to JsonPrimitive(unreadableHint(s, tree, ocrStatus)))
-                    } ?: treeHint(tree, ocrStatus)?.let { mapOf("hint" to JsonPrimitive(it)) } ?: emptyMap())))
+                    } ?: (sessionKickHint(s, ocr) ?: treeHint(tree, ocrStatus))?.let { mapOf("hint" to JsonPrimitive(it)) } ?: emptyMap())))
         }
         val text = observationText(s, ocr.orEmpty())
         // 和上一次读到的一样就不再记一遍,免得把较早的读屏挤出去
@@ -357,9 +443,14 @@ internal class ScreenSession(
         // 旧模式总附画面；分级模式只在元素明显不足时附画面。
         val attach = kept?.takeIf { sendImage && r.images.isEmpty() }
         val shownDiff = if (imageReason == null) diff else JsonObject(diff + ("imageReason" to JsonPrimitive(imageReason)))
+        val compactElements = if (surface.id == "phone") {
+            ScreenJson.elementsCompact(s, PHONE_MAX_ELEMENTS, PHONE_MAX_ELEMENTS_CHARS).first
+        } else {
+            ScreenJson.elements(s, modelElementsLimit).first
+        }
         return r.with(content = JsonObject(r.content + ("screen" to onSurface(shownDiff))),
             frame = r.frame ?: png?.takeIf { recordFrames }, images = attach?.let { listOf(it) } ?: r.images,
-            screenElements = ScreenJson.elements(s, modelElementsLimit).first, imageIds = if (attach != null) listOf(shotId) else r.imageIds).observing(read)
+            screenElements = compactElements, imageIds = if (attach != null) listOf(shotId) else r.imageIds).observing(read)
     }
 
     /** 动作之前的界面状态(不登记编号)和一帧画面,判效果用;读不到的为 null。 */

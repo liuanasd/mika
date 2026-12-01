@@ -24,6 +24,9 @@ internal object ChangeWait {
     const val SETTLED_QUIET_MS = 200L
     const val PROBE_MS = 550L
     const val CAP_MS = 2_500L
+    /** 帧差分短轮询档位: 每 100ms 快速检测一次, 最长 1.0s, 提升高刷机点击响应速度。 */
+    const val FAST_POLL_MS = 100L
+    const val FAST_CAP_MS = 1_000L
     private const val MIN_SLEEP_MS = 10L
 
     /**
@@ -41,13 +44,15 @@ internal object ChangeWait {
         treeChanged: () -> Boolean,
         beforeFrame: IntArray?,
         fallback: (suspend () -> Boolean)? = null,
+        pollMs: Long = POLL_MS,
+        capMs: Long = CAP_MS,
     ): Boolean {
         val start = now()
-        var deadline = start + CAP_MS
-        val probeDeadline = start + PROBE_MS
+        var deadline = start + capMs
+        val probeDeadline = start + minOf(PROBE_MS, capMs)
         var probePending = fallback != null
         var prev = frame()
-        var wait = POLL_MS
+        var wait = pollMs
         while (true) {
             val wake = if (probePending) minOf(deadline, probeDeadline) else deadline
             sleep(minOf(wait, (wake - now()).coerceAtLeast(0)))
@@ -65,16 +70,16 @@ internal object ChangeWait {
             if (probePending && now() >= probeDeadline) {
                 probePending = false
                 if (quiet && stable && fallback != null && fallback()) {
-                    deadline = now() + CAP_MS
+                    deadline = now() + capMs
                     prev = frame()
-                    wait = POLL_MS
+                    wait = pollMs
                     continue
                 }
             }
             if (now() >= deadline) return frameChanged || treeDiff
             // 还差安静:按最近的那道门槛睡(画面已变、树已变时先看短门槛)
             val target = if (treeDiff && frameChanged && quietFor < SETTLED_QUIET_MS) SETTLED_QUIET_MS else QUIET_MS
-            wait = if (quiet) POLL_MS else minOf(POLL_MS, target - quietFor).coerceAtLeast(MIN_SLEEP_MS)
+            wait = if (quiet) pollMs else minOf(pollMs, target - quietFor).coerceAtLeast(MIN_SLEEP_MS)
             prev = cur
         }
     }

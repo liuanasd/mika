@@ -151,6 +151,17 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         usbScript.refresh()
     }
 
+    /** 从 USB 启动模式一键切回本机无线调试直启，并在已有 WRITE_SECURE_SETTINGS 权限且连着 Wi-Fi 时主动打开无线调试开关。 */
+    fun switchToDirectWireless() {
+        engine.switchToWireless()
+        scope.launch(Dispatchers.IO) {
+            val canWrite = app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+            if (canWrite && platform.wifiConnected() && platform.wirelessDebugging() == false) {
+                DeveloperSettings.turnOnWirelessDebugging(app.contentResolver)
+            }
+        }
+    }
+
     /** 刷新 Shizuku 状态;若有变化立即通知引擎。 */
     fun refreshShizuku(): ShizukuPlatformState {
         val before = shizuku.state.value
@@ -169,6 +180,35 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         platform.manualPort.set(port)
         engine.retry()
     }
+
+    /** Shizuku / Shell 通道心跳探活与自动重连。 */
+    val heartbeat = com.wangzan101.mika.core.device.shell.ShizukuHeartbeat(
+        scope = scope,
+        isWanted = { !MikaPause.get(app).paused() && (engine.shizukuStart || hub.shell.value != null) },
+        probe = {
+            withContext(Dispatchers.IO) {
+                val sh = hub.shell.value
+                if (sh != null) {
+                    runCatching { sh.identity().size >= 2 }.getOrDefault(false)
+                } else {
+                    false
+                }
+            }
+        },
+        reconnect = {
+            withContext(Dispatchers.IO) {
+                if (engine.shizukuStart) {
+                    shizuku.refresh()
+                    shizuku.launchHelper()
+                }
+                engine.need()
+                withTimeoutOrNull(SHIZUKU_COMMAND_WAIT_MS) { hub.shell.first { it != null } } != null
+            }
+        },
+        onEvent = { ev, ok, attempt ->
+            Log.i("MikaShellHeartbeat", "$ev attempt=$attempt ok=$ok")
+        },
+    )
 
     @Synchronized
     fun start() {
@@ -197,6 +237,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         }
         e.start()
         shizuku.start(refreshNow = false)
+        heartbeat.start()
     }
 
     private class AndroidPlatform(

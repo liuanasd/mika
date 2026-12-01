@@ -183,9 +183,27 @@ class MainActivity : ComponentActivity() {
         super.attachBaseContext(AppLanguage.wrap(newBase))
     }
 
+    /** 主动向高刷屏(如 iQOO 11S 144Hz LTPO)申请当前分辨率下的最高刷新率,避免被系统降回 60Hz。 */
+    private fun requestHighRefreshRate() {
+        runCatching {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            val cur = disp?.mode ?: return
+            val best = disp.supportedModes
+                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+                ?: disp.supportedModes.maxByOrNull { it.refreshRate }
+                ?: return
+            val lp = window.attributes
+            lp.preferredRefreshRate = best.refreshRate
+            lp.preferredDisplayModeId = best.modeId
+            window.attributes = lp
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        requestHighRefreshRate()
         recentsExclusion = RecentsExclusion(FeatureFlags.get(this), ActivityRecentsSystem(this))
         recentsExclusion.reapply()
         if (savedInstanceState == null) {

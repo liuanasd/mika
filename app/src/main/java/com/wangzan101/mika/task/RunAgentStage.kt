@@ -141,6 +141,15 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
     )
     loop = agent
     liveFeed = agent.events.subscribe(liveEvents)
+    val appTelemetry = (service.application as MikaApp).telemetry
+    agent.events.subscribe(
+        appTelemetry.sinkFor(
+            runId = runState.runId.value ?: key,
+            currentAppProvider = { phone?.screen?.target?.value?.packageName },
+            selfHealCountProvider = { phone?.screen?.focusGuard?.healSuccesses?.get() ?: 0 },
+            shizukuReconnectsProvider = { phoneServices.shellManager.heartbeat.reconnectSuccesses.get() },
+        ),
+    )
     mcpExternalId?.let { mcpEvents = (service.application as MikaApp).remoteTasks.attach(it, agent.events) }
     kit = LearnKit(switches, memory, utterances, tools, agent, catalog, knowledge, model, light, runStore, agent.flags.replay, priorTurns)
     return agent

@@ -20,20 +20,33 @@ private const val DEFAULT_MAX_ELEMENTS = 200
  * 手机快照有窗口树时,全量结果带 tree,差异结果带 treeChanges;调用方给手机传完整元素数。
  */
 object InterfaceUpdate {
-    fun between(base: ModelSnapshot?, current: ModelSnapshot, baseVisible: Boolean, maxElements: Int = DEFAULT_MAX_ELEMENTS): JsonObject {
-        val (all, _) = ScreenJson.elements(current.screen, Int.MAX_VALUE)
+    fun between(
+        base: ModelSnapshot?,
+        current: ModelSnapshot,
+        baseVisible: Boolean,
+        maxElements: Int = DEFAULT_MAX_ELEMENTS,
+        compact: Boolean = false,
+    ): JsonObject {
+        val (all, compactOmitted) = if (compact) {
+            ScreenJson.elementsCompact(current.screen, maxElements)
+        } else {
+            ScreenJson.elements(current.screen, Int.MAX_VALUE)
+        }
         fun full() = buildJsonObject {
             put("snapshotId", current.snapshotId)
             put("currentApp", current.port.packageName)
             put("full", true)
             flags(current)
-            put("elements", JsonArray(all.take(maxElements)))
-            put("truncated", all.size > maxElements)
-            if (current.screen.windows.isNotEmpty()) put("tree", UiTreeJson.windows(current.screen))
+            put("elements", if (compact) all else JsonArray(all.take(maxElements)))
+            put("truncated", if (compact) compactOmitted > 0 else all.size > maxElements)
+            if (current.screen.windows.isNotEmpty()) {
+                put("tree", if (compact) UiTreeJson.compactWindows(current.screen) else UiTreeJson.windows(current.screen))
+            }
         }
         if (base == null || !baseVisible || base.port.packageName != current.port.packageName) return full()
         if (current.screen.windows.isNotEmpty() && !UiTreeJson.sameWindows(base.screen, current.screen)) return full()
-        val before = ScreenJson.elements(base.screen, Int.MAX_VALUE).first.associateBy(::ref)
+        val before = (if (compact) ScreenJson.elementsCompact(base.screen, maxElements) else ScreenJson.elements(base.screen, Int.MAX_VALUE))
+            .first.associateBy(::ref)
         val now = all.associateBy(::ref)
         val added = all.filter { ref(it) !in before }
         val removed = before.filter { it.key !in now }.values.map { e ->

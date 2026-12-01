@@ -32,15 +32,27 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         val (node, relocatedTo) = screen.resolve(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
         val target = screen.ancestorOrSelf(node) { screen.isClickableTarget(it) }
         val rect = Rect().also(node::getBoundsInScreen)
+        val gp = screen.currentGesturePacing()
         val touchFallback: suspend (AndroidScreen.EventClock) -> Boolean = { clock ->
             clock.mark()
-            screen.touch(screen.pacing.within(rect.left, rect.top, rect.right, rect.bottom))
+            screen.touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
         }
         if (target == null) return@withContext screen.verified(relocatedTo = relocatedTo) {
-            screen.touch(screen.pacing.within(rect.left, rect.top, rect.right, rect.bottom))
+            screen.touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
         }
         val outward = ClickFallback.mayBeOutward(ScreenReader.labelOf(node), node.viewIdResourceName) ||
             ClickFallback.mayBeOutward(ScreenReader.labelOf(target), target.viewIdResourceName)
+        // 高风控 careful App(如 BOSS直聘): 优先发送真实触摸手势(ACTION_DOWN/UP MotionEvent + 落点抖动),
+        // 避免零触摸事件的 ACTION_CLICK 被反作弊 SDK 判为无障碍机器人; 仅在触摸失败且非对外按钮时退回 ACTION_CLICK。
+        if (screen.prefersTouchGesture() && !rect.isEmpty) {
+            val a11yFallback: suspend (AndroidScreen.EventClock) -> Boolean = { clock ->
+                clock.mark()
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            return@withContext screen.verified(relocatedTo = relocatedTo, fallback = a11yFallback, retryWhenUnchanged = !outward) {
+                screen.touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
+            }
+        }
         screen.verified(relocatedTo = relocatedTo, fallback = touchFallback, retryWhenUnchanged = !outward) {
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
@@ -55,18 +67,20 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
         val target = screen.resolve(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
         val rect = android.graphics.Rect().also { target.first.getBoundsInScreen(it) }
-        screen.verified(relocatedTo = target.second) { doubleTapAt(screen.pacing.within(rect.left, rect.top, rect.right, rect.bottom)) }
+        val gp = screen.currentGesturePacing()
+        screen.verified(relocatedTo = target.second) { doubleTapAt(gp.within(rect.left, rect.top, rect.right, rect.bottom)) }
     }
 
     suspend fun doubleTapXY(x: Int, y: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
-        screen.verified { doubleTapAt(screen.pacing.near(x, y)) }
+        screen.verified { doubleTapAt(screen.currentGesturePacing().near(x, y)) }
     }
 
     // 双击只能是一次手势里的两笔:分两次下发,中间的回调延迟可能超过系统认双击的时限
     internal suspend fun doubleTapAt(at: Pair<Int, Int>): Boolean {
-        delay(screen.pacing.approach())
-        return screen.a11y.taps(screen.displayId, at.first.toFloat(), at.second.toFloat(), 2, screen.pacing.doublePress(), screen.pacing.doubleGap())
+        val gp = screen.currentGesturePacing()
+        delay(gp.approach())
+        return screen.a11y.taps(screen.displayId, at.first.toFloat(), at.second.toFloat(), 2, gp.doublePress(), gp.doubleGap())
     }
 
     suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = DEFAULT_SWIPE_MS): ActionResult = withContext(Dispatchers.IO) {
@@ -77,11 +91,12 @@ internal class ScreenActions(private val screen: AndroidScreen) {
     suspend fun gesture(paths: List<List<Pair<Int, Int>>>, durationMs: Long): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
         if (paths.isEmpty() || paths.size > 2 || paths.any { it.size < 2 || it.size > 32 }) return@withContext ActionResult.Failed("invalid_gesture")
+        val gp = screen.currentGesturePacing()
         screen.verified {
             // 一根手指照着画好的路径走,按节奏排快慢;几根手指一起动的只让时长浮动一点
             if (paths.size == 1) return@verified screen.drag(paths.single(), durationMs, bow = false)
-            delay(screen.pacing.approach())
-            screen.a11y.gesture(screen.displayId, paths.map(screen::pathOf), screen.pacing.duration(durationMs))
+            delay(gp.approach())
+            screen.a11y.gesture(screen.displayId, paths.map(screen::pathOf), gp.duration(durationMs))
         }
     }
 
@@ -102,6 +117,26 @@ internal class ScreenActions(private val screen: AndroidScreen) {
             val (from, to) = if (down) screen.screenHeight * 3 / 4 to screen.screenHeight / 4 else screen.screenHeight / 4 to screen.screenHeight * 3 / 4
             val r = swipe(cx, from, cx, to)
             return@withContext if (r is ActionResult.Ok && relocatedTo != null) r.copy(relocated = true, relocatedTo = relocatedTo) else r
+        }
+        // 高风控 careful App: 使用真实弧线手指滑动而非零触摸的 ACTION_SCROLL_FORWARD
+        if (screen.prefersTouchGesture()) {
+            val rect = Rect().also(node::getBoundsInScreen)
+            if (rect.intersect(0, 0, screen.screenWidth, screen.screenHeight) && rect.height() >= 80 && rect.width() >= 40) {
+                val gp = screen.currentGesturePacing()
+                val (sx, _) = gp.within(rect.left + rect.width() / 4, rect.top, rect.right - rect.width() / 4, rect.bottom)
+                val (fromY, toY) = if (down) {
+                    (rect.top + rect.height() * 3 / 4) to (rect.top + rect.height() / 4)
+                } else {
+                    (rect.top + rect.height() / 4) to (rect.top + rect.height() * 3 / 4)
+                }
+                val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                return@withContext screen.verified(relocatedTo = relocatedTo, fallback = { clock ->
+                    clock.mark()
+                    node.performAction(action)
+                }) {
+                    screen.drag(listOf(sx to fromY, sx to toY), HUMAN_SCROLL_MS, bow = true)
+                }
+            }
         }
         val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         screen.verified(relocatedTo = relocatedTo) { node.performAction(action) }
@@ -146,5 +181,10 @@ internal class ScreenActions(private val screen: AndroidScreen) {
     suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
         screen.verified { screen.shell.injectKey(screen.displayId, keyCode) }
+    }
+
+    private companion object {
+        /** careful App 真人弧线滚动时长(毫秒), 配合 GesturePacing 产生自然加速/减速与微弧线。 */
+        const val HUMAN_SCROLL_MS = 460L
     }
 }

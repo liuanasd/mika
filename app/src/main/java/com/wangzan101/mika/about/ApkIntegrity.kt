@@ -40,6 +40,15 @@ internal object ApkIntegrity {
         }
     }
 
+    /**
+     * Layer-B 严格 APK 校验: 强制要求非空 SHA-256 摘要且完整匹配, 不允许缺失摘要或绕过校验。
+     * 配合 [requireSameSigner] (PackageManager 提取签名证书指纹比对) 和版本号递增校验, 严禁降级与动态加载未签名 dex。
+     */
+    fun verifyStrict(file: File, size: Long?, digest: String?) {
+        corruptUnless(digest != null && digest.matches(Regex("sha256:[0-9a-fA-F]{64}")))
+        verify(file, size, digest)
+    }
+
     fun requireReleaseVersion(archiveVersion: String?, releaseVersion: String) {
         corruptUnless(archiveVersion != null && AppVersion.compare(archiveVersion, releaseVersion) == 0)
     }

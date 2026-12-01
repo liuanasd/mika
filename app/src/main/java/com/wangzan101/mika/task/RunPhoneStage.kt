@@ -31,6 +31,7 @@ import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
 import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.cap.phone.display.AgentDisplay
 import com.wangzan101.mika.cap.phone.display.LazyAgentDisplay
+import com.wangzan101.mika.cap.phone.display.VirtualDisplayProfile
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.settings.Prerequisites
 import kotlinx.coroutines.CancellationException
@@ -71,7 +72,8 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     val shellUp = MutableStateFlow(true)
     val states = DeviceStateWatcher(service) { id -> phone?.shell?.topTaskId(id) ?: -1 }.also { watcher = it }
 
-    val phoneScreen = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
+    val initialVp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
+    val phoneScreen = LazyPhoneScreen(initialVp.width, initialVp.height,
         listApps = { withContext(Dispatchers.IO) { launchableApps(service.packageManager, service.packageName) } },
         // 另一份用户里的 App 要问内置助手:助手已经连着才问,不为它去接
         appCopies = {
@@ -103,15 +105,23 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
  * 没座位时停在「等「对话」用完手机」,点了跳到占着第一个座位的那个对话;取到后放回等之前那一句。
  * 等的话可能在取到之后才发出来(先来先等,和放座位抢),所以只在状态仍是自己发的那句时才放回。
  */
+private const val SEAT_WAIT_TIMEOUT_MS = 60_000L
+
 private suspend fun TaskRun.takePhoneSeat() {
     val before = runState._state.value
     var waiting: TaskState? = null
-    service.center.seats.take(key) { holders ->
-        val holderConv = holders.firstOrNull()?.let { service.center.byKey(it) }?.conversationId
-        val title = holderConv?.let { ConversationStore.shared(service).title(it) }
-        val held = TaskState.Held(GateReason.waitingSeat(seatWaitCopy(title), holderConv))
-        waiting = held
-        publish(held)
+    val acquired = withTimeoutOrNull(SEAT_WAIT_TIMEOUT_MS) {
+        service.center.seats.take(key) { holders ->
+            val holderConv = holders.firstOrNull()?.let { service.center.byKey(it) }?.conversationId
+            val title = holderConv?.let { ConversationStore.shared(service).title(it) }
+            val held = TaskState.Held(GateReason.waitingSeat(seatWaitCopy(title), holderConv))
+            waiting = held
+            publish(held)
+        }
+        true
+    } ?: false
+    if (!acquired) {
+        throw PhoneUnavailable("Timed out waiting for phone seat after ${SEAT_WAIT_TIMEOUT_MS / 1000}s.")
     }
     // 被取消、暂停打断时不放回:收尾或暂停自己会发状态
     if (waiting != null && runState._state.value == waiting) publish(before)
@@ -155,8 +165,9 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
     }.also { shell.asBinder().linkToDeath(it, 0) }
     shellBinder = shell.asBinder()
     side.launch { conn.shell.map { it != null }.collect { shellUp.value = it } }
-    val agentDisplay = LazyAgentDisplay(metrics.widthPixels, metrics.heightPixels, sizeOf = { it.width to it.height }) {
-        suspend fun create() = resources.acquire(Dispatchers.IO, AgentDisplay::release) { AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi, service.getSystemService(DisplayManager::class.java)) }
+    val vp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
+    val agentDisplay = LazyAgentDisplay(vp.width, vp.height, sizeOf = { it.width to it.height }) {
+        suspend fun create() = resources.acquire(Dispatchers.IO, AgentDisplay::release) { AgentDisplay(shell, vp.width, vp.height, vp.dpi, service.getSystemService(DisplayManager::class.java)) }
         try {
             create()
         } catch (e: Exception) {
@@ -198,6 +209,15 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
     fun stillUsed(pkg: String, user: Int?): () -> Boolean = {
         runCatching { if (user == null) shell.displayOfPackage(pkg) else shell.displayOfPackageInUser(pkg, user) }.getOrDefault(-1) >= 0
     }
+    val humanGesture = com.wangzan101.mika.core.cap.phone.GesturePacing.human()
+    val fastGesture = com.wangzan101.mika.core.cap.phone.GesturePacing.human(
+        limits = com.wangzan101.mika.core.cap.phone.GesturePacing.Limits(
+            approachMs = 0L..15L,
+            pressMs = 35L..55L,
+            doublePressMs = 30L..50L,
+            doubleGapMs = 60L..90L,
+        ),
+    )
     val screen = AndroidScreen(
         a11y, shell, agentDisplay, { recovery.markClipHeld(it) },
         clipLock = service.clipLock, checkOtherTasks = true,
@@ -210,6 +230,12 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
         },
         clipSaved = { original, ours -> recovery.saveClip(original, ours) },
         handedOver = { handoverRef?.handedOver == true },
+        pacing = if (pace.global == com.wangzan101.mika.core.cap.phone.OperatingPace.FAST) fastGesture else humanGesture,
+        // 预置 careful(HUMAN) App 优先走真实触摸与滑动手势,并保留完整真人按压/落指节奏
+        preferTouchGesture = { pkg -> pace.of(pkg) == com.wangzan101.mika.core.cap.phone.OperatingPace.HUMAN },
+        gesturePacingFor = { pkg ->
+            if (pace.of(pkg) == com.wangzan101.mika.core.cap.phone.OperatingPace.FAST) fastGesture else humanGesture
+        },
         // 打字一段一段出来;限制浏览快慢的 App(设置里像人/覆盖)打得更慢
         typing = { pkg -> pace.of(pkg).typing() },
         // 启动前就静上,开头几秒也没声;启动被拒就还原

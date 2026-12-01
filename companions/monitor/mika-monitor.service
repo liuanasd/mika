@@ -1,0 +1,18 @@
+[Unit]
+Description=Mika Self-Hosted Real-Time Telemetry Monitor
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nobody
+EnvironmentFile=/etc/mika-monitor/env
+ExecStart=/usr/bin/python3 /opt/mika-monitor/server.py
+Restart=always
+RestartSec=3
+MemoryMax=50M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

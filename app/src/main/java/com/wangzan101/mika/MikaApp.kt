@@ -106,6 +106,14 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     val resources = ResourceScheduler()
     val detailedTraces by lazy { DetailedTraces(this) }
 
+    /** 自建实时监控遥测（复用 RunMetrics 字段，按需 WebSocket + 离线队列，绝不上报截图与原文）。 */
+    val telemetry by lazy { com.wangzan101.mika.telemetry.MikaTelemetry(this, scope) }
+
+    /** Layer-A A/B 双槽位签名热更新管理器（60 秒崩溃或连续 2 次核心任务初始化失败自动回滚并上报）。 */
+    val hotUpdates by lazy {
+        com.wangzan101.mika.hotupdate.HotUpdateKeys.createManager(this).also { it.checkStartupHealth() }
+    }
+
     val remoteTasks by lazy { RemoteTaskHub(this) }
     internal fun workflowInterrupted(attemptId: String) {
         scope.launch(Dispatchers.IO) { workflows.complete(attemptId, false, "", "interrupted") }

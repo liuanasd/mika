@@ -48,9 +48,9 @@ object LeakedToolMarkup {
     /** 剩下的成对/落单标记(外层 `calls`、`function_calls` 之类)一律去掉。 */
     private val TAG = Regex("</?" + B + "{1,2}\\s*DSML\\s*" + B + "{1,2}[^>]*>")
 
-    /** Qwen 一类:`<tool_call>{"name":…,"arguments":…}</tool_call>`。 */
+    /** Qwen 一类:`<tool_call>{"name":…,"arguments":…}</tool_call>` 以及带随机后缀的 `<tool_call:6124c78e>...</tool_call:6124c78e>`。 */
     private val TOOL_CALL_BLOCK = Regex(
-        "<tool_call>\\s*(.*?)\\s*</tool_call>",
+        "<tool_call(?::[a-zA-Z0-9_-]+)?>\\s*(.*?)\\s*</tool_call(?::[a-zA-Z0-9_-]+)?>",
         RegexOption.DOT_MATCHES_ALL,
     )
     private val PIPE_TOOL_CALL_BLOCK = Regex(

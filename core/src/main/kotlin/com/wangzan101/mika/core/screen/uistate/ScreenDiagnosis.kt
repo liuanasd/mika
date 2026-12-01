@@ -54,6 +54,7 @@ object ScreenDiagnosis {
 
     private val CAPTCHA = listOf(
         "captcha", "人机验证", "安全验证", "滑块验证", "拖动滑块", "向右滑动完成", "请完成验证", "verify you are human", "not a robot",
+        "访问频繁", "操作频繁", "环境存在异常", "环境异常", "安全检测", "行为异常", "请求过于频繁",
     )
     private val PAYMENT = listOf(
         "支付密码", "确认支付", "确认付款", "立即支付", "输入密码支付", "payment password", "confirm payment", "pay now",
@@ -61,6 +62,18 @@ object ScreenDiagnosis {
     private val SMS_CODE = listOf(
         "获取验证码", "发送验证码", "短信验证码", "get code", "send code", "verification code",
     )
+    private val LOGIN_WALL = listOf(
+        "微信登录", "本机号码一键登录", "一键登录", "其他手机号登录", "手机号登录/注册", "立即登录/注册", "登录后查看更多",
+    )
+
+    /** 屏上文字是否出现明确的登录墙或风控拦截提示;命中返回 (reason, hitWord),未命中为 null。 */
+    fun loginOrRiskNotice(texts: List<String>): Pair<String, String>? {
+        val text = Hant.fold(texts.joinToString("\n")).lowercase()
+        CAPTCHA.firstOrNull { it in text }?.let { return "captcha" to it }
+        SMS_CODE.firstOrNull { it in text }?.let { return "login" to it }
+        LOGIN_WALL.firstOrNull { it in text }?.let { return "login" to it }
+        return null
+    }
 
     /** 屏上文字里第一个付款字样(确认支付、支付密码一类);没有为 null。 */
     fun paymentText(texts: List<String>): String? {
@@ -82,6 +95,7 @@ object ScreenDiagnosis {
             hit(PAYMENT) != null -> "payment" to "payment text: ${hit(PAYMENT)}"
             f.passwordField -> "login" to "password field"
             hit(SMS_CODE) != null -> "login" to "verification code text: ${hit(SMS_CODE)}"
+            hit(LOGIN_WALL) != null -> "login" to "login wall text: ${hit(LOGIN_WALL)}"
             else -> null
         }
         // 两次安静时都全黑,只能确定画面不能用。黑像素不能区分安全窗口和虚拟屏合成失败。

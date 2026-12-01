@@ -654,9 +654,32 @@ class BuiltinShellEngine(
             _status.value = BuiltinShellStatus.Failed(failure)
             return
         }
+        platform.setUsbStarted(false)
         platform.setPaired(true)
         stopDiscovery()
         retry()
+    }
+
+    override fun switchToWireless() {
+        platform.setUsbStarted(false)
+        autoOn?.reset()
+        synchronized(this) {
+            failures = 0
+            retryJob?.cancel()
+            retryJob = null
+            pendingImmediate = false
+        }
+        if (pausedFlag()) {
+            _status.value = BuiltinShellStatus.Paused
+            return
+        }
+        if (helper.value != null) return
+        if (platform.paired()) {
+            _status.value = BuiltinShellStatus.Connecting
+            schedule(0)
+        } else {
+            _status.value = BuiltinShellStatus.NotPaired
+        }
     }
 
     override suspend fun retry() {

@@ -22,12 +22,62 @@ import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.resolveTargetU
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.sameCopy
 
 // 助手服务:任务栈查询、挪屏、留在后台与收尾关闭
+internal data class MainScreenTaskRow(
+    val matchesTarget: Boolean,
+    val isVisible: Boolean,
+    val isFullscreen: Boolean,
+    val isSystemOverlay: Boolean,
+)
+
+/**
+ * 纯逻辑判断目标 App 此刻是否真的在主屏被用户使用：
+ * - OriginOS / Android 16 上抖音、Mika 等全屏 Activity 常带 translucent=true，系统会把压在下面的后台全屏任务
+ *   也标成 TaskInfo.isVisible=true；若不阻断，就会把压在抖音/桌面下面的 BOSS直聘误判成「用户正在主屏用着」导致永远切不回去。
+ * - 规则：从主屏栈顶往下看；命中目标且(在栈顶或可见) → 在用；遇到任一非系统浮层的全屏任务覆盖 → 停止继续往下看；
+ *   分屏/小窗/画中画等非全屏多窗口任务(isFullscreen=false)照常继续往下看，保护分屏里用户正在用的 App。
+ */
+internal object MainScreenOccupancy {
+    private val SYSTEM_OVERLAY_PACKAGES = setOf(
+        "com.android.systemui",
+        "com.google.android.permissioncontroller",
+        "com.android.permissioncontroller",
+    )
+
+    fun isSystemOverlay(packages: Collection<String>): Boolean =
+        packages.isNotEmpty() && packages.all { it in SYSTEM_OVERLAY_PACKAGES }
+
+    fun isPackageInUse(rows: List<MainScreenTaskRow>): Boolean {
+        for ((index, row) in rows.withIndex()) {
+            if (row.matchesTarget && (index == 0 || row.isVisible)) return true
+            if (row.isFullscreen && !row.isSystemOverlay) return false
+        }
+        return false
+    }
+}
+
+/** 读取 TaskInfo 是否为全屏窗口模式（WINDOWING_MODE_FULLSCREEN=1 或 UNDEFINED=0）；分屏/小窗/画中画为 false。 */
+internal fun taskIsFullscreen(task: Any): Boolean {
+    val mode = runCatching {
+        val cfg = ShellService.TASK_INFO.getField("configuration").get(task) ?: return@runCatching 1
+        val wcfg = cfg.javaClass.getField("windowConfiguration").get(cfg) ?: return@runCatching 1
+        wcfg.javaClass.getMethod("getWindowingMode").invoke(wcfg) as? Int ?: 1
+    }.getOrDefault(1)
+    return mode == 0 || mode == 1
+}
+
 /** 该包在主屏有可见任务,或者就是主屏最上面的任务。[userId] 不为空时只看那份用户里的(见 [sameCopy])。 */
 internal fun ShellService.inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean {
     val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
-    return tasksOn(Display.DEFAULT_DISPLAY).withIndex().any { (index, task) ->
-        isCopy(task, packageName, userId) && (visibleField?.getBoolean(task) ?: (index == 0))
+    val rows = tasksOn(Display.DEFAULT_DISPLAY).withIndex().map { (index, task) ->
+        val pkgs = packagesOf(task)
+        MainScreenTaskRow(
+            matchesTarget = isCopy(task, packageName, userId),
+            isVisible = visibleField?.getBoolean(task) ?: (index == 0),
+            isFullscreen = taskIsFullscreen(task),
+            isSystemOverlay = MainScreenOccupancy.isSystemOverlay(pkgs),
+        )
     }
+    return MainScreenOccupancy.isPackageInUse(rows)
 }
 
 /**
@@ -198,14 +248,31 @@ internal fun ShellService.playingUids(): Map<Int, Set<String>>? {
 internal fun ShellService.keepBehind(row: Any): Behind {
     val id = TASK_INFO.getField("taskId").getInt(row)
     val token = runCatching { TASK_INFO.getField("token").get(row) }.getOrNull() ?: return Behind.UNSUPPORTED
+    // 记录当前主屏最顶层的用户前台应用(例如抖音):挪入主屏时把前台应用钉在最上面,防止 OriginOS/Android 16 触发 wm_task_to_front 闪屏
+    val mainTop = runCatching { tasksOn(Display.DEFAULT_DISPLAY).firstOrNull() }.getOrNull()
+    val mainTopToken = mainTop?.let { runCatching { TASK_INFO.getField("token").get(it) }.getOrNull() }
+    val mainTopPkgs = mainTop?.let { runCatching { packagesOf(it) }.getOrNull() }.orEmpty()
+    val userBusyInOtherApp = mainTopPkgs.isNotEmpty() &&
+        mainTopPkgs.none { it in ownPackages || it.contains("launcher", ignoreCase = true) || it.contains("systemui", ignoreCase = true) }
+
     if (!transact { wct -> wctCall(wct, "setHidden", token, true) }) return Behind.UNSUPPORTED
     if (!moveRoot(id, Display.DEFAULT_DISPLAY)) {
         transact { wct -> wctCall(wct, "setHidden", token, false) }
         return Behind.UNSUPPORTED
     }
-    // 隐藏着 reorder 再取消隐藏,否则系统不挪它;两步放在同一个事务里。
+    if (userBusyInOtherApp) {
+        // 先在隐藏态下把任务排到主屏最底、把用户当前前景应用(如抖音)钉在顶层，等 WM 落定 z-order(100ms)后再取消隐藏：
+        // 既避免主屏闪屏，又绝不把任务长期留在 setHidden=true（否则用户后续手点该 App 图标会因 !mAppVisible 直接弹回桌面表现为闪退）。
+        transact { wct ->
+            wctCall(wct, "reorder", token, false)
+            if (mainTopToken != null) wctCall(wct, "reorder", mainTopToken, true)
+        }
+        runCatching { Thread.sleep(100) }
+    }
+    // 隐藏着 reorder 再取消隐藏,并把原主屏顶层任务保顶,避免闪到前台。
     val placed = transact { wct ->
         wctCall(wct, "reorder", token, false)
+        if (mainTopToken != null) wctCall(wct, "reorder", mainTopToken, true)
         wctCall(wct, "setHidden", token, false)
     }
     if (placed) return Behind.OK

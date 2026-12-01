@@ -24,13 +24,29 @@ internal class UserAppHandoff(private val screen: AndroidScreen) {
         "android",
     )
 
-    suspend fun adopt(): ActionResult = withContext(Dispatchers.IO) {
+    suspend fun adopt(expectedPackage: String? = null): ActionResult = withContext(Dispatchers.IO) {
         val shell = screen.shell
         val task = runCatching { shell.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
         val pkg = if (task >= 0) runCatching { shell.packageOfTask(task) }.getOrNull() else null
         if (pkg == null || pkg == screen.a11y.packageName || pkg in launchers() || pkg == "com.android.systemui") {
             return@withContext ActionResult.Failed(NO_USER_APP,
                 "The user's screen shows no app right now (home screen, Mika itself, or nothing readable). Ask which app they mean, then open it with phone_launch_app.")
+        }
+        val activeTarget = screen.targetPackage
+        if (expectedPackage != null && pkg != expectedPackage) {
+            return@withContext ActionResult.Failed(
+                DIFFERENT_USER_APP,
+                "The user's screen is currently showing ${screen.appLabel(pkg) ?: pkg} ($pkg), not $expectedPackage. " +
+                    "Left the user's app untouched. Continue in $expectedPackage on Mika's screen or call phone_launch_app(package=\"$expectedPackage\").",
+            )
+        }
+        // 任务已在虚拟屏上操作某个 App 时，禁止无指定包名盲目抢走用户主屏上正在看的另一个 App（例如抖音）
+        if (expectedPackage == null && activeTarget != null && pkg != activeTarget) {
+            return@withContext ActionResult.Failed(
+                DIFFERENT_USER_APP,
+                "The user's screen is currently showing ${screen.appLabel(pkg) ?: pkg} ($pkg), while this task is already working in $activeTarget. " +
+                    "Refused to pull $pkg off the user's screen. Stay in $activeTarget on Mika's display, or pass package=\"$pkg\" only if the user explicitly asked to switch to $pkg.",
+            )
         }
         if (screen.checkOtherTasks && !screen.reserve(pkg)) return@withContext AndroidScreen.IN_USE_BY_OTHER
         screen.ensureDisplay()
@@ -60,7 +76,10 @@ internal class UserAppHandoff(private val screen: AndroidScreen) {
         // 先放下目标,免得「目标被挪走」的看守把它又拉回来
         screen._target.value = null
         screen.targetPackage = null
-        if (!runCatching { screen.shell.moveTask(task, Display.DEFAULT_DISPLAY) }.getOrDefault(false)) {
+        val alreadyOnMain = runCatching { screen.shell.displayOfTask(task) }.getOrDefault(-1) == Display.DEFAULT_DISPLAY
+        val moved = alreadyOnMain || runCatching { screen.shell.moveTask(task, Display.DEFAULT_DISPLAY) }.getOrDefault(false)
+        val afterDisplay = if (moved) Display.DEFAULT_DISPLAY else runCatching { screen.shell.displayOfTask(task) }.getOrDefault(-1)
+        if (!moved && afterDisplay != Display.DEFAULT_DISPLAY && afterDisplay >= 0) {
             screen._target.value = target
             screen.targetPackage = target?.packageName
             return@withContext ActionResult.Failed(PRESENT_FAILED, "Android did not move the app to the user's screen. It stays on Mika's screen; tell the user to open it from recent apps.")
@@ -71,6 +90,7 @@ internal class UserAppHandoff(private val screen: AndroidScreen) {
 
     companion object {
         const val NO_USER_APP = "no_user_app"
+        const val DIFFERENT_USER_APP = "different_user_app"
         const val NOTHING_TO_PRESENT = "nothing_to_present"
         const val PRESENT_FAILED = "present_failed"
     }

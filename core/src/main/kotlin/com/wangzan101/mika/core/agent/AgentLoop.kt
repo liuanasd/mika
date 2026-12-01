@@ -430,8 +430,11 @@ class AgentLoop(
         val opening = prepareOpening(raw, rawPrior)
         openingMark("opening")
         val task = opening.task
-        // 开局预先展开:上一轮用过的组,和这次的话一定用得上的(见 ToolDispatcher.preload)
-        tools.preload(task, opening.priorTurns.lastOrNull()?.groups.orEmpty()).forEach { emit(RunEvent.State(now(), "tools_preloaded", it)) }
+        // 开局预先展开:最近几轮用过的组(不仅限于最后一轮,避免上次中断未记组导致第 2 步展开 phone 打穿首轮 KV 缓存)、
+        // 以及明确续跑指令默认预展开 phone 组。
+        val recentGroups = opening.priorTurns.takeLast(3).flatMap { it.groups }.toMutableSet()
+        if (recentGroups.isEmpty() && IntentGate.isExplicitContinuation(task)) recentGroups += "phone"
+        tools.preload(task, recentGroups).forEach { emit(RunEvent.State(now(), "tools_preloaded", it)) }
         val offer = ToolOffer()
         val allToolNames = offer.recordPromptVersion()
         offer.refresh()

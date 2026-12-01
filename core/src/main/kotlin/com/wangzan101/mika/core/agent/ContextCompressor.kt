@@ -47,6 +47,10 @@ class ContextCompressor(
     private val triggerOverride: Int? = null,
     /** 按轮数触发:活着的工具往返超过 [keepRecent] + [foldEvery] 时把最早的折进摘要(null=不按轮数,只按大小,即现状)。 */
     private val foldEvery: Int? = null,
+    /** 历史截图滑动窗口上限(仅留最新 N 帧,更早的换极简文本占位;Int.MAX_VALUE 表示不额外限制)。 */
+    private val slidingWindowImages: Int = Int.MAX_VALUE,
+    /** 每次请求发送前仅保留最近 N 次屏幕工具结果完整内容,更早的屏幕 JSON 立即换占位(null 表示仅在压缩时裁剪)。 */
+    private val screenPruneWindow: Int? = null,
 ) {
     /** 「真实 / 粗估」比值:每次用量回来就平滑更新([TokenEstimate.calibrated]);只决定什么时候压缩、压到哪一级,不改发过的内容。 */
     private var observed: Double? = null
@@ -97,17 +101,31 @@ class ContextCompressor(
         val sent = sent(view, history)
         val size = currentTokens ?: UsageMeter.of(sent, fixedOverhead, scale)
         // 回差:压缩之后至少再长一个 margin 才再压,压不到触发点以下的历史也不会每步都压;但不越过可用窗口,越过了每步都得压
+        // 若 triggerOverride 低于「固定开销 + 历史预算」,自动抬到 overhead + LEAN_HISTORY_BUDGET,避免因系统提示词/工具较大导致每轮误触发压缩而打穿 KV 缓存
+        val baseTrigger = if (triggerOverride != null && fixedOverhead > 0) {
+            maxOf(limits.trigger, UsageMeter.estimate(fixedOverhead, scale) + LEAN_HISTORY_BUDGET).coerceAtMost(limits.usable)
+        } else limits.trigger
         val trigger = view?.let {
-            maxOf(limits.trigger, UsageMeter.estimate(it.estimate + fixedOverhead, scale) + limits.margin).coerceAtMost(limits.usable)
-        } ?: limits.trigger
+            maxOf(baseTrigger, UsageMeter.estimate(it.estimate + fixedOverhead, scale) + limits.margin).coerceAtMost(limits.usable)
+        } ?: baseTrigger
+        val effectiveMaxImages = minOf(maxImages, slidingWindowImages).coerceAtLeast(0)
+        // 关键：为保证服务商 KV Prompt Cache 命中率(>85%)与极速首字思考，非压缩步严格只追加，绝不逐轮改写前缀！
+        // 仅在真正触发压缩边界（大小超限 / 轮数到界 / 历史图片积压超过滑动窗口+2）时一次性裁剪旧屏与旧图并固化进 View.base。
+        val sentImages = sent.sumOf { m -> m.parts.count { it is Part.Image } }
+        val imagesOver = slidingWindowImages < Int.MAX_VALUE && sentImages > slidingWindowImages + IMAGE_CACHE_SLACK
         val compact = (last != null && view == null) || (aggressive && view?.aggressive != true) || size > trigger
-        // 轮数触发:只为控历史长度。大小还没超、模型没报超长时,只把最早超出的往返折进摘要(见 [foldEvery]);
-        // 大小/超长照旧走下面的阶梯。压缩后历史回到 keepRecent 轮,之后只追加,直到又攒够 foldEvery 轮才再折(锯齿,不每步都压)。
-        val roundOver = foldEvery != null && toolRounds(sent) > keepRecent + foldEvery
-        if (!compact && !roundOver) return Compressed(HistoryPruner.limitImages(sent, maxImages), view?.folded ?: 0)
-        val next = if (compact) compact(history, limits, fixedOverhead, aggressive) else foldToRecent(history)
+        val roundOver = (foldEvery != null && toolRounds(sent) > keepRecent + foldEvery) || imagesOver
+        if (!compact && !roundOver) {
+            // 只在超过服务商硬上限 maxImages 时才迫不得已截断，否则原样保持前缀 100% 稳定以吃满缓存
+            val safe = if (maxImages < Int.MAX_VALUE && sentImages > maxImages) HistoryPruner.limitImages(sent, maxImages) else sent
+            return Compressed(safe, view?.folded ?: 0)
+        }
+        val rawNext = if (compact) compact(history, limits, fixedOverhead, aggressive) else foldToRecent(history)
+        val prunedBase = if (screenPruneWindow != null) HistoryPruner.prune(rawNext.base, tools, HistoryPruner.Cut(screenPruneWindow)) else rawNext.base
+        val trimmedBase = if (effectiveMaxImages < Int.MAX_VALUE) HistoryPruner.limitImages(prunedBase, effectiveMaxImages) else prunedBase
+        val next = View(rawNext.covered, trimmedBase, rawNext.folded, rawNext.aggressive)
         views[contextTokens] = next
-        return Compressed(HistoryPruner.limitImages(next.base, maxImages), next.folded, rewritten = true)
+        return Compressed(next.base, next.folded, rewritten = true)
     }
 
     /**
@@ -273,9 +291,12 @@ class ContextCompressor(
     private fun okResults(round: List<Message>): List<JsonObject> = round.flatMap { it.parts }.filterIsInstance<Part.ToolResult>()
         .filter { !it.isError }.mapNotNull { parse(it.content) }.filter { (it["ok"] as? JsonPrimitive)?.booleanOrNull != false }
 
-    /** 模型这一轮说的话。 */
-    private fun said(round: List<Message>): String? =
-        round.first().parts.filterIsInstance<Part.Text>().joinToString(" ") { it.text }.trim().takeIf { it.isNotEmpty() }
+    /** 模型这一轮说的话(无正文时兜底提取思考块要点,避免折叠后丢失思考与工作记忆)。 */
+    private fun said(round: List<Message>): String? {
+        val visible = round.first().parts.filterIsInstance<Part.Text>().joinToString(" ") { it.text }.trim()
+        if (visible.isNotEmpty()) return visible
+        return round.first().parts.filterIsInstance<Part.Thinking>().joinToString(" ") { it.text }.trim().takeIf { it.isNotEmpty() }
+    }
 
     /** 折叠时随轮次保留的上下文(参考资料、技能等,见 [ContextKind.pinned])。 */
     private fun isPinnedContext(m: Message) = ContextBuilder.kindOf(m)?.pinned == true
@@ -334,6 +355,17 @@ class ContextCompressor(
         const val SUMMARY_REMINDER = "Only the latest user message is the current task, and the tools are still available; earlier user messages are for reference only."
         private const val SUMMARY_SOURCE = "earlier steps"
         const val AGGRESSIVE_KEEP = 6
+        /** 历史截图滑动窗口默认值: 压缩边界只保留最新 1 帧(最多 2 帧), 更早截图换极简文本占位。 */
+        const val DEFAULT_SLIDING_WINDOW_IMAGES = 1
+        const val MAX_SLIDING_WINDOW_IMAGES = 2
+        /** 非压缩步允许累积的额外截图缓冲(锯齿压缩: 最多 2 帧, 触发后压回 1 帧): 避免每步改写前缀破坏 KV Prompt Cache。 */
+        const val IMAGE_CACHE_SLACK = 1
+        /** leanContext 模式下的紧凑上下文参数: 配合锯齿前缀稳定压缩，兼顾 >85% 缓存命中与低 Token。 */
+        const val LEAN_TRIGGER_TOKENS = 20_000
+        const val LEAN_HISTORY_BUDGET = 12_000
+        const val LEAN_KEEP_RECENT = 6
+        const val LEAN_FOLD_EVERY = 10
+        const val LEAN_SCREEN_PRUNE_WINDOW = 2
         /**
          * 还没有真实用量可校准时估算乘的比值。粗估对英文、JSON 常偏少(分词器切得更碎),宁可早一点压,不要先超长再狠压。
          */

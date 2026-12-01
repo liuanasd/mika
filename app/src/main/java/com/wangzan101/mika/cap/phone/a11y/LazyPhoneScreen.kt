@@ -66,7 +66,7 @@ class LazyPhoneScreen(
     override suspend fun checkAppAccess() { port?.checkAppAccess() }
 
     override suspend fun openApp(packageName: String, cold: Boolean): ActionResult = built()?.openApp(packageName, cold) ?: unavailable()
-    override suspend fun takeUserApp(): ActionResult = built()?.takeUserApp() ?: unavailable()
+    override suspend fun takeUserApp(expectedPackage: String?): ActionResult = built()?.takeUserApp(expectedPackage) ?: unavailable()
     override suspend fun presentToUser(): ActionResult = port?.presentToUser() ?: ActionResult.Failed("nothing_to_present")
     override suspend fun openAppCopy(packageName: String, userId: Int, cold: Boolean): ActionResult =
         built()?.openAppCopy(packageName, userId, cold) ?: unavailable()

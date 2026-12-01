@@ -75,12 +75,19 @@ class ModelRouterTest {
     }
 
     @Test fun troubleForcesMainForTwoSteps() {
-        for (trouble in listOf(clean(3).copy(lastOk = false), clean(3).copy(lastHadGuard = true), clean(3).copy(lastChanged = false))) {
+        for (trouble in listOf(clean(3).copy(lastOk = false), clean(3).copy(lastHadGuard = true))) {
             val r = ModelRouter(main, light)
             assertSame(main, r.pick(trouble))
             assertSame(main, r.pick(clean(4)))
             assertSame(light, r.pick(clean(5)))
         }
+        // 连续 2 步无进展才升级主模型；单步无进展先保持轻量模型
+        val noProgress = ModelRouter(main, light)
+        assertSame(light, noProgress.pick(clean(3).copy(lastChanged = false)))
+        assertSame(main, noProgress.pick(clean(4).copy(lastChanged = false)))
+        assertSame(main, noProgress.pick(clean(5)))
+        assertSame(light, noProgress.pick(clean(6)))
+
         val r = ModelRouter(main, light)
         r.noteTrouble()
         assertSame(main, r.pick(clean(6)))

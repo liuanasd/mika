@@ -123,7 +123,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     suspend fun screenshotPng(): ByteArray? = withContext(Dispatchers.IO) {
         // 黑图没有可用画面信息,也不能凭它区分安全窗口和合成失败;不要交给模型或 OCR。
         if (!frameServable() || screen.frameBlack() == true) return@withContext null
-        screen.display.current?.latestFramePng()
+        screen.display.current?.latestFrameJpeg()
     }
     /** 此刻能不能把 Agent 屏的最新帧交给模型:启动后还没收到新帧时不给,直到新帧到达才解除。 */
     internal fun frameServable(): Boolean = when (FrameFreshness.serve({ screen.display.current?.lastFrameAt() }, screen.frameGuardSince)) {

@@ -20,6 +20,8 @@ data class StepSummary(
     val earlier: Map<String, Int> = emptyMap(),
     /** 模型在折叠段里最后说的打算。 */
     val intent: String? = null,
+    /** 折叠段里每步记录的思考/进展笔记(去重,新的在后),防止多步批量任务折叠后遗忘已处理条目。 */
+    val notes: List<String> = emptyList(),
 ) {
     /** 折进一轮:[line] 是这一步的进展行(以「→ 结局」结尾),[results] 是这一轮成功的工具结果,[said] 是模型这一轮说的话。 */
     fun next(line: String, results: List<JsonObject>, said: String?): StepSummary {
@@ -42,7 +44,9 @@ data class StepSummary(
             e = e + (outcome to (e[outcome] ?: 0) + 1)
             p = p.drop(1)
         }
-        return StepSummary(goal, f, p, e, said?.let(::clip)?.takeIf { it.isNotEmpty() } ?: intent)
+        val clippedSaid = said?.let(::clip)?.takeIf { it.isNotEmpty() }
+        val nextNotes = if (clippedSaid != null) ((notes - clippedSaid) + clippedSaid).takeLast(MAX_NOTES) else notes
+        return StepSummary(goal, f, p, e, clippedSaid ?: intent, nextNotes)
     }
 
     fun render(header: String): String = buildString {
@@ -52,6 +56,10 @@ data class StepSummary(
         appendLine("Confirmed facts:")
         if (facts.isEmpty()) appendLine("- (none yet)")
         FACT_KEYS.values.forEach { kind -> facts[kind]?.let { appendLine("- $kind: ${it.joinToString(", ")}") } }
+        if (notes.isNotEmpty()) {
+            appendLine("Working memory (completed / noted):")
+            notes.forEach { appendLine("- $it") }
+        }
         appendLine("Progress:")
         if (earlier.isNotEmpty()) appendLine("- ${earlier.values.sum()} earlier steps: " + earlier.entries.joinToString(", ") { "${it.key} ${it.value}" })
         progress.forEach { appendLine("- $it") }
@@ -64,6 +72,7 @@ data class StepSummary(
         val FACT_KEYS = linkedMapOf("currentApp" to "apps visited", "url" to "pages opened", "path" to "files read or written")
         const val MAX_FACT_VALUES = 4
         const val MAX_PROGRESS = 15
+        const val MAX_NOTES = 16
         const val MAX_EARLIER_KINDS = 5
         const val OTHER = "other"
         const val CLIP = 100

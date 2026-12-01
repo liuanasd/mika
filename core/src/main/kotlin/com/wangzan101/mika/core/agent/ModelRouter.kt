@@ -38,6 +38,7 @@ class ModelRouter(
     private val lightPools: List<ModelPool> = lightChain.map { it.asPool() }
     private var lightIndex = 0
     private var forcedMain = 0
+    private var consecutiveNoProgress = 0
     private var disabled = false
 
     /** 当前活跃的轻量模型(可能是组)。 */
@@ -68,7 +69,18 @@ class ModelRouter(
     }
 
     fun pick(ctx: StepContext): ChatModel {
-        if (!ctx.lastOk || ctx.lastHadGuard || ctx.lastChanged == false) noteTrouble()
+        if (!ctx.lastOk || ctx.lastHadGuard) {
+            consecutiveNoProgress = 0
+            noteTrouble()
+        } else if (ctx.lastChanged == false) {
+            consecutiveNoProgress++
+            if (consecutiveNoProgress >= NO_PROGRESS_ESCALATION_STEPS) {
+                consecutiveNoProgress = 0
+                noteTrouble()
+            }
+        } else if (ctx.lastChanged == true) {
+            consecutiveNoProgress = 0
+        }
         if (forcedMain > 0) {
             forcedMain--
             return main
@@ -96,6 +108,8 @@ class ModelRouter(
 
     companion object {
         const val TROUBLE_STEPS = 2
+        /** 连续无进展达到该步数时升级主模型，单步无进展先保持轻量模型。 */
+        const val NO_PROGRESS_ESCALATION_STEPS = 2
         /** 轻量模型给出这些调用(还有 do_steps)时不执行,这一步改问主模型:放弃、确认、接管、追问、沙箱命令、root 命令都由主模型决定。 */
         private val MAIN_ONLY_VERBS = setOf(Verb.EndNotDone, Verb.RequestConfirmation, Verb.HandToUser, Verb.AskUser, Verb.HandleObstacle,
             Verb.PhoneRun, Verb.Collect, Verb.PhoneFind, Verb.PhoneDialog, Verb.PhoneGesture, Verb.PhoneCommand,

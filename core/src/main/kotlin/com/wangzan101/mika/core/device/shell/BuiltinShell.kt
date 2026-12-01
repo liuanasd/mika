@@ -140,6 +140,9 @@ interface BuiltinShellControl {
     /** 切换启动通道。 */
     fun selectTransport(transport: ShellTransport) {}
 
+    /** 从「仅 USB 启动」模式切回本机无线调试直启：清除 usbStarted 标记，让引导页直接进入本机无线配对/自启流程。 */
+    fun switchToWireless() {}
+
     /** 开始找配对端口(用户正在去打开配对窗口)。重复调用无害:还在找就从这时起重新计时。 */
     fun startDiscovery()
     fun stopDiscovery()

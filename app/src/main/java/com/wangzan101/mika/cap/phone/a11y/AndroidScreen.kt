@@ -81,6 +81,10 @@ class AndroidScreen(
     internal val handedOver: () -> Boolean = { false },
     /** 手势的节奏:落指前的停顿、按住时长、落点偏差、滑动的弧线和快慢(见 [GesturePacing])。 */
     internal val pacing: GesturePacing = GesturePacing.human(),
+    /** 按当前前台包名决定是否优先走真人触摸/滑动手势(而非无障碍 ACTION_CLICK/ACTION_SCROLL_FORWARD), 避免触发高风控 App 的零触摸机器人检测。 */
+    internal val preferTouchGesture: (String?) -> Boolean = { false },
+    /** 按当前前台包名解析对应的手势节奏: 预置 careful(HUMAN) App 在全局 FAST 下仍保持真人按压与落指节奏。 */
+    internal val gesturePacingFor: (String?) -> GesturePacing = { pacing },
     /** 在这个包名的 App 里打字的节奏(见 [TypingPacing]);默认一次写入全文。 */
     internal val typing: (String?) -> TypingPacing = { TypingPacing.Instant },
     /** 发出启动之前:要开的是 [packageName](装在 [user] 那份用户里的;null 为本来那份)。任务服务据此先静上,开头就没声。 */
@@ -113,6 +117,15 @@ class AndroidScreen(
 
     /** 最近一次 launch_app 成功打开的包,用于判断是否被切走。 */
     @Volatile internal var targetPackage: String? = null
+
+    /** 当前虚拟屏前台包名(读不到窗口时退回 [targetPackage])。 */
+    internal fun activePackage(): String? = runCatching { ScreenReader.topPackage(windows()) }.getOrNull() ?: targetPackage
+
+    /** 当前前台 App 是否优先走真实触摸/滑动手势而非合成的 ACTION_CLICK/ACTION_SCROLL_FORWARD。 */
+    internal fun prefersTouchGesture(): Boolean = preferTouchGesture(activePackage())
+
+    /** 当前前台 App 实际使用的手势节奏。 */
+    internal fun currentGesturePacing(): GesturePacing = gesturePacingFor(activePackage())
 
     /** 任务最近一次开始改动屏幕的动作的时刻(uptime 毫秒);用来分清屏上新冒出来的 App 是任务打开的还是用户点开的。 */
     @Volatile var agentActAt = 0L
@@ -247,7 +260,7 @@ class AndroidScreen(
 
     override suspend fun openApp(packageName: String, cold: Boolean): ActionResult = opening.openApp(packageName, cold)
     private val handoff = UserAppHandoff(this)
-    override suspend fun takeUserApp(): ActionResult = handoff.adopt()
+    override suspend fun takeUserApp(expectedPackage: String?): ActionResult = handoff.adopt(expectedPackage)
     override suspend fun presentToUser(): ActionResult = handoff.present()
     override suspend fun openAppCopy(packageName: String, userId: Int, cold: Boolean): ActionResult = opening.openAppCopy(packageName, userId, cold)
     override suspend fun awaitAppFree(packageName: String, userId: Int?, timeoutMs: Long): AppWait = opening.awaitAppFree(packageName, userId, timeoutMs)
@@ -374,6 +387,22 @@ class AndroidScreen(
      * 执行动作,等界面安静后比对前后指纹;再看前台有没有被切走。动作前后盯着主屏:动作让 App 开到了用户主屏上就挪回来,
      * 结果里报 opened(见 [takeSpill])。上一个动作过了一会儿才开到主屏上的,这一个动作不做,先说屏幕变了。
      */
+    /** 切屏/焦点丢失与连续两帧冻结自愈守卫。 */
+    internal val focusGuard = ScreenFocusGuard(
+        displayAlive = { id -> id >= 0 && display.current?.displayId == id && runCatching { shell.identity(); true }.getOrDefault(false) },
+        topPackageOnDisplay = { id ->
+            val t = runCatching { shell.topTaskId(id) }.getOrDefault(-1)
+            if (t >= 0) runCatching { shell.packageOfTask(t) }.getOrNull() else null
+        },
+        relaunchTarget = { id, pkg ->
+            val code = runCatching { shell.startApp(id, pkg) }.getOrDefault(-1)
+            val ok = code == com.wangzan101.mika.cap.phone.shell.ShellService.START_OK ||
+                code == com.wangzan101.mika.cap.phone.shell.ShellService.START_OK_COLD_IGNORED
+            if (ok) awaitContent()
+            ok
+        },
+    )
+
     internal suspend fun verified(
         relocatedTo: String? = null,
         fallback: (suspend (EventClock) -> Boolean)? = null,
@@ -381,6 +410,11 @@ class AndroidScreen(
         action: suspend () -> Boolean,
     ): ActionResult {
         spill.lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", spill.hintLateSpill(it.opened)) }
+        // 动作前校验虚拟屏存活且目标 App 在栈顶；焦点丢失时自动拉起目标 Activity 自愈
+        val preCheck = focusGuard.ensureReadyBeforeAction(displayId, targetPackage, handedOver())
+        if (preCheck == ScreenFocusGuard.CheckOutcome.DISPLAY_DEAD) {
+            return ActionResult.Failed("display_dead")
+        }
         val beforeTree = treeHash()
         val beforeFrame = frameSignature()
         // 只有可能补点的动作才需要在动作前记住前台包名和输入法边界,其余动作不白读两次窗口
@@ -388,7 +422,7 @@ class AndroidScreen(
         val beforePkg = backup?.let { ScreenReader.topPackage(windows()) }
         val beforeIme = if (backup != null) textInput.imeBounds() else null
         val w = spill.armSpillWatch()
-        val changed = withEventClock { clock ->
+        var changed = withEventClock { clock ->
             clock.mark()
             if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
                 val retry: (suspend () -> Boolean)? = if (backup != null) {
@@ -405,6 +439,19 @@ class AndroidScreen(
                 null
             }
         } ?: return ActionResult.Failed("action_failed")
+        // 连续 2 帧图像哈希完全一致且无变化时自动重新拉起目标 Activity 并重试一次动作
+        val afterFrameHash = ScreenFocusGuard.hashLumaGrid(frameSignature())
+        if (!changed && retryWhenUnchanged && focusGuard.onPostActionFrame(displayId, targetPackage, afterFrameHash, changed = false, handedOver = handedOver())) {
+            val retried = withEventClock { clock ->
+                clock.mark()
+                if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
+                    awaitChange(clock, beforeTree, frameSignature(), null)
+                } else false
+            }
+            if (retried) changed = true
+        } else if (changed) {
+            focusGuard.onPostActionFrame(displayId, targetPackage, afterFrameHash, changed = true, handedOver = handedOver())
+        }
         // 从挪回来的任务里又打开了一个的,一并算进来
         val profile = spill.adoptFromAdopted(w)
         val spilled = spill.takeSpill(w)
@@ -457,6 +504,8 @@ class AndroidScreen(
             treeChanged = { treeHash() != beforeTree },
             beforeFrame = beforeFrame,
             fallback = fallback,
+            pollMs = ChangeWait.FAST_POLL_MS,
+            capMs = ChangeWait.FAST_CAP_MS,
         )
     }
 

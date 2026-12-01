@@ -19,7 +19,10 @@ class AppPacePlan(
     /** 所有 App 都按「快」(全局快且没有更慢的覆盖):停留可以整个关掉([AppPacing.Off])。 */
     val allFast: Boolean get() = global == OperatingPace.FAST && overrides.values.all { it == OperatingPace.FAST }
 
-    /** 这个任务在 App 里一步一步操作的节奏:有覆盖时不能按全局档位整个变形,统一两套 limits、快慢按 App 分。 */
-    fun appPacing(random: kotlin.random.Random = kotlin.random.Random.Default): AppPacing =
-        if (allFast) AppPacing.Off else AppPacing.human(random)
+    /** 这个任务在 App 里一步一步操作的节奏:有覆盖时不能按全局档位整个变形,全局 FAST 下将 careful 停留收紧到 CAREFUL_FAST 避免长空等。 */
+    fun appPacing(random: kotlin.random.Random = kotlin.random.Random.Default): AppPacing = when {
+        allFast -> AppPacing.Off
+        global == OperatingPace.FAST -> AppPacing.human(random, careful = AppPacing.Limits.CAREFUL_FAST)
+        else -> AppPacing.human(random)
+    }
 }

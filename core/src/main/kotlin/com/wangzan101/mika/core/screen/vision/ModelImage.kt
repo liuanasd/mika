@@ -12,21 +12,45 @@ import kotlin.math.roundToInt
  * 画面只要看得清版面和文字。哪些画面不能发(受保护页面、付款页)由调用方决定,这里只管编码。
  */
 object ModelImage {
-    const val MAX_SIDE = 1280
-    const val QUALITY = 80
+    const val MAX_SIDE = 1024
+    const val QUALITY = 65
+    const val MIN_QUALITY = 50
+    /** Single-frame JPEG target cap (50-100 KB) to minimize upload latency and vision token cost. */
+    const val TARGET_MAX_BYTES = 100 * 1024
 
     /**
      * 编码成发给模型的一张图。[ops] 为空或解不开时原样发出(按文件头认 mime),尺寸能读出就带上。
      * [screenshotId]:是哪次读屏的画面;不是屏幕画面时为 null。
      */
     fun part(img: ByteArray, ops: ImageOps?, screenshotId: Int? = null): Part.Image {
-        val jpeg = ops?.let { o -> attempt { o.toJpeg(img, MAX_SIDE, QUALITY) } }
+        val rawMime = mimeOf(img)
+        val rawSize = ops?.let { o -> attempt { o.size(img) } } ?: pngSize(img)
+        // Fast path: already compact JPEG within side and byte limits — skip decode+re-encode.
+        if (rawMime == "image/jpeg" && img.size <= TARGET_MAX_BYTES &&
+            rawSize != null && max(rawSize.first, rawSize.second) <= MAX_SIDE) {
+            return Part.Image(
+                Base64.getEncoder().encodeToString(img), "image/jpeg",
+                rawSize.first, rawSize.second, screenshotId,
+            )
+        }
+        val jpeg = ops?.let { o -> encodeCompactJpeg(img, o) }
         val out = jpeg ?: img
-        val size = ops?.let { o -> attempt { o.size(out) } } ?: pngSize(out)
+        val size = ops?.let { o -> attempt { o.size(out) } } ?: rawSize ?: pngSize(out)
         return Part.Image(
-            Base64.getEncoder().encodeToString(out), if (jpeg != null) "image/jpeg" else mimeOf(img),
+            Base64.getEncoder().encodeToString(out), if (jpeg != null) "image/jpeg" else rawMime,
             size?.first ?: 0, size?.second ?: 0, screenshotId,
         )
+    }
+
+    private fun encodeCompactJpeg(img: ByteArray, ops: ImageOps): ByteArray? {
+        var encoded = attempt { ops.toJpeg(img, MAX_SIDE, QUALITY) } ?: return null
+        if (encoded.size <= TARGET_MAX_BYTES) return encoded
+        for (q in intArrayOf(58, MIN_QUALITY)) {
+            val smaller = attempt { ops.toJpeg(img, MAX_SIDE, q) } ?: break
+            encoded = smaller
+            if (encoded.size <= TARGET_MAX_BYTES) return encoded
+        }
+        return encoded
     }
 
     /** 按 [MAX_SIDE] 缩放后的尺寸(和 [ImageOps.toJpeg] 同一算法);估算用。 */

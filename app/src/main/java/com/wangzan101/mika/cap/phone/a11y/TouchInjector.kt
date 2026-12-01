@@ -50,23 +50,34 @@ internal fun AndroidScreen.clickNodeAt(x: Int, y: Int, clock: EventClock): Boole
     return picked.performAction(AccessibilityNodeInfo.ACTION_CLICK)
 }
 
-/** 优先对节点(或最近的可点祖先)发点击;不行再在其中心做手势,最后注入触摸。 */
+/** 优先对节点(或最近的可点祖先)发点击;高风控 careful App 优先注入真人触摸手势(含真实 MotionEvent),失败再退回无障碍点击。 */
 internal suspend fun AndroidScreen.click(node: AccessibilityNodeInfo): Boolean {
+    val gp = currentGesturePacing()
     val target = ancestorOrSelf(node) { isClickableTarget(it) }
-    if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
     val rect = android.graphics.Rect().also { node.getBoundsInScreen(it) }
-    return touch(pacing.within(rect.left, rect.top, rect.right, rect.bottom))
+    if (prefersTouchGesture() && !rect.isEmpty) {
+        if (touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))) return true
+        return target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+    if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+    return touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
 }
 
-internal suspend fun AndroidScreen.tapAt(x: Int, y: Int): Boolean = touch(pacing.near(x, y))
+internal suspend fun AndroidScreen.tapAt(x: Int, y: Int): Boolean = touch(currentGesturePacing().near(x, y))
 
-/** 在这一点上点一下:先停一会儿再落指,按住随机的一小会儿。无障碍手势不行时由内置助手注入触摸。 */
+/** 在这一点上点一下:先停一会儿再落指,按住随机的一小会儿。careful App 优先走内置助手注入真实触摸帧(SOURCE_TOUCHSCREEN),不行再退回无障碍手势。 */
 internal suspend fun AndroidScreen.touch(at: Pair<Int, Int>): Boolean {
     val (x, y) = at
-    delay(pacing.approach())
-    val press = pacing.press()
+    val gp = currentGesturePacing()
+    delay(gp.approach())
+    val press = gp.press()
+    if (prefersTouchGesture() && gp.paced) {
+        if (injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
+        if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
+        return shell.injectTap(displayId, x, y)
+    }
     if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
-    if (pacing.paced && injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
+    if (gp.paced && injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
     return shell.injectTap(displayId, x, y)
 }
 
@@ -75,9 +86,10 @@ internal suspend fun AndroidScreen.touch(at: Pair<Int, Int>): Boolean {
  * 助手注不了时退回无障碍手势沿同一条弧线走(系统按路径匀速走,只少了快慢)。不加节奏时和以前一样:无障碍手势按给定时长匀速走折线。
  */
 internal suspend fun AndroidScreen.drag(points: List<Pair<Int, Int>>, durationMs: Long, bow: Boolean): Boolean {
-    if (!pacing.paced) return a11y.gesture(displayId, pathOf(points), durationMs)
-    delay(pacing.approach())
-    val stroke = pacing.stroke(points.map { it.first.toDouble() to it.second.toDouble() }, durationMs, bow, screenWidth to screenHeight)
+    val gp = currentGesturePacing()
+    if (!gp.paced) return a11y.gesture(displayId, pathOf(points), durationMs)
+    delay(gp.approach())
+    val stroke = gp.stroke(points.map { it.first.toDouble() to it.second.toDouble() }, durationMs, bow, screenWidth to screenHeight)
     if (injectStroke(stroke.points)) return true
     return a11y.gesture(displayId, pathOf(stroke.points.map { it.x.roundToInt() to it.y.roundToInt() }), stroke.durationMs)
 }

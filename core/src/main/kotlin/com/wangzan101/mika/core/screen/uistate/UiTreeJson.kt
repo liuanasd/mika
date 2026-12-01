@@ -9,6 +9,15 @@ import kotlinx.serialization.json.put
 
 /** 给模型看的手机窗口层级;节点只留结构与状态位(role/ref/children/交互态),文字、位置、resourceId 都在 elements 里按 ref 对应,省去重复序列化。 */
 object UiTreeJson {
+    /** Hard character budget for model-facing compact UI tree JSON. */
+    const val MAX_TREE_CHARS = 1_500
+
+    private val WRAPPER_ROLES = setOf(
+        "View", "ViewGroup", "FrameLayout", "LinearLayout", "RelativeLayout",
+        "ConstraintLayout", "CoordinatorLayout", "ScrollView", "HorizontalScrollView",
+        "NestedScrollView", "CardView", "MaterialCardView", "ComposeView",
+    )
+
     fun windows(s: ScreenSnapshot): JsonArray = buildJsonArray {
         for (w in s.windows) add(buildJsonObject {
             put("id", w.id)
@@ -21,6 +30,92 @@ object UiTreeJson {
             put("nodes", JsonArray(w.nodes.map(::node)))
         })
     }
+
+    /**
+     * Pruned, compact UI tree for model prompts:
+     * 1. Drops empty, non-interactive container nodes (no text, no ref, no interactive flags, no kept children).
+     * 2. Collapses redundant pass-through layout wrappers.
+     * 3. Enforces [maxChars] (default 1500 chars) by progressively trimming deeper/lower-priority branches.
+     */
+    fun compactWindows(s: ScreenSnapshot, maxChars: Int = MAX_TREE_CHARS): JsonArray {
+        val prunedWindows = s.windows.mapNotNull { w ->
+            val nodes = w.nodes.flatMap(::prune)
+            if (nodes.isEmpty() && w.title.isNullOrBlank()) null else w.copy(nodes = nodes)
+        }
+        if (prunedWindows.isEmpty()) return JsonArray(emptyList())
+
+        fun serialize(ws: List<UiWindowTree>): JsonArray = buildJsonArray {
+            for (w in ws) add(buildJsonObject {
+                put("id", w.id)
+                put("type", w.type)
+                w.title?.let { put("title", it) }
+                w.packageName?.let { put("packageName", it) }
+                if (w.focused) put("focused", true)
+                put("nodes", JsonArray(w.nodes.map(::node)))
+            })
+        }
+
+        val full = serialize(prunedWindows)
+        if (full.toString().length <= maxChars) return full
+
+        // Step 1: progressively cap tree depth from 6 down to 1.
+        for (maxDepth in listOf(6, 4, 3, 2, 1)) {
+            val trimmed = prunedWindows.map { w -> w.copy(nodes = w.nodes.map { trimDepth(it, maxDepth) }) }
+            val candidate = serialize(trimmed)
+            if (candidate.toString().length <= maxChars) return candidate
+        }
+
+        // Step 2: keep highest-priority interactive/referenced nodes up to character budget.
+        val flat = mutableListOf<JsonObject>()
+        fun collectPriority(n: UiTreeNode) {
+            if (isInteractive(n) || n.ref != null) flat += shallow(n)
+            n.children.forEach(::collectPriority)
+        }
+        prunedWindows.forEach { w -> w.nodes.forEach(::collectPriority) }
+
+        val topWin = prunedWindows.first()
+        val kept = mutableListOf<JsonObject>()
+        var budget = (maxChars - 120).coerceAtLeast(100)
+        for (item in flat) {
+            val cost = item.toString().length + 1
+            if (cost > budget) break
+            kept += item
+            budget -= cost
+        }
+        return buildJsonArray {
+            add(buildJsonObject {
+                put("id", topWin.id)
+                put("type", topWin.type)
+                topWin.packageName?.let { put("packageName", it) }
+                put("truncated", true)
+                put("nodes", JsonArray(kept))
+            })
+        }
+    }
+
+    internal fun prune(n: UiTreeNode): List<UiTreeNode> {
+        val children = n.children.flatMap(::prune)
+        val hasBounds = n.bounds.size == 4 && n.bounds[2] > n.bounds[0] && n.bounds[3] > n.bounds[1]
+        val hasText = !n.text.isNullOrBlank() || !n.description.isNullOrBlank() || !n.hintText.isNullOrBlank()
+        val interactive = isInteractive(n)
+        val meaningful = hasBounds && (n.ref != null || hasText || interactive)
+        if (!meaningful) {
+            // Pure empty container: drop if leaf, collapse children upward if pass-through wrapper.
+            return children
+        }
+        // Collapse non-interactive, unreferenced layout wrappers that only wrap children.
+        if (n.ref == null && !interactive && !hasText && n.role in WRAPPER_ROLES) {
+            return children
+        }
+        return listOf(n.copy(children = children))
+    }
+
+    private fun isInteractive(n: UiTreeNode): Boolean =
+        n.clickable || n.editable || n.scrollable || n.checkable || n.selected || n.focused || n.wheel
+
+    private fun trimDepth(n: UiTreeNode, remaining: Int): UiTreeNode =
+        if (remaining <= 0) n.copy(children = emptyList())
+        else n.copy(children = n.children.map { trimDepth(it, remaining - 1) })
 
     private fun node(n: UiTreeNode): JsonObject = JsonObject(shallow(n) +
         (if (n.children.isEmpty()) emptyMap() else mapOf("children" to JsonArray(n.children.map(::node)))))

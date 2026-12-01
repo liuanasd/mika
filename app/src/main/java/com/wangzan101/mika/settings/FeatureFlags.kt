@@ -548,6 +548,7 @@ class FeatureFlags(private val prefs: SharedPreferences) {
             "speed_defaults_applied_v3" to { f -> f.copy(replay = true) },
             "speed_defaults_applied_v4" to { f -> f.copy(lightSteps = true) },
             "speed_defaults_applied_v5" to { f -> f.copy(tablesAtBirth = true) },
+            "speed_defaults_applied_v6" to { f -> f.copy(leanContext = true) },
         )
         private const val PARALLEL_MAX = "parallel_max"
         private const val TASK_STEP_LIMIT = "task_step_limit"

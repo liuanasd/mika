@@ -55,9 +55,23 @@ internal class ModelCaller(
     /** 每个模型一份压缩状态:各自的上下文、各自发出的那份历史,轻量模型那次压缩不连累主模型的请求前缀。 */
     private val compressors = java.util.IdentityHashMap<ChatModel, ContextCompressor>()
     private fun compressorFor(m: ChatModel) =
-        compressors.getOrPut(m) { ContextCompressor(tools.index, structured = flags.structuredCompaction,
-            diffScreens = tools.inlineScreen, triggerOverride = m.capabilities.compactionTriggerTokens,
-            foldEvery = m.capabilities.compactionEveryRounds) }
+        compressors.getOrPut(m) {
+            val lean = flags.leanContext
+            val effectiveTrigger = if (lean) {
+                val cap = ContextCompressor.LEAN_TRIGGER_TOKENS
+                m.capabilities.compactionTriggerTokens?.let { minOf(it, cap) } ?: cap
+            } else m.capabilities.compactionTriggerTokens
+            ContextCompressor(
+                tools.index,
+                keepRecent = if (lean) ContextCompressor.LEAN_KEEP_RECENT else 12,
+                structured = flags.structuredCompaction || lean,
+                diffScreens = tools.inlineScreen,
+                triggerOverride = effectiveTrigger,
+                foldEvery = m.capabilities.compactionEveryRounds ?: if (lean) ContextCompressor.LEAN_FOLD_EVERY else null,
+                slidingWindowImages = if (lean) ContextCompressor.DEFAULT_SLIDING_WINDOW_IMAGES else Int.MAX_VALUE,
+                screenPruneWindow = if (lean) ContextCompressor.LEAN_SCREEN_PRUNE_WINDOW else null,
+            )
+        }
     private val compactions = java.util.IdentityHashMap<ChatModel, CompactionState>()
     /** 本任务里已为重试等过的时间(对着 [RetryPolicy.taskWaitBudgetMs])。 */
     private var taskRetryWaitMs = 0L
@@ -77,6 +91,30 @@ internal class ModelCaller(
     /** 本任务的系统提示词:开工时按发给模型的同一份工具列表拼([SystemPrompt.assemble]),任务内不变。 */
     var systemPrompt: String = ""
 
+    /** leanContext 下缓存已压缩的 (rawPrompt, rawSpecs) -> (compactPrompt, compactSpecs),保证字节级前缀 100% 稳定。 */
+    private var cachedRawPrompt: String? = null
+    private var cachedCompactPrompt: String? = null
+    private var cachedRawSpecs: List<ToolSpec>? = null
+    private var cachedCompactSpecs: List<ToolSpec>? = null
+
+    private fun effectivePromptOf(raw: String): String {
+        if (!flags.leanContext) return raw
+        if (raw == cachedRawPrompt && cachedCompactPrompt != null) return cachedCompactPrompt!!
+        return PromptTokenOptimizer.compactSystemPrompt(raw).also {
+            cachedRawPrompt = raw
+            cachedCompactPrompt = it
+        }
+    }
+
+    private fun effectiveSpecsOf(raw: List<ToolSpec>): List<ToolSpec> {
+        if (!flags.leanContext) return raw
+        if (raw == cachedRawSpecs && cachedCompactSpecs != null) return cachedCompactSpecs!!
+        return PromptTokenOptimizer.compactToolSpecs(raw).also {
+            cachedRawSpecs = raw
+            cachedCompactSpecs = it
+        }
+    }
+
     /** 插件提示词钩子:拼好的系统提示词发模型前过它;为 null 时原样发。 */
     var promptTransform: (suspend (String) -> String)? = null
 
@@ -94,6 +132,10 @@ internal class ModelCaller(
 
     fun reset(prompt: String) {
         systemPrompt = prompt
+        cachedRawPrompt = null
+        cachedCompactPrompt = null
+        cachedRawSpecs = null
+        cachedCompactSpecs = null
         compactions.clear()
         taskRetryWaitMs = 0
         chainIndex = 0
@@ -317,7 +359,9 @@ internal class ModelCaller(
         onText: ((String) -> Unit)?, clock: AttemptClock, maxRetries: Int, hasNext: Boolean,
     ): ModelReply {
         var retries = 0
-        val overhead = TokenEstimate.of(systemPrompt) + specs.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
+        val effectivePrompt = effectivePromptOf(systemPrompt)
+        val effectiveSpecs = effectiveSpecsOf(specs)
+        val overhead = TokenEstimate.of(effectivePrompt) + effectiveSpecs.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
         val contextTokens = using.capabilities.contextTokens
         val compressor = compressorFor(using)
         var compaction = compactions[using] ?: CompactionState()
@@ -344,10 +388,10 @@ internal class ModelCaller(
                 lastRetryWaitMs = clock.firstAttemptAt?.let { sentAt - it } ?: 0L
                 if (clock.firstAttemptAt == null) clock.firstAttemptAt = sentAt
                 suspend fun invokeModel(): ModelReply {
-                    val prompt = promptTransform?.invoke(systemPrompt) ?: systemPrompt
-                    return if (onText == null) using.complete(prompt, sent.messages, specs)
-                    else if (using is StreamingChatModel) using.completeStreaming(prompt, sent.messages, specs, onText)
-                    else using.complete(prompt, sent.messages, specs).also { result ->
+                    val prompt = promptTransform?.invoke(effectivePrompt) ?: effectivePrompt
+                    return if (onText == null) using.complete(prompt, sent.messages, effectiveSpecs)
+                    else if (using is StreamingChatModel) using.completeStreaming(prompt, sent.messages, effectiveSpecs, onText)
+                    else using.complete(prompt, sent.messages, effectiveSpecs).also { result ->
                         result.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
                             .takeIf(String::isNotEmpty)?.let(onText)
                     }

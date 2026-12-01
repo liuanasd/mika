@@ -23,6 +23,10 @@ internal class IntentGate(
     enum class Intent { Discuss, Read, Act }
 
     suspend fun assess(task: String, priorTurns: List<Turn>): Intent? {
+        if (isExplicitContinuation(task)) {
+            onDecision("selected:Act")
+            return Intent.Act
+        }
         val prior = Conversation.context(priorTurns, maxTurns = 3, maxTokens = 800)
             ?.parts?.filterIsInstance<Part.Text>()?.joinToString("\n") { it.text }.orEmpty()
         if (decision != null) {
@@ -74,6 +78,21 @@ internal class IntentGate(
             "READ" -> Intent.Read
             "ACT" -> Intent.Act
             else -> null
+        }
+
+        /**
+         * 明确的断点续跑/继续执行指令(如「继续沟通」「从断点继续：继续沟通」「继续做」「接着点」)直接判 Act，
+         * 避免误判 Discuss 剥夺所有工具导致模型空口回复「办好了」或泄漏 `<tool_call>` 标记。
+         * 排除疑问句/假设句(含「吗/可以/?」)。
+         */
+        internal fun isExplicitContinuation(task: String): Boolean {
+            val t = task.trim()
+            if (t.isEmpty() || t.length > 48) return false
+            if (t.endsWith("?") || t.endsWith("？") || t.contains("可以") || t.contains("吗") || t.contains("对吧")) return false
+            val lower = t.lowercase()
+            return t.startsWith("从断点继续") || t.startsWith("继续") || t.startsWith("接着") ||
+                t.startsWith("断点继续") || lower == "continue" || lower == "resume" ||
+                lower.startsWith("continue ") || lower.startsWith("resume ")
         }
     }
 }

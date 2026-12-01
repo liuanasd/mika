@@ -189,7 +189,19 @@ fun PhoneOpsScreen(
 
             GroupLabel(stringResource(R.string.phone_channel))
             GroupCard {
-                ListRow(MikaIcons.Link, PhoneSetupCopy.REPAIR, first = true, onClick = onRepair) {
+                val usbOnly = status.helperRestart == com.wangzan101.mika.core.device.shell.HelperRestart.UsbCommand
+                if (usbOnly) {
+                    ListRow(
+                        MikaIcons.Link,
+                        stringResource(R.string.phone_switch_wireless_action),
+                        subtitle = stringResource(R.string.phone_switch_wireless_sub),
+                        first = true,
+                        tone = TileTone.Warn,
+                        onClick = onRepair,
+                        modifier = Modifier.testTag("phone-switch-wireless"),
+                    ) { RowChevron() }
+                }
+                ListRow(MikaIcons.Link, PhoneSetupCopy.REPAIR, first = !usbOnly, onClick = onRepair) {
                     RowChevron()
                 }
                 val paired = status.wirelessPaired ?: (status.builtinShell != BuiltinShellStatus.NotPaired)

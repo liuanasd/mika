@@ -151,7 +151,7 @@ class ApkUpdater(
     }
 
     private fun verifyApk(target: File, release: ReleaseInfo) {
-        ApkIntegrity.verify(target, release.apkSize, release.apkDigest)
+        ApkIntegrity.verifyStrict(target, release.apkSize, release.apkDigest)
         val archive = archiveInfo(target, SIGNING_FLAGS) ?: throw ApkRejected(ApkRejected.Reason.Corrupt)
         val installed = installedInfo(SIGNING_FLAGS)
         if (archive.packageName != context.packageName || archive.longVersionCode <= installed.longVersionCode) {

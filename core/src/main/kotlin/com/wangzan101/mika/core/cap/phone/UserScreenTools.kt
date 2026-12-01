@@ -22,14 +22,24 @@ internal object TakeUserApp : PhoneTool {
     override val entry = Entry.Opens
     override val showsScreenAfter = true
     override val logged = true
-    override val def = ToolDef("phone_take_user_app", Prompts.tool("phone_take_user_app"), emptyMap(), emptyList())
+    override val def = ToolDef(
+        "phone_take_user_app",
+        Prompts.tool("phone_take_user_app"),
+        mapOf(
+            "package" to com.wangzan101.mika.core.tool.str(
+                "Optional expected Android package name (e.g. com.hpbr.bosszhipin). If provided and the user's screen shows a different app, the user's app is left untouched.",
+            ),
+        ),
+        emptyList(),
+    )
 
     /** 要接的 App 事先不知道,不先切换屏。 */
     override fun aimAt(o: JsonObject): String? = null
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         ctx.refusedPay = null
-        val r = ctx.action(ctx.phone.screen.takeUserApp())
+        val expected = a.str("package", max = 200)?.trim()?.takeIf { it.isNotEmpty() }
+        val r = ctx.action(ctx.phone.screen.takeUserApp(expected))
         if (r.content["ok"] == JsonPrimitive(true)) ctx.appOpened = true
         return r
     }

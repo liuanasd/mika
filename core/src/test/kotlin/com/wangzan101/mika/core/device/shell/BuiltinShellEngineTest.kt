@@ -1031,4 +1031,30 @@ class BuiltinShellEngineTest {
         assertEquals(null, helper.value)
         assertEquals(BuiltinShellStatus.NotPaired, e.status.value)
     }
+
+    @Test
+    fun switchToWirelessClearsUsbModeAndPairingClearsUsbFlag() = runTest {
+        platform.pairedFlag = false
+        platform.usb = true
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(HelperRestart.UsbCommand, e.restart)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.UsbHelperStopped), e.status.value)
+
+        // 一键切换免 USB 本机无线直启：立即退出 UsbHelperStopped 并清除 usbStarted
+        e.switchToWireless()
+        assertFalse(platform.usb)
+        assertEquals(HelperRestart.None, e.restart)
+        assertEquals(BuiltinShellStatus.NotPaired, e.status.value)
+
+        // 配对成功后也清除 usbStarted 并切为 Wireless 自启模式
+        platform.usb = true
+        e.startPairing("123456", port = 37000)
+        advanceUntilIdle()
+        assertFalse(platform.usb)
+        assertTrue(platform.pairedFlag)
+        assertEquals(HelperRestart.Wireless, e.restart)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
 }

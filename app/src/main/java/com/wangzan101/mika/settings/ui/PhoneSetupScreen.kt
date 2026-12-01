@@ -133,7 +133,11 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
     val scanning by phone.shellManager.scanningPorts.collectAsState()
     val shell = status.builtinShell
     var repairStarted by rememberSaveable { mutableStateOf(false) }
-    if (repair && !repairStarted) { repairStarted = true; pairing.startRepair() }
+    if (repair && !repairStarted) {
+        repairStarted = true
+        if (status.helperRestart == HelperRestart.UsbCommand) phone.shellManager.switchToDirectWireless()
+        pairing.startRepair()
+    }
     val repairing by pairing.repairing.collectAsState()
     var confirmed by rememberSaveable(stateSaver = StepSetSaver) { mutableStateOf(emptySet<SetupStep>()) }
     var revisit by rememberSaveable { mutableStateOf<SetupStep?>(null) }
@@ -330,6 +334,11 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
         usbCommand = usbCommand,
         onAskUsb = { usbAsked = true },
         onCopyUsbCommand = copyUsbCommand,
+        onSwitchToWireless = {
+            phone.shellManager.switchToDirectWireless()
+            pairing.startRepair()
+            openPairing(assistDeveloperOptions)
+        },
         assistPairing = assistPairing,
         assistAccessibility = accessibilityFirst && !view.revisiting,
         assistDeveloperOptions = assistDeveloperOptions,
@@ -377,6 +386,7 @@ fun PhoneSetupContent(
     usbCommand: String? = null,
     onAskUsb: () -> Unit = {},
     onCopyUsbCommand: () -> Unit = {},
+    onSwitchToWireless: (() -> Unit)? = null,
     assistPairing: Boolean = false,
     assistAccessibility: Boolean = false,
     assistDeveloperOptions: Boolean = false,
@@ -415,6 +425,15 @@ fun PhoneSetupContent(
                                 MikaIcons.Check, PhoneSetupCopy.SUCCESS_LINE, PhoneSetupCopy.SUCCESS_SUB, tone = TileTone.Ok,
                                 modifier = Modifier.testTag("setup-success"),
                             )
+                            if (view.restart == HelperRestart.UsbCommand && onSwitchToWireless != null) {
+                                MikaButton(
+                                    stringResource(R.string.phone_switch_wireless_action),
+                                    onSwitchToWireless,
+                                    Modifier.fillMaxWidth().padding(top = 10.dp).testTag("setup-switch-wireless"),
+                                    kind = ButtonKind.Secondary,
+                                    size = ButtonSize.Medium,
+                                )
+                            }
                         } else if (at != null && at in view.order) {
                             GroupLabel(PhoneSetupCopy.progress(view.order.indexOf(at) + 1, view.order.size), Modifier.padding(start = 16.dp))
                         }
@@ -436,6 +455,7 @@ fun PhoneSetupContent(
                                         onConfirmStep, onSubmit, onAppInfo, onSkipAccessibility, onRevisit, onDiagnostics, onConnectPort,
                                         assistPairing, assistAccessibility, assistDeveloperOptions, onManualDeveloperOptions, assistFailed,
                                         onAskUsb = if (usbCommand != null && !view.usbFallback) onAskUsb else null,
+                                        onSwitchToWireless = onSwitchToWireless,
                                     )
                                     if (connecting) WorkingLine(scanning)
                                     if (usbCommand != null && view.usbFallback && (step == view.current || connecting)) {
@@ -571,6 +591,7 @@ private fun CurrentStepBody(
     onManualDeveloperOptions: () -> Unit,
     assistFailed: Boolean,
     onAskUsb: (() -> Unit)?,
+    onSwitchToWireless: (() -> Unit)? = null,
 ) {
     val c = MikaTheme.colors
     val copy = PhoneSetupCopy.step(step)
@@ -590,6 +611,15 @@ private fun CurrentStepBody(
         Column(Modifier.padding(top = 8.dp).fillMaxWidth().background(c.badSoft, MikaShapes.Chip).padding(horizontal = 12.dp, vertical = 9.dp)) {
             Text(fc.title, style = MikaType.BodyStrong, color = c.bad)
             Text(fc.body, Modifier.padding(top = 2.dp), style = MikaType.Caption, color = c.ink2)
+        }
+        // 电脑 USB 启动的助手停了: 优先提供一键改用本机无线直接启动(永久免电脑/免 USB),不再把用户锁死在 USB 命令卡片里
+        if (f.reason == BuiltinShellFailure.UsbHelperStopped && onSwitchToWireless != null) {
+            actions += StepAction(
+                stringResource(R.string.phone_switch_wireless_action),
+                "setup-switch-wireless",
+                true,
+                onSwitchToWireless,
+            )
         }
         // 要再运行 USB 命令时,下面的卡片里就有命令和复制按钮,不再重复一个
         if (f.fix != BuiltinShellFix.RunUsbCommand || !view.usbFallback) {

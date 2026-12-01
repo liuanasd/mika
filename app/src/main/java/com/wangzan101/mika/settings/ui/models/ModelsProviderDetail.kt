@@ -91,6 +91,10 @@ class ProviderDetailActions(
     val useAsMain: () -> Unit = {},
     /** 改这家的备注;null 是去掉备注。 */
     val rename: (String?) -> Unit = {},
+    /** 一键扫描并批量导入此服务商拥有的全部模型。 */
+    val scanAndImportAll: (() -> Unit)? = null,
+    /** 一键测试此服务商的全部模型。 */
+    val batchTestAll: (() -> Unit)? = null,
 )
 
 /**
@@ -246,7 +250,27 @@ fun ProviderDetailContent(ui: ModelSetupUi, p: Provider, actions: ProviderDetail
             if (list.size > MODEL_PREVIEW) {
                 ListRow(null, ModelsCopy.viewAll(list.size), titleColor = c.accent, onClick = actions.showAll) { RowChevron() }
             }
-            ManualModel(p, state = null, first = list.isEmpty()) { using = it }
+            actions.scanAndImportAll?.let { scanAll ->
+                ListRow(
+                    MikaIcons.Refresh,
+                    "一键扫描导入此 API 全部模型",
+                    subtitle = "自动扫描接口下全部可用模型并勾选导入",
+                    first = list.isEmpty(),
+                    onClick = scanAll,
+                    modifier = Modifier.testTag("provider-scan-import-all"),
+                ) { RowChevron() }
+            }
+            actions.batchTestAll?.let { testAll ->
+                ListRow(
+                    MikaIcons.Route,
+                    "测试此 API 全部模型",
+                    subtitle = "并发检测连通性与工具调用",
+                    first = list.isEmpty() && actions.scanAndImportAll == null,
+                    onClick = testAll,
+                    modifier = Modifier.testTag("provider-batch-test-all"),
+                ) { RowChevron() }
+            }
+            ManualModel(p, state = null, first = list.isEmpty() && actions.scanAndImportAll == null && actions.batchTestAll == null) { using = it }
         }
         if (list.isNotEmpty()) FooterNote(ModelsCopy.MODELS_NOTE)
         // 跳过测试直接存下的:说清它还没测过,别说成「这家不提供模型列表」——那个说法对它不成立

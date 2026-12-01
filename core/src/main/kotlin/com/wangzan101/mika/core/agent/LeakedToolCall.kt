@@ -10,7 +10,7 @@ package com.wangzan101.mika.core.agent
 internal object LeakedToolCall {
     /** 模型写工具调用时常用的标记。 */
     private val MARKERS = listOf(
-        "<tool_call>", "<function=",
+        "<tool_call>", "<tool_call:", "<tool_calls:", "<function=",
         "<|python_tag|>",
         "[TOOL_CALLS]",
         "<｜tool▁calls▁begin｜>", "<｜tool▁call▁begin｜>",

@@ -32,7 +32,7 @@ class AgentDisplay(
 ) {
     private val thread = HandlerThread("agent-display").apply { start() }
     private val handler = Handler(thread.looper)
-    private var reader = ImageReader.newInstance(bufferWidth, bufferHeight, PixelFormat.RGBA_8888, 2)
+    private var reader = ImageReader.newInstance(bufferWidth, bufferHeight, PixelFormat.RGBA_8888, 3)
 
     val displayId: Int
 
@@ -174,6 +174,24 @@ class AgentDisplay(
         }
     }
 
+    /**
+     * 最新一帧的紧凑 JPEG (quality 60-70, 目标 50-100KB); 跳过高开销 PNG 编解码。
+     * 超出 [maxBytes] 时自动降档质量至 55，保证单图体积可控。
+     */
+    fun latestFrameJpeg(quality: Int = DEFAULT_JPEG_QUALITY, maxBytes: Int = MAX_JPEG_BYTES): ByteArray? {
+        val crop = latestFrameBitmap() ?: return null
+        return try {
+            val q0 = quality.coerceIn(50, 75)
+            var bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, q0, it) }.toByteArray()
+            if (bytes.size > maxBytes && q0 > 55) {
+                bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 55, it) }.toByteArray()
+            }
+            bytes
+        } finally {
+            crop.recycle()
+        }
+    }
+
     /** 最新已发布帧的单调时钟纳秒时间戳。 */
     fun lastFrameAt(): Long? = synchronized(frameLock) {
         frameTimestampNanos.takeIf { !released && it > 0 }
@@ -210,6 +228,9 @@ class AgentDisplay(
 
     private companion object {
         const val TAG = "AgentDisplay"
-        const val FRAME_INTERVAL_MS = 100L
+        /** 提升虚拟屏与悬浮窗实时预览帧率至 ~60fps (原 100ms = 10fps 在 144Hz 屏上观感明显卡顿)。 */
+        const val FRAME_INTERVAL_MS = 16L
+        const val DEFAULT_JPEG_QUALITY = 65
+        const val MAX_JPEG_BYTES = 100 * 1024
     }
 }

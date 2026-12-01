@@ -128,6 +128,10 @@ fun ModelSetupScreen(
     var openProvider by rememberSaveable { mutableStateOf<String?>(null) }
     var allModels by rememberSaveable { mutableStateOf(false) }
     var openDecision by rememberSaveable { mutableStateOf(false) }
+    var openBatchTest by rememberSaveable { mutableStateOf(false) }
+    var batchTestProviderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var openBatchImport by rememberSaveable { mutableStateOf(false) }
+    var batchImportProviderId by rememberSaveable { mutableStateOf<String?>(null) }
     var showProviders by rememberSaveable { mutableStateOf(false) }
     // 账号登录的面板:在添加表单和服务商详情里都能打开,登录中关掉也不打断登录
     var signInSheet by rememberSaveable { mutableStateOf<SignInKind?>(null) }
@@ -172,10 +176,14 @@ fun ModelSetupScreen(
         openVoice = onOpenVoice, openImage = onOpenImage, openVideo = onOpenVideo, openUsage = onOpenUsage,
         openVoiceCatalog = onOpenVoiceCatalog, openCallMode = onOpenCallMode,
         openDecision = { openDecision = true }, openSignIn = { signInSheet = it },
+        openBatchImport = { batchImportProviderId = null; openBatchImport = true },
+        openBatchTest = { batchTestProviderId = null; openBatchTest = true },
         setReasoningEffort = vm::setReasoningEffort, setModelContext = vm::setModelContext,
     )
     // 内部子页:标识稳定(换数据不重演动画)、带着层级(决定滑动方向)
     val origin: ModelSubPage = when {
+        openBatchTest -> ModelSubPage.BatchTest(batchTestProviderId)
+        openBatchImport -> ModelSubPage.BatchImport(batchImportProviderId)
         openDecision -> ModelSubPage.Decision
         groupEditing != null -> ModelSubPage.GroupEdit(groupEditing ?: "")
         groupsOpen -> ModelSubPage.Groups
@@ -194,6 +202,37 @@ fun ModelSetupScreen(
     val pageStates = rememberPageStates()
     NavSlide(subPage, depth = { it.depth }, states = pageStates) { page ->
     when (page) {
+        is ModelSubPage.BatchImport -> {
+            BackHandler { openBatchImport = false; batchImportProviderId = null }
+            val title = page.providerId?.let { id ->
+                ui.providers.firstOrNull { it.id == id }?.name?.takeIf { it.isNotBlank() }?.let { "扫描导入 $it 全部模型" }
+            } ?: "一键扫描导入 API 全部模型"
+            ModelBatchImportScreen(
+                store = store,
+                providerIdFilter = page.providerId,
+                title = title,
+                onImported = { vm.sync() },
+                onOpenBatchTest = { pid ->
+                    openBatchImport = false
+                    batchImportProviderId = null
+                    batchTestProviderId = pid
+                    openBatchTest = true
+                },
+                onBack = { openBatchImport = false; batchImportProviderId = null },
+            )
+        }
+        is ModelSubPage.BatchTest -> {
+            BackHandler { openBatchTest = false; batchTestProviderId = null }
+            val title = page.providerId?.let { id ->
+                ui.providers.firstOrNull { it.id == id }?.name?.takeIf { it.isNotBlank() }?.let { "测试 $it 全部模型" }
+            } ?: "测试全部模型"
+            ModelBatchProbeScreen(
+                store = store,
+                providerIdFilter = page.providerId,
+                title = title,
+                onBack = { openBatchTest = false; batchTestProviderId = null },
+            )
+        }
         is ModelSubPage.AddProvider -> {
             BackHandler(onBack = vm::closeForm)
             Page(ModelsCopy.ADD_PROVIDER, onBack = vm::closeForm) {
@@ -236,6 +275,8 @@ fun ModelSetupScreen(
                     useAsMain = { vm.useAsMain(p.id) },
                     setDailyBudget = { vm.setDailyTokenBudget(p.id, it) },
                     rename = { vm.renameProvider(p.id, it) },
+                    scanAndImportAll = { batchImportProviderId = p.id; openBatchImport = true },
+                    batchTestAll = { batchTestProviderId = p.id; openBatchTest = true },
                 )
                 if (page is ModelSubPage.AllModels) {
                     BackHandler { allModels = false }
@@ -373,6 +414,8 @@ private sealed class ModelSubPage(val depth: Int) {
     data class AllModels(val id: String, val fromProviders: Boolean) : ModelSubPage(if (fromProviders) 3 else 2)
     data class FallbackPick(val role: ModelRole, val slot: Int) : ModelSubPage(1)
     data class RolePick(val role: ModelRole) : ModelSubPage(1)
+    data class BatchImport(val providerId: String?) : ModelSubPage(4)
+    data class BatchTest(val providerId: String?) : ModelSubPage(4)
 }
 
 /** 主页面上的全部动作。 */
@@ -417,6 +460,10 @@ class ModelSetupActions(
     val openCallMode: (() -> Unit)? = null,
     /** Independent opt-in decision service; the three model roles remain unchanged. */
     val openDecision: (() -> Unit)? = null,
+    /** 打开「一键扫描导入 API 全部模型」批量扫描导入页。 */
+    val openBatchImport: (() -> Unit)? = null,
+    /** 打开「测试全部模型」批量可用性探测页。 */
+    val openBatchTest: (() -> Unit)? = null,
     val next: () -> Unit = {},
     /** 打开一家账号登录的说明面板。 */
     val openSignIn: (SignInKind) -> Unit = {},
@@ -474,6 +521,35 @@ fun ModelSetupContent(
                     actions.openUsage?.let { openUsage ->
                         GroupCard {
                             ListRow(MikaIcons.Chart, UsageCopy.TITLE, first = true, onClick = openUsage) { RowChevron() }
+                        }
+                    }
+                    if (actions.openBatchImport != null || actions.openBatchTest != null) {
+                        val totalModels = ui.providers.sumOf { p ->
+                            (p.models.orEmpty().map { it.id } + p.verifiedModels + p.typedModels +
+                                ui.configs.filter { it.providerId == p.id }.map { it.model })
+                                .filter { it.isNotBlank() }.toSet().size
+                        }
+                        GroupCard {
+                            actions.openBatchImport?.let { openImport ->
+                                ListRow(
+                                    MikaIcons.Refresh,
+                                    "一键扫描导入 API 全部模型",
+                                    if (ui.providers.isNotEmpty()) "扫描 ${ui.providers.size} 个服务商或新 API 拥有的全部模型并导入" else "粘贴 API 地址与 Key 一键扫描导入全部模型",
+                                    first = true,
+                                    onClick = openImport,
+                                    modifier = Modifier.testTag("models-batch-import"),
+                                ) { RowChevron() }
+                            }
+                            actions.openBatchTest?.let { openBatch ->
+                                ListRow(
+                                    MikaIcons.Route,
+                                    "测试全部模型",
+                                    if (totalModels > 0) "一键检测共 $totalModels 个模型的连通性与工具调用" else "连接服务商后可一键检测",
+                                    first = actions.openBatchImport == null,
+                                    onClick = openBatch,
+                                    modifier = Modifier.testTag("models-batch-test"),
+                                ) { RowChevron() }
+                            }
                         }
                     }
                     // 存下服务商、推荐的模型没试通过时的说明和「选主模型」(上手时在服务商一组下面)
