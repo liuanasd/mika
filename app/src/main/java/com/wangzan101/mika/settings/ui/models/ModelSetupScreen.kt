@@ -230,6 +230,7 @@ fun ModelSetupScreen(
                 store = store,
                 providerIdFilter = page.providerId,
                 title = title,
+                onSetMain = { pid, mid -> vm.forcePickMain(pid, mid) },
                 onBack = { openBatchTest = false; batchTestProviderId = null },
             )
         }
@@ -256,6 +257,8 @@ fun ModelSetupScreen(
                     removeKey = { vm.removeProviderKey(p.id, it) },
                     remove = { vm.removeProvider(p.id); openProvider = null; allModels = false },
                     use = { r, model, done -> vm.useFromProvider(r, p.id, model, done) },
+                    forceUseMain = { model, done -> vm.forcePickMain(p.id, model, done) },
+                    cancelPick = { vm.cancelPick(p.id) },
                     clearPick = vm::clearManualPick,
                     setVision = { model, sees -> vm.setModelVision(p.id, model, sees) },
                     setServiceTier = { model, tier -> vm.setModelServiceTier(p.id, model, tier) },
@@ -358,8 +361,15 @@ fun ModelSetupScreen(
             RolePickerContent(
                 ui, role,
                 RolePickerActions(
-                    pick = { pid, model -> vm.pick(role, pid, model) { picking = null } },
+                    pick = { pid, model ->
+                        if (ui.manualPick[pid] == ListState.Running && ui.manualPickModel[pid] != model) {
+                            vm.cancelPick(pid)
+                        }
+                        vm.pick(role, pid, model) { picking = null }
+                    },
                     pickManual = { pid, model -> vm.pickManual(role, pid, model) { picking = null } },
+                    forcePickMain = if (role == ModelRole.Main) { pid, model -> vm.forcePickMain(pid, model) { picking = null } } else null,
+                    cancelPick = { pid -> vm.cancelPick(pid) },
                     choose = { vm.choose(role, it); picking = null },
                     chooseGroup = { vm.chooseGroup(role, it); picking = null },
                     manageGroups = { picking = null; groupsOpen = true },

@@ -749,6 +749,9 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // 设置 › 网络代理:Mika 自己的连接从第一个请求起就按它走;SOCKS 代理的账号密码经全进程的认证器给
         com.wangzan101.mika.settings.NetProxyStore.get(this)
         com.wangzan101.mika.core.net.NetProxy.shared.installSocksAuth()
+        // VPN(如 Clash Meta TUN)切换节点/开关或 Wi-Fi 与蜂窝切换时，主动清理 OkHttp 空闲连接池，
+        // 避免复用 VPN 切换前的半开死连接导致 120s 假死超时。
+        registerNetworkPoolReset()
         // 内置浏览器:设了代理才给 WebView 设上(读设置要解密,放到后台;没设代理不为此加载 WebView)
         scope.launch(Dispatchers.IO) { runCatching { com.wangzan101.mika.cap.web.WebProxy.apply(this@MikaApp) } }
         capsule.start()
@@ -837,6 +840,40 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
             )
         }
         environment.migrateLegacy(source)
+    }
+
+    /** 监听系统默认网络与 VPN 路由变化，及时清理 OkHttp 旧连接池避免 VPN 切节点后复用半开连接超时。 */
+    private fun registerNetworkPoolReset() {
+        runCatching {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+            var lastNetworkHandle: Long? = null
+            var lastHasVpn: Boolean? = null
+            cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    val handle = network.networkHandle
+                    if (lastNetworkHandle != null && lastNetworkHandle != handle) {
+                        com.wangzan101.mika.core.net.NetProxy.shared.evictConnections()
+                    }
+                    lastNetworkHandle = handle
+                }
+
+                override fun onLost(network: android.net.Network) {
+                    com.wangzan101.mika.core.net.NetProxy.shared.evictConnections()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: android.net.Network,
+                    caps: android.net.NetworkCapabilities,
+                ) {
+                    val hasVpn = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) ||
+                        !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    if (lastHasVpn != null && lastHasVpn != hasVpn) {
+                        com.wangzan101.mika.core.net.NetProxy.shared.evictConnections()
+                    }
+                    lastHasVpn = hasVpn
+                }
+            })
+        }.onFailure { Log.w("MikaNet", "could not register network pool reset callback", it) }
     }
 
     /** 用户重新打开 Mika:补上退出时略过的启动工作(见 [com.wangzan101.mika.MikaQuit])。 */

@@ -172,8 +172,38 @@ internal fun UseAsSheet(ui: ModelSetupUi, p: Provider, model: String, actions: P
                 FooterNote(tr(R.string.model_not_chat_capable), Modifier.testTag("use-as-not-chat-capable"))
             }
             when {
-                running -> FooterNote(ModelSetupCopy.TESTING, Modifier.testTag("use-as-testing"))
-                pick is ListState.Failed -> FooterNote(pick.message, Modifier.testTag("use-as-failed"), color = c.bad)
+                running -> {
+                    FooterNote(ModelSetupCopy.TESTING, Modifier.testTag("use-as-testing"))
+                    androidx.compose.foundation.layout.Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            "取消检测",
+                            Modifier.clickable { actions.cancelPick() }.padding(vertical = 4.dp).testTag("use-as-cancel-probe"),
+                            style = MikaType.Label, color = c.ink2,
+                        )
+                        if (chatCapable) {
+                            Text(
+                                "跳过检测，直接设为主模型",
+                                Modifier.clickable { actions.forceUseMain(model, onDismiss) }.padding(vertical = 4.dp).testTag("use-as-force-main"),
+                                style = MikaType.Label, color = c.accent,
+                            )
+                        }
+                    }
+                }
+                pick is ListState.Failed -> {
+                    FooterNote(pick.message, Modifier.testTag("use-as-failed"), color = c.bad)
+                    if (chatCapable) {
+                        Text(
+                            "跳过检测，直接设为主模型",
+                            Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                .clickable { actions.forceUseMain(model, onDismiss) }
+                                .testTag("use-as-force-main"),
+                            style = MikaType.Label, color = c.accent,
+                        )
+                    }
+                }
             }
             option?.let { o ->
                 val usedForVision = ModelRole.Vision in ui.rolesOf(p.id, model)

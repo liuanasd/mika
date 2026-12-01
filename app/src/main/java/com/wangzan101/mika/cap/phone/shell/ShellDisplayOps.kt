@@ -13,9 +13,17 @@ import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.displayFlags
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.IME_POLICY
 
 // 助手服务:虚拟屏创建、亮屏保活、方向同步与窗口模式
-internal fun ShellService.createVirtualDisplay(surface: Surface, width: Int, height: Int, dpi: Int, trusted: Boolean): Int {
-    val flags = displayFlags(Build.VERSION.SDK_INT, trusted)
-    val vd = displayManager.createVirtualDisplay("mika-agent", width, height, dpi, surface, flags)
+internal fun ShellService.createVirtualDisplay(
+    surface: Surface,
+    width: Int,
+    height: Int,
+    dpi: Int,
+    trusted: Boolean,
+    ownDisplayGroup: Boolean = trusted,
+): Int {
+    val flags = displayFlags(Build.VERSION.SDK_INT, trusted, ownDisplayGroup = ownDisplayGroup)
+    val name = "mika-agent-${displaySeq.incrementAndGet()}"
+    val vd = displayManager.createVirtualDisplay(name, width, height, dpi, surface, flags)
     val id = vd.display.displayId
     synchronized(displays) { displays[id] = vd }
     setFullscreenWindowingMode(id)

@@ -15,6 +15,8 @@ import com.wangzan101.mika.settings.ProbeResult
 import com.wangzan101.mika.settings.Provider
 import com.wangzan101.mika.settings.ProviderConfig
 import com.wangzan101.mika.settings.ProviderPresets
+import com.wangzan101.mika.settings.accountTokensFor
+import com.wangzan101.mika.settings.activeApiKey
 import com.wangzan101.mika.settings.connect
 import com.wangzan101.mika.settings.isMainModel
 import com.wangzan101.mika.settings.listModels
@@ -22,6 +24,7 @@ import com.wangzan101.mika.settings.markTyped
 import com.wangzan101.mika.settings.markVerified
 import com.wangzan101.mika.settings.probe
 import com.wangzan101.mika.settings.providerKey
+import com.wangzan101.mika.settings.tokensFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.update
@@ -285,7 +288,7 @@ internal suspend fun ModelSetupViewModel.probeModel(
 }
 
 /**
- * 已连上的服务商里试调用 [model]:用存着的 Key、请求头,能力按已有的配置或预设。
+ * 已连上的服务商里试调用 [model]:用当前活跃的 Key(支持密钥池轮换与订阅登录令牌)、请求头,能力按已有的配置或预设。
  */
 internal suspend fun ModelSetupViewModel.probeSaved(p: Provider, model: String): ProbeOutcome {
     val stored = store.provider(p.id)
@@ -294,8 +297,21 @@ internal suspend fun ModelSetupViewModel.probeSaved(p: Provider, model: String):
     val caps = options.firstOrNull { it.id == model }?.capabilities ?: ModelOptions.baseOf(stored)
     val listed = stored.models?.firstOrNull { it.id == model }
     val example = ProviderPresets.forHost(stored.baseUrl)?.kind ?: stored.kind
+    val credential = when (stored.kind) {
+        ProviderConfig.Kind.ChatGpt -> try {
+            withContext(io) { store.tokensFor(stored.id).get(fresh = false) }
+        } catch (e: ModelError) {
+            return ProbeOutcome.Failed(tr(R.string.model_probe_failed, model, e.message.orEmpty()))
+        }
+        ProviderConfig.Kind.Xai -> try {
+            withContext(io) { store.accountTokensFor(stored.id).get(fresh = false) }
+        } catch (e: ModelError) {
+            return ProbeOutcome.Failed(tr(R.string.model_probe_failed, model, e.message.orEmpty()))
+        }
+        else -> store.activeApiKey(stored.id) ?: store.providerKey(stored.id)
+    }
     return probeModel(
-        stored.kind, stored.baseUrl, store.providerKey(p.id), stored.sessionHeader, model, listed?.endpoint, caps, example,
+        stored.kind, stored.baseUrl, credential, stored.sessionHeader, model, listed?.endpoint, caps, example,
         providerId = stored.id,
     )
 }

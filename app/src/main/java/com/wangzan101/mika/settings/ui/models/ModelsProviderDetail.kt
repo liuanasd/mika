@@ -71,6 +71,10 @@ class ProviderDetailActions(
      * 进度和原因在 [ModelSetupUi.manualPick]。
      */
     val use: (ModelRole, String, () -> Unit) -> Unit = { _, _, _ -> },
+    /** 跳过检测直接将该模型设为主模型(VPN 抖动/探针误报时保底切换)。 */
+    val forceUseMain: (String, () -> Unit) -> Unit = { _, _ -> },
+    /** 取消这家正在进行的模型探测。 */
+    val cancelPick: () -> Unit = {},
     /** 清掉上次保存或试调用的结果(「用作」面板打开时)。 */
     val clearPick: () -> Unit = {},
     /** 用户说这家的一个模型能不能看图(「用作」面板里的开关)。 */

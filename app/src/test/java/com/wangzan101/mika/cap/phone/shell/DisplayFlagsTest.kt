@@ -64,4 +64,19 @@ class DisplayFlagsTest {
         assertFalse(ShellService.retryWithoutTrust(RuntimeException("other")))
         assertFalse(ShellService.retryWithoutTrust(Throwable("other")))
     }
+
+    @Test fun secondaryDisplayWithoutOwnGroupPreservesFocusIsolation() {
+        val flags = ShellService.displayFlags(sdk = 34, trusted = true, ownDisplayGroup = false)
+        assertEquals(0, flags and ownDisplayGroup)
+        assertEquals(trusted, flags and trusted)
+        assertEquals(ownFocus, flags and ownFocus)
+        assertEquals(stealTopFocusDisabled, flags and stealTopFocusDisabled)
+        assertEquals(alwaysUnlocked, flags and alwaysUnlocked)
+    }
+
+    @Test fun secondaryDisplayRetriesWithoutOwnGroupOnlyWhenAnotherDisplayExists() {
+        assertTrue(ShellService.retrySecondaryWithoutOwnGroup(IllegalStateException("2nd group"), hasExistingDisplay = true))
+        assertTrue(ShellService.retrySecondaryWithoutOwnGroup(SecurityException("2nd group"), hasExistingDisplay = true))
+        assertFalse(ShellService.retrySecondaryWithoutOwnGroup(IllegalStateException("first failed"), hasExistingDisplay = false))
+    }
 }

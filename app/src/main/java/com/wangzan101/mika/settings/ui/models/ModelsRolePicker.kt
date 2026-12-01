@@ -1,7 +1,12 @@
 package com.wangzan101.mika.settings.ui.models
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
@@ -11,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.core.model.ModelRole
@@ -27,6 +33,7 @@ import com.wangzan101.mika.ui.components.RadioRow
 import com.wangzan101.mika.ui.components.SearchField
 import com.wangzan101.mika.ui.components.TileTone
 import com.wangzan101.mika.ui.theme.MikaIcons
+import com.wangzan101.mika.ui.theme.MikaShapes
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.MikaType
 
@@ -35,6 +42,10 @@ class RolePickerActions(
     val pick: (String, String) -> Unit = { _, _ -> },
     /** 手填的模型名(服务商 id, 模型名):先试调用,通了才选。 */
     val pickManual: (String, String) -> Unit = { _, _ -> },
+    /** 跳过探测直接设为主模型(服务商 id, 模型名)，避免 VPN/中转站抖动导致无法更换主模型。 */
+    val forcePickMain: ((String, String) -> Unit)? = null,
+    /** 取消正在进行的模型探测(服务商 id)。 */
+    val cancelPick: ((String) -> Unit)? = null,
     /** 看图、轻量的固定选项(用主模型、不用)。 */
     val choose: (RoleChoice) -> Unit = {},
     /** 选一个模型组。 */
@@ -111,6 +122,9 @@ fun RolePickerContent(ui: ModelSetupUi, role: ModelRole, actions: RolePickerActi
             exclude = exclude,
             pickManual = actions.pickManual,
             manualState = ui.manualPick,
+            manualModel = ui.manualPickModel,
+            onCancelPick = actions.cancelPick,
+            onForcePickMain = if (role == ModelRole.Main) actions.forcePickMain else null,
             listing = ui.listing,
         )
         if (providers.isEmpty()) FooterNote(ModelsCopy.ROLE_EMPTY)
@@ -131,6 +145,9 @@ internal fun ModelPickerRows(
     exclude: ((String, String) -> Boolean)? = null,
     pickManual: ((String, String) -> Unit)? = null,
     manualState: Map<String, ListState> = emptyMap(),
+    manualModel: Map<String, String> = emptyMap(),
+    onCancelPick: ((String) -> Unit)? = null,
+    onForcePickMain: ((String, String) -> Unit)? = null,
     listing: Map<String, ListState> = emptyMap(),
 ) {
     val c = MikaTheme.colors
@@ -149,12 +166,75 @@ internal fun ModelPickerRows(
         anyShown = true
         GroupLabel(ModelsCopy.providerName(provider))
         val manual = manualState[provider.id]
+        val pendingModel = manualModel[provider.id]
+        // 把检测进度与失败原因置顶显示在模型列表上方，避免 20+ 模型时错误被埋在屏幕最底部导致用户误以为无法更改主模型。
+        if (manual == ListState.Running) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .clip(MikaShapes.Chip)
+                    .background(c.accentSoft)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("pick-probe-running-banner"),
+            ) {
+                Text(
+                    if (!pendingModel.isNullOrBlank()) "正在检测 $pendingModel 的连通性与工具调用…" else ModelSetupCopy.TESTING,
+                    style = MikaType.Caption,
+                    color = c.ink,
+                )
+                if (onCancelPick != null || (onForcePickMain != null && !pendingModel.isNullOrBlank())) {
+                    Row(
+                        Modifier.padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        onCancelPick?.let { cancel ->
+                            Text(
+                                "取消检测",
+                                Modifier.clickable { cancel(provider.id) }.testTag("pick-probe-cancel"),
+                                style = MikaType.Label,
+                                color = c.ink2,
+                            )
+                        }
+                        if (onForcePickMain != null && !pendingModel.isNullOrBlank()) {
+                            Text(
+                                "跳过检测，直接设为主模型",
+                                Modifier.clickable { onForcePickMain(provider.id, pendingModel) }.testTag("pick-probe-force-main"),
+                                style = MikaType.Label,
+                                color = c.accent,
+                            )
+                        }
+                    }
+                }
+            }
+        } else if (manual is ListState.Failed) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .clip(MikaShapes.Chip)
+                    .background(c.badSoft)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("pick-probe-failed-banner"),
+            ) {
+                Text(manual.message, style = MikaType.Caption, color = c.bad)
+                if (onForcePickMain != null && !pendingModel.isNullOrBlank()) {
+                    Text(
+                        "跳过检测，仍将 $pendingModel 设为主模型",
+                        Modifier.padding(top = 6.dp).clickable { onForcePickMain(provider.id, pendingModel) }.testTag("pick-probe-force-main"),
+                        style = MikaType.Label,
+                        color = c.accent,
+                    )
+                }
+            }
+        }
         GroupCard {
             shown.take(PICK_AT_MOST).forEachIndexed { i, option ->
+                val isProbingThis = manual == ListState.Running && pendingModel == option.id
                 RadioRow(
                     option.id, selected = isSelected(provider.id, option.id),
                     onClick = { pick(provider.id, option.id) }, first = i == 0,
-                    enabled = manual != ListState.Running, titleStyle = ModelIdStyle,
+                    enabled = !isProbingThis, titleStyle = ModelIdStyle,
                     below = { Tags(option, forVision = forVision) },
                 )
             }

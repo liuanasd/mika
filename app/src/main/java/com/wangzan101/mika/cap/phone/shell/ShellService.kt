@@ -47,6 +47,7 @@ class ShellService(
 ) : IMikaShell.Stub() {
     internal val context: Context = ShellContext.create()
     internal val displays = HashMap<Int, VirtualDisplay>()
+    internal val displaySeq = java.util.concurrent.atomic.AtomicInteger(0)
     internal var orientationWatch: DisplayOrientationWatch? = null
     internal val requestedOrientations = ConcurrentHashMap<Int, Int>()
     /** 被静音的包 → 静音前的 PLAY_AUDIO 模式("default" 表示原先未设置),落在 [stateDir] 里,进程被杀后下次启动接着恢复。 */
@@ -87,21 +88,44 @@ class ShellService(
         taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
     }
 
-    override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int = try {
-        createVirtualDisplay(surface, width, height, dpi, trusted = true)
-    } catch (t: Throwable) {
-        if (!retryWithoutTrust(t)) {
-            Log.e(TAG, "createDisplay failed", t)
-            -1
-        } else {
-            // shell 没有 ADD_TRUSTED_DISPLAY 时(有的系统不给):去掉只对可信屏可用的几项再建一次。
-            // 退回后这块屏没有自己的焦点,自检页读它的标志会报「own focus no」并给出主屏焦点可能受影响的提示(Advice.FocusShared)。
-            Log.w(TAG, "createDisplay without trusted display flags, retrying", t)
-            try {
-                createVirtualDisplay(surface, width, height, dpi, trusted = false)
-            } catch (t: Throwable) {
+    override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
+        val hasExisting = synchronized(displays) { displays.isNotEmpty() }
+        return try {
+            createVirtualDisplay(surface, width, height, dpi, trusted = true, ownDisplayGroup = true)
+        } catch (t: Throwable) {
+            // 部分厂商 ROM(含 OriginOS / Android 14+) 建第二块虚拟屏时不支持第二个 OWN_DISPLAY_GROUP，
+            // 先去掉 OWN_DISPLAY_GROUP 保留 TRUSTED + OWN_FOCUS + STEAL_TOP_FOCUS_DISABLED 再试一次，避免第二个会话被迫排队。
+            if (retrySecondaryWithoutOwnGroup(t, hasExisting)) {
+                Log.w(TAG, "createDisplay secondary display failed with OWN_DISPLAY_GROUP, retrying shared group", t)
+                try {
+                    return createVirtualDisplay(surface, width, height, dpi, trusted = true, ownDisplayGroup = false)
+                } catch (t2: Throwable) {
+                    if (!retryWithoutTrust(t2) && !hasExisting) {
+                        Log.e(TAG, "createDisplay secondary retry failed", t2)
+                        return -1
+                    }
+                    Log.w(TAG, "createDisplay secondary retry without trusted display flags", t2)
+                    return try {
+                        createVirtualDisplay(surface, width, height, dpi, trusted = false, ownDisplayGroup = false)
+                    } catch (t3: Throwable) {
+                        Log.e(TAG, "createDisplay failed", t3)
+                        -1
+                    }
+                }
+            }
+            if (!retryWithoutTrust(t)) {
                 Log.e(TAG, "createDisplay failed", t)
                 -1
+            } else {
+                // shell 没有 ADD_TRUSTED_DISPLAY 时(有的系统不给):去掉只对可信屏可用的几项再建一次。
+                // 退回后这块屏没有自己的焦点,自检页读它的标志会报「own focus no」并给出主屏焦点可能受影响的提示(Advice.FocusShared)。
+                Log.w(TAG, "createDisplay without trusted display flags, retrying", t)
+                try {
+                    createVirtualDisplay(surface, width, height, dpi, trusted = false, ownDisplayGroup = false)
+                } catch (t2: Throwable) {
+                    Log.e(TAG, "createDisplay failed", t2)
+                    -1
+                }
             }
         }
     }
@@ -692,12 +716,15 @@ class ShellService(
          * ADD_TRUSTED_DISPLAY,带上 TRUSTED 会被系统以 SecurityException 拒绝;OWN_DISPLAY_GROUP、ALWAYS_UNLOCKED
          * 和 OWN_FOCUS/STEAL_TOP_FOCUS_DISABLED 同样只对可信屏可用。其余几项与可信与否无关,照旧。
          */
-        internal fun displayFlags(sdk: Int, trusted: Boolean): Int {
+        internal fun displayFlags(sdk: Int, trusted: Boolean, ownDisplayGroup: Boolean = trusted): Int {
             var flags = FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or FLAG_SUPPORTS_TOUCH or
                 FLAG_ROTATES_WITH_CONTENT or FLAG_DESTROY_CONTENT_ON_REMOVAL
             if (sdk >= Build.VERSION_CODES.TIRAMISU) {
                 flags = flags or FLAG_TOUCH_FEEDBACK_DISABLED
-                if (trusted) flags = flags or FLAG_TRUSTED or FLAG_OWN_DISPLAY_GROUP or FLAG_ALWAYS_UNLOCKED
+                if (trusted) {
+                    flags = flags or FLAG_TRUSTED or FLAG_ALWAYS_UNLOCKED
+                    if (ownDisplayGroup) flags = flags or FLAG_OWN_DISPLAY_GROUP
+                }
             }
             // 只有 OWN_FOCUS 时,虚拟屏上启动 App 或 App 自己开新页面都会让它成为「最上层焦点屏」,
             // 主屏的焦点窗口随之清空;STEAL_TOP_FOCUS_DISABLED(需同时有 OWN_FOCUS、TRUSTED)让它不抢主屏的焦点
@@ -736,6 +763,10 @@ class ShellService(
 
         /** 只有缺权限(SecurityException,如 shell 没有 ADD_TRUSTED_DISPLAY)才值得去掉可信标志再试;别的失败照旧报错。 */
         internal fun retryWithoutTrust(t: Throwable): Boolean = t is SecurityException
+
+        /** 已有至少一块虚拟屏时，第二块虚拟屏若因 OWN_DISPLAY_GROUP 限制失败，可退回共享显示组继续保留焦点隔离。 */
+        internal fun retrySecondaryWithoutOwnGroup(t: Throwable, hasExistingDisplay: Boolean): Boolean =
+            hasExistingDisplay && (t is SecurityException || t is IllegalStateException || t is UnsupportedOperationException || t is RuntimeException)
 
         // WindowManager.DISPLAY_IME_POLICY_LOCAL = 0, _FALLBACK_DISPLAY = 1, _HIDE = 2。
         // 真机(安卓 14)实测 LOCAL:在虚拟屏聚焦输入框后输入法窗口出现在虚拟屏上,主屏焦点不变,无需 HIDE。

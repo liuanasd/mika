@@ -105,23 +105,15 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
  * 没座位时停在「等「对话」用完手机」,点了跳到占着第一个座位的那个对话;取到后放回等之前那一句。
  * 等的话可能在取到之后才发出来(先来先等,和放座位抢),所以只在状态仍是自己发的那句时才放回。
  */
-private const val SEAT_WAIT_TIMEOUT_MS = 60_000L
-
 private suspend fun TaskRun.takePhoneSeat() {
     val before = runState._state.value
     var waiting: TaskState? = null
-    val acquired = withTimeoutOrNull(SEAT_WAIT_TIMEOUT_MS) {
-        service.center.seats.take(key) { holders ->
-            val holderConv = holders.firstOrNull()?.let { service.center.byKey(it) }?.conversationId
-            val title = holderConv?.let { ConversationStore.shared(service).title(it) }
-            val held = TaskState.Held(GateReason.waitingSeat(seatWaitCopy(title), holderConv))
-            waiting = held
-            publish(held)
-        }
-        true
-    } ?: false
-    if (!acquired) {
-        throw PhoneUnavailable("Timed out waiting for phone seat after ${SEAT_WAIT_TIMEOUT_MS / 1000}s.")
+    service.center.seats.take(key) { holders ->
+        val holderConv = holders.firstOrNull()?.let { service.center.byKey(it) }?.conversationId
+        val title = holderConv?.let { ConversationStore.shared(service).title(it) }
+        val held = TaskState.Held(GateReason.waitingSeat(seatWaitCopy(title), holderConv))
+        waiting = held
+        publish(held)
     }
     // 被取消、暂停打断时不放回:收尾或暂停自己会发状态
     if (waiting != null && runState._state.value == waiting) publish(before)

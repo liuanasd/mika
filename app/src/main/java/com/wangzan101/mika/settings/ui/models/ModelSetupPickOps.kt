@@ -165,8 +165,35 @@ internal fun ModelSetupViewModel.saveFallback(
 }
 
 /**
+ * 跳过探测直接将 [model] 设为主模型：当 VPN 抖动、中转站限流/超时或思考模型对简单探针返回文本时，
+ * 避免用户被永远锁死在旧主模型上无法切换。
+ */
+fun ModelSetupViewModel.forcePickMain(providerId: String, model: String, onPicked: () -> Unit = {}) {
+    val name = model.trim()
+    if (name.isEmpty()) return
+    cancelPick(providerId)
+    saveModelSelection(providerId, name, clearNote = true, onPicked = onPicked, verify = null) { provider, target ->
+        if (use(ModelRole.Main, provider, target, ModelOptions.ofProvider(provider, store.list()))) null
+        else tr(R.string.model_context_save_failed)
+    }
+}
+
+/** 取消该服务商正在进行的模型探测，并立即解除列表锁定状态。 */
+fun ModelSetupViewModel.cancelPick(providerId: String) {
+    pickJobs.remove(providerId)?.cancel()
+    _state.update {
+        it.copy(
+            manualPick = it.manualPick - providerId,
+            manualPickModel = it.manualPickModel - providerId,
+        )
+    }
+}
+
+/**
  * 选择页、「用作」面板保存一个模型:有 [verify] 的先过它(设主模型的试调用),
  * 再 [save]。进度和原因记在 [ModelSetupUi.manualPick]。
+ * - 若同一服务商有旧探测正在运行：点同一个模型时不重复发；点另一个模型时取消旧探测并立即切换。
+ * - 无论成功、失败还是协程被取消，finally 都会清掉 Running 状态，避免整个服务商列表被永久锁死。
  */
 internal fun ModelSetupViewModel.saveModelSelection(
     providerId: String, model: String, clearNote: Boolean, onPicked: () -> Unit,
@@ -175,36 +202,63 @@ internal fun ModelSetupViewModel.saveModelSelection(
 ) {
     val name = model.trim()
     if (name.isEmpty() || _state.value.manualPick[providerId] == ListState.Running) return
-    _state.update { it.copy(manualPick = it.manualPick + (providerId to ListState.Running)) }
-    scope.launch {
-        val problem = try {
-            val checked = store.provider(providerId)
-            when {
-                checked == null -> tr(R.string.model_context_save_failed)
-                else -> verify?.invoke(checked, name)
-            } ?: withContext(io) {
-                val provider = store.provider(providerId) ?: return@withContext tr(R.string.model_context_save_failed)
-                val failure = save(provider, name)
-                if (failure == null && provider.models.orEmpty().none { it.id == name }) {
-                    store.markTyped(providerId, name)
-                }
-                failure
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            tr(R.string.model_context_save_failed)
-        }
-        _state.update {
-            snapshot(it.copy(
-                manualPick = if (problem == null) it.manualPick - providerId
-                    else it.manualPick + (providerId to ListState.Failed(problem)),
-                probeNote = if (problem == null && clearNote) null else it.probeNote,
-                pickToProbe = if (problem == null && clearNote) null else it.pickToProbe,
-            ))
-        }
-        if (problem == null) onPicked()
+    _state.update {
+        it.copy(
+            manualPick = it.manualPick + (providerId to ListState.Running),
+            manualPickModel = it.manualPickModel + (providerId to name),
+        )
     }
+    lateinit var launched: kotlinx.coroutines.Job
+    launched = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+        var settled = false
+        try {
+            val problem = try {
+                val checked = store.provider(providerId)
+                when {
+                    checked == null -> tr(R.string.model_context_save_failed)
+                    else -> verify?.invoke(checked, name)
+                } ?: withContext(io) {
+                    val provider = store.provider(providerId) ?: return@withContext tr(R.string.model_context_save_failed)
+                    val failure = save(provider, name)
+                    if (failure == null && provider.models.orEmpty().none { it.id == name }) {
+                        store.markTyped(providerId, name)
+                    }
+                    failure
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                tr(R.string.model_context_save_failed)
+            }
+            settled = true
+            val isCurrent = pickJobs[providerId] === launched
+            _state.update {
+                if (!isCurrent) it
+                else snapshot(it.copy(
+                    manualPick = if (problem == null) it.manualPick - providerId
+                        else it.manualPick + (providerId to ListState.Failed(problem)),
+                    manualPickModel = if (problem == null) it.manualPickModel - providerId
+                        else it.manualPickModel + (providerId to name),
+                    probeNote = if (problem == null && clearNote) null else it.probeNote,
+                    pickToProbe = if (problem == null && clearNote) null else it.pickToProbe,
+                ))
+            }
+            if (problem == null && isCurrent) onPicked()
+        } finally {
+            val isCurrent = pickJobs[providerId] === launched
+            if (isCurrent) pickJobs.remove(providerId)
+            if (!settled && isCurrent) {
+                _state.update {
+                    it.copy(
+                        manualPick = if (it.manualPick[providerId] == ListState.Running) it.manualPick - providerId else it.manualPick,
+                        manualPickModel = if (it.manualPick[providerId] == ListState.Running) it.manualPickModel - providerId else it.manualPickModel,
+                    )
+                }
+            }
+        }
+    }
+    pickJobs[providerId] = launched
+    launched.start()
 }
 
 /** 撤掉指定角色的第 [slot] 位备援。 */
@@ -312,7 +366,13 @@ internal fun ModelSetupViewModel.proxyReason(e: ModelError.Proxy): String = tr(
 fun ModelSetupViewModel.clearSpeechProbe() { _speechProbe.value = emptyMap() }
 
 /** 选择页、「用作」面板打开时清掉上次保存的结果;还在试调用的留着(结束时自己更新)。 */
-fun ModelSetupViewModel.clearManualPick() = _state.update { it.copy(manualPick = it.manualPick.filterValues { v -> v == ListState.Running }) }
+fun ModelSetupViewModel.clearManualPick() = _state.update { state ->
+    val running = state.manualPick.filterValues { v -> v == ListState.Running }
+    state.copy(
+        manualPick = running,
+        manualPickModel = state.manualPickModel.filterKeys { it in running },
+    )
+}
 
 /** 只测试用户在服务商页确认的这一个模型。 */
 fun ModelSetupViewModel.retestModel(providerId: String, model: String) {

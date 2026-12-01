@@ -66,6 +66,7 @@ internal object HttpSupport {
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    runCatching { http.connectionPool.evictAll() }
                     if (cont.isActive) cont.resumeWithException(networkError(http, req, e))
                 }
 
@@ -76,6 +77,7 @@ internal object HttpSupport {
                             val raw = RawResponse(it.code, it.header("retry-after"), it.body?.string().orEmpty())
                             if (cont.isActive) cont.resume(raw)
                         } catch (e: IOException) {
+                            runCatching { http.connectionPool.evictAll() }
                             if (cont.isActive) cont.resumeWithException(ModelError.Network(e))
                         }
                     }
@@ -102,6 +104,7 @@ internal object HttpSupport {
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    runCatching { http.connectionPool.evictAll() }
                     if (cont.isActive) cont.resumeWithException(networkError(http, req, e))
                 }
 
@@ -142,6 +145,7 @@ internal object HttpSupport {
                                 cont.resume(RawResponse(it.code, it.header("retry-after"), ""))
                             }
                         } catch (e: Exception) {
+                            if (e is IOException) runCatching { http.connectionPool.evictAll() }
                             if (cont.isActive) cont.resumeWithException(if (e is IOException) ModelError.Network(e) else e)
                         }
                     }

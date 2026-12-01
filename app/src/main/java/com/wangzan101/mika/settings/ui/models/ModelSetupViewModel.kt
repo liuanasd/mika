@@ -56,6 +56,7 @@ class ModelSetupViewModel(
 
     internal var testJob: Job? = null
     internal val refreshJobs = mutableMapOf<String, Job>()
+    internal val pickJobs = mutableMapOf<String, Job>()
 
     init {
         // 别处(开发者选项等)改了存储时跟着更新
@@ -147,8 +148,8 @@ class ModelSetupViewModel(
     }
 
     companion object {
-        /** 用户指定模型的试调用最多等多久。 */
-        const val PROBE_TIMEOUT_MS = 20_000L
+        /** 用户指定模型的试调用最多等多久（留足 VPN 与推理模型首包时间）。 */
+        const val PROBE_TIMEOUT_MS = 30_000L
 
         /** 自定义服务商的名字最多几个字(服务商列表一行放得下)。 */
         const val MAX_NAME = 32

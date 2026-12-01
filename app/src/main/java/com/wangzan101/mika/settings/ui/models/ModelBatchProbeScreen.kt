@@ -70,6 +70,7 @@ fun ModelBatchProbeScreen(
     store: ProviderStore,
     providerIdFilter: String? = null,
     title: String = "测试全部模型",
+    onSetMain: ((providerId: String, modelId: String) -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val c = MikaTheme.colors
@@ -77,6 +78,13 @@ fun ModelBatchProbeScreen(
     val prober = remember(store, providerIdFilter) { ModelBatchProber() }
     val state by prober.state.collectAsState()
     var filter by rememberSaveable { mutableStateOf(ProbeFilter.All) }
+    val roles by store.roles.collectAsState()
+    val configs by store.configs.collectAsState()
+    val currentMainCfg = remember(roles, configs) {
+        roles.resolveConfig(com.wangzan101.mika.core.model.ModelRole.Main)?.let { id ->
+            configs.firstOrNull { it.id == id }
+        }
+    }
 
     val candidates = remember(store.providers.collectAsState().value, store.configs.collectAsState().value, providerIdFilter) {
         ModelBatchProber.collectCandidates(store, providerIdFilter)
@@ -178,7 +186,15 @@ fun ModelBatchProbeScreen(
                         bottomEnd = if (i == shown.lastIndex) MikaRadius.Card else 0.dp,
                     )
                     Box(Modifier.fillMaxWidth().clip(shape).background(c.surface)) {
-                        ProbeResultRow(item, first = i == 0)
+                        val isMain = currentMainCfg?.providerId == item.providerId && currentMainCfg.model == item.modelId
+                        ProbeResultRow(
+                            item = item,
+                            first = i == 0,
+                            isMain = isMain,
+                            onSetMain = if (onSetMain != null && !isMain && item.status == BatchProbeStatus.Ok) {
+                                { onSetMain(item.providerId, item.modelId) }
+                            } else null,
+                        )
                     }
                 }
                 if (shown.isEmpty()) {
@@ -195,7 +211,12 @@ fun ModelBatchProbeScreen(
 }
 
 @Composable
-private fun ProbeResultRow(item: ModelProbeItem, first: Boolean) {
+private fun ProbeResultRow(
+    item: ModelProbeItem,
+    first: Boolean,
+    isMain: Boolean = false,
+    onSetMain: (() -> Unit)? = null,
+) {
     val c = MikaTheme.colors
     Column {
         if (!first) Hairline(start = 16.dp)
@@ -216,6 +237,7 @@ private fun ProbeResultRow(item: ModelProbeItem, first: Boolean) {
                     append(item.providerName)
                     item.latencyMs?.let { append(" · ${it}ms") }
                     item.detail?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                    if (isMain) append(" · 当前主模型")
                 }
                 Text(
                     sub,
@@ -226,14 +248,28 @@ private fun ProbeResultRow(item: ModelProbeItem, first: Boolean) {
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            val (label, tone) = when (item.status) {
-                BatchProbeStatus.Pending -> "等待" to PillTone.Neutral
-                BatchProbeStatus.Running -> "测试中" to PillTone.Accent
-                BatchProbeStatus.Ok -> "可用" to PillTone.Ok
-                BatchProbeStatus.NoTools -> "仅对话" to PillTone.Warn
-                BatchProbeStatus.Failed -> "不可用" to PillTone.Warn
+            if (onSetMain != null) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.accentSoft)
+                        .clickable(onClick = onSetMain)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("batch-probe-set-main-${item.modelId}"),
+                ) {
+                    Text("设为主模型", style = MikaType.Caption, color = c.accent)
+                }
+            } else {
+                val (label, tone) = when {
+                    isMain && item.status == BatchProbeStatus.Ok -> "主模型" to PillTone.Accent
+                    item.status == BatchProbeStatus.Pending -> "等待" to PillTone.Neutral
+                    item.status == BatchProbeStatus.Running -> "测试中" to PillTone.Accent
+                    item.status == BatchProbeStatus.Ok -> "可用" to PillTone.Ok
+                    item.status == BatchProbeStatus.NoTools -> "仅对话" to PillTone.Warn
+                    else -> "不可用" to PillTone.Warn
+                }
+                StatusPill(label, tone)
             }
-            StatusPill(label, tone)
         }
     }
 }

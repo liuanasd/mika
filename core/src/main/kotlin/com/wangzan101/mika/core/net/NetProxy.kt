@@ -1,14 +1,20 @@
 package com.wangzan101.mika.core.net
 
+import okhttp3.ConnectionPool
 import okhttp3.Credentials
+import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.Route
 import java.io.IOException
 import java.lang.ref.WeakReference
 import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NoRouteToHostException
 import java.net.PasswordAuthentication
 import java.net.Proxy
@@ -18,6 +24,7 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.net.Authenticator as JavaAuthenticator
 import okhttp3.Authenticator as OkAuthenticator
 
@@ -70,15 +77,41 @@ class NetProxy(private val source: () -> String) {
         return response.request.newBuilder().header(PROXY_AUTHORIZATION, Credentials.basic(proxy.user, proxy.password)).build()
     }
 
-    /** 按 [builder] 建一个走这里代理设置的客户端;它的连接池会在设置改了时清掉空闲连接。 */
+    /**
+     * 按 [builder] 建一个走这里代理设置的客户端;它的连接池会在设置改了或系统网络/VPN 切换时清掉空闲连接。
+     *
+     * 针对移动网络与 VPN(如 Clash Meta TUN)做了抗超时加固:
+     * - 使用独立 HTTP/1.1 连接而非单连接 HTTP/2 多路复用，避免任一慢流/VPN 断流把多个并发会话和模型探测整条链路拖死；
+     * - IPv4 优先 DNS(保留 IPv6 兜底)，规避移动网双栈下 VPN 不通 IPv6 导致的建连黑洞超时；
+     * - 放宽单主机并发上限至 16、空闲保活缩至 30s、建连超时 20s，支持多会话并发且不复用死套接字。
+     */
     fun client(builder: OkHttpClient.Builder = OkHttpClient.Builder()): OkHttpClient =
-        builder.proxySelector(selector).proxyAuthenticator(authenticator).build().also { pools += WeakReference(it.connectionPool) }
+        builder
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .dns(IPv4FirstDns)
+            .connectionPool(ConnectionPool(16, 30, TimeUnit.SECONDS))
+            .dispatcher(Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            })
+            .proxySelector(selector)
+            .proxyAuthenticator(authenticator)
+            .build()
+            .also { pools += WeakReference(it.connectionPool) }
+
+    /** 清理所有受管客户端的空闲连接池（如 VPN 开关/节点切换、Wi-Fi 与蜂窝切换、瞬时断流恢复时调用）。 */
+    fun evictConnections() {
+        pools.removeAll { it.get() == null }
+        pools.forEach { it.get()?.evictAll() }
+    }
 
     /** 设置改了:重新解析,空闲的连接全部断开,下一个请求按新的设置连(正在进行的请求照旧走完)。 */
     fun changed() {
         parsed = null
-        pools.removeAll { it.get() == null }
-        pools.forEach { it.get()?.evictAll() }
+        evictConnections()
     }
 
     /** SOCKS 代理的账号密码:只回答发给当前 SOCKS 代理的询问。 */
@@ -111,6 +144,24 @@ class NetProxy(private val source: () -> String) {
 
     companion object {
         private const val PROXY_AUTHORIZATION = "Proxy-Authorization"
+
+        /**
+         * IPv4 优先 DNS(保留 IPv6 兜底):
+         * 双栈蜂窝网开启 Clash Meta 等 TUN VPN 时，IPv6 路由常出现黑洞导致 10s+ 建连超时；
+         * 将 IPv4 地址排在前面优先建连，纯 IPv6 域名仍保留全部解析结果。
+         */
+        internal val IPv4FirstDns: Dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+                preferIpv4(Dns.SYSTEM.lookup(hostname))
+        }
+
+        internal fun preferIpv4(addresses: List<InetAddress>): List<InetAddress> {
+            if (addresses.size <= 1) return addresses
+            val v4 = addresses.filterIsInstance<Inet4Address>()
+            if (v4.isEmpty() || v4.size == addresses.size) return addresses
+            val others = addresses.filter { it !is Inet4Address }
+            return v4 + others
+        }
 
         /** 产品里的那一份:App 启动时把 [sharedSource] 接到存着的设置上。 */
         @Volatile var sharedSource: () -> String = { "" }

@@ -112,12 +112,18 @@ class ModelBatchProber(
                         sem.withPermit {
                             updateItem(target.key) { it.copy(status = BatchProbeStatus.Running, detail = null) }
                             val t0 = clockMs()
-                            val res = try {
+                            suspend fun runOnce(): ProbeResult? = try {
                                 withTimeoutOrNull(timeoutMs) { probe(target.providerId, target.modelId) }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
                                 ProbeResult.Failed(ModelError.BadResponse(e.message.orEmpty().take(80), e))
+                            }
+                            var res = runOnce()
+                            // VPN / 中转站瞬时断连、502/503/504 或首次超时时清掉死连接池并重试一次，减少误报不可用
+                            if (shouldRetryTransient(res)) {
+                                runCatching { com.wangzan101.mika.core.net.NetProxy.shared.evictConnections() }
+                                res = runOnce()
                             }
                             val dt = (clockMs() - t0).coerceAtLeast(1L)
                             when (res) {
@@ -156,8 +162,19 @@ class ModelBatchProber(
     }
 
     companion object {
-        const val DEFAULT_CONCURRENCY = 4
-        const val DEFAULT_TIMEOUT_MS = 12_000L
+        const val DEFAULT_CONCURRENCY = 3
+        const val DEFAULT_TIMEOUT_MS = 25_000L
+
+        /** 瞬时网络抖动、超时或上游网关 502/503/504 值得清连接池后重试一次，避免 VPN 下误判不可用。 */
+        internal fun shouldRetryTransient(res: ProbeResult?): Boolean = when (res) {
+            null -> true
+            is ProbeResult.Failed -> when (val e = res.error) {
+                is ModelError.Network -> true
+                is ModelError.Server -> e.status in setOf(502, 503, 504)
+                else -> false
+            }
+            else -> false
+        }
 
         /** 从 [ProviderStore] 收集所有(或单个服务商)可探测模型，按服务商和模型名去重排序。 */
         fun collectCandidates(store: ProviderStore, providerIdFilter: String? = null): List<ModelProbeItem> {

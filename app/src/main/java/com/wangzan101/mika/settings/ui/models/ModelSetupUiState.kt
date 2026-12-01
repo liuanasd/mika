@@ -227,6 +227,8 @@ data class ModelSetupUi(
      * 这时是 [ListState.Running];没通过是 [ListState.Failed]。
      */
     val manualPick: Map<String, ListState> = emptyMap(),
+    /** 各服务商当前正在测试或上次测试失败的模型名（用于在列表顶部直接展示进度与「跳过检测直接设为」入口）。 */
+    val manualPickModel: Map<String, String> = emptyMap(),
     /** 服务商页的测试进度，按服务商 id 和模型名。 */
     val retest: Map<Pair<String, String>, ListState> = emptyMap(),
     /** 语音转文字现在的选择,和这台手机自带识别的能力(给用途卡片和选择页用)。 */
