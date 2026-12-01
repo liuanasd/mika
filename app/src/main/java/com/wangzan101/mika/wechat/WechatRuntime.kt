@@ -8,9 +8,12 @@ import android.util.Log
 import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.R
+import com.wangzan101.mika.chat.ConversationStore
+import com.wangzan101.mika.chat.ConversationSummary
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.core.action.ConfirmChoice
 import com.wangzan101.mika.core.net.NetProxy
+import com.wangzan101.mika.core.run.ChannelCommands
 import com.wangzan101.mika.core.run.ChannelGateway
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Delivery
@@ -77,6 +80,8 @@ class WechatRuntime(
             override suspend fun stopThread(peer: ChannelPeer, messageId: String, text: String) =
                 com.wangzan101.mika.task.replyStopped(app.outbox, channel, peer, messageId,
                     TaskService.stopChannelThread(context, peer))
+            override suspend fun sessionCommand(peer: ChannelPeer, messageId: String, text: String): Boolean =
+                handleSessionCommand(peer, messageId, text)
             override suspend fun cancelAsk(threadId: String) {
                 val run = app.taskState.run(threadId) ?: return
                 run.activeAsk?.askId?.let(run::cancelAsk)
@@ -99,6 +104,80 @@ class WechatRuntime(
         if (store.account() == null) WechatConnectionState.NeedsBinding else WechatConnectionState.Off)
     val state: StateFlow<WechatConnectionState> = _state.asStateFlow()
     val allowUnlock: StateFlow<Boolean> = store.allowUnlock
+    val activeThreadId: StateFlow<String?> = store.activeThreadId
+
+    fun listConversations(): List<ConversationSummary> {
+        val convStore = ConversationStore.shared(context)
+        return runCatching {
+            convStore.list(includeArchived = false).filter { convStore.deskParent(it.id) == null }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 正在跑任务（或其前台子任务正在跑）的顶层会话编号集合。 */
+    fun activeRunningConversations(): Set<String> {
+        val convStore = ConversationStore.shared(context)
+        return runCatching {
+            app.taskState.runs.value.mapNotNull { run ->
+                convStore.deskParent(run.conversationId) ?: run.conversationId
+            }.toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    fun selectConversation(conversationId: String): Boolean = store.setThread(conversationId)
+
+    fun createNewConversation(): String? = store.createNewThread()
+
+    private suspend fun handleSessionCommand(peer: ChannelPeer, messageId: String, text: String): Boolean {
+        val conversations = withContext(Dispatchers.IO) { listConversations() }
+        val running = withContext(Dispatchers.IO) { activeRunningConversations() }
+        val currentId = store.currentThreadId() ?: peer.threadId
+        val reply = when {
+            ChannelCommands.isListSessions(text) -> {
+                if (conversations.isEmpty()) {
+                    "当前暂无历史会话，可直接发送消息开始新对话，或发送 /新会话 创建独立会话。"
+                } else {
+                    val top = conversations.take(10)
+                    val lines = top.mapIndexed { idx, summary ->
+                        val title = summary.title.ifBlank { "未命名会话" }
+                        val tags = buildList {
+                            if (summary.id == currentId) add("当前")
+                            if (summary.id in running) add("运行中")
+                        }
+                        val suffix = if (tags.isEmpty()) "" else " [${tags.joinToString(" · ")}]"
+                        "${idx + 1}. $title$suffix"
+                    }
+                    "可选会话列表：\n${lines.joinToString("\n")}\n\n发送 /切换 编号（或关键词）切换会话\n发送 /新会话 创建并切换新会话"
+                }
+            }
+            ChannelCommands.isNewSession(text) -> {
+                val created = withContext(Dispatchers.IO) { createNewConversation() }
+                if (created != null) "已新建并切换到独立微信会话，后续消息将进入新会话。"
+                else "新建会话失败，请先确认微信已绑定。"
+            }
+            else -> {
+                val target = ChannelCommands.switchTarget(text) ?: return false
+                val matched = resolveTargetConversation(target, conversations)
+                if (matched == null) {
+                    "未找到匹配「$target」的会话，请先发送 /会话 查看编号列表。"
+                } else {
+                    withContext(Dispatchers.IO) { selectConversation(matched.id) }
+                    val title = matched.title.ifBlank { "未命名会话" }
+                    val runHint = if (matched.id in running) "\n该会话当前有任务运行中，你发的新消息会按最新指令立即改道。" else ""
+                    "已切换到会话：「$title」$runHint"
+                }
+            }
+        }
+        app.outbox.deliver(channel, peer, Delivery.Notice("session:$messageId", peer.threadId, reply))
+        return true
+    }
+
+    private fun resolveTargetConversation(query: String, list: List<ConversationSummary>): ConversationSummary? {
+        val index = query.toIntOrNull()
+        if (index != null && index in 1..list.size) return list[index - 1]
+        val lower = query.lowercase()
+        return list.firstOrNull { it.id.equals(query, ignoreCase = true) }
+            ?: list.firstOrNull { it.title.lowercase().contains(lower) }
+    }
 
     fun channelFor(id: String) = channel.takeIf { id == WechatChannel.ID }
     fun acknowledge(messageId: String) = store.acknowledge(messageId)

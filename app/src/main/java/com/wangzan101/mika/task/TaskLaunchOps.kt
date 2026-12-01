@@ -76,12 +76,36 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
         }
         return
     }
-    // 同一对话里正在执行或排队的任务收到新原话时，交给它的 Inbox。
-    requestedConversation?.let(center::byConversation)?.let { existing ->
-        if (provenance.origin == RunOrigin.Ui) {
-            if (messageId != null) existing.steer(newGoal, messageId) else existing.steer(newGoal)
-            keepForeground()
+    // 同一对话里正在执行或排队的任务收到新原话时，交给它的 Inbox(Mode A: 微信/渠道同样即时改道，不等当前任务跑完)。
+    if (requestedConversation != null) {
+        if (provenance.origin == RunOrigin.Channel && channelMessageId != null &&
+            center.store.all().any { it.channelMessageId == channelMessageId && it.channelPeer == channelPeer }) {
+            acknowledgeChannel(channelPeer, channelMessageId)
             return
+        }
+        val store = ConversationStore.shared(this)
+        val existing = center.byConversation(requestedConversation)
+            ?: if (provenance.origin == RunOrigin.Channel) {
+                center.running().lastOrNull { store.deskParent(it.conversationId) == requestedConversation }
+            } else null
+        if (existing != null) {
+            if (provenance.origin == RunOrigin.Ui) {
+                if (messageId != null) existing.steer(newGoal, messageId) else existing.steer(newGoal)
+                keepForeground()
+                return
+            }
+            if (provenance.origin == RunOrigin.Channel) {
+                // 清理该会话下尚未开跑的过期渠道排队任务，保证最新一条消息为最高优先级基准。
+                center.queued()
+                    .filter { it.conversationId == existing.conversationId && it !== existing && it.provenance.origin == RunOrigin.Channel }
+                    .forEach { stale -> if (center.cancelIfQueued(stale)) cancelQueued(stale) }
+                val steerId = channelMessageId ?: messageId ?: java.util.UUID.randomUUID().toString()
+                existing.steer(newGoal, steerId)
+                notifyChannelSteered(channelPeer, steerId, existing)
+                acknowledgeChannel(channelPeer, channelMessageId)
+                keepForeground()
+                return
+            }
         }
     }
     // 插话到的时候那个任务已经收尾:作为这个对话的下一件事,不因服务还在收尾而丢掉。

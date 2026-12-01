@@ -6,6 +6,8 @@ import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.ModelError
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 
 /**
  * 让视觉模型看图回答一个问题。只在设置里有能看图的模型时才建;
@@ -19,13 +21,16 @@ class VisionService(
     val ops: ImageOps,
     private val fallbacks: List<ChatModel> = emptyList(),
     private val onModelSwitch: ((from: ChatModel, to: ChatModel, error: ModelError) -> Unit)? = null,
+    /** 单次视觉模型请求硬超时，避免单个视觉调用卡死整个任务数分钟。 */
+    private val callTimeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS,
 ) {
     /** 构造完整视觉瀑布流链表 */
     constructor(
         models: List<ChatModel>,
         ops: ImageOps,
         onModelSwitch: ((from: ChatModel, to: ChatModel, error: ModelError) -> Unit)? = null,
-    ) : this(models.first(), ops, models.drop(1), onModelSwitch)
+        callTimeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS,
+    ) : this(models.first(), ops, models.drop(1), onModelSwitch, callTimeoutMs)
 
     /** 视觉模型链：主模型 + 所有备援模型 */
     val chain: List<ChatModel> = listOf(model) + fallbacks
@@ -51,10 +56,22 @@ class VisionService(
         for (i in chain.indices) {
             val candidate = chain[i]
             try {
-                val reply = candidate.complete(system, messages, emptyList())
+                val reply = if (callTimeoutMs > 0L) {
+                    withTimeout(callTimeoutMs) { candidate.complete(system, messages, emptyList()) }
+                } else {
+                    candidate.complete(system, messages, emptyList())
+                }
                 val answer = reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
                 if (answer.isBlank()) throw ModelError.BadResponse("视觉模型没有给出回答")
                 return Answer(answer, candidate.capabilities.groundingVerified)
+            } catch (e: TimeoutCancellationException) {
+                val err = ModelError.Network(java.net.SocketTimeoutException("视觉模型超时(${(callTimeoutMs / 1000L).coerceAtLeast(1L)}s)"))
+                lastError = err
+                val next = chain.getOrNull(i + 1)
+                if (next != null) {
+                    onModelSwitch?.invoke(candidate, next, err)
+                    continue
+                }
             } catch (e: ModelError) {
                 lastError = e
                 val next = chain.getOrNull(i + 1)
@@ -65,5 +82,9 @@ class VisionService(
             }
         }
         throw lastError ?: ModelError.BadResponse("视觉模型没有给出回答")
+    }
+
+    companion object {
+        const val DEFAULT_CALL_TIMEOUT_MS = 25_000L
     }
 }

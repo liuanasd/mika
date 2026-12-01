@@ -128,6 +128,15 @@ internal fun TaskService.acceptChannel(run: TaskRun) {
     }
 }
 
+/** 渠道消息直接注入运行中任务(Mode A 实时改道)时的即时回执，避免用户误以为消息无反应。 */
+internal fun TaskService.notifyChannelSteered(peer: ChannelPeer?, messageId: String, run: TaskRun) {
+    if (peer == null) return
+    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        outbox.deliver(channelFor(peer), peer,
+            Delivery.Notice("steered:${run.key}:$messageId", peer.threadId, "收到最新消息，已立即调整当前任务。"))
+    }
+}
+
 /** 排队中的任务被取消(已移出队伍):没开跑,直接记为已取消;排在它后面的下一件接着取。 */
 internal fun TaskService.cancelQueued(run: TaskRun) {
     run.handoffUnconsumed(cancelled = true)

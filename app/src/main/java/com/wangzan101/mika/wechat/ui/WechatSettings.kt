@@ -1,9 +1,15 @@
 package com.wangzan101.mika.wechat.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -21,8 +27,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.R
+import com.wangzan101.mika.chat.ConversationSummary
 import com.wangzan101.mika.ui.components.ButtonKind
 import com.wangzan101.mika.ui.components.CapabilityTag
 import com.wangzan101.mika.ui.components.FooterNote
@@ -72,8 +80,12 @@ internal fun WechatEntryStatus(state: WechatConnectionState, bound: Boolean) {
 fun WechatSettingsScreen(runtime: WechatRuntime, onBack: () -> Unit) {
     val state by runtime.state.collectAsState()
     val allowUnlock by runtime.allowUnlock.collectAsState()
+    val activeThreadId by runtime.activeThreadId.collectAsState()
     val scope = rememberCoroutineScope()
     var bound by remember { mutableStateOf(runtime.store.account() != null) }
+    var conversations by remember { mutableStateOf<List<ConversationSummary>>(emptyList()) }
+    var runningConversations by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showConversationPicker by remember { mutableStateOf(false) }
     var loginContent by remember { mutableStateOf<String?>(null) }
     var loginBusy by remember { mutableStateOf(false) }
     var loginError by remember { mutableStateOf<String?>(null) }
@@ -105,6 +117,18 @@ fun WechatSettingsScreen(runtime: WechatRuntime, onBack: () -> Unit) {
 
     // 服务端确认和本地取消可能同时发生；最终以已经持久化的账号为准。
     LaunchedEffect(state) { bound = runtime.store.account() != null }
+    LaunchedEffect(bound, activeThreadId, showConversationPicker) {
+        if (!bound) {
+            conversations = emptyList()
+            runningConversations = emptySet()
+            return@LaunchedEffect
+        }
+        val (list, running) = withContext(Dispatchers.IO) {
+            runtime.listConversations() to runtime.activeRunningConversations()
+        }
+        conversations = list
+        runningConversations = running
+    }
 
     fun cancelLogin() {
         loginGeneration++
@@ -240,6 +264,21 @@ fun WechatSettingsScreen(runtime: WechatRuntime, onBack: () -> Unit) {
                         enabled = !actionBusy && !loginBusy,
                     )
                 }
+                val activeConversationTitle = remember(conversations, activeThreadId) {
+                    val found = activeThreadId?.let { id -> conversations.firstOrNull { it.id == id } }
+                    when {
+                        found != null -> found.title.ifBlank { "未命名会话" }
+                        activeThreadId != null -> "微信独立会话"
+                        else -> "微信默认会话"
+                    }
+                }
+                ListRow(
+                    MikaIcons.Chats, "绑定会话",
+                    note = "点此切换微信消息进入的会话；也可在微信发 /会话、/切换 编号、/新会话",
+                    onClick = if (actionBusy || loginBusy) null else ({ showConversationPicker = true }),
+                ) {
+                    RowValue(activeConversationTitle.take(14))
+                }
                 ListRow(MikaIcons.Chats, stringResource(R.string.wechat_bound_account)) {
                     RowValue(stringResource(R.string.wechat_current_account))
                 }
@@ -306,6 +345,108 @@ fun WechatSettingsScreen(runtime: WechatRuntime, onBack: () -> Unit) {
                 }) { Text(stringResource(R.string.wechat_unbind), color = MikaTheme.colors.bad) }
             },
             dismissButton = { TextButton({ confirmUnbind = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+
+    if (showConversationPicker) {
+        MikaDialog(
+            onDismissRequest = { showConversationPicker = false },
+            title = { Text("选择微信绑定会话") },
+            text = {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        "切换后，微信发来的消息会直接进入该会话；若该会话有任务运行中，将按最新消息实时改道。",
+                        style = MikaType.Caption,
+                        color = MikaTheme.colors.ink2,
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    )
+                    MikaButton(
+                        "＋ 新建独立微信会话",
+                        onClick = {
+                            showConversationPicker = false
+                            actionBusy = true
+                            actionError = null
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { runtime.createNewConversation() }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    actionError = actionFailedText
+                                } finally {
+                                    actionBusy = false
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        kind = ButtonKind.Secondary,
+                        enabled = !actionBusy,
+                    )
+                    if (conversations.isEmpty()) {
+                        Text(
+                            "暂无历史会话，可直接点击上方新建或发消息自动创建。",
+                            style = MikaType.Body,
+                            color = MikaTheme.colors.ink2,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    } else {
+                        conversations.forEach { summary ->
+                            val isSelected = summary.id == activeThreadId
+                            val isRunning = summary.id in runningConversations
+                            TextButton(
+                                onClick = {
+                                    showConversationPicker = false
+                                    actionBusy = true
+                                    actionError = null
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) { runtime.selectConversation(summary.id) }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            actionError = actionFailedText
+                                        } finally {
+                                            actionBusy = false
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !actionBusy,
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        summary.title.ifBlank { "未命名会话" },
+                                        style = if (isSelected) MikaType.BodyStrong else MikaType.Body,
+                                        color = if (isSelected) MikaTheme.colors.accent else MikaTheme.colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (isRunning) {
+                                        Spacer(Modifier.width(6.dp))
+                                        StatusPill("运行中", PillTone.Accent)
+                                    }
+                                    if (isSelected) {
+                                        Spacer(Modifier.width(6.dp))
+                                        StatusPill("当前", PillTone.Ok)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton({ showConversationPicker = false }) { Text("关闭") }
+            },
         )
     }
 }

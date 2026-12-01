@@ -35,6 +35,8 @@ private data class WechatState(
     val enabled: Boolean = false,
     val cursor: String = "",
     val threads: Map<String, String> = emptyMap(),
+    /** 该账号历史切换过的会话编号，用于切换会话后仍允许旧会话在途结果顺利回传。 */
+    val knownThreads: Map<String, List<String>> = emptyMap(),
     val contextTokens: Map<String, String> = emptyMap(),
     val pending: List<PendingWechatMessage> = emptyList(),
     val recentSources: List<IndexedWechatMessage> = emptyList(),
@@ -64,8 +66,40 @@ class WechatStore(
     // The switch reports the durable grant. Block local use immediately while a failed revocation can be retried.
     private var revocationPending = false
     val allowUnlock: StateFlow<Boolean> = _allowUnlock.asStateFlow()
+    private val _activeThreadId = MutableStateFlow(account?.ownerId?.let { state.threads[it] })
+    /** 当前微信绑定的 Mika 会话编号（可在设置页或微信 /切换 指令动态切换）。 */
+    val activeThreadId: StateFlow<String?> = _activeThreadId.asStateFlow()
 
     @Synchronized fun account(): WechatAccount? = account
+
+    @Synchronized fun currentThreadId(): String? = account?.ownerId?.let { state.threads[it] }
+
+    /** 切换微信消息路由到的 Mika 会话编号，并保留旧会话在途结果回传通道。 */
+    @Synchronized fun setThread(threadId: String): Boolean {
+        val current = account ?: return false
+        val target = threadId.trim()
+        if (target.isEmpty()) return false
+        val owner = current.ownerId
+        val previous = state.threads[owner]
+        val history = ((state.knownThreads[owner].orEmpty() + listOfNotNull(previous, target)).distinct()).takeLast(MAX_KNOWN_THREADS)
+        val next = state.copy(
+            threads = state.threads + (owner to target),
+            knownThreads = state.knownThreads + (owner to history),
+        )
+        if (next != state) {
+            saveState(next)
+            state = next
+        }
+        _activeThreadId.value = target
+        return true
+    }
+
+    /** 新建一个独立微信会话并立即切换过去。 */
+    @Synchronized fun createNewThread(): String? {
+        if (account == null) return null
+        val fresh = "wechat-${UUID.randomUUID()}"
+        return if (setThread(fresh)) fresh else null
+    }
 
     @Synchronized fun saveAccount(value: WechatAccount) {
         // 撤销独立授权后才碰凭证与账本；后续写失败、进程重启也不能恢复旧授权。
@@ -78,6 +112,7 @@ class WechatStore(
         }
         writeAtomic(credentials, cipher.encrypt(json.encodeToString(WechatAccount.serializer(), value).toByteArray()))
         account = value
+        _activeThreadId.value = state.threads[value.ownerId]
     }
 
     @Synchronized fun clear() {
@@ -86,6 +121,7 @@ class WechatStore(
         state = WechatState()
         credentials.delete()
         saveState()
+        _activeThreadId.value = null
     }
 
     @Synchronized fun enabled() = state.enabled
@@ -147,7 +183,7 @@ class WechatStore(
         val current = account ?: return false
         return (expectedAccount == null || expectedAccount == current) && state.enabled &&
             peer.channelId == WechatChannel.ID && peer.peerId == current.ownerId &&
-            state.threads[peer.peerId] == peer.threadId
+            (state.threads[peer.peerId] == peer.threadId || peer.threadId in state.knownThreads[peer.peerId].orEmpty())
     }
 
     @Synchronized fun hasMessage(messageId: String) =
@@ -166,6 +202,7 @@ class WechatStore(
             val next = state.copy(threads = state.threads + (peerId to it))
             saveState(next)
             state = next
+            if (account?.ownerId == peerId) _activeThreadId.value = it
         }
         return ChannelPeer(WechatChannel.ID, peerId, thread)
     }
@@ -181,6 +218,7 @@ class WechatStore(
             saveState(next)
             state = next
         }
+        _activeThreadId.value = thread
         return ChannelPeer(WechatChannel.ID, owner, thread)
     }
 
@@ -254,5 +292,6 @@ class WechatStore(
 
     companion object {
         internal const val MAX_ACKNOWLEDGED_MESSAGES = 512
+        internal const val MAX_KNOWN_THREADS = 32
     }
 }

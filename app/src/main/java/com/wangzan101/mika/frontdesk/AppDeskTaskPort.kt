@@ -160,7 +160,8 @@ class AppDeskTaskPort(
 
     override fun steer(taskId: String, words: String): Boolean {
         val run = live(taskId) ?: return false
-        if (run.state.value !is TaskState.Running) return false
+        val state = run.state.value
+        if (state !is TaskState.Running && state !is TaskState.Held && state != TaskState.Idle) return false
         return run.steer(words)
     }
 

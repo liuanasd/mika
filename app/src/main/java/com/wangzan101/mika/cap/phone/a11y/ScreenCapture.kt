@@ -35,6 +35,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 共享 [AndroidScreen] 的字段与方法经 [screen] 后向引用访问。
  */
 internal class ScreenCapture(private val screen: AndroidScreen) {
+    @Volatile private var lastSelfHealAtMs = 0L
 
     internal fun windows() = screen.a11y.windowsOn(screen.displayId)
     /**
@@ -69,9 +70,15 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         if (!screen.hasDisplay) return@withContext ScreenSnapshot(snapshotId(), null, emptyList(), screen.screenWidth, screen.screenHeight, hasWindow = false)
         // 上一个动作过了一会儿才开到用户主屏上的:先挪回来再读(只在模型要读的这一屏上做,不在判效果的那一眼里做)
         val late = if (register) screen.spill.lateSpill() else null
-        val r = read()
-        val after = treeHash()
-        val foreground = if (r.topPackage == null) foregroundTaskPackage() else null
+        var r = read()
+        var after = treeHash()
+        var foreground = if (r.topPackage == null) foregroundTaskPackage() else null
+        // 多会话虚拟屏释放或系统回收焦点后可能瞬间空屏:若目标 App 不在用户主屏，自动拉回本虚拟屏自愈，防止会话 1 死档。
+        if (register && r.topPackage == null && !r.anyAppWindow && foreground == null && recoverLostTargetApp()) {
+            r = read()
+            after = treeHash()
+            foreground = if (r.topPackage == null) foregroundTaskPackage() else null
+        }
         val snap = NodeSnapshot(snapshotId(), r.entries)
         if (register) screen.ids.put(snap)
         ScreenSnapshot(
@@ -92,6 +99,39 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
             captureError = if ((r.anyAppWindow || foreground != null) && frameServable() && screen.frameBlack() == true)
                 ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE else null,
         )
+    }
+
+    /**
+     * 当本会话已有目标 App 且未交由用户接管，但虚拟屏突然读不到任何窗口与前台任务时（多虚拟屏释放/ROM 焦点扰动），
+     * 确认用户未在主屏打开该 App 后，将其自动拉回本虚拟屏并等待窗口重附着。
+     */
+    private suspend fun recoverLostTargetApp(): Boolean {
+        if (!screen.hasDisplay || screen.handedOver()) return false
+        val target = screen._target.value ?: return false
+        val now = SystemClock.uptimeMillis()
+        if (now - lastSelfHealAtMs < SELF_HEAL_COOLDOWN_MS) return false
+        lastSelfHealAtMs = now
+        val user = if (target.userId >= 0) target.userId else AppCopyReader.myUser
+        // 用户正在主屏使用该 App 时绝不抢回
+        if (runCatching { screen.shell.visibleOnMainScreen(target.packageName, user) }.getOrDefault(false)) return false
+        val displayId = screen.displayId
+        if (displayId < 0) return false
+        var restored = target.taskId >= 0 && runCatching { screen.shell.moveTask(target.taskId, displayId) }.getOrDefault(false)
+        if (!restored) {
+            val rc = runCatching {
+                if (target.userId >= 0) screen.shell.startAppInUser(displayId, target.packageName, target.userId, false)
+                else screen.shell.startApp(displayId, target.packageName)
+            }.getOrDefault(-1)
+            restored = rc == com.wangzan101.mika.cap.phone.shell.ShellService.START_OK ||
+                rc == com.wangzan101.mika.cap.phone.shell.ShellService.START_OK_COLD_IGNORED
+        }
+        if (restored) delay(SELF_HEAL_SETTLE_MS)
+        return restored
+    }
+
+    companion object {
+        private const val SELF_HEAL_COOLDOWN_MS = 2_000L
+        private const val SELF_HEAL_SETTLE_MS = 300L
     }
 
     /**

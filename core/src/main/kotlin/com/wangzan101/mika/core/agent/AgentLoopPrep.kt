@@ -169,5 +169,11 @@ internal suspend fun AgentLoop.appendSteers(history: MutableList<Message>, updat
         utterances?.add(UserWords.said(shown?.words ?: update.text, tools))
         emit(RunEvent.State(now(), "steer_received", RunEvent.clip(Redactor.text(update.messageId))))
     }
+    if (updates.size > 1) {
+        history += ctx.notice(
+            "steer_priority",
+            "Multiple user follow-up messages arrived above. Treat the LAST user message as the latest authoritative instruction whenever earlier instructions conflict.",
+        )
+    }
     return updates.isNotEmpty()
 }

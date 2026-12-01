@@ -170,12 +170,16 @@ class ShellService(
     override fun releaseDisplay(displayId: Int) {
         awake.stop(displayId)
         // 锁里只摘下来,关监听(binder)和放屏在锁外做
-        val (vd, watch) = synchronized(displays) {
-            displays.remove(displayId) to (if (displays.isEmpty()) orientationWatch.also { orientationWatch = null } else null)
+        val (vd, watch, remainingIds) = synchronized(displays) {
+            val removed = displays.remove(displayId)
+            val w = if (displays.isEmpty()) orientationWatch.also { orientationWatch = null } else null
+            Triple(removed, w, displays.keys.toList())
         }
         watch?.close()
         if (watch != null) requestedOrientations.clear()
         vd?.release()
+        // 多虚拟屏释放其中一块时，部分厂商 ROM 会短暂失焦/暂停其余虚拟屏渲染，立即轻触唤醒存续屏避免会话 1 黑屏死档。
+        remainingIds.forEach { id -> runCatching { pokeDisplay(id) } }
     }
 
     /**

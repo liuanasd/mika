@@ -51,8 +51,8 @@ class VisionServiceTest {
         val imgs = msg.parts.drop(1).map { it as Part.Image }
         assertEquals(2, imgs.size)
         assertTrue(imgs.all { it.mime == "image/jpeg" })
-        // 大图按长边 1280 缩小后再发
-        assertEquals(1280 to 640, ops.size(Base64.getDecoder().decode(imgs[0].pngBase64)))
+        // 大图按长边 ModelImage.MAX_SIDE (1024) 缩小后再发
+        assertEquals(ModelImage.MAX_SIDE to ModelImage.MAX_SIDE / 2, ops.size(Base64.getDecoder().decode(imgs[0].pngBase64)))
         assertEquals(10 to 10, ops.size(Base64.getDecoder().decode(imgs[1].pngBase64)))
     }
 
@@ -96,5 +96,31 @@ class VisionServiceTest {
         assertEquals(0, hamming(0x5L, 0x5L))
         assertEquals(2, hamming(0b1010L, 0b0110L))
         assertEquals(64, hamming(0L, -1L))
+    }
+
+    @Test fun timesOutHangingVisionModelAndFallsBackToBackup() = runTest {
+        val hanging = object : com.wangzan101.mika.core.model.ChatModel {
+            override val capabilities = com.wangzan101.mika.core.model.Capabilities(toolCalls = false, vision = true, contextTokens = 32_000, reasoning = false)
+            override suspend fun complete(
+                system: String,
+                messages: List<com.wangzan101.mika.core.model.Message>,
+                tools: List<com.wangzan101.mika.core.model.ToolSpec>,
+            ): ModelReply {
+                kotlinx.coroutines.delay(60_000L)
+                return ModelReply(listOf(Part.Text("late")), StopReason.EndTurn, null)
+            }
+        }
+        val backup = FakeModel(ModelReply(listOf(Part.Text("快速兜底视觉结果")), StopReason.EndTurn, null))
+        var switchedReason: ModelError? = null
+        val service = VisionService(
+            model = hanging,
+            ops = ops,
+            fallbacks = listOf(backup),
+            onModelSwitch = { _, _, err -> switchedReason = err },
+            callTimeoutMs = 500L,
+        )
+        val result = service.ask("SYS", "看", listOf(small))
+        assertEquals("快速兜底视觉结果", result)
+        assertTrue(switchedReason is ModelError.Network)
     }
 }

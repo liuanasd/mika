@@ -134,6 +134,12 @@ class AppDeskTaskPortTest {
         assertEquals(listOf("上海"), run.answered)
         assertFalse(rig.port.steer(child, "顺便看明天"))
 
+        // 排队或等待手机座位(Held)时仍允许实时补话改道，避免前台被迫重派重复任务
+        run.flow.value = TaskState.Held(GateReason.queued("排队"))
+        runCurrent()
+        assertTrue(rig.port.steer(child, "改查后天"))
+        assertEquals(listOf("改查后天"), run.steered)
+
         run.flow.value = TaskState.Running(2, "查上海")
         runCurrent()
         assertTrue(rig.port.steer(child, "顺便看明天"))

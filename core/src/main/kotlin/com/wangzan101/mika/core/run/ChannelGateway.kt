@@ -26,6 +26,12 @@ class ChannelGateway(
          * 不支持的渠道照旧当新任务。
          */
         suspend fun stopThread(peer: ChannelPeer, messageId: String, text: String) = newTask(peer, messageId, text)
+
+        /**
+         * 主人发了会话管理指令(/会话、/切换、/新会话):由支持的渠道即时响应并返回 true；
+         * 不支持的渠道返回 false，照旧按普通消息处理。
+         */
+        suspend fun sessionCommand(peer: ChannelPeer, messageId: String, text: String): Boolean = false
     }
 
     fun start(channel: Channel): AutoCloseable = channel.start(ChannelInputSink { input ->
@@ -43,6 +49,12 @@ class ChannelGateway(
                 // 停止指令不排在卡住的任务后面(#861);明确回复 Mika 提问的仍按回答处理
                 if (input.replyToAskId == null && ChannelCommands.isStop(input.text)) {
                     route.stopThread(input.peer, input.messageId, input.text)
+                    channel.acknowledge(input.messageId)
+                    return@ChannelInputSink
+                }
+                // 会话列表 / 切换 / 新建指令即时处理，不排队、不打断后台执行中的任务
+                if (input.replyToAskId == null && ChannelCommands.isSessionCommand(input.text) &&
+                    route.sessionCommand(input.peer, input.messageId, input.text)) {
                     channel.acknowledge(input.messageId)
                     return@ChannelInputSink
                 }
