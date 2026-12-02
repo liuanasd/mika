@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="about_tagline">Your personal assistant on your phone, getting things done for you</string>
+    <string name="about_tagline">Your private AI assistant on your phone — fast, autonomous, yours</string>
     <string name="about_check">Check for updates</string>
     <string name="drawer_update">Update</string>
     <string name="about_check_sub">Get new versions from GitHub Releases</string>
@@ -32,9 +32,9 @@
     <string name="about_repo_sub">%1$s · stars welcome</string>
     <string name="about_guide">Guide &amp; how to contribute</string>
     <string name="about_guide_sub">Getting started; add app knowledge even without coding</string>
-    <string name="about_data_note">What you send Mika — messages, screen content and screenshots — goes only to the model provider you set up. Mika has no servers of its own and collects none of your data; update checks contact GitHub or your enabled mirrors.</string>
+    <string name="about_data_note">What you send Aura — messages, screen content and screenshots — goes only to the model provider you set up. Aura collects none of your data; update checks contact your private release server or GitHub repository.</string>
     <string name="about_license_link">Apache-2.0 license</string>
-    <string name="about_author">Made by Wang Zan · © 2026</string>
+    <string name="about_author">Aura Private Edition · © 2026</string>
     <string name="about_license_title">Apache-2.0 License</string>
     <string name="about_update_download">Download from GitHub</string>
     <string name="about_update_download_in_app">Download update</string>
@@ -44,11 +44,11 @@
     <string name="about_update_retry">Download again</string>
     <string name="about_update_cancel">Delete download</string>
     <string name="about_update_working">Working…</string>
-    <string name="about_update_install_hint">When downloaded, tap “Install update” and confirm in the system installer. You may first need to allow Mika to install unknown apps.</string>
+    <string name="about_update_install_hint">When downloaded, tap “Install update” and confirm in the system installer. You may first need to allow Aura to install unknown apps.</string>
     <string name="about_update_error">Download or installation did not complete. Please try again later.</string>
     <string name="about_update_bad_file">The downloaded package is incomplete or does not match the release. It was deleted; please download again.</string>
-    <string name="about_update_not_newer">The downloaded package is not newer than the installed Mika. It was deleted.</string>
-    <string name="about_update_bad_signer">This package is signed differently from the installed Mika, so it cannot update it. It was deleted. If you built Mika yourself, uninstall it first, then install the official version.</string>
+    <string name="about_update_not_newer">The downloaded package is not newer than the installed Aura. It was deleted.</string>
+    <string name="about_update_bad_signer">This package is signed differently from the installed Aura, so it cannot update it. It was deleted. Uninstall the existing build first if switching signing keys.</string>
     <string name="about_update_later">Later</string>
     <string name="about_no_browser">No browser available to open the link</string>
     <string name="about_version">Version %1$s</string>

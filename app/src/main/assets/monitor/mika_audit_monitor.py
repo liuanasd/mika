@@ -124,7 +124,9 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
     res_samples = [e for e in events if e.get("kind") == "res"]
 
     tools: dict[str, dict[str, Any]] = defaultdict(lambda: {"calls": 0, "failures": 0, "durations": []})
-    models: dict[str, dict[str, Any]] = defaultdict(lambda: {"calls": 0, "latencies": [], "in_tokens": 0, "out_tokens": 0})
+    models: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"calls": 0, "latencies": [], "in_tokens": 0, "out_tokens": 0, "tps_list": [], "timed_out": 0, "timed_ms": 0}
+    )
     states: dict[str, int] = defaultdict(int)
     failed_tasks = 0
     succeeded_tasks = 0
@@ -145,8 +147,18 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
             models[mname]["calls"] += 1
             if isinstance(dur, (int, float)):
                 models[mname]["latencies"].append(int(dur))
-            models[mname]["in_tokens"] += int(e.get("inputTokens") or 0)
-            models[mname]["out_tokens"] += int(e.get("outputTokens") or 0)
+            in_tok = int(e.get("inputTokens") or 0)
+            out_tok = int(e.get("outputTokens") or 0)
+            models[mname]["in_tokens"] += in_tok
+            models[mname]["out_tokens"] += out_tok
+            m_tps = (e.get("metrics") or {}).get("tps")
+            if isinstance(m_tps, (int, float)) and m_tps > 0:
+                models[mname]["tps_list"].append(float(m_tps))
+            elif out_tok > 0 and isinstance(dur, (int, float)) and dur > 0:
+                models[mname]["tps_list"].append(out_tok * 1000.0 / float(dur))
+            if out_tok > 0 and isinstance(dur, (int, float)) and dur > 0:
+                models[mname]["timed_out"] += out_tok
+                models[mname]["timed_ms"] += int(dur)
             if name == "desk.reply" and status != "ok":
                 failed_tasks += 1
         elif name.startswith("state:"):
@@ -175,6 +187,13 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
         lats = sorted(info["latencies"])
         avg_ms = int(sum(lats) / len(lats)) if lats else 0
         max_ms = lats[-1] if lats else 0
+        if info["timed_out"] > 0 and info["timed_ms"] > 0:
+            avg_tps = round(info["timed_out"] * 1000.0 / info["timed_ms"], 1)
+        elif info["tps_list"]:
+            avg_tps = round(sum(info["tps_list"]) / len(info["tps_list"]), 1)
+        else:
+            avg_tps = 0.0
+        peak_tps = round(max(info["tps_list"]), 1) if info["tps_list"] else 0.0
         model_summary.append({
             "model": mname,
             "calls": info["calls"],
@@ -182,6 +201,8 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
             "max_ms": max_ms,
             "input_tokens": info["in_tokens"],
             "output_tokens": info["out_tokens"],
+            "avg_tps": avg_tps,
+            "peak_tps": peak_tps,
         })
 
     peak_pss = max((float((e.get("metrics") or {}).get("pss_mb", 0.0)) for e in res_samples), default=0.0)
@@ -231,7 +252,7 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
 def render_human(report: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append("============================================================")
-    lines.append("  Mika Built-in Operations & Resource Audit Monitor (OTel)")
+    lines.append("  Aura Built-in Operations & Resource Audit Monitor (OTel)")
     lines.append("============================================================")
     lines.append(
         f"Events: {report['total_events']} (ops={report['total_ops']}, res={report['total_resource_samples']}) | "
@@ -252,13 +273,14 @@ def render_human(report: dict[str, Any]) -> str:
         )
     if res.get("latest_sample"):
         s = res["latest_sample"]
+        fps = s.get("display_fps", 0.0)
         lines.append(
             f"Latest Sample: pss={s.get('pss_mb')}MB, threads={int(s.get('threads', 0))}, "
             f"rx={int(s.get('rx_kb', 0))}KB, tx={int(s.get('tx_kb', 0))}KB, jank={s.get('jank_pct')}%, "
-            f"tasks={int(s.get('active_tasks', 0))}, displays={int(s.get('virtual_displays', 0))}"
+            f"display_fps={fps}, tasks={int(s.get('active_tasks', 0))}, displays={int(s.get('virtual_displays', 0))}"
         )
     if live.get("wakelocks"):
-        lines.append(f"Active Mika WakeLocks ({len(live['wakelocks'])}):")
+        lines.append(f"Active Aura WakeLocks ({len(live['wakelocks'])}):")
         for wl in live["wakelocks"]:
             lines.append(f"  - {wl}")
     if report["alerts"]:
@@ -268,10 +290,11 @@ def render_human(report: dict[str, Any]) -> str:
     else:
         lines.append("\n[ALERTS] None (Healthy)")
     if report["models"]:
-        lines.append("\n[MODEL CALLS]")
+        lines.append("\n[MODEL CALLS & TPS]")
         for m in report["models"]:
             lines.append(
                 f"  - {m['model']}: calls={m['calls']}, avg={m['avg_ms']}ms, max={m['max_ms']}ms, "
+                f"tps(avg/peak)={m.get('avg_tps', 0.0)}/{m.get('peak_tps', 0.0)} tok/s, "
                 f"in={m['input_tokens']}, out={m['output_tokens']}"
             )
     if report["tools"]:

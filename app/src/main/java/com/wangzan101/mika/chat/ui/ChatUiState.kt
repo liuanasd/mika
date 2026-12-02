@@ -154,6 +154,10 @@ data class Exchange(
     val callId: String? = null,
     /** 存下这一轮的时刻;还没存的(正在进行的)为 null。没说话的通话按它排进对话里。 */
     val atMs: Long? = null,
+    /** 实时或最终生成速率（tokens/sec，TPS），供对话气泡下方展示。 */
+    val tps: Double? = null,
+    /** 首字延迟（毫秒，TTFT）。 */
+    val ttftMs: Long? = null,
 )
 
 /**

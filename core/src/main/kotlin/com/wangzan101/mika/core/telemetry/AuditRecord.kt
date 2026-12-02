@@ -48,6 +48,7 @@ data class ResourceSnapshot(
     val totalFrames: Long = 0L,
     val jankFrames: Long = 0L,
     val maxFrameMs: Double = 0.0,
+    val displayFps: Double = 0.0,
 ) {
     val jankPct: Double
         get() = if (totalFrames <= 0L) 0.0 else (jankFrames.toDouble() * 100.0 / totalFrames.toDouble())
@@ -70,6 +71,8 @@ data class ModelAuditStat(
     val maxLatencyMs: Long,
     val totalInputTokens: Long,
     val totalOutputTokens: Long,
+    val avgTps: Double = 0.0,
+    val peakTps: Double = 0.0,
 )
 
 @Serializable
@@ -168,13 +171,33 @@ object AuditAnalyzer {
             .groupBy { it.model!! }
         val modelStats = modelGroups.map { (model, list) ->
             val durs = list.mapNotNull { it.durationMs }
+            val totalOut = list.sumOf { (it.outputTokens ?: 0).toLong() }
+            val callTpsList = list.mapNotNull { ev ->
+                ev.metrics["tps"]?.takeIf { it > 0.0 } ?: run {
+                    val out = ev.outputTokens ?: 0
+                    val dur = ev.durationMs ?: 0L
+                    if (out > 0 && dur > 0L) out * 1000.0 / dur else null
+                }
+            }
+            val totalTimedOut = list.filter { (it.outputTokens ?: 0) > 0 && (it.durationMs ?: 0L) > 0L }
+                .sumOf { (it.outputTokens ?: 0).toLong() }
+            val totalTimedMs = list.filter { (it.outputTokens ?: 0) > 0 && (it.durationMs ?: 0L) > 0L }
+                .sumOf { it.durationMs ?: 0L }
+            val avgTpsRaw = when {
+                totalTimedOut > 0L && totalTimedMs > 0L -> totalTimedOut * 1000.0 / totalTimedMs
+                callTpsList.isNotEmpty() -> callTpsList.average()
+                else -> 0.0
+            }
+            val peakTpsRaw = callTpsList.maxOrNull() ?: 0.0
             ModelAuditStat(
                 model = model,
                 calls = list.size,
                 avgLatencyMs = if (durs.isEmpty()) 0L else durs.sum() / durs.size,
                 maxLatencyMs = durs.maxOrNull() ?: 0L,
                 totalInputTokens = list.sumOf { (it.inputTokens ?: 0).toLong() },
-                totalOutputTokens = list.sumOf { (it.outputTokens ?: 0).toLong() },
+                totalOutputTokens = totalOut,
+                avgTps = kotlin.math.round(avgTpsRaw * 10.0) / 10.0,
+                peakTps = kotlin.math.round(peakTpsRaw * 10.0) / 10.0,
             )
         }.sortedByDescending { it.calls }
 
@@ -226,11 +249,11 @@ object AuditAnalyzer {
     }
 
     fun formatReport(summary: AuditSummary): String = buildString {
-        appendLine("=== Mika 运行与资源行为审计报告 ===")
+        appendLine("=== Aura 运行与资源行为审计报告 ===")
         summary.latestResource?.let { r ->
             appendLine("内存: Java ${"%.1f".format(r.javaHeapUsedMb)}/${"%.0f".format(r.javaHeapMaxMb)} MB | Native ${"%.1f".format(r.nativeHeapMb)} MB | PSS ${"%.1f".format(r.totalPssMb)} MB (峰值 ${"%.1f".format(summary.peakPssMb)} MB)")
             appendLine("线程与网络: 线程 ${r.threadCount} | 累计收 ${r.rxKb} KB / 发 ${r.txKb} KB")
-            appendLine("流畅度(JankStats): 总帧 ${r.totalFrames} | 掉帧 ${r.jankFrames} (${"%.1f".format(r.jankPct)}%) | 最长帧 ${"%.1f".format(r.maxFrameMs)} ms")
+            appendLine("流畅度(JankStats): 总帧 ${r.totalFrames} | 掉帧 ${r.jankFrames} (${"%.1f".format(r.jankPct)}%) | 最长帧 ${"%.1f".format(r.maxFrameMs)} ms | 虚拟屏帧率 ${"%.1f".format(r.displayFps)} fps")
             appendLine("设备状态: 电量 ${if (r.batteryPct >= 0) "${r.batteryPct}%" else "未知"}${if (r.charging) "(充电中)" else ""} | 温控 ${r.thermalStatus} | 亮屏=${r.screenInteractive} | 活跃任务=${r.activeTasks} | 虚拟屏=${r.activeVirtualDisplays}")
         }
         appendLine("统计操作总数: ${summary.totalOps} | 告警数: ${summary.totalAlerts}")
@@ -241,7 +264,7 @@ object AuditAnalyzer {
         if (summary.modelStats.isNotEmpty()) {
             appendLine("\n[模型调用统计]")
             summary.modelStats.forEach { m ->
-                appendLine("- ${m.model}: ${m.calls} 次 | 均 ${m.avgLatencyMs}ms / 最慢 ${m.maxLatencyMs}ms | in=${m.totalInputTokens} out=${m.totalOutputTokens}")
+                appendLine("- ${m.model}: ${m.calls} 次 | 均 ${m.avgLatencyMs}ms / 最慢 ${m.maxLatencyMs}ms | TPS 均 ${"%.1f".format(m.avgTps)} / 峰 ${"%.1f".format(m.peakTps)} tok/s | in=${m.totalInputTokens} out=${m.totalOutputTokens}")
             }
         }
         if (summary.toolStats.isNotEmpty()) {

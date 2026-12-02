@@ -91,6 +91,25 @@ private fun DeskReply(ex: Exchange, key: String, conversationId: String?, reduce
                 scope.launch { if (!AttachFiles.openSent(context, id, item.path)) Toast.makeText(context, AttachCopy.GONE, Toast.LENGTH_SHORT).show() }
             }
         }
+        if (text.isNotBlank() && ex.tps != null) {
+            val tpsLabel = buildString {
+                append("⚡ ")
+                append(String.format(java.util.Locale.US, "%.1f", ex.tps))
+                append(" tok/s")
+                ex.ttftMs?.let { ttft ->
+                    append(" · 首字 ")
+                    if (ttft >= 1000L) append(String.format(java.util.Locale.US, "%.1fs", ttft / 1000.0))
+                    else append("${ttft}ms")
+                }
+            }
+            Text(
+                tpsLabel,
+                Modifier.padding(top = 3.dp, start = 4.dp).testTag("desk-tps"),
+                style = MikaType.Micro,
+                color = c.ink3,
+                maxLines = 1,
+            )
+        }
         if (ex.status is ExchangeStatus.Failed) {
             val reason = ex.status.reason.trim()
             val text = if (reason.isNotEmpty()) "${stringResource(R.string.desk_reply_failed)}（$reason）"

@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Soft outer aurora bloom -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z"
+        android:strokeAlpha="0.28"
+        android:strokeWidth="10">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="82"
+                android:endY="82"
+                android:startX="26"
+                android:startY="26"
+                android:type="linear">
+                <item android:color="#FF22D3EE" android:offset="0.0" />
+                <item android:color="#FF818CF8" android:offset="0.5" />
+                <item android:color="#FFE879F9" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Primary luminous aurora ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,27 A27,27 0 1,1 53.99,27 Z"
+        android:strokeWidth="4.6">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="81"
+                android:endY="79"
+                android:startX="27"
+                android:startY="29"
+                android:type="linear">
+                <item android:color="#FF38BDF8" android:offset="0.0" />
+                <item android:color="#FF6366F1" android:offset="0.48" />
+                <item android:color="#FFD946EF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Secondary slanted orbital aurora arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M33,66 C39,77 69,77 75,42"
+        android:strokeAlpha="0.85"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="75"
+                android:endY="42"
+                android:startX="33"
+                android:startY="66"
+                android:type="linear">
+                <item android:color="#FF67E8F9" android:offset="0.0" />
+                <item android:color="#FFA78BFA" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp 4-point starlight intelligence core -->
+    <path android:pathData="M54,39 C55.6,49.5 58.5,52.4 69,54 C58.5,55.6 55.6,58.5 54,69 C52.4,58.5 49.5,55.6 39,54 C49.5,52.4 52.4,49.5 54,39 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="66"
+                android:endY="66"
+                android:startX="42"
+                android:startY="42"
+                android:type="linear">
+                <item android:color="#FFFFFFFF" android:offset="0.0" />
+                <item android:color="#FFE0F2FE" android:offset="0.55" />
+                <item android:color="#FFC4B5FD" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Tiny orbital star spark -->
+    <path
+        android:fillColor="#FF67E8F9"
+        android:pathData="M71.5,35.5m-2.3,0a2.3,2.3 0,1 1,4.6 0a2.3,2.3 0,1 1,-4.6 0" />
+</vector>

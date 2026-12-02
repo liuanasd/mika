@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@android:color/black" />
-    <foreground android:drawable="@drawable/mika_launcher_art" />
+    <background android:drawable="@drawable/aura_launcher_bg" />
+    <foreground android:drawable="@drawable/aura_launcher_fg" />
+    <monochrome android:drawable="@drawable/aura_launcher_monochrome" />
 </adaptive-icon>

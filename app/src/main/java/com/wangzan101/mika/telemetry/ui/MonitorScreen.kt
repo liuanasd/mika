@@ -94,9 +94,9 @@ fun MonitorScreen(
             )
             ListRow(
                 MikaIcons.Clock,
-                "界面渲染掉帧（JankStats）",
+                "界面渲染与 AI 控屏帧率",
                 subtitle = "总帧 ${res.totalFrames} · 掉帧 ${res.jankFrames}（${"%.1f".format(res.jankPct)}%）",
-                detail = "最长单帧 ${"%.1f".format(res.maxFrameMs)} ms",
+                detail = "最长单帧 ${"%.1f".format(res.maxFrameMs)} ms · 虚拟屏 ${"%.1f".format(res.displayFps)} fps",
             )
             ListRow(
                 MikaIcons.Link,
@@ -130,13 +130,16 @@ fun MonitorScreen(
         }
 
         if (summary.modelStats.isNotEmpty()) {
-            GroupLabel("模型调用统计")
+            GroupLabel("模型调用与 TPS 吞吐统计")
             GroupCard {
                 summary.modelStats.forEachIndexed { idx, m ->
+                    val tpsPart = if (m.avgTps > 0.0 || m.peakTps > 0.0) {
+                        " · TPS 均 ${"%.1f".format(m.avgTps)} / 峰 ${"%.1f".format(m.peakTps)} tok/s"
+                    } else ""
                     ListRow(
                         MikaIcons.Link,
                         m.model,
-                        subtitle = "${m.calls} 次 · 均 ${m.avgLatencyMs}ms / 最慢 ${m.maxLatencyMs}ms",
+                        subtitle = "${m.calls} 次 · 均 ${m.avgLatencyMs}ms / 最慢 ${m.maxLatencyMs}ms$tpsPart",
                         detail = "Tokens: in=${m.totalInputTokens} · out=${m.totalOutputTokens}",
                         first = idx == 0,
                     )
@@ -178,8 +181,12 @@ fun MonitorScreen(
                         if (ev.metrics.isNotEmpty()) {
                             val pss = ev.metrics["pss_mb"]
                             val jank = ev.metrics["jank_pct"]
+                            val tps = ev.metrics["tps"]
+                            val fps = ev.metrics["display_fps"]
+                            if (tps != null) append(" · ⚡${tps}tok/s")
                             if (pss != null) append(" · PSS=${pss}MB")
                             if (jank != null) append(" · Jank=${jank}%")
+                            if (fps != null && fps > 0.0) append(" · FPS=${fps}")
                         }
                     }
                     ListRow(

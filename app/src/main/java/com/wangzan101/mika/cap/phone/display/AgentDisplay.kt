@@ -7,6 +7,7 @@ import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -20,8 +21,8 @@ import java.nio.ByteBuffer
 
 /**
  * Agent 专用的虚拟屏。画面输出到本进程的 ImageReader,截图不依赖无障碍截图接口。
- * 帧处理限速到 ≤10 帧/秒:来帧时若离上次处理不足 100ms 就延后到期再取最新一帧,
- * 期间旧帧由 acquireLatestImage 丢弃。
+ * 使用高优先级显示帧线程 + 4 缓冲队列，帧率上限 ~90fps (FRAME_INTERVAL_MS = 11ms)，
+ * 在高刷屏上提供丝滑的 AI 控屏预览与低延迟取帧。
  */
 class AgentDisplay(
     private val shell: IMikaShell,
@@ -30,9 +31,9 @@ class AgentDisplay(
     private var dpi: Int,
     private val displayManager: DisplayManager,
 ) {
-    private val thread = HandlerThread("agent-display").apply { start() }
+    private val thread = HandlerThread("agent-display", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
-    private var reader = ImageReader.newInstance(bufferWidth, bufferHeight, PixelFormat.RGBA_8888, 3)
+    private var reader = ImageReader.newInstance(bufferWidth, bufferHeight, PixelFormat.RGBA_8888, IMAGE_READER_MAX_IMAGES)
 
     val displayId: Int
 
@@ -43,8 +44,12 @@ class AgentDisplay(
     val height: Int get() = geometry.height
 
     private val _frames = MutableStateFlow<Bitmap?>(null)
-    /** 实时画面:限速 ≤10 帧/秒,普通预览短边 ≤360，双栏调整虚拟屏后短边 ≤720。 */
+    /** 实时画面:高刷限速 ~90 帧/秒,普通预览短边 ≤480，双栏调整虚拟屏后短边 ≤720。 */
     val frames: StateFlow<Bitmap?> = _frames.asStateFlow()
+
+    /** 当前虚拟屏实际输出帧率（按 1 秒滑动窗口实时统计）。 */
+    @Volatile var currentFps: Double = 0.0
+        private set
 
     private val frameLock = Any()
     private var fullFrame: Bitmap? = null // 带行填充的整帧,宽 = rowStride / pixelStride
@@ -52,13 +57,15 @@ class AgentDisplay(
     private var hasFrame = false
     private var frameGeometry = DisplayFrameGeometry(bufferWidth, bufferHeight, Surface.ROTATION_0)
     private var lastProcessedAt = 0L
+    private var fpsWindowStartMs = 0L
+    private var fpsFrameCount = 0
     private var pending = false
     /** 虚拟屏生产者的单调时钟纳秒时间戳，与整帧和缩略帧一起在 frameLock 下发布。 */
     private var frameTimestampNanos = 0L
     @Volatile private var released = false
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private var previewLimit = 360
+    private var previewLimit = DEFAULT_PREVIEW_LIMIT
     internal val previewWidth get() = geometry.let { it.previewSize(it.previewWidth(previewLimit)).first }
     internal val previewHeight get() = geometry.let { it.previewSize(it.previewWidth(previewLimit)).second }
 
@@ -96,7 +103,7 @@ class AgentDisplay(
             }
             var next: ImageReader? = null
             val resized = try {
-                next = ImageReader.newInstance(target.bufferWidth, target.bufferHeight, PixelFormat.RGBA_8888, 2)
+                next = ImageReader.newInstance(target.bufferWidth, target.bufferHeight, PixelFormat.RGBA_8888, IMAGE_READER_MAX_IMAGES)
                 if (!shell.resizeDisplay(displayId, next.surface, target.bufferWidth, target.bufferHeight, newDpi)) false else {
                     reader.setOnImageAvailableListener(null, null)
                     reader.close()
@@ -159,8 +166,27 @@ class AgentDisplay(
                 frameGeometry = capturedGeometry
                 _frames.value = uprightDisplayFrame(bmp, capturedGeometry, capturedGeometry.previewWidth(previewLimit), paint)
             }
+            recordFrameFps()
         } finally {
             image.close()
+        }
+    }
+
+    private fun recordFrameFps() {
+        val nowMs = SystemClock.uptimeMillis()
+        if (fpsWindowStartMs == 0L) {
+            fpsWindowStartMs = nowMs
+            fpsFrameCount = 1
+            return
+        }
+        fpsFrameCount++
+        val elapsedMs = nowMs - fpsWindowStartMs
+        if (elapsedMs >= 1000L) {
+            val fps = kotlin.math.round((fpsFrameCount * 1000.0 / elapsedMs) * 10.0) / 10.0
+            currentFps = fps
+            activeDisplayFps = fps
+            fpsWindowStartMs = nowMs
+            fpsFrameCount = 0
         }
     }
 
@@ -206,6 +232,8 @@ class AgentDisplay(
     fun release() {
         if (released) return
         released = true
+        currentFps = 0.0
+        activeDisplayFps = 0.0
         runCatching { shell.releaseDisplay(displayId) }
         closeLocal()
         _frames.value = null
@@ -213,6 +241,8 @@ class AgentDisplay(
 
     private fun closeLocal() {
         released = true
+        currentFps = 0.0
+        activeDisplayFps = 0.0
         handler.removeCallbacks(process)
         // 在帧线程上收尾,避免与正在处理的帧并发
         handler.post {
@@ -226,11 +256,17 @@ class AgentDisplay(
         thread.quitSafely()
     }
 
-    private companion object {
-        const val TAG = "AgentDisplay"
-        /** 提升虚拟屏与悬浮窗实时预览帧率至 ~60fps (原 100ms = 10fps 在 144Hz 屏上观感明显卡顿)。 */
-        const val FRAME_INTERVAL_MS = 16L
-        const val DEFAULT_JPEG_QUALITY = 65
-        const val MAX_JPEG_BYTES = 100 * 1024
+    companion object {
+        private const val TAG = "AgentDisplay"
+        /** 提升虚拟屏与悬浮窗实时预览帧率上限至 ~90fps (11ms)，在 144Hz 屏上实现丝滑低延迟控屏体验。 */
+        private const val FRAME_INTERVAL_MS = 11L
+        private const val IMAGE_READER_MAX_IMAGES = 4
+        private const val DEFAULT_PREVIEW_LIMIT = 480
+        private const val DEFAULT_JPEG_QUALITY = 65
+        private const val MAX_JPEG_BYTES = 100 * 1024
+
+        /** 最近一次采样的活跃 AI 虚拟屏实际输出帧率（供监控面板与审计脚本旁路读取）。 */
+        @Volatile var activeDisplayFps: Double = 0.0
+            internal set
     }
 }

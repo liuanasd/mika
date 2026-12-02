@@ -64,8 +64,8 @@ class DeskChatDeps(
     val warmUp: () -> Unit = {},
     /** 前台这一轮发送/派单结束后释放预热计数（已有后台任务在跑时服务自动续持，不中断任务）。 */
     val releaseWarmUp: () -> Unit = {},
-    /** 旁路审计回调：记录前台回话命中的模型、耗时与成败原因，永不阻塞主链路。 */
-    val onAudit: (runId: String, model: String?, durationMs: Long, ok: Boolean, detail: String?) -> Unit = { _, _, _, _, _ -> },
+    /** 旁路审计回调：记录前台回话命中的模型、耗时、输出 Token/TPS 与成败原因，永不阻塞主链路。 */
+    val onAudit: (runId: String, model: String?, durationMs: Long, ok: Boolean, detail: String?, outputTokens: Int?, tps: Double?) -> Unit = { _, _, _, _, _, _, _ -> },
 )
 
 /**
@@ -422,21 +422,28 @@ internal class DeskChatOps(
         return true
     }
 
+    private class StreamMetrics(val reqMonoMs: Long) {
+        var firstTokenMonoMs: Long = 0L
+        var ttftMs: Long? = null
+        var lastTps: Double? = null
+    }
+
     private suspend fun answer(brain: DeskBrain, text: String, runId: String, startedAt: Long) {
         val reply = StringBuilder()
         val tasks = mutableListOf<String>()
+        val metrics = StreamMetrics(System.nanoTime() / 1_000_000L)
         var failure: String? = null
         try {
             prepare(brain)
             current = UserWords.saidToDesk(text).ifBlank { null }
             withContext(vm.store.meter(conversationId)) {
-                brain.reply(text, context(runId, reply, tasks, executor(words)))
+                brain.reply(text, context(runId, reply, tasks, executor(words), metrics))
             }
         } catch (e: CancellationException) {
             current = null
             // 被停下:已经说出来的留着,这一轮收尾
             val spoken = reply.toString()
-            update(runId) { it.copy(deskReply = spoken, status = ExchangeStatus.Done(spoken, null)) }
+            update(runId) { it.copy(deskReply = spoken, tps = metrics.lastTps ?: it.tps, ttftMs = metrics.ttftMs ?: it.ttftMs, status = ExchangeStatus.Done(spoken, null)) }
             // 派出去的任务得记进这一轮,下次打开会话才接得回来
             withContext(NonCancellable) { persist(Turn(text, reply.toString(), DeskTurn.STATUS, runId = runId, atMs = startedAt, deskTasks = tasks)) }
             throw e
@@ -449,16 +456,42 @@ internal class DeskChatOps(
         current = null
         val spoken = reply.toString()
         val elapsedMs = (vm.clock() - startedAt).coerceAtLeast(0L)
+        val outTokens = if (spoken.isNotBlank()) com.wangzan101.mika.core.model.TokenEstimate.of(spoken) else 0
+        val finalTps = if (outTokens > 0) {
+            val nowMono = System.nanoTime() / 1_000_000L
+            val genMs = if (metrics.firstTokenMonoMs > 0L) (nowMono - metrics.firstTokenMonoMs).coerceAtLeast(50L)
+            else elapsedMs.coerceAtLeast(50L)
+            kotlin.math.round((outTokens * 1000.0 / genMs) * 10.0) / 10.0
+        } else null
         runCatching {
-            deps.onAudit(runId, brain.modelName, elapsedMs, failure == null, failure ?: spoken.take(80).ifEmpty { "ok" })
+            deps.onAudit(
+                runId,
+                brain.modelName,
+                elapsedMs,
+                failure == null,
+                failure ?: spoken.take(80).ifEmpty { "ok" },
+                outTokens.takeIf { it > 0 },
+                finalTps,
+            )
         }
         update(runId) {
-            it.copy(deskReply = spoken, status = failure?.let(ExchangeStatus::Failed) ?: ExchangeStatus.Done(spoken, null))
+            it.copy(
+                deskReply = spoken,
+                tps = finalTps ?: metrics.lastTps ?: it.tps,
+                ttftMs = metrics.ttftMs ?: it.ttftMs,
+                status = failure?.let(ExchangeStatus::Failed) ?: ExchangeStatus.Done(spoken, null),
+            )
         }
         persist(Turn(text, spoken, DeskTurn.STATUS, note = failure, runId = runId, atMs = startedAt, deskTasks = tasks))
     }
 
-    private fun context(runId: String, reply: StringBuilder, tasks: MutableList<String>, exec: DeskToolExecutor) = object : ReplyContext {
+    private fun context(
+        runId: String,
+        reply: StringBuilder,
+        tasks: MutableList<String>,
+        exec: DeskToolExecutor,
+        metrics: StreamMetrics? = null,
+    ) = object : ReplyContext {
         private var lastEmitMs = 0L
         private var dirty = false
         private var flushJob: Job? = null
@@ -468,16 +501,34 @@ internal class DeskChatOps(
             flushJob = null
             if (!dirty) return
             dirty = false
-            lastEmitMs = System.nanoTime() / 1_000_000L
+            val nowMs = System.nanoTime() / 1_000_000L
+            lastEmitMs = nowMs
             val now = reply.toString()
-            update(runId) { it.copy(deskReply = now) }
+            val liveTps = if (metrics != null && metrics.firstTokenMonoMs > 0L) {
+                val estTokens = com.wangzan101.mika.core.model.TokenEstimate.of(now)
+                if (estTokens >= 2) {
+                    val genMs = (nowMs - metrics.firstTokenMonoMs).coerceAtLeast(100L)
+                    (kotlin.math.round((estTokens * 1000.0 / genMs) * 10.0) / 10.0).also { metrics.lastTps = it }
+                } else metrics.lastTps
+            } else null
+            update(runId) {
+                it.copy(
+                    deskReply = now,
+                    tps = liveTps ?: it.tps,
+                    ttftMs = metrics?.ttftMs ?: it.ttftMs,
+                )
+            }
         }
 
         override suspend fun say(delta: String) {
             if (delta.isEmpty()) return
+            val nowMs = System.nanoTime() / 1_000_000L
+            if (metrics != null && metrics.firstTokenMonoMs == 0L) {
+                metrics.firstTokenMonoMs = nowMs
+                metrics.ttftMs = (nowMs - metrics.reqMonoMs).coerceAtLeast(1L)
+            }
             reply.append(delta)
             dirty = true
-            val nowMs = System.nanoTime() / 1_000_000L
             // 首字立即上屏保证极速 TTFT，后续高频 token 按 ~33ms 帧节流合批，避免每秒上百次全列表重组掉帧。
             if (lastEmitMs == 0L || nowMs - lastEmitMs >= STREAM_UI_INTERVAL_MS) {
                 flushNow()
@@ -509,6 +560,8 @@ internal class DeskChatOps(
                         if (taskId != null) append(" task=$taskId")
                         if (reason != null) append(" reason=$reason")
                     },
+                    null,
+                    null,
                 )
             }
             if (name == DeskTools.DISPATCH && taskId != null && (status == "started" || status == "queued")) {

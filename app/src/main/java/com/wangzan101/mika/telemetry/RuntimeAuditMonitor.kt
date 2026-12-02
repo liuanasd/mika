@@ -103,20 +103,27 @@ class RuntimeAuditMonitor(
                 appPackage = appPackage,
                 detail = e.goal.take(80),
             )
-            is RunEvent.ModelReply -> AuditEvent(
-                tsMs = e.atMs,
-                kind = "op",
-                opName = "gen_ai.chat",
-                status = if (e.latencyMs >= AuditAnalyzer.SLOW_LLM_MS) "warn" else "ok",
-                runId = runId,
-                durationMs = e.latencyMs,
-                inputTokens = e.inputTokens,
-                outputTokens = e.outputTokens,
-                cachedTokens = e.cachedTokens,
-                model = e.model,
-                appPackage = appPackage,
-                detail = e.tool?.let { "tool=$it" } ?: "reply",
-            )
+            is RunEvent.ModelReply -> {
+                val outTok = e.outputTokens ?: 0
+                val tpsMetrics = if (outTok > 0 && e.latencyMs > 0L) {
+                    mapOf("tps" to round1(outTok * 1000.0 / e.latencyMs))
+                } else emptyMap()
+                AuditEvent(
+                    tsMs = e.atMs,
+                    kind = "op",
+                    opName = "gen_ai.chat",
+                    status = if (e.latencyMs >= AuditAnalyzer.SLOW_LLM_MS) "warn" else "ok",
+                    runId = runId,
+                    durationMs = e.latencyMs,
+                    inputTokens = e.inputTokens,
+                    outputTokens = e.outputTokens,
+                    cachedTokens = e.cachedTokens,
+                    model = e.model,
+                    appPackage = appPackage,
+                    detail = e.tool?.let { "tool=$it" } ?: "reply",
+                    metrics = tpsMetrics,
+                )
+            }
             is RunEvent.ToolResult -> {
                 val failed = e.resultJson.contains("\"ok\":false")
                 AuditEvent(
@@ -159,14 +166,17 @@ class RuntimeAuditMonitor(
         record(audit)
     }
 
-    /** 旁路记录前台聊天回话（含实际命中的模型名、延迟与失败原因，不阻塞主链路）。 */
+    /** 旁路记录前台聊天回话（含实际命中的模型名、延迟、输出 Token/TPS 与失败原因，不阻塞主链路）。 */
     fun recordDeskCall(
         runId: String,
         model: String?,
         durationMs: Long,
         ok: Boolean,
         detail: String? = null,
+        outputTokens: Int? = null,
+        tps: Double? = null,
     ) {
+        val tpsMap = tps?.takeIf { it > 0.0 }?.let { mapOf("tps" to round1(it)) } ?: emptyMap()
         record(
             AuditEvent(
                 tsMs = System.currentTimeMillis(),
@@ -177,8 +187,10 @@ class RuntimeAuditMonitor(
                 } else "error",
                 runId = runId,
                 durationMs = durationMs,
+                outputTokens = outputTokens,
                 model = model?.takeIf { it.isNotBlank() },
                 detail = detail?.take(160),
+                metrics = tpsMap,
             ),
         )
     }
@@ -244,6 +256,7 @@ class RuntimeAuditMonitor(
                     "rx_kb" to snap.rxKb.toDouble(),
                     "tx_kb" to snap.txKb.toDouble(),
                     "jank_pct" to round1(snap.jankPct),
+                    "display_fps" to round1(snap.displayFps),
                     "active_tasks" to snap.activeTasks.toDouble(),
                     "virtual_displays" to snap.activeVirtualDisplays.toDouble(),
                 ),
@@ -298,6 +311,9 @@ class RuntimeAuditMonitor(
             }
         } else "unsupported"
 
+        val activeDisplays = runCatching { activeDisplaysProvider() }.getOrDefault(0)
+        val liveFps = if (activeDisplays > 0) com.wangzan101.mika.cap.phone.display.AgentDisplay.activeDisplayFps else 0.0
+
         return ResourceSnapshot(
             sampledAtMs = System.currentTimeMillis(),
             javaHeapUsedMb = javaUsedMb,
@@ -312,10 +328,11 @@ class RuntimeAuditMonitor(
             thermalStatus = thermal,
             screenInteractive = interactive,
             activeTasks = runCatching { activeTasksProvider() }.getOrDefault(0),
-            activeVirtualDisplays = runCatching { activeDisplaysProvider() }.getOrDefault(0),
+            activeVirtualDisplays = activeDisplays,
             totalFrames = totalFrames.get(),
             jankFrames = jankFrames.get(),
             maxFrameMs = maxFrameNs / 1_000_000.0,
+            displayFps = liveFps,
         )
     }
 

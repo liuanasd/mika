@@ -707,8 +707,8 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
                 },
                 warmUp = { com.wangzan101.mika.task.TaskService.warmUp(app) },
                 releaseWarmUp = { com.wangzan101.mika.task.TaskService.releaseWarmUp(app) },
-                onAudit = { runId, model, durationMs, ok, detail ->
-                    telemetry.audit.recordDeskCall(runId, model, durationMs, ok, detail)
+                onAudit = { runId, model, durationMs, ok, detail, outputTokens, tps ->
+                    telemetry.audit.recordDeskCall(runId, model, durationMs, ok, detail, outputTokens, tps)
                 },
             ),
         )
