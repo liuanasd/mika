@@ -157,6 +157,7 @@ import com.wangzan101.mika.voice.ui.VoiceServicesScreen
 
 class MainActivity : ComponentActivity() {
     private lateinit var monitor: SystemStatusMonitor
+    private var jankStats: androidx.metrics.performance.JankStats? = null
     internal lateinit var recentsExclusion: RecentsExclusion
         private set
     private var requestedConversation by mutableStateOf<String?>(null)
@@ -204,6 +205,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         requestHighRefreshRate()
+        jankStats = runCatching { (application as MikaApp).telemetry.audit.attachJankStats(window) }.getOrNull()
         recentsExclusion = RecentsExclusion(FeatureFlags.get(this), ActivityRecentsSystem(this))
         recentsExclusion.reapply()
         if (savedInstanceState == null) {
@@ -346,10 +348,16 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        runCatching { jankStats?.isTrackingEnabled = true }
         monitor.refresh()
         recentsExclusion.reapply()
         // 回到前台时按最新设置查一次自动归档(启动时也查过,这里照顾长期不退出的进程)
         (application as MikaApp).autoArchiveNow()
+    }
+
+    override fun onPause() {
+        runCatching { jankStats?.isTrackingEnabled = false }
+        super.onPause()
     }
 
     override fun onStop() {
@@ -838,6 +846,7 @@ private fun MikaRoot(
                             openCallSettings = { nav.push(Route.CallMode) },
                             openMcp = { nav.push(Route.Mcp) },
                             onEnterSleepMode = { sleepModeActive = true },
+                            openMonitor = { nav.push(Route.Monitor) },
                         )
                     }
                     var installUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -873,6 +882,7 @@ private fun MikaRoot(
                 onOpenPersonas = if (personasOn) ({ nav.push(Route.Persona) }) else null,
                 autonomous = autonomous, onAutonomous = app.approvalControl::setAutonomous,
                 updateVersion = updateState.update?.version, onOpenAbout = { nav.push(Route.About) },
+                onOpenMonitor = { nav.push(Route.Monitor) },
                 onOpenVoiceCatalog = { nav.push(Route.VoiceServices) },
                 mcpServers = app.mcpServers,
                 openPhoneOps = openPhoneOps, onPhoneOpsOpened = { openPhoneOps = false },
@@ -1033,6 +1043,9 @@ private fun MikaRoot(
             onOpenVoiceCatalog = { nav.push(Route.VoiceServices) })
         Route.Mcp -> com.wangzan101.mika.ui.components.PlainListTheme {
             com.wangzan101.mika.mcp.ui.McpServersScreen(app.mcpServers, onBack = back)
+        }
+        Route.Monitor -> com.wangzan101.mika.ui.components.PlainListTheme {
+            com.wangzan101.mika.telemetry.ui.MonitorScreen(app.telemetry.audit, onBack = back)
         }
     }
     }

@@ -157,6 +157,8 @@ fun ChatScreen(
     openMcp: (() -> Unit)? = null,
     /** 右上角 ⋯ 里的「睡眠挂机模式」。 */
     onEnterSleepMode: (() -> Unit)? = null,
+    /** 右上角 ⋯ 里的「运行与资源监控」。 */
+    openMonitor: (() -> Unit)? = null,
 ) {
     val checklistStore = checklists ?: (LocalContext.current.applicationContext as? MikaApp)?.savedChecklists
     val workflowRuntime = workflows ?: (LocalContext.current.applicationContext as? MikaApp)?.workflows
@@ -510,6 +512,7 @@ fun ChatScreen(
                                 onCallSettings = openCallSettings,
                                 onMcp = openMcp,
                                 onSleepMode = onEnterSleepMode,
+                                onMonitor = openMonitor,
                                 bare = true,
                             )
                         }

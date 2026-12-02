@@ -59,8 +59,14 @@ class MonitorSettings(context: Context) {
 }
 
 /** Process-wide telemetry bridge subscribing to [RunEvent] streams and forwarding safe [RunMetrics] snapshots. */
-class MikaTelemetry(context: Context, scope: CoroutineScope) {
+class MikaTelemetry(
+    context: Context,
+    scope: CoroutineScope,
+    activeTasksProvider: () -> Int = { 0 },
+    activeDisplaysProvider: () -> Int = { 0 },
+) {
     val settings = MonitorSettings(context)
+    val audit = RuntimeAuditMonitor(context, scope, activeTasksProvider, activeDisplaysProvider)
     val queue = TelemetryDiskQueue(File(context.applicationContext.filesDir, TelemetryDiskQueue.FILE_NAME))
     val client = TelemetryClient(
         baseUrlProvider = { if (settings.enabled()) settings.endpointUrl() else null },
@@ -81,6 +87,7 @@ class MikaTelemetry(context: Context, scope: CoroutineScope) {
 
         override fun event(e: RunEvent) {
             builder.add(e)
+            audit.recordRunEvent(runId, e, currentAppProvider())
             if (!settings.enabled()) return
             when (e) {
                 is RunEvent.TaskStarted -> {

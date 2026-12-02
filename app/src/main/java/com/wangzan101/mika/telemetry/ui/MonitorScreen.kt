@@ -1,0 +1,212 @@
+package com.wangzan101.mika.telemetry.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.wangzan101.mika.telemetry.RuntimeAuditMonitor
+import com.wangzan101.mika.ui.components.ButtonKind
+import com.wangzan101.mika.ui.components.ButtonSize
+import com.wangzan101.mika.ui.components.GroupCard
+import com.wangzan101.mika.ui.components.GroupLabel
+import com.wangzan101.mika.ui.components.ListRow
+import com.wangzan101.mika.ui.components.MikaButton
+import com.wangzan101.mika.ui.components.PageScaffold
+import com.wangzan101.mika.ui.theme.MikaIcons
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 本地运行与资源行为监控页（只读旁路视图，不干扰任何现有任务或聊天流程）。
+ * 数据来源：开源 AndroidX JankStats + OpenTelemetry 语义对齐的本地审计日志。
+ */
+@Composable
+fun MonitorScreen(
+    monitor: RuntimeAuditMonitor,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val res by monitor.resource.collectAsState()
+    val summary by monitor.summary.collectAsState()
+    val events by monitor.events.collectAsState()
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+
+    LaunchedEffect(Unit) {
+        monitor.sampleNow()
+    }
+
+    PageScaffold("运行与资源监控", onBack) {
+        Row(
+            Modifier.padding(bottom = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            MikaButton(
+                "立即采样",
+                {
+                    monitor.sampleNow()
+                    Toast.makeText(context, "已刷新实时资源与帧率快照", Toast.LENGTH_SHORT).show()
+                },
+                Modifier.weight(1f),
+                size = ButtonSize.Small,
+            )
+            MikaButton(
+                "复制报告",
+                {
+                    val cm = context.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("mika-audit-report", monitor.reportText()))
+                    Toast.makeText(context, "审计报告已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                },
+                Modifier.weight(1f),
+                kind = ButtonKind.Secondary,
+                size = ButtonSize.Small,
+            )
+            MikaButton(
+                "清空日志",
+                {
+                    monitor.clearLogs()
+                    Toast.makeText(context, "已清空本地审计记录", Toast.LENGTH_SHORT).show()
+                },
+                Modifier.weight(1f),
+                kind = ButtonKind.Secondary,
+                size = ButtonSize.Small,
+            )
+        }
+
+        GroupLabel("实时资源与流畅度（AndroidX JankStats）")
+        GroupCard {
+            ListRow(
+                MikaIcons.ListChecks,
+                "进程内存",
+                subtitle = "Java ${"%.1f".format(res.javaHeapUsedMb)}/${"%.0f".format(res.javaHeapMaxMb)} MB · Native ${"%.1f".format(res.nativeHeapMb)} MB",
+                detail = "PSS ${"%.1f".format(res.totalPssMb)} MB（峰值 ${"%.1f".format(summary.peakPssMb)} MB）",
+                first = true,
+            )
+            ListRow(
+                MikaIcons.Clock,
+                "界面渲染掉帧（JankStats）",
+                subtitle = "总帧 ${res.totalFrames} · 掉帧 ${res.jankFrames}（${"%.1f".format(res.jankPct)}%）",
+                detail = "最长单帧 ${"%.1f".format(res.maxFrameMs)} ms",
+            )
+            ListRow(
+                MikaIcons.Link,
+                "线程与网络流量",
+                subtitle = "活跃线程 ${res.threadCount} · 收 ${res.rxKb} KB / 发 ${res.txKb} KB",
+                detail = "活跃任务 ${res.activeTasks} · 虚拟屏 ${res.activeVirtualDisplays}",
+            )
+            val batteryLabel = if (res.batteryPct >= 0) "${res.batteryPct}%${if (res.charging) "（充电中）" else ""}" else "未知"
+            ListRow(
+                MikaIcons.Clock,
+                "电量与温控状态",
+                subtitle = "电量 $batteryLabel · 温控 ${res.thermalStatus}",
+                detail = if (res.screenInteractive) "屏幕状态：亮屏交互" else "屏幕状态：息屏后台",
+            )
+        }
+
+        GroupLabel("异常检测（${summary.totalAlerts}）")
+        GroupCard {
+            if (summary.alerts.isEmpty()) {
+                ListRow(
+                    MikaIcons.ListChecks,
+                    "运行健康，暂无异常告警",
+                    subtitle = "已旁路统计 ${summary.totalOps} 条操作行为，不阻塞主任务链路",
+                    first = true,
+                )
+            } else {
+                summary.alerts.forEachIndexed { idx, alert ->
+                    ListRow(MikaIcons.Clock, alert, first = idx == 0)
+                }
+            }
+        }
+
+        if (summary.modelStats.isNotEmpty()) {
+            GroupLabel("模型调用统计")
+            GroupCard {
+                summary.modelStats.forEachIndexed { idx, m ->
+                    ListRow(
+                        MikaIcons.Link,
+                        m.model,
+                        subtitle = "${m.calls} 次 · 均 ${m.avgLatencyMs}ms / 最慢 ${m.maxLatencyMs}ms",
+                        detail = "Tokens: in=${m.totalInputTokens} · out=${m.totalOutputTokens}",
+                        first = idx == 0,
+                    )
+                }
+            }
+        }
+
+        if (summary.toolStats.isNotEmpty()) {
+            GroupLabel("工具操作行为 Top")
+            GroupCard {
+                summary.toolStats.take(10).forEachIndexed { idx, t ->
+                    ListRow(
+                        MikaIcons.ListChecks,
+                        t.tool,
+                        subtitle = "${t.calls} 次（失败 ${t.failures}）· 均 ${t.avgDurationMs}ms / 最慢 ${t.maxDurationMs}ms",
+                        first = idx == 0,
+                    )
+                }
+            }
+        }
+
+        GroupLabel("最近操作与采样记录（最新 40 条）")
+        GroupCard {
+            val recent = events.asReversed().take(40)
+            if (recent.isEmpty()) {
+                ListRow(MikaIcons.Clock, "暂无操作记录", subtitle = "执行任务或点击「立即采样」后将自动记录", first = true)
+            } else {
+                recent.forEachIndexed { idx, ev ->
+                    val ts = runCatching { timeFmt.format(Date(ev.tsMs)) }.getOrDefault("--:--:--")
+                    val dur = ev.durationMs?.let { " · ${it}ms" }.orEmpty()
+                    val tag = when (ev.status) {
+                        "error" -> "[异常]"
+                        "warn" -> "[告警]"
+                        else -> "[正常]"
+                    }
+                    val meta = buildString {
+                        append("$ts $tag$dur")
+                        ev.model?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                        if (ev.metrics.isNotEmpty()) {
+                            val pss = ev.metrics["pss_mb"]
+                            val jank = ev.metrics["jank_pct"]
+                            if (pss != null) append(" · PSS=${pss}MB")
+                            if (jank != null) append(" · Jank=${jank}%")
+                        }
+                    }
+                    ListRow(
+                        if (ev.kind == "res") MikaIcons.Clock else MikaIcons.ListChecks,
+                        ev.opName,
+                        subtitle = meta,
+                        detail = ev.detail?.take(120),
+                        first = idx == 0,
+                    )
+                }
+            }
+        }
+
+        GroupLabel("内置监控脚本与日志文件")
+        GroupCard {
+            ListRow(
+                MikaIcons.Link,
+                "内置 Python 监控脚本（stdlib-only）",
+                subtitle = monitor.scriptFile.absolutePath,
+                detail = "支持本机沙箱直接运行或电脑端 `python mika_audit_monitor.py --adb` 远程巡检",
+                first = true,
+            )
+            ListRow(
+                MikaIcons.ListChecks,
+                "滚动审计日志（NDJSON，2 MiB 自动轮转）",
+                subtitle = monitor.store.logFile.absolutePath,
+            )
+        }
+    }
+}

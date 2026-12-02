@@ -43,7 +43,7 @@ import com.wangzan101.mika.ui.theme.MikaSize
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.MikaType
 
-/** 聊天页右上角 ⋯:新对话、MCP 服务、睡眠挂机、通话记录、这个对话里的事、通话设置。 */
+/** 聊天页右上角 ⋯:新对话、MCP 服务、睡眠挂机、运行与资源监控、通话记录、这个对话里的事、通话设置。 */
 @Composable
 internal fun ChatMoreMenu(
     backdrop: GlassBackdrop?,
@@ -53,6 +53,7 @@ internal fun ChatMoreMenu(
     onCallSettings: () -> Unit,
     onMcp: (() -> Unit)? = null,
     onSleepMode: (() -> Unit)? = null,
+    onMonitor: (() -> Unit)? = null,
     /** 放在顶栏共用的玻璃块里:只画图标,不自带底。 */
     bare: Boolean = false,
 ) {
@@ -77,6 +78,9 @@ internal fun ChatMoreMenu(
             }
             if (onSleepMode != null) {
                 MenuTextRow("睡眠挂机模式", MikaIcons.Clock, "chat-menu-sleep") { open = false; onSleepMode() }
+            }
+            if (onMonitor != null) {
+                MenuTextRow("运行与资源监控", MikaIcons.ListChecks, "chat-menu-monitor") { open = false; onMonitor() }
             }
             MenuRow(R.string.voicecall_records, MikaIcons.Clock, "chat-menu-records") { open = false; onRecords() }
             MenuRow(R.string.chat_menu_tasks, MikaIcons.ListChecks, "chat-menu-tasks") { open = false; onTasks() }

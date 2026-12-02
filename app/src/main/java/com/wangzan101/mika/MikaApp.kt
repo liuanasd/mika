@@ -106,8 +106,15 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     val resources = ResourceScheduler()
     val detailedTraces by lazy { DetailedTraces(this) }
 
-    /** 自建实时监控遥测（复用 RunMetrics 字段，按需 WebSocket + 离线队列，绝不上报截图与原文）。 */
-    val telemetry by lazy { com.wangzan101.mika.telemetry.MikaTelemetry(this, scope) }
+    /** 自建实时监控遥测与本地无侵入操作/资源审计引擎（AndroidX JankStats + 滚动 NDJSON + 内置监控脚本）。 */
+    val telemetry by lazy {
+        com.wangzan101.mika.telemetry.MikaTelemetry(
+            context = this,
+            scope = scope,
+            activeTasksProvider = { taskState.runs.value.size },
+            activeDisplaysProvider = { taskState.runs.value.count { it.displayId.value >= 0 } },
+        )
+    }
 
     /** Layer-A A/B 双槽位签名热更新管理器（60 秒崩溃或连续 2 次核心任务初始化失败自动回滚并上报）。 */
     val hotUpdates by lazy {

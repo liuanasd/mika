@@ -150,6 +150,8 @@ fun SettingsScreen(
     onPauseOpened: () -> Unit = {},
     /** 模型下的子页(用量、语音输入、朗读、通话方式、语音服务、图片/视频模型),由 Activity 路由打开。 */
     onOpenModelRoute: ((SettingsModelRoute) -> Unit)? = null,
+    /** 本地无侵入运行与资源监控页。 */
+    onOpenMonitor: (() -> Unit)? = null,
 ) {
     val configs by store.configs.collectAsState()
     val roles by store.roles.collectAsState()
@@ -354,6 +356,7 @@ fun SettingsScreen(
             onOpenPersonal = onOpenPersonal,
             onOpenPlans = onOpenPlans,
             versionName = BuildConfig.VERSION_NAME, updateVersion = updateVersion, onOpenAbout = onOpenAbout,
+            onOpenMonitor = onOpenMonitor,
             searchQuery = searchQuery, onSearchQuery = { searchQuery = it },
             searchAvailable = searchAvailable, onOpenSearchResult = openSearchResult,
             scrollState = pageScrolls.of(SettingsPage.Home),
@@ -586,6 +589,7 @@ internal fun SettingsContent(
     versionName: String = "",
     updateVersion: String? = null,
     onOpenAbout: () -> Unit = {},
+    onOpenMonitor: (() -> Unit)? = null,
     personalStart: Boolean = false,
     onPersonalStart: ((Boolean) -> Unit)? = null,
     splashSkip: Boolean = true,
@@ -734,6 +738,14 @@ internal fun SettingsContent(
         GroupLabel(stringResource(R.string.settings_advanced))
         GroupCard {
             ListRow(MikaIcons.Wrench, stringResource(R.string.settings_advanced), first = true, onClick = onOpenAdvanced) { RowChevron() }
+            if (onOpenMonitor != null) {
+                ListRow(
+                    MikaIcons.ListChecks,
+                    "运行与资源监控",
+                    subtitle = "JankStats 掉帧、内存、模型与工具审计",
+                    onClick = onOpenMonitor,
+                ) { RowChevron() }
+            }
         }
         GroupCard {
             ListRow(MikaIcons.Info, stringResource(R.string.settings_about), first = true, onClick = onOpenAbout) {
