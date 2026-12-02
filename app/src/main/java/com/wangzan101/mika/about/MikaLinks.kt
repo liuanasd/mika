@@ -1,20 +1,26 @@
 package com.wangzan101.mika.about
 
+import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import java.net.URLEncoder
 
-/** Mika 对外的地址都在这里:仓库、问题、检查更新用的两个来源。换地址只改这一处。 */
+/** Mika 对外的地址都在这里:仅指向专属自维护仓库 liuanasd/mika 与可选的构建注入私有 VPS 更新源，不再检查或拉取上游仓库更新。 */
 object MikaLinks {
-    const val REPO = "https://github.com/wangzan101/Mika"
-    const val REPO_LABEL = "github.com/wangzan101/Mika"
+    const val REPO = "https://github.com/liuanasd/mika"
+    const val REPO_LABEL = "github.com/liuanasd/mika"
     const val README = "$REPO#readme"
     const val RELEASES = "$REPO/releases"
     const val NEW_ISSUE = "$REPO/issues/new"
-    const val X = "https://x.com/wangzan101"
-    const val X_HANDLE = "@wangzan101"
-    /** 检查更新只问 GitHub 发布页(不登录,每小时有次数限制)。 */
-    const val LATEST_RELEASE_API = "https://api.github.com/repos/wangzan101/Mika/releases/latest"
+    const val X = REPO
+    const val X_HANDLE = "liuanasd/mika"
+    /** 检查更新兜底地址：仅请求专属仓库 liuanasd/mika 的 GitHub 发布页。 */
+    const val LATEST_RELEASE_API = "https://api.github.com/repos/liuanasd/mika/releases/latest"
+
+    /** 可选的私有 VPS 更新基址（由 local.properties 构建注入，不在公开源码中硬编码 IP）。 */
+    val VPS_UPDATE_BASE: String = BuildConfig.VPS_UPDATE_BASE_URL.trim().trimEnd('/')
+    val VPS_RELEASES: String? = VPS_UPDATE_BASE.takeIf { it.startsWith("https://", ignoreCase = true) }?.let { "$it/releases" }
+    val VPS_LATEST_RELEASE_API: String? = VPS_RELEASES?.let { "$it/latest" }
 
     /** 反馈时预先填进问题模板的设备与版本信息。 */
     data class Device(

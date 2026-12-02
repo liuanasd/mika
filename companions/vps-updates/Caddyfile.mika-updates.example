@@ -1,0 +1,22 @@
+# Mika 私有 VPS 更新源 Caddy 路由片段（追加到你现有 VPS 8091 站点块内）
+#
+# 目录布局（由 companions/vps-updates/publish_vps_release.py 自动生成）：
+#   /srv/mika-updates/
+#     releases/
+#       latest                          (GitHub Release 兼容 JSON，含 version/size/sha256)
+#       download/
+#         v0.1.54/
+#           Mika-v0.1.54.apk
+#           SHA256SUMS.txt
+#
+# 用法：将下方 handle_path 块加入你现有的 Caddyfile（例如 :8091 站点块内）并执行 `caddy reload`：
+
+# your-vps-domain:8091 {
+    handle_path /mika/* {
+        root * /srv/mika-updates
+        @latest path /releases/latest
+        header @latest Content-Type "application/json; charset=utf-8"
+        header @latest Cache-Control "no-cache"
+        file_server
+    }
+# }

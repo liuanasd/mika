@@ -152,28 +152,34 @@ class UpdateChecker(
         }
     }
 
-    /** 各来源并行查询，结果按到达顺序交给同一个协程处理。 */
+    /** 各来源并行查询（构建注入了私有 VPS 更新源时优先直连 VPS，并与专属仓库 liuanasd/mika 并行兜底）。 */
     private suspend fun fetchLatest(settings: MirrorSettings, onResult: (ReleaseInfo, Boolean) -> Unit) = coroutineScope {
-        val sources = buildList {
-            add("")
-            if (settings.enabled) settings.mirrors.forEach { add(it.prefix) }
+        data class ProbeTarget(val source: String, val api: String, val releases: String, val official: Boolean)
+        val targets = buildList {
+            val vpsApi = MikaLinks.VPS_LATEST_RELEASE_API
+            val vpsRel = MikaLinks.VPS_RELEASES
+            if (vpsApi != null && vpsRel != null && releaseApi == MikaLinks.LATEST_RELEASE_API) {
+                add(ProbeTarget("", vpsApi, vpsRel, official = true))
+            }
+            add(ProbeTarget("", releaseApi, releasesUrl, official = true))
+            if (settings.enabled) settings.mirrors.forEach { add(ProbeTarget(it.prefix, releaseApi, releasesUrl, official = false)) }
         }
-        val results = Channel<Pair<ReleaseInfo?, Boolean>>(sources.size)
-        sources.forEach { source ->
+        val results = Channel<Pair<ReleaseInfo?, Boolean>>(targets.size)
+        targets.forEach { target ->
             launch(Dispatchers.IO) {
                 val found = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
                     try {
-                        UpdateProbe.fetch(client, source, releaseApi, releasesUrl, deviceAbis, "Mika/$currentVersion")
+                        UpdateProbe.fetch(client, target.source, target.api, target.releases, deviceAbis, "Mika/$currentVersion")
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         null
                     }
                 }
-                results.send(found to source.isEmpty())
+                results.send(found to target.official)
             }
         }
-        repeat(sources.size) {
+        repeat(targets.size) {
             val (found, official) = results.receive()
             if (found != null) onResult(found, official)
         }
@@ -230,7 +236,11 @@ class UpdateChecker(
         val o = runCatching { Json.parseToJsonElement(file.readText()).jsonObject }.getOrNull() ?: return
         lastAttempt = (o["lastAttempt"] as? JsonPrimitive)?.longOrNull
         latestOfficial = (o["latestOfficial"] as? JsonPrimitive)?.content == "true"
-        val latest = (o["latest"] as? JsonObject)?.let(Releases::fromJson)?.let {
+        val latest = (o["latest"] as? JsonObject)?.let(Releases::fromJson)?.takeIf {
+            // 丢弃此前缓存的上游 wangzan101/Mika 更新记录，确保只接受专属 VPS 或专属仓库发布。
+            !it.pageUrl.contains("/wangzan101/Mika", ignoreCase = true) &&
+                it.apkUrl?.contains("/wangzan101/Mika", ignoreCase = true) != true
+        }?.let {
             // 旧记录没有来源，不能将其校验数据视作可信的官方数据。
             if (o["latestOfficial"] == null) it.copy(apkSize = null, apkDigest = null) else it
         }

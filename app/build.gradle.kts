@@ -6,10 +6,24 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+import java.util.Properties
+
 // 关于页上的构建编号:当前提交的短哈希;没有 git(如从源码包编译)时写 dev
 val gitHash: String = runCatching {
     providers.exec { commandLine("git", "rev-parse", "--short=7", "HEAD") }.standardOutput.asText.get().trim()
 }.getOrNull()?.takeIf { it.isNotEmpty() } ?: "dev"
+
+// 可选的私有 VPS 更新源基址（仅从 gitignored 的 local.properties / Gradle 属性 / 环境变量注入，绝不写入公开源码）
+val vpsUpdateBaseUrl: String = run {
+    val localProps = Properties().apply {
+        val f = rootProject.file("local.properties")
+        if (f.isFile) f.inputStream().use(::load)
+    }
+    (providers.gradleProperty("mika.vps.update.base").orNull
+        ?: localProps.getProperty("mika.vps.update.base")
+        ?: System.getenv("MIKA_VPS_UPDATE_BASE")
+        ?: "").trim().trimEnd('/')
+}
 
 android {
     namespace = "com.wangzan101.mika"
@@ -19,10 +33,11 @@ android {
         applicationId = "com.wangzan101.mika"
         minSdk = 29
         targetSdk = 35
-        versionCode = 53
-        versionName = "0.1.52"
+        versionCode = 54
+        versionName = "0.1.54"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
+        buildConfigField("String", "VPS_UPDATE_BASE_URL", "\"${vpsUpdateBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
         buildConfigField("boolean", "BETA", "true")
         buildConfigField("boolean", "ADB_LOGS", "false")
