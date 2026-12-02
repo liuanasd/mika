@@ -51,6 +51,8 @@ class ContextCompressor(
     private val slidingWindowImages: Int = Int.MAX_VALUE,
     /** 每次请求发送前仅保留最近 N 次屏幕工具结果完整内容,更早的屏幕 JSON 立即换占位(null 表示仅在压缩时裁剪)。 */
     private val screenPruneWindow: Int? = null,
+    /** 开启 OpenHands/JetBrains 分层自适应压缩：报 ContextTooLong 时动态收敛真实窗口上限、无损剥离控件树 `"tree"` 并递进裁剪超大结果。 */
+    private val adaptiveOverflow: Boolean = false,
 ) {
     /** 「真实 / 粗估」比值:每次用量回来就平滑更新([TokenEstimate.calibrated]);只决定什么时候压缩、压到哪一级,不改发过的内容。 */
     private var observed: Double? = null
@@ -65,6 +67,8 @@ class ContextCompressor(
         val estimate = TokenEstimate.of(base)
     }
     private val views = HashMap<Int, View>()
+    /** 服务端真实报过 ContextTooLong 后动态学习到的安全上下文上限（防配置标称 64K 但自部署实际 8K-32K 时始终不触发狠裁剪）。 */
+    private val learnedCaps = HashMap<Int, Int>()
 
     /** 一次请求发出后:[estimated] 是这次请求的粗估(含固定开销),[actual] 是服务商报的输入 token。 */
     fun calibrate(estimated: Int, actual: Int) {
@@ -72,7 +76,13 @@ class ContextCompressor(
     }
 
     /** 新任务:压缩状态清空(校准比值留着,同一个模型)。 */
-    fun forget() = views.clear()
+    fun forget() {
+        views.clear()
+        learnedCaps.clear()
+    }
+
+    private fun effectiveContextTokens(contextTokens: Int): Int =
+        learnedCaps[contextTokens]?.let { minOf(contextTokens, it) } ?: contextTokens
 
     private fun tokens(ms: List<Message>) = TokenEstimate.of(ms) * scale
 
@@ -95,7 +105,8 @@ class ContextCompressor(
         fixedOverhead: Int = 0,
         maxImages: Int = Int.MAX_VALUE,
     ): Compressed {
-        val limits = ContextLimits.of(contextTokens, triggerOverride)
+        val effectiveContext = effectiveContextTokens(contextTokens)
+        val limits = ContextLimits.of(effectiveContext, triggerOverride)
         val last = views[contextTokens]
         val view = valid(last, history)
         val sent = sent(view, history)
@@ -130,12 +141,45 @@ class ContextCompressor(
 
     /**
      * 模型报了上下文超长:从完整历史重新按狠的一档压一次(上次狠压之后历史又长了也重压)。
-     * 压出来的比刚发出的小才换上并返回 true(调用方据此重发一次);一样大说明压不动了,返回 false。
+     * 同时动态学习真实安全上限并执行「控件树无损瘦身 → 裁剪超大字段 → 清理历史图片」递进压缩，
+     * 压出来的比刚发出的小才换上并返回 true(调用方据此重发);一样大说明压不动了,返回 false。
      */
-    fun overflow(history: List<Message>, contextTokens: Int, fixedOverhead: Int = 0): Boolean {
+    fun overflow(
+        history: List<Message>,
+        contextTokens: Int,
+        fixedOverhead: Int = 0,
+        lastSentTotalTokens: Int? = null,
+    ): Boolean {
         val current = sent(valid(views[contextTokens], history), history)
-        val next = compact(history, ContextLimits.of(contextTokens, triggerOverride), fixedOverhead, aggressive = true)
-        if (next.estimate >= TokenEstimate.of(current)) return false
+        val currentEst = TokenEstimate.of(current)
+        if (!adaptiveOverflow) {
+            val next = compact(history, ContextLimits.of(contextTokens, triggerOverride), fixedOverhead, aggressive = true)
+            if (next.estimate >= currentEst) return false
+            views[contextTokens] = next
+            return true
+        }
+        val currentTotal = lastSentTotalTokens ?: UsageMeter.of(current, fixedOverhead, scale)
+        val overheadTokens = UsageMeter.estimate(fixedOverhead, scale)
+        // 动态收敛真实窗口上限（按刚撞墙的整包大小 × 0.72），防止标称 64K 实际 24K/32K 时始终不触发 shrinkOversized。
+        val tightened = (currentTotal * 0.72).toInt().coerceAtLeast(overheadTokens + 1_200)
+        val prevCap = learnedCaps[contextTokens] ?: contextTokens
+        learnedCaps[contextTokens] = minOf(prevCap, tightened)
+        val effectiveContext = effectiveContextTokens(contextTokens)
+
+        var next = compact(history, ContextLimits.of(effectiveContext, triggerOverride), fixedOverhead, aggressive = true)
+        // 若常规狠压后依然未明显缩小（例如只有 1-2 步但最新单步控件树/图极大），递进剥离控件树、图片和超大字段。
+        if (next.estimate >= currentEst) {
+            var msgs = HistoryPruner.slimScreenTrees(next.base)
+            if (TokenEstimate.of(msgs) >= currentEst) {
+                msgs = HistoryPruner.limitImages(msgs, 0)
+            }
+            if (TokenEstimate.of(msgs) >= currentEst) {
+                val targetEst = (currentEst * 0.75).toInt()
+                msgs = HistoryPruner.shrinkOversized(msgs) { TokenEstimate.of(it) <= targetEst }
+            }
+            next = View(next.covered, msgs, next.folded, aggressive = true)
+        }
+        if (next.estimate >= currentEst) return false
         views[contextTokens] = next
         return true
     }
@@ -151,7 +195,8 @@ class ContextCompressor(
      * 一次压缩,从轻到重,取第一个让整份请求压到 [ContextLimits.target] 以下的(都压不到取最重的):
      * 只缩短最近 [keepRecent] 次往返之前的旧结果 → 再把它们折进摘要 → 只留最近一次往返原样、其余缩短后再折,
      * 原样留的往返依次为 [keepRecent]、[AGGRESSIVE_KEEP]、1 次。模型报过超长时从 [AGGRESSIVE_KEEP] 起。
-     * 最重的一级整份请求仍超过 [ContextLimits.usable](最近的结果本身太大)时,从最新的开始缩短大结果,直到放得下。
+     * 最重的一级整份请求仍超过 [ContextLimits.usable](最近的结果本身太大)时,先无损剥离控件树冗余嵌套 `"tree"`,
+     * 仍放不下再从最新的开始缩短大结果,直到放得下。
      * 比较的是消息的估算:目标和可用窗口先扣掉固定开销(同一个比值),固定开销只算这一次。
      */
     private fun compact(history: List<Message>, limits: ContextLimits, fixedOverhead: Int, aggressive: Boolean): View {
@@ -171,6 +216,9 @@ class ContextCompressor(
         for (c in ladder) {
             chosen = c
             if (tokens(c.messages) <= target) break
+        }
+        if (adaptiveOverflow && (aggressive || tokens(chosen.messages) > window)) {
+            chosen = chosen.copy(messages = HistoryPruner.slimScreenTrees(chosen.messages))
         }
         if (tokens(chosen.messages) > window) chosen = chosen.copy(messages = HistoryPruner.shrinkOversized(chosen.messages) { tokens(it) <= window })
         // 副本:什么都没裁时 chosen 可能就是调用方那份还会追加的历史

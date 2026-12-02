@@ -58,7 +58,7 @@ internal class ModelCaller(
         compressors.getOrPut(m) {
             val lean = flags.leanContext
             val effectiveTrigger = if (lean) {
-                val cap = ContextCompressor.LEAN_TRIGGER_TOKENS
+                val cap = minOf(ContextCompressor.LEAN_TRIGGER_TOKENS, (m.capabilities.contextTokens * 0.65).toInt().coerceAtLeast(4_000))
                 m.capabilities.compactionTriggerTokens?.let { minOf(it, cap) } ?: cap
             } else m.capabilities.compactionTriggerTokens
             ContextCompressor(
@@ -70,6 +70,7 @@ internal class ModelCaller(
                 foldEvery = m.capabilities.compactionEveryRounds ?: if (lean) ContextCompressor.LEAN_FOLD_EVERY else null,
                 slidingWindowImages = if (lean) ContextCompressor.DEFAULT_SLIDING_WINDOW_IMAGES else Int.MAX_VALUE,
                 screenPruneWindow = if (lean) ContextCompressor.LEAN_SCREEN_PRUNE_WINDOW else null,
+                adaptiveOverflow = lean,
             )
         }
     private val compactions = java.util.IdentityHashMap<ChatModel, CompactionState>()
@@ -91,14 +92,14 @@ internal class ModelCaller(
     /** 本任务的系统提示词:开工时按发给模型的同一份工具列表拼([SystemPrompt.assemble]),任务内不变。 */
     var systemPrompt: String = ""
 
-    /** leanContext 下缓存已压缩的 (rawPrompt, rawSpecs) -> (compactPrompt, compactSpecs),保证字节级前缀 100% 稳定。 */
+    /** leanContext / 中小窗口 / 溢出自愈下缓存已压缩的 (rawPrompt, rawSpecs) -> (compactPrompt, compactSpecs),保证字节级前缀 100% 稳定。 */
     private var cachedRawPrompt: String? = null
     private var cachedCompactPrompt: String? = null
     private var cachedRawSpecs: List<ToolSpec>? = null
     private var cachedCompactSpecs: List<ToolSpec>? = null
 
-    private fun effectivePromptOf(raw: String): String {
-        if (!flags.leanContext) return raw
+    private fun effectivePromptOf(raw: String, compact: Boolean): String {
+        if (!compact) return raw
         if (raw == cachedRawPrompt && cachedCompactPrompt != null) return cachedCompactPrompt!!
         return PromptTokenOptimizer.compactSystemPrompt(raw).also {
             cachedRawPrompt = raw
@@ -106,8 +107,8 @@ internal class ModelCaller(
         }
     }
 
-    private fun effectiveSpecsOf(raw: List<ToolSpec>): List<ToolSpec> {
-        if (!flags.leanContext) return raw
+    private fun effectiveSpecsOf(raw: List<ToolSpec>, compact: Boolean): List<ToolSpec> {
+        if (!compact) return raw
         if (raw == cachedRawSpecs && cachedCompactSpecs != null) return cachedCompactSpecs!!
         return PromptTokenOptimizer.compactToolSpecs(raw).also {
             cachedRawSpecs = raw
@@ -359,15 +360,16 @@ internal class ModelCaller(
         onText: ((String) -> Unit)?, clock: AttemptClock, maxRetries: Int, hasNext: Boolean,
     ): ModelReply {
         var retries = 0
-        val effectivePrompt = effectivePromptOf(systemPrompt)
-        val effectiveSpecs = effectiveSpecsOf(specs)
-        val overhead = TokenEstimate.of(effectivePrompt) + effectiveSpecs.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
         val contextTokens = using.capabilities.contextTokens
         val compressor = compressorFor(using)
         var compaction = compactions[using] ?: CompactionState()
-        var overflowRetried = false
+        var overflowRetries = 0
         var overflowRewrote = false
         while (true) {
+            val useCompactPrompt = flags.leanContext
+            val effectivePrompt = effectivePromptOf(systemPrompt, useCompactPrompt)
+            val effectiveSpecs = effectiveSpecsOf(specs, useCompactPrompt)
+            val overhead = TokenEstimate.of(effectivePrompt) + effectiveSpecs.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
             val current = ContextRecovery.ensure(history, compressor.current(history, contextTokens))
             val currentTokens = requestTokens(current, using, overhead, compressor.scale)
             val raw = compressor.compress(history, contextTokens, currentTokens, compaction.aggressive, overhead, using.capabilities.maxImages)
@@ -416,12 +418,13 @@ internal class ModelCaller(
                 }
             } catch (e: ModelError.ContextTooLong) {
                 onText?.invoke("")
-                val (after, again) = CompactionPolicy.overflow(compaction, overflowRetried) {
-                    compressor.overflow(history, contextTokens, overhead)
+                val maxOverflow = if (flags.leanContext) CompactionPolicy.MAX_OVERFLOW_RETRIES else 1
+                val (after, again) = CompactionPolicy.overflow(compaction, overflowRetries, maxRetries = maxOverflow) {
+                    compressor.overflow(history, contextTokens, overhead, lastSentTotalTokens = currentTokens)
                 }
                 compaction = after
                 compactions[using] = compaction
-                overflowRetried = true
+                overflowRetries++
                 if (again) { anchors.clear(); overflowRewrote = true }
                 if (!again) throw e
             } catch (e: ModelError) {
@@ -468,6 +471,8 @@ internal class ModelCaller(
         private const val RATE_LIMIT_FAILOVER_RETRIES = 1
         /** 后面还有组内成员或备援可换时，超过这段 Retry-After 就直接切换。 */
         private const val RATE_LIMIT_FAILOVER_WAIT_BUDGET_MS = 5_000L
+        /** 上下文窗口 ≤ 32K 的模型自动启用紧凑提示词、工具 Schema 瘦身与滚动压缩，避免起步即耗尽大半窗口。 */
+        const val AUTO_LEAN_CONTEXT_TOKENS = 32_768
     }
 }
 

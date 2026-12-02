@@ -19,5 +19,19 @@ internal object CompactionPolicy {
      * 否则 [shrinks] 从完整历史重新狠压一次,压得比刚发出的小才重发(上次狠压之后历史又长了也算)。之后一律狠压缩。
      */
     fun overflow(s: CompactionState, retried: Boolean, shrinks: () -> Boolean): Pair<CompactionState, Boolean> =
-        s.copy(aggressive = true) to (!retried && shrinks())
+        overflow(s, retriesUsed = if (retried) 1 else 0, maxRetries = 1, shrinks = shrinks)
+
+    /**
+     * 渐进式多级超长兜底（参考 OpenHands Condenser 分层管线）：允许单步最多递进压缩 [maxRetries] 次
+     * （第 1 级启用紧凑提示/工具与折叠+控件树瘦身，第 2 级进一步下调学习窗口并裁剪超大字段/旧图）。
+     */
+    fun overflow(
+        s: CompactionState,
+        retriesUsed: Int,
+        maxRetries: Int = MAX_OVERFLOW_RETRIES,
+        shrinks: () -> Boolean,
+    ): Pair<CompactionState, Boolean> =
+        s.copy(aggressive = true) to (retriesUsed < maxRetries && shrinks())
+
+    const val MAX_OVERFLOW_RETRIES = 2
 }
