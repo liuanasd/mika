@@ -57,6 +57,15 @@ object LeakedToolMarkup {
         "<" + B + "{1,2}tool_call" + B + "{1,2}\\s*>(.*?)</" + B + "{1,2}tool_call" + B + "{1,2}\\s*>",
         RegexOption.DOT_MATCHES_ALL,
     )
+    /** Qwen3-Coder 原生 XML 工具调用格式: `<function=tool_name><parameter=k>v</parameter></function>`（常包裹在 `<tool_call>...</tool_call>` 内）。 */
+    private val QWEN_XML_TOOL_CALL = Regex(
+        "(?:<tool_call(?::[a-zA-Z0-9_-]+)?>\\s*)?<function=([A-Za-z0-9_.-]+)>\\s*(.*?)\\s*</function>(?:\\s*</tool_call(?::[a-zA-Z0-9_-]+)?>)?",
+        RegexOption.DOT_MATCHES_ALL,
+    )
+    private val QWEN_XML_PARAM = Regex(
+        "<parameter=([A-Za-z0-9_.-]+)>\\s*(.*?)\\s*</parameter>",
+        RegexOption.DOT_MATCHES_ALL,
+    )
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -89,6 +98,28 @@ object LeakedToolMarkup {
         // 2. <tool_call>{…}</tool_call>(里面是 JSON,可能是一个对象或一组)
         rest = extractJsonBlocks(rest, TOOL_CALL_BLOCK, calls)
         rest = extractJsonBlocks(rest, PIPE_TOOL_CALL_BLOCK, calls)
+
+        // 3. Qwen3-Coder 原生 XML 工具调用: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
+        if (rest.contains("<function=", ignoreCase = true)) {
+            val found = QWEN_XML_TOOL_CALL.findAll(rest).toList()
+            if (found.isNotEmpty()) {
+                for (m in found) {
+                    val name = m.groupValues[1].trim()
+                    if (name.isEmpty()) continue
+                    val body = m.groupValues[2]
+                    val args = buildJsonObject {
+                        for (p in QWEN_XML_PARAM.findAll(body)) {
+                            val k = p.groupValues[1].trim()
+                            if (k.isEmpty()) continue
+                            val v = p.groupValues[2].trim()
+                            put(k, parseQwenXmlValue(v))
+                        }
+                    }.toString()
+                    calls += Invocation(name, args)
+                }
+                rest = QWEN_XML_TOOL_CALL.replace(rest, " ")
+            }
+        }
 
         // 流式预览:末尾还没收全的半个标记(<｜｜DSML｜、<｜…)也别显示出来
         val lt = rest.lastIndexOf('<')
@@ -150,6 +181,14 @@ object LeakedToolMarkup {
         json.parseToJsonElement(raw)
     } catch (e: Exception) {
         JsonPrimitive(raw)
+    }
+
+    /** Qwen3-Coder XML 参数值：明显的布尔/数字/对象/数组按 JSON 解析，其余按纯字符串保留。 */
+    private fun parseQwenXmlValue(raw: String): kotlinx.serialization.json.JsonElement {
+        if (raw == "true" || raw == "false" || raw == "null") return jsonValue(raw)
+        if (raw.matches(Regex("-?\\d+(?:\\.\\d+)?"))) return jsonValue(raw)
+        if ((raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))) return jsonValue(raw)
+        return JsonPrimitive(raw)
     }
 
     /** 名字+参数做稳定的调用编号(同一条消息里再按序号区分),不引随机数,便于单测。 */

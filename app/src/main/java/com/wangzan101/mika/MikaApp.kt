@@ -698,6 +698,8 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
                         }, language = AppLanguage.resolved(this@MikaApp).tag)
                     }
                 },
+                warmUp = { com.wangzan101.mika.task.TaskService.warmUp(app) },
+                releaseWarmUp = { com.wangzan101.mika.task.TaskService.releaseWarmUp(app) },
             ),
         )
     }

@@ -299,8 +299,12 @@ class OpenAiCompatModel(
                 "length" -> StopReason.MaxTokens
                 else -> if (parts.any { it is Part.ToolCall }) StopReason.ToolUse else StopReason.Other
             }
+            val parsedUsage = parseUsage(root["usage"])
+            if (parts.isEmpty() && (parsedUsage == null || parsedUsage.outputTokens == 0)) {
+                throw ModelError.Server(502, "上游模型返回空响应(0 内容/0 工具调用/无用量，常见于自部署推理服务重启、显存不足或代理提前中断)")
+            }
             // 有的模型会把工具调用标记直接吐进正文:先还原成调用,还原不了就剥掉,别把乱码交给界面(见 LeakedToolMarkup)
-            return LeakedToolMarkup.repair(ModelReply(parts, stop, parseUsage(root["usage"])))
+            return LeakedToolMarkup.repair(ModelReply(parts, stop, parsedUsage))
         } catch (e: ModelError) {
             throw e
         } catch (e: Exception) {
@@ -403,6 +407,11 @@ private class OpenAiStream(
                 if (c.name.isEmpty() || c.id.isEmpty()) throw ModelError.BadResponse("工具调用流缺少名称或编号")
                 add(Part.ToolCall(c.id.toString(), c.name.toString(), c.args.toString().ifEmpty { "{}" }))
             }
+        }
+        // 自部署网关/代理（如 Kaggle llama-server + proxy.py + LiteLLM）在上游断流、OOM 或槽位异常时常发一个 0 内容、0 思考、0 调用且无 token 用量的空结束包：
+        // 转为可重试/可切备援的 502 服务端错误并明确报出原因，而非静默返回空回复导致「模型停止了操作」。
+        if (parts.isEmpty() && (usage == null || usage!!.outputTokens == 0)) {
+            throw ModelError.Server(502, "上游模型返回空响应(0 内容/0 工具调用/无用量，常见于自部署推理服务重启、显存不足或代理提前中断)")
         }
         val stop = when (reason) {
             "stop" -> StopReason.EndTurn

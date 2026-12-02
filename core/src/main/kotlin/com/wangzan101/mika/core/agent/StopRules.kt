@@ -32,8 +32,24 @@ internal object StopRules {
         Closeout.NoNewData -> TaskState.Failed("连续 ${NewDataTracker.LIMIT} 次没有读到新数据,任务已停止。", FailKind.Guard)
     }
 
-    /** 提醒过一次,模型仍然回了空话(或又被输出上限截断)。 */
-    fun noAnswer() = TaskState.Failed("模型停止了操作,没有给出回答。", FailKind.Model)
+    /** 提醒过一次,模型仍然回了空话(或又被输出上限截断);带上下文时明确给出排障原因。 */
+    fun noAnswer(
+        modelName: String = "",
+        stopReason: com.wangzan101.mika.core.model.StopReason? = null,
+        thinkingChars: Int = 0,
+    ): TaskState.Failed {
+        val label = modelName.takeIf { it.isNotBlank() }?.let { "模型「$it」" } ?: "模型"
+        val msg = when {
+            stopReason == com.wangzan101.mika.core.model.StopReason.MaxTokens ->
+                "${label}输出达到单次长度上限被截断(${if (thinkingChars > 0) "仅输出了 $thinkingChars 字思考，" else ""}未能给出动作或回答)。请增大服务端 max_tokens 或更换模型。"
+            thinkingChars > 0 ->
+                "${label}仅输出了思考过程($thinkingChars 字)，未调用工具也未给出回答，已停止操作。"
+            modelName.isNotBlank() ->
+                "${label}连续返回空内容且未调用工具(stop=${stopReason?.name ?: "unknown"})，常见于自部署服务上下文溢出、代理提前断流或工具模板不兼容。"
+            else -> "模型停止了操作,没有给出回答。"
+        }
+        return TaskState.Failed(msg, FailKind.Model)
+    }
 
     /** 退回过一次,模型的工具调用又以文字形式回来了(见 [LeakedToolCall]):不把原样的标记当回答交出。 */
     fun toolCallAsText() = TaskState.Failed("模型的工具调用没有被服务端识别,原样作为文字返回了,没能执行。", FailKind.Model)
@@ -97,7 +113,17 @@ internal fun userReason(e: ModelError): String = when (e) {
             (if (e.detail.isBlank()) "" else "服务端回复：${quoted(e.detail)}。") +
             "请到设置 › 模型 › 服务商，打开该模型，将响应速度改为默认或其他可用档位。"
     is ModelError.RateLimited -> "模型服务限流,重试后仍然请求太频繁。请稍后再试,或检查账户的调用频率限制。"
-    is ModelError.Network -> "连接模型服务失败,重试后仍然不通。请检查网络和 Base URL。"
+    is ModelError.Network -> {
+        val why = when (val c = e.cause) {
+            is java.net.SocketTimeoutException -> "读取响应超时${c.message?.takeIf { it.isNotBlank() }?.let { "(${it.take(120)})" }.orEmpty()}"
+            is java.io.EOFException -> "上游网关或推理服务提前断开了连接(EOF)"
+            is java.net.ConnectException -> "无法连接到网关或隧道端口"
+            is java.net.UnknownHostException -> "域名无法解析"
+            else -> c?.message?.takeIf { it.isNotBlank() }?.take(120)
+        }
+        if (why != null) "连接模型服务失败($why),重试后仍然不通。请检查网络、网关超时或自部署服务状态。"
+        else "连接模型服务失败,重试后仍然不通。请检查网络和 Base URL。"
+    }
     is ModelError.Proxy -> when (e.failure) {
         ProxyFailure.Unreachable ->
             "连不上网络代理,或代理没有转发这个请求,重试后仍然不通。请检查代理是否开着、设置 › 网络代理 里的地址和端口是否正确;不需要代理时把它清空。"

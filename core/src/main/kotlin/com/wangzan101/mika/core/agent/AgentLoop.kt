@@ -608,18 +608,19 @@ class AgentLoop(
                 repliedAtMs = repliedAtMs,
             ))
 
+            val thinkingChars = reply.parts.filterIsInstance<Part.Thinking>().sumOf { it.text.length }
             val first = calls.action
             // 被输出上限截断的回复里带的调用,参数可能只写了一半:不执行,回截断错误让模型重来;连着三次就结束
             if (first != null && reply.stopReason == StopReason.MaxTokens) {
                 recordReply(null)
                 emit(RunEvent.State(now(), ReplyCalls.TRUNCATED_CALL, first.name))
                 history += calls.truncated()
-                if (++truncatedCallTurns >= 3) return StopRules.noAnswer()
+                if (++truncatedCallTurns >= 3) return StopRules.noAnswer(used.name, reply.stopReason, thinkingChars)
                 return null
             }
             truncatedCallTurns = 0
             return if (first == null) {
-                handleAnswer(step, calls, text, reply.stopReason, ::recordReply)
+                handleAnswer(step, calls, text, reply.stopReason, used.name, thinkingChars, ::recordReply)
             } else {
                 handleTool(step, calls, first, reason, narration, ::recordReply)
             }
@@ -631,12 +632,14 @@ class AgentLoop(
             calls: ReplyCalls,
             text: String,
             stopReason: StopReason,
+            modelName: String,
+            thinkingChars: Int,
             recordReply: (String?) -> Unit,
         ): TaskState? {
             if (!calls.isEmpty) {
                 recordReply(null)
                 history += calls.results()
-                if (++progressOnlyTurns >= 3) return StopRules.noAnswer()
+                if (++progressOnlyTurns >= 3) return StopRules.noAnswer(modelName, stopReason, thinkingChars)
                 return null
             }
             track.after(null, ok = false, guard = false, changed = null, recovery = false, app = null)
@@ -645,7 +648,8 @@ class AgentLoop(
             if (keepFinished(history, inbox)) return null
             // 空回复、被输出上限截断的半截话不是回答:提醒一次,再这样就结束
             if (text.isEmpty() || stopReason == StopReason.MaxTokens) {
-                val n = TurnPolicy.afterEmpty(emptyNudged, truncated = text.isNotEmpty()) ?: return StopRules.noAnswer()
+                val n = TurnPolicy.afterEmpty(emptyNudged, truncated = text.isNotEmpty())
+                    ?: return StopRules.noAnswer(modelName, stopReason, thinkingChars)
                 emptyNudged = true
                 history += ctx.notice(n.source, n.text)
                 return null

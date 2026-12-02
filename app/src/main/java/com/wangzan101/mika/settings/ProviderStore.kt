@@ -187,8 +187,8 @@ class ProviderStore(
         internal const val USE_MAIN = "main"
         internal const val USE_NONE = "none"
 
-        // 连服务商的客户端都经 NetProxy 建:走设置 › 网络代理,本机、局域网地址(本地模型)直连
-        internal val http by lazy { NetProxy.shared.client(OkHttpClient.Builder().readTimeout(120, TimeUnit.SECONDS)) }
+        // 连服务商的客户端都经 NetProxy 建:走设置 › 网络代理,本机、局域网地址(本地模型)直连;默认读超时 300s 对齐 LiteLLM/自部署大模型长预填充
+        internal val http by lazy { NetProxy.shared.client(OkHttpClient.Builder().readTimeout(300, TimeUnit.SECONDS)) }
 
         /** 和对话模型共用的连接池;同一服务商的其他请求(如语音转写)也用它。 */
         val modelHttp: OkHttpClient get() = http

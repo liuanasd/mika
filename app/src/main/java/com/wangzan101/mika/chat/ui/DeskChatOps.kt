@@ -60,6 +60,10 @@ class DeskChatDeps(
     val brain: (conversationId: String, mainOverride: ModelChoice?) -> DeskBrain?,
     /** 给还没有标题、也还没存过一轮的会话按第一句话起标题(见 [com.wangzan101.mika.chat.ConversationTitler.ensure])。 */
     val title: suspend (conversationId: String, first: String) -> Unit = { _, _ -> },
+    /** 用户在前景点击发送时立刻预热前台服务，避免切出软件后被 Android 12-16 拦截后台启动 TaskService。 */
+    val warmUp: () -> Unit = {},
+    /** 前台这一轮发送/派单结束后释放预热计数（已有后台任务在跑时服务自动续持，不中断任务）。 */
+    val releaseWarmUp: () -> Unit = {},
 )
 
 /**
@@ -217,6 +221,8 @@ internal class DeskChatOps(
             _ui.update { it.copy(blocked = listOf(Problem.NoModel)) }
             return false
         }
+        // 在用户尚处前台时立刻预热 TaskService，避免思考数秒期间用户切出软件导致系统拦截后台启动前台服务。
+        deps.warmUp()
         remember(text)
         vm.flushPendingMainModel(conversationId)
         name(text)
@@ -251,6 +257,7 @@ internal class DeskChatOps(
         replies += job
         job.invokeOnCompletion { cause ->
             replies -= job
+            deps.releaseWarmUp()
             // 停在排队里、还没开始回的一句:这一轮也收尾,不一直转圈
             if (cause != null) update(runId) { if (it.status == ExchangeStatus.Working) it.copy(status = ExchangeStatus.Done(it.deskReply.orEmpty(), null)) else it }
         }
@@ -263,6 +270,7 @@ internal class DeskChatOps(
      * 有没有任务在跑都一样,输入框不因此变忙。[title] 是卡片上的标题。
      */
     fun sendFiles(text: String, goal: String, files: List<Pair<String, Long>>, title: String) {
+        deps.warmUp()
         val typed = remember(text)
         vm.flushPendingMainModel(conversationId)
         name(text)
@@ -291,6 +299,7 @@ internal class DeskChatOps(
                 failure = if (taskId == null) result?.string("reason") ?: status ?: "dispatch_error" else null
                 tasks = listOfNotNull(taskId)
             } finally {
+                deps.releaseWarmUp()
                 withContext(NonCancellable) {
                     update(runId) { it.copy(deskTasks = tasks, status = failure?.let(ExchangeStatus::Failed) ?: ExchangeStatus.Done("", null)) }
                     // 停止附件准备也要收尾;已经派出的任务编号不能因等待回话锁而丢掉。

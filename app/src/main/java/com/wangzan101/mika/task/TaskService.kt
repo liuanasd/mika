@@ -98,6 +98,11 @@ class TaskService : Service() {
     @Volatile internal var foreground: TaskRun? = null
     internal val notifyLock = Any()
     internal val workflowStarts = AtomicInteger()
+    /** 前台思考/派单期间的预热计数：用户在应用内发指令后立刻切走时，服务已提前进入前台避免被系统拦截。 */
+    internal val deskWarmups = AtomicInteger()
+    private val warmupCpu by lazy { cpuWake.lease() }
+    @Volatile private var warmupTimeoutJob: kotlinx.coroutines.Job? = null
+    internal fun hasPendingStarts(): Boolean = workflowStarts.get() > 0 || deskWarmups.get() > 0
     @Volatile internal var lastStartId = 0
 
     internal val clipLock get() = center.clipLock
@@ -176,6 +181,36 @@ class TaskService : Service() {
         // 通知按钮带着任务编号,只作用于那个任务(它已结束就不起作用);应用内的按钮作用于显示中的任务
         val run = if (intent?.hasExtra(EXTRA_RUN) == true) intent.getStringExtra(EXTRA_RUN)?.let(center::byKey) else taskState.shownRun
         when (intent?.action) {
+            ACTION_WARMUP -> {
+                deskWarmups.incrementAndGet()
+                keepForeground()
+                warmupCpu.acquire()
+                warmupTimeoutJob?.cancel()
+                warmupTimeoutJob = scope.launch {
+                    kotlinx.coroutines.delay(WARMUP_MAX_MS)
+                    if (deskWarmups.getAndSet(0) > 0) {
+                        warmupCpu.release()
+                        if (!hasPendingStarts() && !taskState._busy.value && keeper.page.value == null) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf(lastStartId)
+                        }
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_RELEASE_WARMUP -> {
+                val left = deskWarmups.updateAndGet { (it - 1).coerceAtLeast(0) }
+                if (left == 0) {
+                    warmupTimeoutJob?.cancel()
+                    warmupTimeoutJob = null
+                    warmupCpu.release()
+                    if (!hasPendingStarts() && !taskState._busy.value && keeper.page.value == null) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(startId)
+                    }
+                }
+                return START_NOT_STICKY
+            }
             ACTION_START -> begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
                 messageId = intent.getStringExtra(EXTRA_MESSAGE_ID), brief = intent.getStringExtra(EXTRA_BRIEF))
             ACTION_ENQUEUE_FOLLOWUP -> {
@@ -268,7 +303,7 @@ class TaskService : Service() {
                 run?.confirm(if (intent.action == ACTION_APPROVE) ConfirmChoice.Once else ConfirmChoice.Deny, key)
             }
         }
-        if (workflowStarts.get() == 0 && !taskState._busy.value && keeper.page.value == null) stopSelf(startId)
+        if (!hasPendingStarts() && !taskState._busy.value && keeper.page.value == null) stopSelf(startId)
         return START_NOT_STICKY
     }
 
@@ -366,6 +401,9 @@ class TaskService : Service() {
         const val INPUT_TIMEOUT_MS = AgentLoop.DEFAULT_INPUT_TIMEOUT_MS
         const val INPUT_TIMEOUT_MINUTES = INPUT_TIMEOUT_MS / 60_000
         const val ACTION_START = "com.wangzan101.mika.task.START"
+        internal const val ACTION_WARMUP = "com.wangzan101.mika.task.WARMUP"
+        internal const val ACTION_RELEASE_WARMUP = "com.wangzan101.mika.task.RELEASE_WARMUP"
+        private const val WARMUP_MAX_MS = 120_000L
         const val ACTION_ENQUEUE_FOLLOWUP = "com.wangzan101.mika.task.ENQUEUE_FOLLOWUP"
         const val ACTION_DRAIN_FOLLOWUPS = "com.wangzan101.mika.task.DRAIN_FOLLOWUPS"
         const val ACTION_START_TRIGGER = "com.wangzan101.mika.task.START_TRIGGER"
@@ -461,16 +499,35 @@ class TaskService : Service() {
                 .putExtra(EXTRA_WORKFLOW_ATTEMPT, attemptId))
         }
 
+        /** 前台刚发送指令时立刻把服务拉进前台并拿 CPU 锁，确保用户在思考期间切走也能照常开始任务。 */
+        fun warmUp(context: Context) {
+            if (FeatureFlags.get(context).quitRequested()) return
+            val intent = Intent(context, TaskService::class.java).setAction(ACTION_WARMUP)
+            runCatching { context.startForegroundService(intent) }
+                .onFailure { Log.w(TAG, "TaskService warmUp startForegroundService fallback: ${it.message}") }
+        }
+
+        /** 前台一轮思考/派单结束时释放预热计数（已派出后台任务时服务继续驻留，无任务时自动收起）。 */
+        fun releaseWarmUp(context: Context) {
+            val intent = Intent(context, TaskService::class.java).setAction(ACTION_RELEASE_WARMUP)
+            runCatching { context.startService(intent) }
+        }
+
         /**
          * 开始任务;其他对话忙时排队。messageId 非空时按插话处理。
          * [goal] 是用户的原话;[brief] 是前台派活时附的补充说明,以 Mika 的说明进任务上下文,不当用户原话。
          */
         fun start(context: Context, goal: String, conversationId: String? = null, messageId: String? = null, brief: String? = null) {
             if (FeatureFlags.get(context).quitRequested()) return
-            context.startForegroundService(
-                Intent(context, TaskService::class.java).setAction(ACTION_START)
-                    .apply { startExtras(goal, conversationId, messageId, brief).forEach { (k, v) -> putExtra(k, v) } },
-            )
+            val intent = Intent(context, TaskService::class.java).setAction(ACTION_START)
+                .apply { startExtras(goal, conversationId, messageId, brief).forEach { (k, v) -> putExtra(k, v) } }
+            try {
+                context.startForegroundService(intent)
+            } catch (e: Exception) {
+                // 若服务已通过 warmUp 处于前台但系统仍拒绝二次 startForegroundService，退回 startService 投递命令。
+                Log.w(TAG, "startForegroundService rejected, retrying via startService: ${e.message}")
+                context.startService(intent)
+            }
         }
 
         /** [start] 发出的请求带的几项;没有的不带。 */

@@ -93,7 +93,7 @@ internal fun TaskService.onRunEnded(run: TaskRun, store: ConversationStore) {
             taskState._busy.value = false
             return
         }
-        if (workflowStarts.get() > 0) {
+        if (hasPendingStarts()) {
             foreground = null
             taskState._busy.value = false
             keepForeground()
@@ -140,7 +140,7 @@ internal fun TaskService.onKeptPage(page: com.wangzan101.mika.cap.web.KeptPage?)
             return
         }
         nm.cancel(ID_KEPT)
-        if (!idle || taskState._busy.value || workflowStarts.get() > 0) return
+        if (!idle || taskState._busy.value || hasPendingStarts()) return
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(lastStartId)
     }

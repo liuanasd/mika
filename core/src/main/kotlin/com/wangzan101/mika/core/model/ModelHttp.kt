@@ -32,31 +32,42 @@ object ModelHttp {
             status == 401 -> ModelError.Auth()
             status == 402 || body.contains("insufficient_quota") -> ModelError.QuotaExceeded()
             status == 429 -> ModelError.RateLimited(HttpSupport.retryAfterMs(retryAfter, body))
-            contextTooLong(status, body) -> ModelError.ContextTooLong()
+            status == 413 || contextTooLong(status, body) -> ModelError.ContextTooLong()
             status == 404 -> ModelError.ModelNotFound(model, ModelAccessErrors.jsonDetail(body))
             status == 403 -> ModelError.Auth()
             else -> fallback(status, body)
         }
 
-    /** 各家错误映射认不出具体原因时的收尾:5xx 是服务端错,其余 >= 400 带上错误详情,不是错误码就是回复读不懂。 */
+    /** 各家错误映射认不出具体原因时的收尾:5xx 是服务端错(保留可读错误详情便于定位网关/自部署故障),其余 >= 400 带上错误详情,不是错误码就是回复读不懂。 */
     fun fallback(status: Int, body: String): ModelError = when {
-        status in 500..599 -> ModelError.Server(status)
+        status in 500..599 -> ModelError.Server(status, ModelAccessErrors.detail(body))
         status >= 400 -> ModelError.Server(status, ModelAccessErrors.detail(body))
         else -> ModelError.BadResponse("HTTP $status ${body.take(200)}")
     }
 
-    /** HTTP 200 SSE 中的错误帧也按 HTTP 错误的分类交给重试和备援。 */
+    /** HTTP 200 SSE 中的错误帧也按 HTTP 错误的分类交给重试和备援(含 LiteLLM / New-API 包在 200 流里的 408 超时与 5xx 网关错误)。 */
     fun streamError(root: JsonObject): ModelError? {
         val error = root["error"] ?: return null
         val errorObject = error as? JsonObject
         val type = (errorObject?.get("type") as? JsonPrimitive)?.contentOrNull
             ?: (root["type"] as? JsonPrimitive)?.contentOrNull
+        val codeStr = (errorObject?.get("code") as? JsonPrimitive)?.contentOrNull?.trim()
+        val codeInt = codeStr?.toIntOrNull()
         val detail = (errorObject?.get("message") as? JsonPrimitive)?.contentOrNull
-        return when (type) {
-            "rate_limit_error" -> ModelError.RateLimited(null)
-            "overloaded_error" -> ModelError.Server(529, detail)
-            else -> if (saysContextTooLong(error.toString())) ModelError.ContextTooLong()
-            else ModelError.BadResponse(error.toString().take(200))
+        val raw = detail ?: error.toString()
+        val lower = raw.lowercase()
+        return when {
+            type == "rate_limit_error" || codeInt == 429 || "rate limit" in lower -> ModelError.RateLimited(null)
+            type == "overloaded_error" || codeInt == 529 -> ModelError.Server(529, detail)
+            saysContextTooLong(raw) -> ModelError.ContextTooLong()
+            codeInt == 408 || codeInt == 504 ||
+                "apitimeouterror" in lower || "timed out" in lower || "timeout on reading" in lower ||
+                ("timeout" in lower && ("socket" in lower || "request" in lower || "litellm" in lower || "upstream" in lower)) ->
+                ModelError.Network(java.net.SocketTimeoutException(raw.take(220)))
+            codeInt != null && codeInt in 500..599 -> ModelError.Server(codeInt, raw.take(220))
+            "bad gateway" in lower || "service unavailable" in lower || "upstream" in lower && "error" in lower ->
+                ModelError.Server(502, raw.take(220))
+            else -> ModelError.BadResponse(error.toString().take(200))
         }
     }
 
@@ -87,7 +98,7 @@ object ModelHttp {
     internal fun saysContextTooLong(text: String): Boolean = CONTEXT_TOO_LONG.containsMatchIn(text)
 
     private val CONTEXT_TOO_LONG = Regex(
-        """(?:exceed|longer than|larger than|greater than|max)[^.\n]{0,40}?(?:context[ _](?:length|size|limit|window)|model[ _]length)|context_length|maximum context|context length of only""",
+        """(?:exceed|longer than|larger than|greater than|max)[^.\n]{0,40}?(?:context[ _](?:length|size|limit|window)|model[ _]length|token[s]?[ _-]?limit)|context_length|maximum context|context length of only|input\s+too\s+long|prompt\s+(?:is\s+)?too\s+long|llama-server\s+context\s+is""",
         RegexOption.IGNORE_CASE,
     )
 

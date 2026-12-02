@@ -85,9 +85,9 @@ class LeakedToolMarkupTest {
         assertEquals("我查一下", LeakedToolMarkup.stripMarkup("我查一下</${bars}DSM"))
     }
 
-    /** `<tool_call>` 里不是合法 JSON(例如 XML 写法):原样留着,交给 AgentLoop 的漏调用检查,不剥成只剩前面一句。 */
+    /** `<tool_call>` 里既不是合法 JSON 也不是 Qwen XML 函数调用时:原样留着,交给 AgentLoop 的漏调用检查,不剥成只剩前面一句。 */
     @Test fun unparsableToolCallBlockIsKept() {
-        val text = "我查一下\n<tool_call>\n<function=phone_observe>\n</function>\n</tool_call>"
+        val text = "我查一下\n<tool_call>\nphone_observe(broken syntax\n</tool_call>"
         val reply = ModelReply(listOf(Part.Text(text)), StopReason.EndTurn, null)
         assertEquals(reply, LeakedToolMarkup.repair(reply))
     }
