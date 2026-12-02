@@ -56,6 +56,8 @@ internal class ToolConfig(
     val taskMemory: com.wangzan101.mika.core.learn.memory.TaskMemoryStore? = null,
     /** 这两天的通知原文和存着的各天、各周、各月的归纳(主动能力攒下的);给了才提供 notices_read。 */
     val notices: com.wangzan101.mika.core.proactive.NoticeSource? = null,
+    /** 跨会话只读检索端口;给了才提供 conversation_search / conversation_read。 */
+    val crossSession: com.wangzan101.mika.core.learn.memory.CrossSessionStore? = null,
 )
 
 /** 一个任务里按规矩不收的记忆写入,到这么多条为止不计入连续失败;再多就照常计(见 [ToolContext.noteMemoryRefusal])。 */

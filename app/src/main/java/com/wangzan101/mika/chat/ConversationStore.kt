@@ -125,6 +125,27 @@ class ConversationStore(
 
     fun currentChat(): CurrentChat? = _current.value
 
+    /**
+     * ChatGPT 式单源会话解析（绝不擅自生成新会话，新会话只由用户显式点击新建）：
+     * - [respectFresh] 为 true 且当前明确是 [CurrentChat.Fresh]（用户刚点了新建对话）时返回 null；
+     * - 若当前已打开某对话，解析隐藏子会话到所属顶层对话，未删除且存在则直接复用；
+     * - 否则复用最近更新的一条顶层未归档会话；若尚无任何会话才返回 null。
+     */
+    @Synchronized
+    fun activeOrLatestId(respectFresh: Boolean = true): String? {
+        when (val cur = _current.value) {
+            CurrentChat.Fresh -> if (respectFresh) return null
+            is CurrentChat.Open -> {
+                val top = deskParent(cur.id) ?: cur.id
+                if (safe(top) !in deleted && exists(top)) return top
+            }
+            null -> Unit
+        }
+        return list(includeArchived = false)
+            .firstOrNull { deskParent(it.id) == null && safe(it.id) !in deleted }
+            ?.id
+    }
+
     /** 记下用户此刻在哪个对话;删掉的对话记不住。写进去了发一次 [current]。 */
     @Synchronized
     fun setCurrent(chat: CurrentChat?) {

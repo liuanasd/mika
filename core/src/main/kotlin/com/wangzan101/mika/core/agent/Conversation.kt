@@ -76,19 +76,25 @@ object Conversation {
      * 只剩一轮还超长时各字段分别截断(用户原话和结局都留一段),仍超长再整段截断。没有轮次返回 null。
      */
     fun context(turns: List<Turn>, maxTurns: Int = 5, maxTokens: Int = 2_500): Message? {
-        var recent = turns.takeLast(maxTurns.coerceAtLeast(0))
+        val keep = maxTurns.coerceAtLeast(0)
+        var recent = turns.takeLast(keep)
         if (recent.isEmpty()) return null
-        val header = "$HEADER\n"
+        // 超长单会话保护（L1 锚点压缩）：当历史轮数超过最近窗口时，将更早轮次折叠为结构化锚点块，避免静默遗忘用户约束与已完成事实。
+        val anchorBudget = (maxTokens / 3).coerceIn(180, 700)
+        val anchorText = if (turns.size > keep && keep > 0) {
+            AnchoredCompactor.merge(turns, keepRecent = keep).render(maxChars = anchorBudget * 2)
+        } else null
+        val prefix = if (anchorText != null) "$HEADER\n$anchorText\nRecent turns:\n" else "$HEADER\n"
         fun render(ts: List<Turn>, clip: Int) = ts.mapIndexed { i, t -> line(i + 1, t, clip) }.joinToString("\n")
-        while (recent.size > 1 && TokenEstimate.of(header + render(recent, Int.MAX_VALUE)) > maxTokens) recent = recent.drop(1)
+        while (recent.size > 1 && TokenEstimate.of(prefix + render(recent, Int.MAX_VALUE)) > maxTokens) recent = recent.drop(1)
         var body = render(recent, Int.MAX_VALUE)
-        val room = (maxTokens - TokenEstimate.of(header)).coerceAtLeast(20)
-        if (TokenEstimate.of(header + body) > maxTokens) {
+        val room = (maxTokens - TokenEstimate.of(prefix)).coerceAtLeast(20)
+        if (TokenEstimate.of(prefix + body) > maxTokens) {
             // 只剩一轮还超长:各字段截断,原话和结局各留一段
             body = render(recent, room / 3)
-            if (TokenEstimate.of(header + body) > maxTokens) body = TokenEstimate.clip(body, room, "…")
+            if (TokenEstimate.of(prefix + body) > maxTokens) body = TokenEstimate.clip(body, room, "…")
         }
-        return Message(Role.User, listOf(Part.Text("$HEADER\n$body")), Author.Mika)
+        return Message(Role.User, listOf(Part.Text("$prefix$body")), Author.Mika)
     }
 
     private fun line(n: Int, t: Turn, clip: Int): String {

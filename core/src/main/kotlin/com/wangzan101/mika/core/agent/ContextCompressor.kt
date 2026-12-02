@@ -232,7 +232,10 @@ class ContextCompressor(
                 folded++
                 if (structured) {
                     if (steps == null) stepsAt = blockAt
-                    steps = (steps ?: StepSummary(goal(pruned.subList(0, starts.first())))).next(lines.last(), okResults(round), said(round))
+                    val steers = round.filter { it.author == Author.User }
+                        .flatMap { it.parts.filterIsInstance<Part.Text>() }
+                        .map { it.text }
+                    steps = (steps ?: StepSummary(goal(pruned.subList(0, starts.first())))).next(lines.last(), okResults(round), said(round), steers)
                 }
             }
         }

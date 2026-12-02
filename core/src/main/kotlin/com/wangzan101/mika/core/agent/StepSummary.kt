@@ -22,9 +22,11 @@ data class StepSummary(
     val intent: String? = null,
     /** 折叠段里每步记录的思考/进展笔记(去重,新的在后),防止多步批量任务折叠后遗忘已处理条目。 */
     val notes: List<String> = emptyList(),
+    /** 任务进行中用户插话/纠偏给出的硬约束(独立于 notes 保留,不会因后续步骤过多被挤掉)。 */
+    val constraints: List<String> = emptyList(),
 ) {
     /** 折进一轮:[line] 是这一步的进展行(以「→ 结局」结尾),[results] 是这一轮成功的工具结果,[said] 是模型这一轮说的话。 */
-    fun next(line: String, results: List<JsonObject>, said: String?): StepSummary {
+    fun next(line: String, results: List<JsonObject>, said: String?, steers: List<String> = emptyList()): StepSummary {
         val f = facts.toMutableMap()
         for (r in results) for ((key, kind) in FACT_KEYS) {
             val v = (r[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: continue
@@ -46,13 +48,22 @@ data class StepSummary(
         }
         val clippedSaid = said?.let(::clip)?.takeIf { it.isNotEmpty() }
         val nextNotes = if (clippedSaid != null) ((notes - clippedSaid) + clippedSaid).takeLast(MAX_NOTES) else notes
-        return StepSummary(goal, f, p, e, clippedSaid ?: intent, nextNotes)
+        var nextConstraints = constraints
+        for (rawSteer in steers) {
+            val cleaned = clip(rawSteer.removePrefix(AgentLoop.STEER_MARKER).trim())
+            if (cleaned.isNotEmpty()) nextConstraints = ((nextConstraints - cleaned) + cleaned).takeLast(MAX_CONSTRAINTS)
+        }
+        return StepSummary(goal, f, p, e, clippedSaid ?: intent, nextNotes, nextConstraints)
     }
 
     fun render(header: String): String = buildString {
         appendLine(header)
         appendLine("Only the latest user message is the current task, and the tools are still available; earlier user messages are for reference only.")
         appendLine("Goal: $goal")
+        if (constraints.isNotEmpty()) {
+            appendLine("User constraints / corrections (always honor):")
+            constraints.forEach { appendLine("- $it") }
+        }
         appendLine("Confirmed facts:")
         if (facts.isEmpty()) appendLine("- (none yet)")
         FACT_KEYS.values.forEach { kind -> facts[kind]?.let { appendLine("- $kind: ${it.joinToString(", ")}") } }
@@ -72,7 +83,8 @@ data class StepSummary(
         val FACT_KEYS = linkedMapOf("currentApp" to "apps visited", "url" to "pages opened", "path" to "files read or written")
         const val MAX_FACT_VALUES = 4
         const val MAX_PROGRESS = 15
-        const val MAX_NOTES = 16
+        const val MAX_NOTES = 24
+        const val MAX_CONSTRAINTS = 8
         const val MAX_EARLIER_KINDS = 5
         const val OTHER = "other"
         const val CLIP = 100

@@ -42,6 +42,7 @@ class DeskRegistry(
     private val memory: suspend (String) -> String?,
     private val clock: () -> Long = System::currentTimeMillis,
     context: CoroutineContext = Dispatchers.Default,
+    private val crossSession: (suspend (conversationId: String, lastUserText: String) -> String?)? = null,
 ) {
     constructor(app: MikaApp) : this(app, CoroutineScope(SupervisorJob() + Dispatchers.Default))
 
@@ -63,6 +64,7 @@ class DeskRegistry(
             { app.memory.settings().switches.value.useMemory },
             { app.memory.store().let { it.reloadIfNeeded(); it.items.value } },
         )::recall,
+        crossSession = com.wangzan101.mika.chat.AppCrossSessionStore(app.conversations, app.taskState)::recallForDesk,
     )
 
     private val root = SupervisorJob()
@@ -88,9 +90,13 @@ class DeskRegistry(
         return DeskToolExecutor(tasks, entry.ledger, words, clock, conversationId) { entry.desk.track(it.taskId, it.title) }
     }
 
-    /** 每次调模型前给前台备的背景:这条会话的任务板和这句话的相关记忆。 */
+    /** 每次调模型前给前台备的背景:这条会话的任务板、其他会话跨会话摘要和这句话的相关记忆。 */
     fun background(conversationId: String): DeskBackground =
-        deskBackground({ desk(conversationId).active.value }, memory)
+        deskBackground(
+            { desk(conversationId).active.value },
+            memory,
+            crossSession?.let { cs -> { text -> cs(conversationId, text) } },
+        )
 
     /**
      * 运行 [runKey] 以 [end] 收尾时,是不是有一个前台此刻正跟着这次运行、会把这个结局说出来(页面开着在聊天里说,

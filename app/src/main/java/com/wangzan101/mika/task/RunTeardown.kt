@@ -148,6 +148,12 @@ internal class RunTeardown(
             ids = { UUID.randomUUID().toString() },
             autoApprove = env.evalHooks.autoApproveSkillDrafts,
             yieldToForeground = { while (service.hasActiveRuns()) delay(500) },
+            behaviorSynthesizer = com.wangzan101.mika.core.learn.skills.BehaviorSkillSynthesizer(
+                model = k.light ?: k.model,
+                store = com.wangzan101.mika.core.learn.skills.BehaviorEpisodeStore(
+                    java.io.File(service.filesDir, "skills/behavior-episodes.json"),
+                ),
+            ),
         )
         val notes = learning.learn(RunAftermath(
             conversationId, runId, k.agent.taskText ?: goal, end, k.utterances.takeIf { k.memory != null }?.all.orEmpty(), k.dispatcher.savedChanges, k.agent.usedMemoryIds,
@@ -157,6 +163,7 @@ internal class RunTeardown(
             knowledge = k.knowledge,
             outcome = outcome ?: RunOutcome.Unknown,
             noticeTainted = noticeTainted() || k.agent.carriedObserved,
+            userSteers = state._steers.value.filter { it.state == SteerState.Joined }.map { it.text },
         ))
         if (runId == null || notes.memoryNotes.isEmpty() && notes.usedMemory.isEmpty() && notes.skillNotes.isEmpty()) return
         memoryRuntime.publish(notes)

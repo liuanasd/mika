@@ -151,7 +151,7 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     }
     // 任务总数到了上限时不丢:登记处让它排在后面,有任务收尾时放出来。
     val store = ConversationStore.shared(this)
-    val conversationId = requestedConversation ?: store.newConversation()
+    val conversationId = requestedConversation ?: store.activeOrLatestId(respectFresh = false) ?: store.newConversation()
     // 定时和电脑交来的任务不丢:这个对话还有任务时排在它后面
     val queueHere = provenance.origin == RunOrigin.Trigger || provenance.origin == RunOrigin.Mcp || provenance.origin == RunOrigin.Channel
     when (val r = center.tryStart(conversationId, newGoal, queueInConversation = queueHere,

@@ -23,7 +23,8 @@ class ConversationTest {
         val m = Conversation.context(turns, maxTurns = 3)!!
         assertEquals(Role.User, m.role)
         val t = (m.parts.single() as Part.Text).text
-        assertFalse("问题5" in t)
+        assertFalse("The user said: 问题5" in t)
+        assertTrue("[Anchored checkpoint of earlier turns 1..5]" in t)
         assertTrue(t.indexOf("问题6") < t.indexOf("问题7") && t.indexOf("问题7") < t.indexOf("问题8"))
         // 超长时丢掉较早的,保留最近的
         val long = (1..5).map { Turn("问题$it", "长".repeat(300), "succeeded") }

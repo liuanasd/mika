@@ -40,6 +40,7 @@ enum class Verb {
     Wait, AskUser, RequestConfirmation, HandToUser, HandleObstacle, EndNotDone,
     KnowledgeSearch, KnowledgeRead, SkillSearch, SkillRead, SkillSave, MemorySearch, MemorySave, MemoryEdit, ProfileEdit, HistoryRead, NoticesRead, WebSearch, WechatSendOwner,
     TaskMemorySearch, TaskMemoryTimeline, TaskMemoryStep,
+    ConversationSearch, ConversationRead,
     ScheduleTask,
     PhoneDataRead, PhoneDataWrite, SmsSend,
     SpawnAgent, SettingsList, SettingsSet,

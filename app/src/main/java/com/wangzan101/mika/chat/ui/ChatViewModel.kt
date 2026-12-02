@@ -416,9 +416,10 @@ class ChatViewModel(
         }
         desking?.start()
         val current = store.currentChat() as? CurrentChat.Open
-        val pending = sharedDrafts?.readPending()?.takeIf { current != null && it.conversationId == current.id }
-        if (current != null && (current.id in drafts.value || pending != null)) {
-            _ui.value = session.restoreDraft(_ui.value.rebuildForConversation(conversationId = current.id, exchanges = session.saved(current.id)))
+        val resolvedCurrent = current?.let { store.deskParent(it.id) ?: it.id }
+        val pending = sharedDrafts?.readPending()?.takeIf { resolvedCurrent != null && it.conversationId == resolvedCurrent }
+        if (resolvedCurrent != null && (resolvedCurrent in drafts.value || pending != null || store.exists(resolvedCurrent))) {
+            _ui.value = session.restoreDraft(_ui.value.rebuildForConversation(conversationId = resolvedCurrent, exchanges = session.saved(resolvedCurrent)))
                 .copy(pendingSharedDraft = pending)
         }
         refreshMainModel()

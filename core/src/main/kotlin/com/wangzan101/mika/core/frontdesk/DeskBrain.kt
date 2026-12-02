@@ -98,9 +98,22 @@ class LlmBrain(
     override fun seed(prior: List<Turn>) {
         synchronized(lock) {
             if (history.isNotEmpty()) return
+            // 超长单会话（ChatGPT 式持续对话）：超出窗口上限的早期轮次先折叠成结构化锚点块，避免 trim() 直接丢弃早期约束与结论。
+            val keepTurns = (maxMessages / 2).coerceAtLeast(10)
+            val recent = if (prior.size > keepTurns) {
+                com.wangzan101.mika.core.agent.AnchoredCompactor.merge(prior, keepRecent = keepTurns)
+                    .render(maxChars = 1_400)
+                    ?.let { checkpoint ->
+                        add(Message(Role.User, listOf(Part.Text(checkpoint)), Author.Mika))
+                        add(Message(Role.Assistant, listOf(Part.Text("Understood, I have the earlier checkpoint in mind.")), Author.Mika))
+                    }
+                prior.takeLast(keepTurns)
+            } else {
+                prior
+            }
             val seeded = mutableListOf<Message>()
-            val latest = prior.indexOfLast { it.outcome.isNotBlank() }
-            for ((i, turn) in prior.withIndex()) {
+            val latest = recent.indexOfLast { it.outcome.isNotBlank() }
+            for ((i, turn) in recent.withIndex()) {
                 if (turn.userText.isNotBlank()) seeded.addText(Role.User, turn.userText, Author.User)
                 // 写回会话的结果是完整原文:最近一条带全文(用户正看着它追问),更早的截短,只要知道办成了什么
                 val cap = if (i == latest) DESK_SEED_LATEST_MAX_CHARS else DESK_RESULT_MAX_CHARS

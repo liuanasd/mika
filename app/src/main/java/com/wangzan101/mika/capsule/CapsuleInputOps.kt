@@ -109,7 +109,9 @@ internal fun CapsuleController.submit(c: CardView, kind: CardInputKind, text: St
         CardInputKind.Answer -> run?.let { TaskService.answer(context, text, it.key) }
         CardInputKind.Continue -> run?.let { startIn(it.conversationId, text) }
         CardInputKind.Start -> {
-            startIn(conversationId ?: ConversationStore.shared(context).newConversation(), text)
+            val convStore = ConversationStore.shared(context)
+            val targetId = conversationId ?: convStore.activeOrLatestId(respectFresh = false) ?: convStore.newConversation()
+            startIn(targetId, text)
             // 扇形入口指定的那张用完了:卡片接着 [follow] 看回答
             pinned = null
         }
@@ -123,7 +125,10 @@ internal fun CapsuleController.submit(c: CardView, kind: CardInputKind, text: St
 internal fun CapsuleController.deliver(c: CardView, kind: CardInputKind, shot: CapturedScreen, words: String, mode: FollowUpMode = FollowUpMode.Steer) =
     UserScreenSend.send(
         context, scope, shot, words,
-        conversationId = { CapsuleCards.conversationOf(c) ?: ConversationStore.shared(context).newConversation() },
+        conversationId = {
+            val convStore = ConversationStore.shared(context)
+            CapsuleCards.conversationOf(c) ?: convStore.activeOrLatestId(respectFresh = false) ?: convStore.newConversation()
+        },
         onExpired = { inputUi = inputUi.copy(screen = null) },
     ) { text, conversationId ->
         submit(c, kind, text, conversationId, mode)

@@ -33,6 +33,8 @@ import com.wangzan101.mika.core.net.UrlHost
 data class DraftInput(
     val runId: String, val goal: String, val answer: String, val sources: List<AnswerSource>, val events: List<RunEvent>,
     val toolNames: Set<String>, val tools: ToolIndex,
+    /** 任务进行中用户的中途纠偏/补充偏好，起草技能时作为高优先级规则保留。 */
+    val userGuidance: List<String> = emptyList(),
 )
 
 /** 做事的动作(手机、网页、沙箱);读屏、查技能、收尾这类不算步数。 */
@@ -256,6 +258,10 @@ class SkillDrafter(private val model: ChatModel) {
     private fun request(input: DraftInput): String = buildString {
         appendLine("运行编号:${input.runId}")
         appendLine("目标:${input.goal}")
+        if (input.userGuidance.isNotEmpty()) {
+            appendLine("用户中途纠偏与偏好:")
+            input.userGuidance.forEach { appendLine("- $it") }
+        }
         appendLine("最终回答:${input.answer}")
         if (input.sources.isNotEmpty()) {
             appendLine("回答的来源:")

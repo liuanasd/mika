@@ -110,7 +110,7 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
             _ui.update { it.copy(blocked = check.blockers) }
             return Routed.NotSent
         }
-        val id = ui.conversationId ?: store.newConversation()
+        val id = ui.conversationId ?: store.activeOrLatestId(respectFresh = true) ?: store.newConversation()
         if (ui.conversationId == null) vm.bindPendingMainModel(id)
         if (desk != null) {
             claim(id)

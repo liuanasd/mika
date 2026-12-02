@@ -70,6 +70,8 @@ data class RunAftermath(
      * (「好,就按他说的」),和读过网页的任务一样,不自动从里面提取记忆。用户明说要记的(memory_save)不受影响。
      */
     val noticeTainted: Boolean = false,
+    /** 任务进行中用户已注入的纠偏插话（用于 AWM 行为技能合成）。 */
+    val userSteers: List<String> = emptyList(),
 )
 
 /**
@@ -97,6 +99,8 @@ class RunLearning(
     private val appDrafts: AppKnowledgeDraftStore? = null,
     /** 各 App 的屏图仓库;为 null 时收尾不长图。 */
     private val screenMaps: ScreenMapStore? = null,
+    /** 基于 AWM 的用户行为/纠偏自动技能合成器;为 null 时仅走传统成功任务起草。 */
+    private val behaviorSynthesizer: com.wangzan101.mika.core.learn.skills.BehaviorSkillSynthesizer? = null,
 ) {
     suspend fun learn(a: RunAftermath): RunNotes {
         yieldToForeground()
@@ -133,7 +137,13 @@ class RunLearning(
 
         // 做法只从办成的学:回答如实说没办成、只办了一部分,或没判成的,不起草
         val done = learnable && LearnGate.done(a.end, a.outcome)
-        if (done) draft(a, events, followed.toList())?.let(skillNotes::add)
+        val standardDraft = if (done) draft(a, events, followed.toList()) else null
+        if (standardDraft != null) {
+            skillNotes += standardDraft
+        } else if (a.origin == RunOrigin.Ui || a.origin == RunOrigin.Channel) {
+            // AWM 行为技能合成: 即便任务中途被用户手动停止、接管或通过插话多次纠偏，也可从用户纠偏/高频习惯中沉淀 SKILL.md 草案
+            draftFromBehavior(a, events)?.let(skillNotes::add)
+        }
         // App 知识也从没办成、磕磕绊绊的运行里学(值不值得由 AppKnowledgeDrafter 按经过判)
         if (a.origin == RunOrigin.Ui) skillNotes += draftApps(a, events)
         return RunNotes(a.conversationId, a.runId.orEmpty(), MemoryExtractor.notes(changes), a.usedMemory, skillNotes)
@@ -170,10 +180,43 @@ class RunLearning(
         if (Eligibility.check(events, followed, a.tools, done = LearnGate.done(a.end, a.outcome)) != null) return null
         val r = guarded(null) {
             yieldToForeground()
-            d.draft(DraftInput(runId, a.goal, done?.answer.orEmpty(), done?.sources.orEmpty(), events, a.toolNames, a.tools), skills, catalog)
+            d.draft(DraftInput(runId, a.goal, done?.answer.orEmpty(), done?.sources.orEmpty(), events, a.toolNames, a.tools, userGuidance = a.userSteers), skills, catalog)
         }
         val draft = r as? DraftResult.Draft ?: return null
         // 是对一份待确认草稿的更新:写回那份草稿,不另起一份
+        val id = draft.replacesPending ?: ids()
+        guarded(Unit) { skills.putPending(id, draft.skill) }
+        if (autoApprove) {
+            guarded(null) { skills.approve(id) }
+            return null
+        }
+        val description = FrontMatter.parse(draft.skill.markdown).first["description"] as? String ?: draft.skill.name
+        return SkillNote(tr(R.string.skill_learned, description), draftId = id)
+    }
+
+    /** 基于 AWM 的用户行为/纠偏技能合成：把用户中途纠偏、接管示范或同场景高频习惯沉淀为待确认个人技能。 */
+    private suspend fun draftFromBehavior(a: RunAftermath, events: List<RunEvent>): SkillNote? {
+        val synth = behaviorSynthesizer ?: return null
+        val runId = a.runId ?: return null
+        if (!switches.learnSkills) return null
+        if (events.any { it is RunEvent.Replay && it.matched }) return null
+        if (events.any { it is RunEvent.ToolResult && a.tools.verb(it.tool) == com.wangzan101.mika.core.tool.Verb.SkillSave && it.resultJson.contains("\"ok\":true") }) {
+            return null
+        }
+        val outcomeLabel = when (a.end) {
+            is TaskState.Succeeded -> "succeeded"
+            TaskState.Cancelled -> "cancelled"
+            is TaskState.Failed -> "failed"
+            else -> "unknown"
+        }
+        val episode = synth.extractEpisode(runId, a.goal, events, a.tools, a.userSteers, outcomeLabel)
+        val r = guarded(null) {
+            yieldToForeground()
+            withContext(Dispatchers.IO) {
+                synth.recordAndSynthesize(episode, a.toolNames, a.tools, skills, catalog)
+            }
+        }
+        val draft = r as? DraftResult.Draft ?: return null
         val id = draft.replacesPending ?: ids()
         guarded(Unit) { skills.putPending(id, draft.skill) }
         if (autoApprove) {
