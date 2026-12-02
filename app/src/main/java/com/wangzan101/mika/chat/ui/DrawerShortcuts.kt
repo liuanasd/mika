@@ -24,17 +24,25 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.R
+import com.wangzan101.mika.memory.ui.Link
 import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.MikaType
 
-/** 侧栏顶部的三项主要能力:浏览器、教 Mika、AI 电话,一排三块等宽。 */
+/** 侧栏顶部的四项主要能力:浏览器、教 Mika、AI 电话、MCP,一排四块等宽。 */
 @Composable
-internal fun DrawerShortcuts(onBrowser: () -> Unit, onTeach: () -> Unit, onCalls: () -> Unit, modifier: Modifier = Modifier) {
-    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+internal fun DrawerShortcuts(
+    onBrowser: () -> Unit,
+    onTeach: () -> Unit,
+    onCalls: () -> Unit,
+    onMcp: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Shortcut(MikaIcons.Globe, stringResource(R.string.drawer_browser), "drawer-browser", onBrowser, Modifier.weight(1f))
         Shortcut(MikaIcons.Hand, stringResource(R.string.teach_title), "drawer-teach", onTeach, Modifier.weight(1f))
         Shortcut(MikaIcons.Handset, stringResource(R.string.drawer_calls), "drawer-calls", onCalls, Modifier.weight(1f))
+        Shortcut(MikaIcons.Link, "MCP", "drawer-mcp", onMcp, Modifier.weight(1f))
     }
 }
 
@@ -45,9 +53,9 @@ private val ShortcutShape = RoundedCornerShape(14.dp)
 private fun Shortcut(icon: ImageVector, label: String, tag: String, onClick: () -> Unit, modifier: Modifier) {
     val c = MikaTheme.colors
     Column(
-        modifier.height(70.dp).clip(ShortcutShape).background(c.fill)
+        modifier.height(68.dp).clip(ShortcutShape).background(c.fill)
             .clickable(role = Role.Button, onClick = onClick).testTag(tag)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
+            .padding(horizontal = 9.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         Icon(icon, null, Modifier.size(21.dp), tint = c.ink)

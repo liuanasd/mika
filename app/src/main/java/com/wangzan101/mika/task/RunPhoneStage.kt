@@ -70,7 +70,11 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     val pace = AppPacePlan(hooked ?: FeatureFlags.get(service).operatingPace(), if (hooked == null) FeatureFlags.get(service).appPaceOverrides() else emptyMap())
     // 助手是否连着;没接上手机之前当作连着(网页、沙箱的步骤不看它)
     val shellUp = MutableStateFlow(true)
-    val states = DeviceStateWatcher(service) { id -> phone?.shell?.topTaskId(id) ?: -1 }.also { watcher = it }
+    val states = DeviceStateWatcher(
+        context = service,
+        topTaskId = { id -> phone?.shell?.topTaskId(id) ?: -1 },
+        allowScreenOffUnlocked = { FeatureFlags.get(service).screenOffVirtualDisplay() && activePhoneDisplay != null },
+    ).also { watcher = it }
 
     val initialVp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
     val phoneScreen = LazyPhoneScreen(initialVp.width, initialVp.height,
@@ -204,10 +208,10 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
     val humanGesture = com.wangzan101.mika.core.cap.phone.GesturePacing.human()
     val fastGesture = com.wangzan101.mika.core.cap.phone.GesturePacing.human(
         limits = com.wangzan101.mika.core.cap.phone.GesturePacing.Limits(
-            approachMs = 0L..15L,
-            pressMs = 35L..55L,
-            doublePressMs = 30L..50L,
-            doubleGapMs = 60L..90L,
+            approachMs = 0L..10L,
+            pressMs = 25L..45L,
+            doublePressMs = 25L..40L,
+            doubleGapMs = 50L..75L,
         ),
     )
     val screen = AndroidScreen(

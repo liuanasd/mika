@@ -57,12 +57,12 @@ class AppPacing(
             )
 
             /**
-             * 全局「快」档位下对预置 careful App(如 BOSS直聘/小红书/抖音)的防风控限速上限:
-             * 保留接近真人的阅读停留与轻滚(避免 0ms 机器连点触发风控踢登),同时将单步封顶在 6.5 秒以内避免 15 秒长等。
+             * 全局「快」档位下对预置 careful App(如 BOSS直聘/小红书/抖音)的流畅防风控节奏:
+             * 保留自然人性化停顿与轻滚(避免 0ms 机器连点触发风控),同时显著收紧等待让操作更顺滑。
              */
             val CAREFUL_FAST = Limits(
-                sameScreenMs = 900L..1_800L, newScreenMs = 2_200L..4_200L, readMsPerChar = 6L, maxReadMs = 3_000L,
-                pauseChance = 0.08, pauseMs = 1_200L..2_800L, maxDwellMs = 6_500L, idleScroll = true,
+                sameScreenMs = 450L..950L, newScreenMs = 1_100L..2_200L, readMsPerChar = 4L, maxReadMs = 1_800L,
+                pauseChance = 0.05, pauseMs = 600L..1_400L, maxDwellMs = 3_800L, idleScroll = true,
             )
         }
     }

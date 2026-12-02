@@ -33,6 +33,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.core.frontdesk.DeskTaskView
+import com.wangzan101.mika.memory.ui.Link
 import com.wangzan101.mika.ui.components.GlassBackdrop
 import com.wangzan101.mika.ui.components.GlassSurface
 import com.wangzan101.mika.ui.components.ListRow
@@ -42,7 +43,7 @@ import com.wangzan101.mika.ui.theme.MikaSize
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.MikaType
 
-/** 聊天页右上角 ⋯:新对话、通话记录、这个对话里的事、通话设置。 */
+/** 聊天页右上角 ⋯:新对话、MCP 服务、睡眠挂机、通话记录、这个对话里的事、通话设置。 */
 @Composable
 internal fun ChatMoreMenu(
     backdrop: GlassBackdrop?,
@@ -50,6 +51,8 @@ internal fun ChatMoreMenu(
     onRecords: () -> Unit,
     onTasks: () -> Unit,
     onCallSettings: () -> Unit,
+    onMcp: (() -> Unit)? = null,
+    onSleepMode: (() -> Unit)? = null,
     /** 放在顶栏共用的玻璃块里:只画图标,不自带底。 */
     bare: Boolean = false,
 ) {
@@ -69,6 +72,12 @@ internal fun ChatMoreMenu(
         }
         DropdownMenu(open, { open = false }) {
             MenuRow(R.string.chat_new, MikaIcons.New, "chat-menu-new") { open = false; onNew() }
+            if (onMcp != null) {
+                MenuTextRow("MCP 服务与市场", MikaIcons.Link, "chat-menu-mcp") { open = false; onMcp() }
+            }
+            if (onSleepMode != null) {
+                MenuTextRow("睡眠挂机模式", MikaIcons.Clock, "chat-menu-sleep") { open = false; onSleepMode() }
+            }
             MenuRow(R.string.voicecall_records, MikaIcons.Clock, "chat-menu-records") { open = false; onRecords() }
             MenuRow(R.string.chat_menu_tasks, MikaIcons.ListChecks, "chat-menu-tasks") { open = false; onTasks() }
             MenuRow(R.string.voicecall_settings, MikaIcons.Handset, "chat-menu-call-settings") { open = false; onCallSettings() }
@@ -109,6 +118,16 @@ internal fun TopBarIcon(
 private fun MenuRow(text: Int, icon: androidx.compose.ui.graphics.vector.ImageVector, tag: String, onClick: () -> Unit) {
     DropdownMenuItem(
         text = { Text(stringResource(text)) },
+        leadingIcon = { Icon(icon, null, Modifier.size(18.dp)) },
+        onClick = onClick,
+        modifier = Modifier.testTag(tag),
+    )
+}
+
+@Composable
+private fun MenuTextRow(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector, tag: String, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(text) },
         leadingIcon = { Icon(icon, null, Modifier.size(18.dp)) },
         onClick = onClick,
         modifier = Modifier.testTag(tag),

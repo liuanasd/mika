@@ -438,13 +438,39 @@ internal class DeskChatOps(
     }
 
     private fun context(runId: String, reply: StringBuilder, tasks: MutableList<String>, exec: DeskToolExecutor) = object : ReplyContext {
-        override suspend fun say(delta: String) {
-            reply.append(delta)
+        private var lastEmitMs = 0L
+        private var dirty = false
+        private var flushJob: Job? = null
+
+        private fun flushNow() {
+            flushJob?.cancel()
+            flushJob = null
+            if (!dirty) return
+            dirty = false
+            lastEmitMs = System.nanoTime() / 1_000_000L
             val now = reply.toString()
             update(runId) { it.copy(deskReply = now) }
         }
 
+        override suspend fun say(delta: String) {
+            if (delta.isEmpty()) return
+            reply.append(delta)
+            dirty = true
+            val nowMs = System.nanoTime() / 1_000_000L
+            // 首字立即上屏保证极速 TTFT，后续高频 token 按 ~33ms 帧节流合批，避免每秒上百次全列表重组掉帧。
+            if (lastEmitMs == 0L || nowMs - lastEmitMs >= STREAM_UI_INTERVAL_MS) {
+                flushNow()
+            } else if (flushJob == null) {
+                val wait = (STREAM_UI_INTERVAL_MS - (nowMs - lastEmitMs)).coerceAtLeast(1L)
+                flushJob = vm.scope.launch {
+                    kotlinx.coroutines.delay(wait)
+                    flushNow()
+                }
+            }
+        }
+
         override suspend fun callTool(name: String, arguments: JsonObject): JsonObject {
+            flushNow()
             val result = exec.execute(name, arguments)
             val status = result.string("status")
             val taskId = result.string("task_id")
@@ -541,5 +567,7 @@ internal class DeskChatOps(
     companion object {
         /** 前台那一轮的编号前缀(见 [DeskTurn.RUN_PREFIX]):只用来认这一轮,没有运行记录可看。 */
         const val RUN_PREFIX = DeskTurn.RUN_PREFIX
+        /** 流式输出前端合批刷新间隔（~30Hz），兼顾顺滑打字机手感与低重组开销。 */
+        internal const val STREAM_UI_INTERVAL_MS = 33L
     }
 }

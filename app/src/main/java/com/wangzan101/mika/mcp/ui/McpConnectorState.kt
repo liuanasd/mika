@@ -50,7 +50,7 @@ class McpConnectorState(
     /** 打开预设,只呈现该预设声明的字段;stdio 含包且尚未确认时进入待确认。重新打开同一预设保留未提交的非秘密草稿,秘密草稿丢弃。 */
     fun openPreset(id: String) {
         cancel()
-        val preset = catalog.presets.find { it.id == id } ?: return
+        val preset = catalog.presets.find { it.id == id } ?: store.findPreset(id) ?: return
         val needsConsent = preset.packageSpec?.let { !store.packageAccepted(it) } == true
         val existing = _stage.value as? McpConnectStage.Form
         _stage.value = if (existing?.preset?.id == id) {

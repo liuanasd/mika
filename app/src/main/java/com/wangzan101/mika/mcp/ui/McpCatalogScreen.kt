@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,12 +18,15 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -34,10 +38,13 @@ import com.wangzan101.mika.R
 import com.wangzan101.mika.core.cap.mcp.McpCatalog
 import com.wangzan101.mika.core.cap.mcp.McpPreset
 import com.wangzan101.mika.i18n.AppLanguage
+import com.wangzan101.mika.ui.components.ButtonKind
+import com.wangzan101.mika.ui.components.ButtonSize
 import com.wangzan101.mika.ui.components.EmptyNote
 import com.wangzan101.mika.ui.components.FooterNote
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.ListRow
+import com.wangzan101.mika.ui.components.MikaButton
 import com.wangzan101.mika.ui.components.PageBackground
 import com.wangzan101.mika.ui.components.RowChevron
 import com.wangzan101.mika.ui.components.SearchField
@@ -47,6 +54,7 @@ import com.wangzan101.mika.ui.components.TopBar
 import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaRadius
 import com.wangzan101.mika.ui.theme.MikaTheme
+import com.wangzan101.mika.ui.theme.MikaType
 import com.wangzan101.mika.memory.ui.Link
 import com.wangzan101.mika.ui.Route
 
@@ -114,27 +122,42 @@ internal object McpCategory {
     }
 }
 
-/** 设置 › MCP 服务器 › 服务目录:搜索、按粗分类筛选、点开一条进引导式连接;自定义入口始终可见。 */
+/** 设置 / 侧栏 › MCP 服务器 › 服务目录:支持内置精选与官方联网市场(在线搜索、一键直连远程或联网下载安装 stdio 包);自定义入口始终可见。 */
 @Composable
 fun McpCatalogScreen(
     catalog: McpCatalog,
     onOpenPreset: (String) -> Unit,
     onCustomServer: () -> Unit,
     onBack: () -> Unit,
+    onlinePresets: List<McpPreset> = emptyList(),
+    onlineLoading: Boolean = false,
+    onlineError: String? = null,
+    onRefreshOnline: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val langTag = remember(context) { AppLanguage.resolved(context).tag ?: "en" }
     val logos = remember(context) { McpLogos.load(context) }
     var query by rememberSaveable { mutableStateOf("") }
     var category by rememberSaveable { mutableStateOf(McpCategory.ALL) }
+    var onlineTab by rememberSaveable { mutableStateOf(false) }
+    var onlineLoadedOnce by rememberSaveable { mutableStateOf(false) }
     val c = MikaTheme.colors
 
+    LaunchedEffect(onlineTab) {
+        if (onlineTab && !onlineLoadedOnce && onRefreshOnline != null) {
+            onlineLoadedOnce = true
+            onRefreshOnline(query.trim())
+        }
+    }
+
+    val activeSource = if (onlineTab && onRefreshOnline != null) onlinePresets else catalog.presets
     val q = query.trim()
-    val filtered = remember(catalog, q, category, langTag) {
-        catalog.presets.filter { p ->
+    val filtered = remember(activeSource, q, category, langTag) {
+        activeSource.filter { p ->
             val cat = McpCategory.of(p)
             (category == McpCategory.ALL || cat == category) &&
                 (q.isEmpty() || p.name.contains(q, ignoreCase = true) ||
+                    p.id.contains(q, ignoreCase = true) ||
                     p.summary.resolve(langTag).contains(q, ignoreCase = true))
         }
     }
@@ -142,8 +165,36 @@ fun McpCatalogScreen(
     PageBackground {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars).windowInsetsPadding(WindowInsets.ime)) {
             TopBar(stringResource(R.string.mcp_catalog_title), MikaIcons.Back, onBack, stringResource(R.string.back))
+            if (onRefreshOnline != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SelectChip("内置精选", !onlineTab, { onlineTab = false }, Modifier.testTag("mcp-tab-bundled"), small = true)
+                    SelectChip("联网开源市场", onlineTab, { onlineTab = true }, Modifier.testTag("mcp-tab-online"), small = true)
+                    if (onlineTab) {
+                        MikaButton(
+                            if (onlineLoading) "拉取中…" else if (q.isNotEmpty()) "联网搜" else "刷新",
+                            { onRefreshOnline(q) },
+                            Modifier.testTag("mcp-online-refresh"),
+                            kind = ButtonKind.Secondary,
+                            size = ButtonSize.Small,
+                            enabled = !onlineLoading,
+                        )
+                    }
+                }
+            }
             Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp)) {
                 SearchField(query, { query = it }, stringResource(R.string.mcp_catalog_search_hint), Modifier.testTag("mcp-catalog-search"))
+            }
+            if (onlineTab && onlineError != null) {
+                Text(
+                    onlineError,
+                    Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
+                    style = MikaType.Caption,
+                    color = c.ink3,
+                )
             }
             CategoryChips(category) { category = it }
             GroupCard(Modifier.padding(top = 12.dp)) {
@@ -160,8 +211,8 @@ fun McpCatalogScreen(
                 if (filtered.isEmpty()) {
                     item {
                         Column {
-                            EmptyNote(stringResource(R.string.mcp_catalog_no_results))
-                            FooterNote(stringResource(R.string.mcp_catalog_no_results_sub))
+                            EmptyNote(if (onlineTab && onlineLoading) "正在连接官方 MCP 开源市场…" else stringResource(R.string.mcp_catalog_no_results))
+                            FooterNote(if (onlineTab) "点上方「联网搜」可实时检索官方 MCP Registry 全部开源服务" else stringResource(R.string.mcp_catalog_no_results_sub))
                         }
                     }
                 } else {

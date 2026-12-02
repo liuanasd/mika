@@ -292,6 +292,20 @@ class FeatureFlags(private val prefs: SharedPreferences) {
             .commit()
     }
 
+    /** 允许在主屏息屏但未上密码锁时，独立虚拟屏继续运行手机操作任务（配合 DisplayAwake 与 CPU 唤醒锁）。 */
+    fun screenOffVirtualDisplay(): Boolean = prefs.getBoolean(SCREEN_OFF_VIRTUAL_DISPLAY, true)
+
+    fun setScreenOffVirtualDisplay(enabled: Boolean) {
+        prefs.edit().putBoolean(SCREEN_OFF_VIRTUAL_DISPLAY, enabled).commit()
+    }
+
+    /** 睡眠挂机模式下，所有运行中任务结束后是否自动锁屏息屏。 */
+    fun sleepAutoLock(): Boolean = prefs.getBoolean(SLEEP_AUTO_LOCK, false)
+
+    fun setSleepAutoLock(enabled: Boolean) {
+        prefs.edit().putBoolean(SLEEP_AUTO_LOCK, enabled).commit()
+    }
+
     /**
      * 允许 Mika 改自己的设置(见 core 的 SelfConfig):模型与 Key、删数据不在允许之列。
      * 默认关;开着的时候任务里才有 settings_list、settings_set 这两件工具。
@@ -567,6 +581,8 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         private const val OPERATING_PACE = "operating_pace"
         private const val APP_PACE_OVERRIDES = "app_pace_overrides"
         private const val AUTO_ARCHIVE_DAYS = "auto_archive_days"
+        private const val SCREEN_OFF_VIRTUAL_DISPLAY = "screen_off_virtual_display"
+        private const val SLEEP_AUTO_LOCK = "sleep_auto_lock"
         private const val SELF_CONFIG = "self_config"
         private const val SELF_OPERATE = "self_operate"
         private const val DEVICE_FILES = "device_files"

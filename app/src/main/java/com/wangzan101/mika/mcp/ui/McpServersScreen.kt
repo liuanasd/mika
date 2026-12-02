@@ -37,10 +37,26 @@ import com.wangzan101.mika.memory.ui.Link
 fun McpServersScreen(store: McpServerStore, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val connector = remember { McpConnectorState(store, store.catalog, scope) }
+    val onlinePresets by store.onlinePresets.collectAsState()
+    var onlineLoading by remember { mutableStateOf(false) }
+    var onlineError by remember { mutableStateOf<String?>(null) }
     var route by remember { mutableStateOf(McpRoute.List) }
     var editing by remember { mutableStateOf<McpServerConfig?>(null) }
     // 「自定义服务器」是从列表还是目录进来的:返回时回原来那一级
     var customFrom by remember { mutableStateOf(McpRoute.List) }
+
+    val refreshOnline: (String) -> Unit = { query ->
+        if (!onlineLoading) {
+            onlineLoading = true
+            onlineError = null
+            scope.launch {
+                store.refreshOnlineCatalog(query).onFailure {
+                    onlineError = it.message ?: "联网拉取失败，已展示本地精选与缓存"
+                }
+                onlineLoading = false
+            }
+        }
+    }
 
     // 系统返回键和顶栏返回按钮走同一条路:逐级回到上一层,到了列表才离开这一页
     val back: () -> Unit = {
@@ -63,6 +79,10 @@ fun McpServersScreen(store: McpServerStore, onBack: () -> Unit) {
             onOpenPreset = { connector.openPreset(it); route = McpRoute.Connect },
             onCustomServer = { editing = null; customFrom = McpRoute.Catalog; route = McpRoute.Custom },
             onBack = back,
+            onlinePresets = onlinePresets,
+            onlineLoading = onlineLoading,
+            onlineError = onlineError,
+            onRefreshOnline = refreshOnline,
         )
         McpRoute.Connect -> McpConnectScreen(
             connector = connector,

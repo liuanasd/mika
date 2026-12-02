@@ -630,6 +630,7 @@ private fun MikaRoot(
     val mirrorEnabled by app.updateMirrors.enabled.collectAsState()
     val mirrors by app.updateMirrors.mirrors.collectAsState()
     val mirrorScope = rememberCoroutineScope()
+    var sleepModeActive by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(requestedConversation) {
         if (requestedConversation != null) {
             if (requestedConversation == "personal-main") nav.show(Route.Personal)
@@ -835,6 +836,8 @@ private fun MikaRoot(
                                 }
                             },
                             openCallSettings = { nav.push(Route.CallMode) },
+                            openMcp = { nav.push(Route.Mcp) },
+                            onEnterSleepMode = { sleepModeActive = true },
                         )
                     }
                     var installUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -1028,6 +1031,9 @@ private fun MikaRoot(
         Route.Calls -> CallSettingsScreen(app.calls, onBack = back, initialHistoryCallId = focusedCallHistoryId,
             openStandbyChecklist = requestedCallStandby, onStandbyChecklistOpened = onCallStandbyOpened,
             onOpenVoiceCatalog = { nav.push(Route.VoiceServices) })
+        Route.Mcp -> com.wangzan101.mika.ui.components.PlainListTheme {
+            com.wangzan101.mika.mcp.ui.McpServersScreen(app.mcpServers, onBack = back)
+        }
     }
     }
         }
@@ -1059,6 +1065,7 @@ private fun MikaRoot(
                 onBrowser = { openFromSidebar(Route.Browser) },
                 onTeach = { app.teach.prefill(""); openFromSidebar(Route.Teach) },
                 onCalls = { openFromSidebar(Route.Calls) },
+                onMcp = { openFromSidebar(Route.Mcp) },
                 frames = if (nav.current == Route.Chat) app.taskState.frames else null,
                 operationRun = app.taskState::run,
                 chatActive = nav.current == Route.Chat || nav.current == Route.Personal,
@@ -1067,6 +1074,15 @@ private fun MikaRoot(
         } else page({})
     }
     }
+    }
+
+    // OLED 纯黑睡眠挂机幕布：覆盖在导航之上，双击退出，任务全部结束可自动锁屏。
+    if (sleepModeActive) {
+        val activeRuns by app.taskState.runs.collectAsState()
+        com.wangzan101.mika.pocket.SleepModeCurtain(
+            activeTaskCount = activeRuns.size,
+            onExit = { sleepModeActive = false },
+        )
     }
 
     // 通话的宿主在导航外面:通话页是页面栈里的一页,离开它通话接着通(服务保活),随时能回去

@@ -218,10 +218,11 @@ fun StateCard(
 /** 能做背景模糊(安卓 12 起有 RenderEffect);不能时玻璃退回不透明的卡片底。 */
 val GlassBlurSupported: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
-/** 玻璃后面那层内容的画面:内容用 [glassSource] 画进来,[GlassBar] 取它模糊后垫在自己底下。 */
+/** 玻璃后面那层内容的画面:内容用 [glassSource] 画进来,[GlassBar] 取它模糊后垫在自己底下。滚动期间 [paused] 暂停离屏重录保证 120Hz 跟手。 */
 @Stable
 class GlassBackdrop internal constructor(internal val layer: GraphicsLayer) {
     internal var origin by mutableStateOf(Offset.Zero)
+    internal var paused by mutableStateOf(false)
 }
 
 /** 不支持模糊时为 null,[GlassBar] 就用不透明底。 */
@@ -232,16 +233,20 @@ fun rememberGlassBackdrop(): GlassBackdrop? {
     return remember(layer) { GlassBackdrop(layer) }
 }
 
-/** 把这块内容记成玻璃的背景。玻璃本身不能在这块内容里面。 */
+/** 把这块内容记成玻璃的背景。玻璃本身不能在这块内容里面。滚动期间跳过离屏录制避免掉帧。 */
 fun Modifier.glassSource(backdrop: GlassBackdrop?): Modifier =
     if (backdrop == null) this
     else onGloballyPositioned { backdrop.origin = it.positionInRoot() }
         .drawWithContent {
-            backdrop.layer.record { this@drawWithContent.drawContent() }
-            drawLayer(backdrop.layer)
+            if (backdrop.paused) {
+                drawContent()
+            } else {
+                backdrop.layer.record { this@drawWithContent.drawContent() }
+                drawLayer(backdrop.layer)
+            }
         }
 
-private val GlassBlur = BlurEffect(30f, 30f, TileMode.Clamp)
+private val GlassBlur = BlurEffect(18f, 18f, TileMode.Clamp)
 
 /**
  * 玻璃输入栏的外壳:半透明底 + 背景模糊 + 悬浮阴影,高至少 52。
@@ -256,11 +261,12 @@ fun GlassBar(
 ) {
     val c = MikaTheme.colors
     var origin by remember { mutableStateOf(Offset.Zero) }
+    val blurActive = backdrop != null && !backdrop.paused
     Box(
         modifier.floatShadow(c, shape).clip(shape)
             .then(if (backdrop != null) Modifier.onGloballyPositioned { origin = it.positionInRoot() } else Modifier),
     ) {
-        if (backdrop != null) {
+        if (blurActive) {
             Box(
                 Modifier.matchParentSize()
                     .graphicsLayer { renderEffect = GlassBlur; clip = true }
@@ -271,7 +277,7 @@ fun GlassBar(
             )
         }
         Row(
-            Modifier.fillMaxWidth().background(if (backdrop != null) c.glass else c.surface)
+            Modifier.fillMaxWidth().background(if (blurActive) c.glass else c.surface.copy(alpha = 0.95f))
                 .border(0.5.dp, c.glassEdge, shape)
                 .heightIn(min = MikaSize.Composer).padding(6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -294,11 +300,12 @@ fun GlassSurface(
 ) {
     val c = MikaTheme.colors
     var origin by remember { mutableStateOf(Offset.Zero) }
+    val blurActive = backdrop != null && !backdrop.paused
     Box(
         modifier.floatShadow(c, shape).clip(shape)
             .then(if (backdrop != null) Modifier.onGloballyPositioned { origin = it.positionInRoot() } else Modifier),
     ) {
-        if (backdrop != null) {
+        if (blurActive) {
             Box(
                 Modifier.matchParentSize().graphicsLayer { renderEffect = GlassBlur; clip = true }
                     .drawBehind {
@@ -308,7 +315,7 @@ fun GlassSurface(
             )
         }
         Box(
-            Modifier.background(if (backdrop != null) c.glass else c.surface)
+            Modifier.background(if (blurActive) c.glass else c.surface.copy(alpha = 0.95f))
                 .border(0.5.dp, c.glassEdge, shape),
             content = content,
         )

@@ -5,9 +5,11 @@ import com.wangzan101.mika.R
 import com.wangzan101.mika.core.cap.mcp.HttpMcpEndpoint
 import com.wangzan101.mika.core.cap.mcp.LegacySseMcpEndpoint
 import com.wangzan101.mika.core.cap.mcp.McpCatalog
+import com.wangzan101.mika.core.cap.mcp.McpCatalogParser
 import com.wangzan101.mika.core.cap.mcp.McpOAuth
 import com.wangzan101.mika.core.cap.mcp.McpOAuthException
 import com.wangzan101.mika.core.cap.mcp.McpOAuthTokens
+import com.wangzan101.mika.core.cap.mcp.McpOnlineRegistry
 import com.wangzan101.mika.core.cap.mcp.McpPackageSpec
 import com.wangzan101.mika.core.cap.mcp.McpPreset
 import com.wangzan101.mika.core.cap.mcp.McpPresetResolver
@@ -113,9 +115,13 @@ class McpServerStore(
 ) {
     private val file = File(dir, "mcp-servers.json")
     private val secretsFile = File(dir, "mcp-server-secrets.bin")
+    private val onlineCacheFile = File(dir, "mcp-online-catalog.json")
     private val json = Json { prettyPrint = true; ignoreUnknownKeys = true; encodeDefaults = true }
     private val _servers = MutableStateFlow(loadServers())
     val servers: StateFlow<List<McpServerConfig>> = _servers.asStateFlow()
+    private val _onlinePresets = MutableStateFlow(loadOnlinePresets())
+    /** 联网市场拉取并缓存的开源 MCP 预设列表（含 Mika 精选免 Key 远程与官方开源包）。 */
+    val onlinePresets: StateFlow<List<McpPreset>> = _onlinePresets.asStateFlow()
     private val oauth = McpOAuth(http)
     private val tokenJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val fieldSecrets = McpFieldSecrets(::loadSecrets, ::saveSecrets)
@@ -175,9 +181,36 @@ class McpServerStore(
 
     @Synchronized fun secrets(configId: String): Map<String, String> = fieldSecrets.all(configId)
 
-    /** Build a config from a catalog preset and its non-secret field values. Secrets are supplied later. */
+    /** 按预设 id 查找：先找内置目录，再找联网市场缓存与精选开源预设。 */
+    fun findPreset(presetId: String): McpPreset? =
+        catalog.presets.find { it.id == presetId }
+            ?: _onlinePresets.value.find { it.id == presetId }
+            ?: McpOnlineRegistry.curatedOpenSource().find { it.id == presetId }
+
+    /** 联网从官方 MCP Registry 拉取最新开源服务目录（支持关键词检索），并更新本地缓存。 */
+    suspend fun refreshOnlineCatalog(query: String = ""): Result<List<McpPreset>> {
+        val fetched = McpOnlineRegistry.fetch(http, query = query)
+        fetched.onSuccess { list ->
+            val merged = synchronized(this) {
+                val byId = LinkedHashMap<String, McpPreset>()
+                list.forEach { byId[it.id] = it }
+                // 关键词检索时不丢失之前已加载的缓存项，以便用户点击任何历史卡片都能连接
+                if (query.isNotBlank()) {
+                    _onlinePresets.value.forEach { byId.putIfAbsent(it.id, it) }
+                }
+                val combined = byId.values.toList()
+                _onlinePresets.value = combined
+                saveOnlinePresets(combined)
+                combined
+            }
+            if (query.isBlank()) return Result.success(merged)
+        }
+        return fetched
+    }
+
+    /** Build a config from a catalog preset (bundled or online) and its non-secret field values. Secrets are supplied later. */
     fun presetConfig(presetId: String, values: Map<String, String>): Result<McpServerConfig> {
-        val preset = catalog.presets.find { it.id == presetId }
+        val preset = findPreset(presetId)
             ?: return Result.failure(IllegalArgumentException("unknown MCP preset $presetId"))
         val secretIds = preset.fields.filter { it.secret }.map { it.id }.toSet()
         val leaked = secretIds.intersect(values.keys)
@@ -563,6 +596,21 @@ class McpServerStore(
         if (!file.isFile) emptyList()
         else json.decodeFromString<List<McpServerConfig>>(file.readText())
     }.getOrDefault(emptyList())
+
+    private fun loadOnlinePresets(): List<McpPreset> {
+        val cached = runCatching {
+            if (!onlineCacheFile.isFile) emptyList()
+            else McpCatalogParser.parseLenient(onlineCacheFile.readText()).presets
+        }.getOrDefault(emptyList())
+        return if (cached.isNotEmpty()) cached else McpOnlineRegistry.curatedOpenSource()
+    }
+
+    private fun saveOnlinePresets(presets: List<McpPreset>) {
+        runCatching {
+            val wrapped = McpCatalog(McpCatalog.CurrentFormatVersion, presets)
+            atomicWrite(onlineCacheFile) { json.encodeToString(wrapped) }
+        }
+    }
 
     private fun saveConfigs(configs: List<McpServerConfig>) = atomicWrite(file) { json.encodeToString(configs) }
 

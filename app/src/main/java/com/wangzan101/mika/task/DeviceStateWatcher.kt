@@ -30,13 +30,20 @@ import kotlinx.coroutines.launch
 class DeviceStateWatcher(
     context: Context,
     private val topTaskId: (displayId: Int) -> Int,
+    /** 允许独立虚拟屏在主屏息屏且未加密锁屏 (!deviceLocked) 时继续运行，不因主屏熄灭而暂停。 */
+    private val allowScreenOffUnlocked: () -> Boolean,
 ) {
+    constructor(context: Context, topTaskId: (displayId: Int) -> Int) : this(context, topTaskId, { false })
     private val appContext = context.applicationContext
     private val power = appContext.getSystemService(PowerManager::class.java)
     private val keyguard = appContext.getSystemService(KeyguardManager::class.java)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val lock = LockState({ LockState.Reading(power.isInteractive, keyguard.isKeyguardLocked, keyguard.isDeviceLocked) }, scope)
+    private val lock = LockState(
+        read = { LockState.Reading(power.isInteractive, keyguard.isKeyguardLocked, keyguard.isDeviceLocked) },
+        scope = scope,
+        allowScreenOffUnlocked = allowScreenOffUnlocked,
+    )
     val locked: StateFlow<Boolean> = lock.locked
 
     // 只用广播当作「该重新看一眼」的信号,状态本身每次都从系统读,不靠广播顺序推断
@@ -104,7 +111,11 @@ class DeviceStateWatcher(
  * 先于设备解锁状态退下去(keyguardLocked 已变 false、deviceLocked 仍 true),若只看 keyguardLocked 会提前停轮询,
  * 任务就卡在「等你解锁手机」(#590 / #627)。
  */
-internal class LockState(private val read: () -> Reading, scope: CoroutineScope) {
+internal class LockState(
+    private val read: () -> Reading,
+    scope: CoroutineScope,
+    private val allowScreenOffUnlocked: () -> Boolean = { false },
+) {
     data class Reading(val interactive: Boolean, val keyguardLocked: Boolean, val deviceLocked: Boolean) {
         /**
          * 锁屏判定用 [android.app.KeyguardManager.isDeviceLocked](设备是否真被 PIN/图案/密码锁着),
@@ -113,15 +124,19 @@ internal class LockState(private val read: () -> Reading, scope: CoroutineScope)
          * [keyguardLocked] 仍保留,只用于判断锁屏界面是否还在退下去(要不要继续轮询重读)。
          */
         val locked get() = !interactive || deviceLocked
+
+        /** 当启用独立虚拟屏息屏直跑且未上设备密码锁时，主屏熄灭不再阻断虚拟屏操作。 */
+        fun effectiveLocked(allowScreenOff: Boolean): Boolean =
+            if (allowScreenOff) deviceLocked else locked
     }
 
     @Volatile private var last = read()
-    private val _locked = MutableStateFlow(last.locked)
+    private val _locked = MutableStateFlow(last.effectiveLocked(allowScreenOffUnlocked()))
     val locked: StateFlow<Boolean> = _locked.asStateFlow()
 
     fun refresh() {
         last = read()
-        _locked.value = last.locked
+        _locked.value = last.effectiveLocked(allowScreenOffUnlocked())
     }
 
     init {
@@ -131,7 +146,7 @@ internal class LockState(private val read: () -> Reading, scope: CoroutineScope)
                     refresh() // 订阅刚开始就重读一次,别让停更的旧值(漏掉的亮屏/解锁)多活一个轮询周期
                     while (watched) {
                         delay(DeviceStateWatcher.POLL_MS)
-                        if (last.locked) refresh()
+                        if (_locked.value || last.locked) refresh()
                     }
                 }
             }

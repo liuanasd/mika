@@ -153,6 +153,10 @@ fun ChatScreen(
     openDeskRun: (taskId: String, phase: com.wangzan101.mika.core.frontdesk.DeskTaskPhase) -> Unit = { _, _ -> },
     /** 右上角 ⋯ 里的「通话设置」。 */
     openCallSettings: () -> Unit = {},
+    /** 右上角 ⋯ 里的「MCP 服务与市场」。 */
+    openMcp: (() -> Unit)? = null,
+    /** 右上角 ⋯ 里的「睡眠挂机模式」。 */
+    onEnterSleepMode: (() -> Unit)? = null,
 ) {
     val checklistStore = checklists ?: (LocalContext.current.applicationContext as? MikaApp)?.savedChecklists
     val workflowRuntime = workflows ?: (LocalContext.current.applicationContext as? MikaApp)?.workflows
@@ -183,21 +187,6 @@ fun ChatScreen(
     val keptAny by vm.keptPage.collectAsState()
     // 只管这个对话留下的那一页
     val kept = keptAny?.takeIf { it.conversationId == ui.conversationId }
-    val live by frames.collectAsState()
-    val webLive by webOpen.collectAsState()
-    val pipInputLive by pipInput.collectAsState()
-    // 任务一结束虚拟屏就释放了;完成时小窗还要停留几秒打勾,继续显示最后一帧
-    var lastFrame by remember { mutableStateOf<Bitmap?>(null) }
-    var lastFrameWasWeb by remember { mutableStateOf(false) }
-    LaunchedEffect(live, webLive, ui.pip.mode) {
-        live?.let {
-            lastFrame = it
-            if (webLive) lastFrameWasWeb = true
-            else if (ui.pip.mode != PipMode.Done) lastFrameWasWeb = false
-        }
-    }
-    val frame = live ?: lastFrame.takeIf { ui.pip.visible && ui.pip.mode == PipMode.Done }
-    val webContent = if (ui.pip.mode == PipMode.Done) lastFrameWasWeb else webLive
     // 前台接的会话自己没有任务在跑时,小窗跟它派出去的事:在做或要你处理、有画面的几件里,要你处理的优先,再取最近动过的;
     // 让服务显示它,画面跟着换。放大、关掉记在页面里,按事情分开;不止一件在办时小窗上写是哪件
     val screenTasks by screens.collectAsState()
@@ -352,16 +341,18 @@ fun ChatScreen(
             else listState.animateScrollToItem(rowCount - 1)
         }
     }
-    // 流式文字增长时跟住底部；用户主动向上翻看过程时不拉回去。
-    LaunchedEffect(last?.draft?.length) {
-        if (last?.draft.isNullOrEmpty() || !followingTail || listState.isScrollInProgress) return@LaunchedEffect
+    // 流式文字增长时（后台草稿 draft 或前台回复 deskReply）跟住底部；用户主动向上翻看过程时不拉回去。
+    val streamingLen = (last?.draft?.length ?: 0) + (last?.deskReply?.length ?: 0)
+    val streamingActive = !last?.draft.isNullOrEmpty() || (!last?.deskReply.isNullOrEmpty() && last?.status == ExchangeStatus.Working)
+    LaunchedEffect(streamingLen) {
+        if (!streamingActive || !followingTail || listState.isScrollInProgress) return@LaunchedEffect
         val layout = listState.layoutInfo
         val end = layout.totalItemsCount - 1
-        val draft = layout.visibleItemsInfo.firstOrNull { it.index == end } ?: return@LaunchedEffect
-        val tailGap = draft.offset + draft.size - layout.viewportEndOffset
-        if (tailGap > with(density) { 240.dp.roundToPx() }) return@LaunchedEffect
+        val tail = layout.visibleItemsInfo.firstOrNull { it.index == end } ?: return@LaunchedEffect
+        val tailGap = tail.offset + tail.size - layout.viewportEndOffset
+        if (tailGap <= 0 || tailGap > with(density) { 280.dp.roundToPx() }) return@LaunchedEffect
         val viewport = layout.viewportEndOffset - layout.viewportStartOffset
-        val offset = (draft.size - viewport + with(density) { 12.dp.roundToPx() }).coerceAtLeast(0)
+        val offset = (tail.size - viewport + with(density) { 12.dp.roundToPx() }).coerceAtLeast(0)
         listState.scrollToItem(end, offset)
     }
 
@@ -378,6 +369,13 @@ fun ChatScreen(
 
     val c = MikaTheme.colors
     val backdrop = rememberGlassBackdrop()
+    // 滚动期间暂停离屏磨砂重录，确保高刷屏拖动与惯性跟手无卡顿。
+    LaunchedEffect(listState, backdrop) {
+        if (backdrop == null) return@LaunchedEffect
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            backdrop.paused = scrolling
+        }
+    }
     /** 长按了的那条消息;菜单开着(收起的动画放完才清掉)。 */
     var menu by remember { mutableStateOf<MessageTarget?>(null) }
     var queueActions by remember(ui.conversationId) { mutableStateOf<com.wangzan101.mika.task.QueuedFollowUp?>(null) }
@@ -510,6 +508,8 @@ fun ChatScreen(
                                 onRecords = { showRecords = true },
                                 onTasks = { showTasks = true },
                                 onCallSettings = openCallSettings,
+                                onMcp = openMcp,
+                                onSleepMode = onEnterSleepMode,
                                 bare = true,
                             )
                         }
@@ -694,12 +694,12 @@ fun ChatScreen(
         DeskTasksSheet(items, titles, onPick = { showTasks = false; openDeskTask(it.taskId) }, onDismiss = { showTasks = false })
     }
 
-        if (!screenDocked) AgentPip(
+        if (!screenDocked) ChatPipHost(
             pip = pip,
-            frame = frame,
-            webContent = webContent,
-            pipInput = pipInputLive,
-            soundOn = pipSoundOn.collectAsState().value,
+            frames = frames,
+            webOpen = webOpen,
+            pipInput = pipInput,
+            pipSoundOn = pipSoundOn,
             operateEnabled = pipOperateEnabled,
             reduceMotion = reduceMotion,
             topInset = topHeight.toFloat(),
@@ -934,6 +934,64 @@ private fun LazyListState.nearTail(thresholdPx: Int): Boolean {
 }
 
 // ---------- 空对话 ----------
+
+/**
+ * 独立的悬浮小窗宿主:将高频虚拟屏帧流 [frames] 隔离在最小重组边界内，
+ * 避免每帧刷新触发整个聊天列表、玻璃顶栏与输入栏重组导致滑动不跟手。
+ */
+@Composable
+private fun ChatPipHost(
+    pip: PipUi,
+    frames: StateFlow<Bitmap?>,
+    webOpen: StateFlow<Boolean>,
+    pipInput: StateFlow<com.wangzan101.mika.cap.phone.display.PipInput?>,
+    pipSoundOn: StateFlow<Boolean>,
+    operateEnabled: Boolean,
+    reduceMotion: Boolean,
+    topInset: Float,
+    bottomInset: Float,
+    onExpand: () -> Unit,
+    onCollapse: () -> Unit,
+    onClose: () -> Unit,
+    onReopen: () -> Unit,
+    onToggleSound: () -> Unit,
+    onAttention: () -> Unit,
+    label: String?,
+) {
+    val live by frames.collectAsState()
+    val webLive by webOpen.collectAsState()
+    val pipInputLive by pipInput.collectAsState()
+    val soundOn by pipSoundOn.collectAsState()
+    var lastFrame by remember { mutableStateOf<Bitmap?>(null) }
+    var lastFrameWasWeb by remember { mutableStateOf(false) }
+    LaunchedEffect(live, webLive, pip.mode) {
+        live?.let {
+            lastFrame = it
+            if (webLive) lastFrameWasWeb = true
+            else if (pip.mode != PipMode.Done) lastFrameWasWeb = false
+        }
+    }
+    val frame = live ?: lastFrame.takeIf { pip.visible && pip.mode == PipMode.Done }
+    val webContent = if (pip.mode == PipMode.Done) lastFrameWasWeb else webLive
+    AgentPip(
+        pip = pip,
+        frame = frame,
+        webContent = webContent,
+        pipInput = pipInputLive,
+        soundOn = soundOn,
+        operateEnabled = operateEnabled,
+        reduceMotion = reduceMotion,
+        topInset = topInset,
+        bottomInset = bottomInset,
+        onExpand = onExpand,
+        onCollapse = onCollapse,
+        onClose = onClose,
+        onReopen = onReopen,
+        onToggleSound = onToggleSound,
+        onAttention = onAttention,
+        label = label,
+    )
+}
 
 /** 跳到一张任务卡片后的短暂高亮:哪个对话、哪一行;[at] 让连点同一张也重新计时。 */
 private data class CardFlash(val conversationId: String?, val key: String, val at: Long)

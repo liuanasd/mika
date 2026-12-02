@@ -2,8 +2,9 @@
 
 package com.wangzan101.mika.chat.ui
 
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.exponentialDecay
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.gestures.AnchoredDraggableState
@@ -48,7 +49,7 @@ import kotlin.math.abs
 import kotlin.math.max
 
 internal const val CHAT_DRAWER_OPEN_FRACTION = 0.4f
-private const val MIN_FLING_FRACTION = 0.15f
+private const val MIN_FLING_FRACTION = 0.10f
 
 /** Material 抽屉没有可配置的距离阈值;保留同样的锚点拖动,以展开行程的 40% 为分界。 */
 @Stable
@@ -63,8 +64,8 @@ internal class ChatDrawerState(initial: DrawerValue, density: Density) {
             // 才能始终以绝对展开位置 40% 分界,避免 45% 展开、55% 反而回弹。
             distance * if (isCurrentAnchorOpen()) 1f - CHAT_DRAWER_OPEN_FRACTION else CHAT_DRAWER_OPEN_FRACTION
         },
-        velocityThreshold = { with(this.density) { 400.dp.toPx() } },
-        snapAnimationSpec = tween<Float>(256, easing = MikaMotion.Decelerate),
+        velocityThreshold = { with(this.density) { 320.dp.toPx() } },
+        snapAnimationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 480f),
         decayAnimationSpec = exponentialDecay(),
     )
     private fun isCurrentAnchorOpen(): Boolean = drag.currentValue == DrawerValue.Open
