@@ -64,6 +64,8 @@ class DeskChatDeps(
     val warmUp: () -> Unit = {},
     /** 前台这一轮发送/派单结束后释放预热计数（已有后台任务在跑时服务自动续持，不中断任务）。 */
     val releaseWarmUp: () -> Unit = {},
+    /** 旁路审计回调：记录前台回话命中的模型、耗时与成败原因，永不阻塞主链路。 */
+    val onAudit: (runId: String, model: String?, durationMs: Long, ok: Boolean, detail: String?) -> Unit = { _, _, _, _, _ -> },
 )
 
 /**
@@ -436,10 +438,17 @@ internal class DeskChatOps(
             withContext(NonCancellable) { persist(Turn(text, reply.toString(), DeskTurn.STATUS, runId = runId, atMs = startedAt, deskTasks = tasks)) }
             throw e
         } catch (e: Exception) {
-            failure = e.message ?: e::class.simpleName ?: "error"
+            failure = when (e) {
+                is com.wangzan101.mika.core.model.ModelError -> com.wangzan101.mika.core.agent.userReason(e)
+                else -> e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName ?: "error"
+            }
         }
         current = null
         val spoken = reply.toString()
+        val elapsedMs = (vm.clock() - startedAt).coerceAtLeast(0L)
+        runCatching {
+            deps.onAudit(runId, brain.modelName, elapsedMs, failure == null, failure ?: spoken.take(80).ifEmpty { "ok" })
+        }
         update(runId) {
             it.copy(deskReply = spoken, status = failure?.let(ExchangeStatus::Failed) ?: ExchangeStatus.Done(spoken, null))
         }

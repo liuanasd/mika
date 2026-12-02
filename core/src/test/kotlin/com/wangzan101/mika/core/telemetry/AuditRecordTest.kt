@@ -77,6 +77,16 @@ class AuditRecordTest {
                 detail = "failed: timeout",
             ),
             AuditEvent(
+                tsMs = 4500L,
+                kind = "op",
+                opName = "desk.reply",
+                status = "error",
+                runId = "desk:1",
+                durationMs = 10_000L,
+                model = "kaggle-qwen3-coder-30b",
+                detail = "连接模型服务失败(读取响应超时)",
+            ),
+            AuditEvent(
                 tsMs = 5000L,
                 kind = "res",
                 opName = "resource.sample",
@@ -105,10 +115,11 @@ class AuditRecordTest {
         )
 
         val summary = AuditAnalyzer.analyze(events, snap, nowMs = 7000L)
-        assertEquals(4, summary.totalOps)
+        assertEquals(5, summary.totalOps)
         assertEquals(720.5, summary.peakPssMb, 0.01)
-        assertEquals(1, summary.modelStats.size)
-        assertEquals("qwen3-coder-30b", summary.modelStats.first().model)
+        assertEquals(2, summary.modelStats.size)
+        assertTrue(summary.modelStats.any { it.model == "qwen3-coder-30b" })
+        assertTrue(summary.modelStats.any { it.model == "kaggle-qwen3-coder-30b" })
         assertEquals(1, summary.toolStats.size)
         assertEquals(2, summary.toolStats.first().failures)
         assertTrue(summary.alerts.any { it.contains("内存偏高") })
@@ -117,6 +128,7 @@ class AuditRecordTest {
         assertTrue(summary.alerts.any { it.contains("模型慢响应") })
         assertTrue(summary.alerts.any { it.contains("工具高频失败") })
         assertTrue(summary.alerts.any { it.contains("异常结束") })
+        assertTrue(summary.alerts.any { it.contains("前台聊天回话失败") })
 
         val report = AuditAnalyzer.formatReport(summary)
         assertTrue(report.contains("Mika 运行与资源行为审计报告"))

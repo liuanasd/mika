@@ -164,7 +164,7 @@ object AuditAnalyzer {
             )
         }.sortedByDescending { it.calls }
 
-        val modelGroups = ops.filter { it.opName == "gen_ai.chat" && !it.model.isNullOrBlank() }
+        val modelGroups = ops.filter { (it.opName == "gen_ai.chat" || it.opName == "desk.reply") && !it.model.isNullOrBlank() }
             .groupBy { it.model!! }
         val modelStats = modelGroups.map { (model, list) ->
             val durs = list.mapNotNull { it.durationMs }
@@ -206,6 +206,10 @@ object AuditAnalyzer {
         val failedTasks = ops.count { it.opName == "task.end" && it.status != "ok" }
         if (failedTasks > 0) {
             alerts += "近期任务异常结束：$failedTasks 次"
+        }
+        val failedDesk = ops.count { it.opName == "desk.reply" && it.status != "ok" }
+        if (failedDesk > 0) {
+            alerts += "前台聊天回话失败：$failedDesk 次"
         }
 
         return AuditSummary(

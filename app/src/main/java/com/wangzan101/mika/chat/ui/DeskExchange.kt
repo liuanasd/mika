@@ -92,7 +92,10 @@ private fun DeskReply(ex: Exchange, key: String, conversationId: String?, reduce
             }
         }
         if (ex.status is ExchangeStatus.Failed) {
-            Text(stringResource(R.string.desk_reply_failed), Modifier.padding(top = 2.dp), style = MikaType.Caption, color = c.ink3)
+            val reason = ex.status.reason.trim()
+            val text = if (reason.isNotEmpty()) "${stringResource(R.string.desk_reply_failed)}（$reason）"
+                else stringResource(R.string.desk_reply_failed)
+            Text(text, Modifier.padding(top = 2.dp), style = MikaType.Caption, color = c.ink3)
         }
     }
 }

@@ -140,13 +140,15 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
                 tools[tname]["failures"] += 1
             if isinstance(dur, (int, float)):
                 tools[tname]["durations"].append(int(dur))
-        elif name == "gen_ai.chat":
+        elif name in ("gen_ai.chat", "desk.reply"):
             mname = str(e.get("model") or "unknown")
             models[mname]["calls"] += 1
             if isinstance(dur, (int, float)):
                 models[mname]["latencies"].append(int(dur))
             models[mname]["in_tokens"] += int(e.get("inputTokens") or 0)
             models[mname]["out_tokens"] += int(e.get("outputTokens") or 0)
+            if name == "desk.reply" and status != "ok":
+                failed_tasks += 1
         elif name.startswith("state:"):
             states[name.split(":", 1)[1]] += 1
         elif name == "task.end":

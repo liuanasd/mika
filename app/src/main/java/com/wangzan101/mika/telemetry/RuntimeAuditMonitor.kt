@@ -159,6 +159,30 @@ class RuntimeAuditMonitor(
         record(audit)
     }
 
+    /** 旁路记录前台聊天回话（含实际命中的模型名、延迟与失败原因，不阻塞主链路）。 */
+    fun recordDeskCall(
+        runId: String,
+        model: String?,
+        durationMs: Long,
+        ok: Boolean,
+        detail: String? = null,
+    ) {
+        record(
+            AuditEvent(
+                tsMs = System.currentTimeMillis(),
+                kind = "op",
+                opName = "desk.reply",
+                status = if (ok) {
+                    if (durationMs >= AuditAnalyzer.SLOW_LLM_MS) "warn" else "ok"
+                } else "error",
+                runId = runId,
+                durationMs = durationMs,
+                model = model?.takeIf { it.isNotBlank() },
+                detail = detail?.take(160),
+            ),
+        )
+    }
+
     /** 立即采样一次当前进程资源与 UI 帧指标并刷新汇总报告。 */
     fun sampleNow() {
         scope.launch(Dispatchers.IO) { sampleResources(persist = true) }

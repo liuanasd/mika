@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.frontdesk
 
+import com.wangzan101.mika.core.agent.RetryPolicy
 import com.wangzan101.mika.core.agent.Turn
 import com.wangzan101.mika.core.model.Author
 import com.wangzan101.mika.core.model.ChatModel
@@ -35,6 +36,9 @@ interface ReplyContext {
 
 /** The conversational brain: the "think" step of a standard call, and the front desk that talks while tasks run behind it. */
 interface DeskBrain {
+    /** 供审计与诊断记录的模型标识；未实现时为 null。 */
+    val modelName: String? get() = null
+
     /** Answers [userText]; cancelled when the user starts talking again. */
     suspend fun reply(userText: String, ctx: ReplyContext)
 
@@ -70,7 +74,11 @@ class LlmBrain(
     private val log: (String) -> Unit = { System.err.println(it) },
     /** Whether requests from this brain update [ConversationUsage.latest]. */
     private val recordRequest: Boolean = true,
+    /** 前台聊天遇偶发网络/断流/网关 5xx 或 408 时自动短退避重试，避免一次抖动就提示无法回话。 */
+    private val retryPolicy: RetryPolicy = RetryPolicy(maxRetries = 2, baseMs = 1_200, maxBackoffMs = 3_500),
+    private val sleepMs: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
 ) : DeskBrain {
+    override val modelName: String get() = model.name
     private val history = mutableListOf<Message>()
     private val opening = StringBuilder()
     private val lock = Any()
@@ -180,37 +188,68 @@ class LlmBrain(
         val requestContext: CoroutineContext =
             if (recordRequest && currentCoroutineContext()[ConversationMeter] != null) ConversationMeter.MainRequest(step)
             else EmptyCoroutineContext
-        if (model !is StreamingChatModel) {
-            val reply = withContext(requestContext) { model.complete(prompt, messages, tools) }
-            reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { ctx.say(it) }
-            return reply.parts
-        }
-        return coroutineScope {
-            val texts = Channel<String>(Channel.CONFLATED)
-            var spoken = 0
-            val speaker = launch {
-                for (full in texts) {
-                    // A failover restarts the stream from empty; what was already said stays said.
-                    if (full.length < spoken) spoken = 0
-                    if (full.length > spoken) {
-                        val delta = full.substring(spoken)
-                        spoken = full.length
-                        ctx.say(delta)
+        var retries = 0
+        while (true) {
+            if (model !is StreamingChatModel) {
+                val reply = try {
+                    withContext(requestContext) { model.complete(prompt, messages, tools) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val wait = retryPolicy.delayFor(e, retries)
+                    if (wait != null) {
+                        retries++
+                        log("desk retry #$retries (${model.name}) in ${wait}ms after ${e::class.simpleName}: ${e.message}")
+                        sleepMs(wait)
+                        continue
                     }
+                    throw e
                 }
+                reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { ctx.say(it) }
+                return reply.parts
             }
+            var spoken = 0
             val reply = try {
-                withContext(requestContext) {
-                    model.completeStreaming(prompt, messages, tools) { full -> texts.trySend(full) }
+                coroutineScope {
+                    val texts = Channel<String>(Channel.CONFLATED)
+                    val speaker = launch {
+                        for (full in texts) {
+                            // A failover restarts the stream from empty; what was already said stays said.
+                            if (full.length < spoken) spoken = 0
+                            if (full.length > spoken) {
+                                val delta = full.substring(spoken)
+                                spoken = full.length
+                                ctx.say(delta)
+                            }
+                        }
+                    }
+                    val result = try {
+                        withContext(requestContext) {
+                            model.completeStreaming(prompt, messages, tools) { full -> texts.trySend(full) }
+                        }
+                    } finally {
+                        texts.close()
+                    }
+                    speaker.join()
+                    result
                 }
-            } finally {
-                texts.close()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 仅在首字尚未上屏时自动重试，保证既能抵御跨境偶发断流/超时，又绝不会把同一段话重复说两遍。
+                val wait = if (spoken == 0) retryPolicy.delayFor(e, retries) else null
+                if (wait != null) {
+                    retries++
+                    log("desk stream retry #$retries (${model.name}) in ${wait}ms after ${e::class.simpleName}: ${e.message}")
+                    sleepMs(wait)
+                    continue
+                }
+                throw e
             }
-            speaker.join()
             // Text the stream never surfaced (a provider that only returns it at the end) is spoken now.
             val text = reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
             if (text.length > spoken && text.isNotBlank()) ctx.say(text.substring(spoken))
-            reply.parts
+            return reply.parts
         }
     }
 
