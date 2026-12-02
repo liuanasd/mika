@@ -204,7 +204,10 @@ internal class DeskChatOps(
         override fun said(fragment: String): String? {
             val w = fragment.trim().ifEmpty { return null }
             current?.takeIf { w in it }?.let { return it }
-            return said.lastOrNull { w in it }
+            said.lastOrNull { w in it }?.let { return it }
+            // 用户发短指令（如「继续投递」「继续」）时，模型常结合跨会话背景把 words 扩写成完整任务描述：
+            // 只要本轮用户原话（>=2字）完整包含在模型传入的 words 中，即确认是本轮用户亲口发起的指令，交出用户本轮原话。
+            return current?.takeIf { it.length >= 2 && it in w }
         }
 
         override fun saidNow(fragment: String): String? {
@@ -489,9 +492,25 @@ internal class DeskChatOps(
 
         override suspend fun callTool(name: String, arguments: JsonObject): JsonObject {
             flushNow()
+            val t0 = vm.clock()
             val result = exec.execute(name, arguments)
             val status = result.string("status")
             val taskId = result.string("task_id")
+            val reason = result.string("reason")
+            val ok = status == "started" || status == "queued" || status == "ok" || status == "already_dispatched"
+            runCatching {
+                deps.onAudit(
+                    runId,
+                    "tool:$name",
+                    (vm.clock() - t0).coerceAtLeast(0L),
+                    ok,
+                    buildString {
+                        append("status=${status ?: "unknown"}")
+                        if (taskId != null) append(" task=$taskId")
+                        if (reason != null) append(" reason=$reason")
+                    },
+                )
+            }
             if (name == DeskTools.DISPATCH && taskId != null && (status == "started" || status == "queued")) {
                 tasks += taskId
                 update(runId) { it.copy(deskTasks = it.deskTasks + taskId) }

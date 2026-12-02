@@ -42,7 +42,14 @@ class DeskToolExecutor(
     private suspend fun dispatch(args: JsonObject): JsonObject {
         val fragment = args.scalar("words").orEmpty()
         val words = verifiedWords(args) ?: return wordsRejected()
-        val note = args.scalar("note").orEmpty()
+        val rawNote = args.scalar("note").orEmpty()
+        // 模型把跨会话背景补写进 words 时（例如用户只说了「继续投递」，模型填了「继续投递C++实习」），
+        // verifiedWords 核对后交出用户原话，同时把模型补写的上下文保留到 note，既保住校验防线又不丢背景。
+        val note = when {
+            rawNote.isNotBlank() -> rawNote
+            fragment.isNotBlank() && fragment.trim() != words.trim() && words in fragment -> fragment.trim()
+            else -> ""
+        }
         val title = args.scalar("title")?.ifBlank { null } ?: fragment.take(DESK_LINE_MAX_CHARS)
         // 查重看前台要的是哪件(摘的那段、备注、标题):一句话可以派几件,各件带的整句相同
         val asked = listOf(fragment.trim(), note.trim(), title.trim()).joinToString("\n")

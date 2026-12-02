@@ -1036,4 +1036,24 @@ class DeskChatOpsTest {
         assertEquals(1, afterNotice.latest?.step)
         assertTrue(afterNotice.latest!!.runtime > 0)
     }
+
+    @Test fun shortUserCommandExpandedInDispatchWordsStillVerifies() = runTest {
+        val toolResults = mutableListOf<JsonObject?>()
+        val brain = ScriptBrain({ _, ctx ->
+            toolResults += ctx.callTool(
+                DeskTools.DISPATCH,
+                dispatch("继续投递C++实习（上限150个）", "继续投递C++实习"),
+            )
+            ctx.say("已开始继续投递。")
+        })
+        val h = harness(brain)
+        h.vm.openConversation("c")
+        runCurrent()
+
+        assertTrue(h.vm.send("继续投递", ok))
+        runCurrent()
+
+        assertEquals(listOf("started"), toolResults.map { it!!["status"].toString().trim('"') })
+        assertEquals(listOf("继续投递"), h.port.dispatched)
+    }
 }
