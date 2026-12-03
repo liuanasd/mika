@@ -21,12 +21,12 @@ import com.wangzan101.mika.cap.phone.display.FrameMath
 internal object ChangeWait {
     const val POLL_MS = 150L
     const val QUIET_MS = 320L
-    const val SETTLED_QUIET_MS = 160L
-    const val PROBE_MS = 500L
-    const val CAP_MS = 2_200L
-    /** 帧差分短轮询档位: 每 80ms 快速检测一次, 最长 900ms, 提升高刷机点击响应速度。 */
-    const val FAST_POLL_MS = 80L
-    const val FAST_CAP_MS = 900L
+    const val SETTLED_QUIET_MS = 140L
+    const val PROBE_MS = 550L
+    const val CAP_MS = 2_500L
+    /** 帧差分快检档位: 每 60ms 检测一次, 上限 650ms, 避免无效点击空等 2.5s 拖垮节奏。 */
+    const val FAST_POLL_MS = 60L
+    const val FAST_CAP_MS = 650L
     private const val MIN_SLEEP_MS = 10L
 
     /**

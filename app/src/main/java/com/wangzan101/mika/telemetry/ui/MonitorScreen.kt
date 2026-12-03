@@ -246,6 +246,21 @@ fun MonitorScreen(
                     onClick = { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.openOriginOsAutostart(context) },
                 )
             }
+            val pocketPrefs = remember { context.getSharedPreferences(com.wangzan101.mika.pocket.PocketGuardManager.PREFS, android.content.Context.MODE_PRIVATE) }
+            val pocketEnabled = remember(res.sampledAtMs) { pocketPrefs.getBoolean(com.wangzan101.mika.pocket.PocketGuardManager.ENABLED, false) }
+            val sensorsOk = remember { com.wangzan101.mika.pocket.PocketGuardManager.sensorsAvailable(context) }
+            ListRow(
+                MikaIcons.ListChecks,
+                "口袋防误触保护（${if (pocketEnabled) "已开启" else "未开启"}）",
+                subtitle = if (sensorsOk) "移开遮挡 0.6s 自动解除 · 口袋极暗省电 · 单手右滑 45% 秒退" else "设备缺少距离/光线传感器",
+                detail = "点击一键切换开关（后台跑任务期间生效）",
+                onClick = {
+                    val next = !pocketPrefs.getBoolean(com.wangzan101.mika.pocket.PocketGuardManager.ENABLED, false)
+                    pocketPrefs.edit().putBoolean(com.wangzan101.mika.pocket.PocketGuardManager.ENABLED, next).apply()
+                    monitor.sampleNow()
+                    Toast.makeText(context, if (next) "已开启 Aura 口袋防误触" else "已关闭 Aura 口袋防误触", Toast.LENGTH_SHORT).show()
+                },
+            )
             ListRow(
                 MikaIcons.Link,
                 "本地技能库 / Intent 直达 / 视觉定位双栈",

@@ -110,9 +110,10 @@ class ModelRouter(
         const val TROUBLE_STEPS = 2
         /** 连续无进展达到该步数时升级主模型，单步无进展先保持轻量模型。 */
         const val NO_PROGRESS_ESCALATION_STEPS = 2
-        /** 轻量模型给出这些调用(还有 do_steps)时不执行,这一步改问主模型:放弃、确认、接管、追问、沙箱命令、root 命令都由主模型决定。 */
+        /** 轻量模型给出这些调用(还有 do_steps)时不执行,这一步改问主模型:放弃、确认、接管、追问、沙箱命令、root 命令都由主模型决定。
+         * 只读采集（Verb.Collect / phone_collect）允许轻量模型直接执行，避免 7s+ 轻量误拒返工。 */
         private val MAIN_ONLY_VERBS = setOf(Verb.EndNotDone, Verb.RequestConfirmation, Verb.HandToUser, Verb.AskUser, Verb.HandleObstacle,
-            Verb.PhoneRun, Verb.Collect, Verb.PhoneFind, Verb.PhoneDialog, Verb.PhoneGesture, Verb.PhoneCommand,
+            Verb.PhoneRun, Verb.PhoneFind, Verb.PhoneDialog, Verb.PhoneGesture, Verb.PhoneCommand,
             // 以 root 身份跑的是模型写的命令,和 phone_system_command 一样只让主模型写
             Verb.RootCommand) +
             // 沙箱里跑的是模型写的命令:只让主模型写

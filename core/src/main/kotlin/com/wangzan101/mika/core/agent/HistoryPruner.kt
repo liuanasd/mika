@@ -102,7 +102,7 @@ object HistoryPruner {
             if (m.author == Author.User) m else {
                 var msgChanged = false
                 val parts = m.parts.map { p ->
-                    if (p is Part.ToolResult && "\"tree\":[" in p.content) {
+                    if (p is Part.ToolResult && ("\"tree\":[" in p.content || "\"treeChanges\":{" in p.content)) {
                         val slimmed = stripTreeField(p.content)
                         if (slimmed != p.content) {
                             msgChanged = true
@@ -122,13 +122,13 @@ object HistoryPruner {
         var touched = false
         val mapped = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(obj.size)
         for ((k, v) in obj) {
-            if (k == "tree" && v is JsonArray) {
+            if ((k == "tree" && v is JsonArray) || (k == "treeChanges" && v is JsonObject)) {
                 touched = true
                 continue
             }
-            if (k == SCREEN && v is JsonObject && v["tree"] is JsonArray) {
+            if (k == SCREEN && v is JsonObject && (v["tree"] is JsonArray || v["treeChanges"] is JsonObject)) {
                 touched = true
-                mapped[k] = JsonObject(v.filterKeys { it != "tree" })
+                mapped[k] = JsonObject(v.filterKeys { it != "tree" && it != "treeChanges" })
                 continue
             }
             mapped[k] = v

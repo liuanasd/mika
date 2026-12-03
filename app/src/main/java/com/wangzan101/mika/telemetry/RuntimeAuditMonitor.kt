@@ -130,15 +130,22 @@ class RuntimeAuditMonitor(
             is RunEvent.ToolResult -> {
                 val failed = e.resultJson.contains("\"ok\":false")
                 val pending = pendingSteps.remove("$runId:${e.step}")
-                val waitMs = e.waitMs.coerceAtLeast(0L)
+                val t = e.timing
+                val waitMs = (e.waitMs.coerceAtLeast(0L) + (t?.settleMs ?: 0L).coerceAtLeast(0L))
                 val isPerceiveTool = e.tool in PERCEIVE_TOOLS
-                val rawActMs = (e.durationMs - waitMs).coerceAtLeast(0L)
+                val measuredPerceive = ((t?.readMs ?: 0L) + (t?.shotMs ?: 0L)).coerceAtLeast(0L)
+                val rawNonWait = (e.durationMs - waitMs).coerceAtLeast(0L)
                 val perceiveMs = when {
-                    isPerceiveTool -> rawActMs
-                    e.resultJson.contains("\"screen\":") -> (rawActMs / 4L).coerceAtMost(220L)
+                    measuredPerceive > 0L -> measuredPerceive
+                    isPerceiveTool -> rawNonWait
+                    e.resultJson.contains("\"screen\":") -> (rawNonWait / 4L).coerceAtMost(220L)
                     else -> 0L
                 }
-                val actMs = if (isPerceiveTool) 0L else (rawActMs - perceiveMs).coerceAtLeast(0L)
+                val actMs = when {
+                    isPerceiveTool -> 0L
+                    (t?.gestureMs ?: 0L) > 0L -> t!!.gestureMs!!
+                    else -> (rawNonWait - perceiveMs).coerceAtLeast(0L)
+                }
                 val llmMs = pending?.llmMs ?: 0L
                 recordStepTiming(
                     runId = runId,

@@ -130,17 +130,23 @@ class PocketGuardManager(private val context: Context) : SensorEventListener, Gu
         if (!monitoring) return
         val service = ScreenAccessibility.instance.value
         if (guard != null && owner !== service) { removeGuard(); detector.failed() }
+        val nowMs = SystemClock.elapsedRealtime()
         val ready = !distance.isNaN() && !lux.isNaN() && proximity != null
-        val covered = ready && distance < proximity!!.maximumRange && lux < 5f
+        val covered = ready && distance < proximity!!.maximumRange && lux < DARK_LUX_THRESHOLD
         val away = ready && distance >= proximity!!.maximumRange
         if (!covered) completionGate?.cancel()
-        if (!guardSuspended && settings.getBoolean(ENABLED, false) && detector.update(covered, ready, away, SystemClock.elapsedRealtime())) {
+        // 移开遮挡并持续 600ms 未再遮挡时自动退出防误触，无需每次手动拖动滑块
+        if (guard != null && detector.shouldAutoDismiss(covered, ready, away, nowMs)) {
+            removeGuard()
+            return
+        }
+        if (!guardSuspended && settings.getBoolean(ENABLED, false) && detector.update(covered, ready, away, nowMs)) {
             if (service == null || !showGuard(service)) detector.failed()
         }
     }
 
     private fun isCovered(): Boolean = monitoring && !distance.isNaN() && !lux.isNaN() &&
-        proximity != null && distance < proximity.maximumRange && lux < 5f
+        proximity != null && distance < proximity.maximumRange && lux < DARK_LUX_THRESHOLD
     private fun needsLock(): Boolean = context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
         context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
 
@@ -199,6 +205,8 @@ class PocketGuardManager(private val context: Context) : SensorEventListener, Gu
         val params = WindowManager.LayoutParams(-1, -1, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_FULLSCREEN or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
+        // 口袋遮挡期间将亮度压至最低，防发烫省电，退出遮罩时系统自动恢复原亮度
+        params.screenBrightness = 0.01f
         if (Build.VERSION.SDK_INT >= 30) {
             params.setFitInsetsTypes(0)
             params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -228,6 +236,7 @@ class PocketGuardManager(private val context: Context) : SensorEventListener, Gu
         const val PREFS = "pocket_guard"
         const val ENABLED = "enabled"
         const val LOCK_ON_COMPLETION = "lock_on_completion"
+        private const val DARK_LUX_THRESHOLD = 8f
         private const val TAG = "MikaPocketGuard"
 
         fun sensorsAvailable(context: Context): Boolean {
@@ -269,38 +278,80 @@ private class GuardView(context: Context, private val dismiss: () -> Unit) : Vie
     }
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val left = dp(24f); val right = width - dp(24f); val bottom = height - dp(32f); val top = bottom - dp(66f)
-        paint.color = 0xdd18202b.toInt(); canvas.drawRoundRect(left, top, right, bottom, dp(33f), dp(33f), paint)
+        // 1. 深空半透遮罩：清晰告知处于防误触状态，避免用户误以为手机卡死无响应
+        canvas.drawColor(0xCC090D18.toInt())
+
+        // 2. 居中 Aura 防误触提示徽标与说明
+        val cy = height * 0.42f
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(2.5f)
+        paint.color = 0xFF38BDF8.toInt()
+        canvas.drawCircle(width / 2f, cy - dp(42f), dp(22f), paint)
+        paint.style = Paint.Style.FILL
         paint.color = Color.WHITE
-        paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 16f, resources.displayMetrics)
         paint.textAlign = Paint.Align.CENTER
-        val label = tr(R.string.pocket_guard_exit)
-        val availableWidth = (right - left - dp(140f)).coerceAtLeast(0f)
+        paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 20f, resources.displayMetrics)
+        canvas.drawText("Aura 防误触保护中", width / 2f, cy + dp(12f), paint)
+        paint.color = 0xB8CBD5E1.toInt()
+        paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13.5f, resources.displayMetrics)
+        canvas.drawText("移开顶部遮挡自动退出 · 后台任务持续运行中", width / 2f, cy + dp(38f), paint)
+
+        // 3. 底部高容错极光解锁滑轨（单手滑动 45% 即可解锁）
+        val left = dp(24f); val right = width - dp(24f); val bottom = height - dp(40f); val top = bottom - dp(66f)
+        val trackRadius = dp(33f)
+        val maxSlide = (right - left - dp(62f)).coerceAtLeast(1f)
+        val slideOffset = if (dragging) (currentX - startX).coerceIn(0f, maxSlide) else 0f
+        val progress = (slideOffset / maxSlide).coerceIn(0f, 1f)
+
+        paint.color = 0xE6141C2F.toInt()
+        canvas.drawRoundRect(left, top, right, bottom, trackRadius, trackRadius, paint)
+        if (slideOffset > dp(4f)) {
+            paint.color = 0x6638BDF8.toInt()
+            canvas.drawRoundRect(left, top, left + dp(62f) + slideOffset, bottom, trackRadius, trackRadius, paint)
+        }
+
+        paint.color = if (progress >= UNLOCK_RATIO) 0xFF38BDF8.toInt() else Color.WHITE
+        paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 15.5f, resources.displayMetrics)
+        paint.textAlign = Paint.Align.CENTER
+        val label = if (progress >= UNLOCK_RATIO) "松手即可退出防误触" else tr(R.string.pocket_guard_exit)
+        val availableWidth = (right - left - dp(120f)).coerceAtLeast(0f)
         if (paint.measureText(label) > availableWidth && availableWidth > 0f) {
             paint.textSize *= availableWidth / paint.measureText(label)
         }
         val textBaseline = (top + bottom - paint.fontMetrics.ascent - paint.fontMetrics.descent) / 2
-        canvas.drawText(label, width / 2f + dp(15f), textBaseline, paint)
-        paint.color = 0xff77d9b1.toInt()
-        val cx = left + dp(31f) + if (dragging) (currentX - startX).coerceIn(0f, right - left - dp(62f)) else 0f
+        canvas.drawText(label, width / 2f + dp(14f), textBaseline, paint)
+
+        paint.color = if (progress >= UNLOCK_RATIO) 0xFF38BDF8.toInt() else 0xFF6366F1.toInt()
+        val cx = left + dp(31f) + slideOffset
         canvas.drawCircle(cx, (top + bottom) / 2, dp(25f), paint)
-        paint.color = 0xff123027.toInt(); paint.textSize = dp(24f)
+        paint.color = Color.WHITE; paint.textSize = dp(24f)
         canvas.drawText("›", cx, (top + bottom) / 2 + dp(8f), paint)
     }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val left = dp(24f); val bottom = height - dp(32f); val top = bottom - dp(66f)
+        val left = dp(24f); val right = width - dp(24f); val bottom = height - dp(40f); val top = bottom - dp(66f)
+        val maxSlide = (right - left - dp(62f)).coerceAtLeast(1f)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                dragging = event.x in left..(left + dp(72f)) && event.y in top..bottom
+                // 放宽起始触控热区（水平 96dp + 垂直 ±16dp），单手拇指更易抓取
+                dragging = event.x in (left - dp(12f))..(left + dp(96f)) && event.y in (top - dp(16f))..(bottom + dp(16f))
+                if (dragging) performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
                 startX = event.x; currentX = event.x; invalidate()
             }
             MotionEvent.ACTION_MOVE -> if (dragging) { currentX = event.x; invalidate() }
             MotionEvent.ACTION_UP -> {
-                if (dragging && event.x - startX > width * .6f) dismiss()
+                if (dragging && (event.x - startX) >= maxSlide * UNLOCK_RATIO) {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM)
+                    dismiss()
+                }
                 dragging = false; invalidate()
             }
             MotionEvent.ACTION_CANCEL -> { dragging = false; invalidate() }
         }
         return true
+    }
+
+    companion object {
+        private const val UNLOCK_RATIO = 0.45f
     }
 }

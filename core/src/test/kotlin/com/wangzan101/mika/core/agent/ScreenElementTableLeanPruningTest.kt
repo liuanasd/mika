@@ -101,4 +101,46 @@ class ScreenElementTableLeanPruningTest {
             leanTokens <= rawTokens * 0.60,
         )
     }
+
+    @Test
+    fun leanModeStripsVerboseTreeChangesFromIncrementalScreenDiffs() {
+        val diffObj = buildJsonObject {
+            put("ok", true)
+            put("changed", false)
+            putJsonObject("screen") {
+                put("snapshotId", "p26")
+                put("base", "p25")
+                put("currentApp", "com.hpbr.bosszhipin")
+                put("full", false)
+                putJsonArray("added") {
+                    addJsonObject {
+                        put("ref", "@e1000")
+                        put("role", "RelativeLayout")
+                        put("name", "搜索")
+                    }
+                }
+                putJsonObject("treeChanges") {
+                    putJsonArray("updated") {
+                        repeat(12) { idx ->
+                            addJsonObject {
+                                put("path", "w4366/0/0/0/0/0/0/0/0/0/0/1/0/0/0/0/$idx")
+                                putJsonObject("node") {
+                                    put("role", "TextView")
+                                    put("ref", "@e100$idx")
+                                    put("clickable", true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val legacy = ScreenElementTable.text(diffObj, enabled = true, lean = false)
+        val lean = ScreenElementTable.text(diffObj, enabled = true, lean = true)
+
+        assertTrue(legacy.contains("\"treeChanges\""))
+        assertFalse("Lean mode must strip treeChanges on incremental diffs", lean.contains("\"treeChanges\""))
+        assertTrue("Structured added elements must stay intact", lean.contains("@e1000"))
+        assertTrue("Expected >50% token drop on incremental diff", TokenEstimate.of(lean) < TokenEstimate.of(legacy) * 0.5)
+    }
 }
