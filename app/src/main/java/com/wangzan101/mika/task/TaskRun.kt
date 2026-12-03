@@ -742,9 +742,15 @@ class TaskRun(
             lendPage(a, m, ph, web)
             val pr = assemblePrompt(a, priorTurns)
             val t = assembleTools(a, m, ph, mem, rec, pr, web)
-            val agent = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)
+            val (agent, metricsSink) = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)
             assembleTakeover(a, agent, ph, t)
-            val end = withContext(a.tally) { agent.run(pr.runSpec, inbox) }
+            val end = try {
+                withContext(a.tally) { agent.run(pr.runSpec, inbox) }
+            } finally {
+                // 任务结束（正常与异常都算）时汇总本任务的计量并记一行日志；写线程随之关闭。
+                try { Log.i(TAG, metricsSink.recorder.summary(pr.runSpec.goal)) } catch (e: Exception) { }
+                try { metricsSink.close() } catch (e: Exception) { }
+            }
             resultReadyAtMs = SystemClock.elapsedRealtime()
             return end.also { manualControl.awaitAutomatic(); usedGroups = agent.usedGroups.toList() }.let(::localizeTaskFailure).let(::withRetestHint)
         } finally {

@@ -1,7 +1,7 @@
 package com.wangzan101.mika.core.agent
 
-import kotlin.test.assertEquals
-import kotlin.test.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StepMetricsTest {
@@ -26,7 +26,7 @@ class StepMetricsTest {
             "taskId", "step", "capture_ms", "llm_rtt_ms", "action_ms", "wait_ms",
             "sent_image", "image_bytes", "clickable_nodes", "history_images", "prompt_tokens", "completion_tokens",
         )
-        for (key in expected) assertTrue(line.contains("\"$key\":"), "missing key $key")
+        for (key in expected) assertTrue("missing key $key", line.contains("\"$key\":"))
 
         assertTrue(line.contains("\"taskId\":\"task-a\""))
         assertTrue(line.contains("\"step\":0"))

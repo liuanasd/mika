@@ -148,6 +148,9 @@ class AgentLoop(
     val flags: SpeedFlags = SpeedFlags.OFF,
     /** 事件时间与耗时用的钟;测试里换成假时钟。 */
     internal val clock: () -> Long = System::currentTimeMillis,
+    internal val metrics: StepMetricsRecorder = StepMetricsRecorder(),
+    internal val settledWaiter: UiSettledWaiter? = null,
+    internal val isSettled: (() -> Boolean)? = null,
     /** 大小模型分工;只在 flags.lightSteps 打开时用。 */
     router: ModelRouter? = null,
     /** UI 对话第一次要用工具时的独立意图判断；null 保留评测与其他入口的原行为。 */
@@ -516,8 +519,12 @@ class AgentLoop(
             replayOpening()
             openingMark("replay")
             for (step in 1..maxSteps) {
-                val end = runStep(step)
-                if (end != null) return end
+                try {
+                    val end = runStep(step)
+                    if (end != null) return end
+                } finally {
+                    try { metrics.endStep() } catch (e: Exception) { }
+                }
             }
             appendSteers(history, inbox)
             offer.refresh()
@@ -537,11 +544,14 @@ class AgentLoop(
         }
 
         private suspend fun runStep(step: Int): TaskState? {
+            try { metrics.startStep(task, step) } catch (e: Exception) { }
+            val captureStart = now()
             appendSteers(history, inbox)
             if (maxSteps != Int.MAX_VALUE) TurnPolicy.beforeStep(TurnSnapshot(step, maxSteps))?.let { history += ctx.notice(it.source, it.text) }
             appendRuntimeState(history, place, labels, step, progress.pending(step, afterFirstTool = firstToolStep == step - 1))
             _state.value = TaskState.Running(step, note, progress = progress.state(step))
             offer.refresh()
+            try { metrics.markCapture(now() - captureStart) } catch (e: Exception) { }
             var asked = now()
             // 开局耗时在等用户交还控制之前记:手动接管的时间不算进开局
             reportOpening()
@@ -595,6 +605,7 @@ class AgentLoop(
             val retryWaitMs = caller.lastRetryWaitMs
             val repliedAtMs = now()
             val latencyMs = repliedAtMs - asked - retryWaitMs
+            try { metrics.markLlm(latencyMs) } catch (e: Exception) { }
             // 随调用写的字是进度说明,界面上的实时那一行先用它
             val narration = text.takeIf { !calls.isEmpty && it.isNotEmpty() }
             _state.value = TaskState.Running(step, note, tool, progress = progress.state(step), reason = reason, narration = narration,
@@ -622,7 +633,7 @@ class AgentLoop(
             return if (first == null) {
                 handleAnswer(step, calls, text, reply.stopReason, used.name, thinkingChars, ::recordReply)
             } else {
-                handleTool(step, calls, first, reason, narration, ::recordReply)
+                handleTool(step, calls, first, reason, narration, ::recordReply, reply.usage?.inputTokens ?: 0, reply.usage?.outputTokens ?: 0)
             }
         }
 
@@ -710,6 +721,8 @@ class AgentLoop(
             reason: String?,
             narration: String?,
             recordReply: (String?) -> Unit,
+            promptTokens: Int = 0,
+            completionTokens: Int = 0,
         ): TaskState? {
             emptyNudged = false
             leakNudged = false
@@ -816,6 +829,26 @@ class AgentLoop(
                 is ActionOutcome.Ran -> action
             }
             val exec = ran.exec
+            try {
+                metrics.markAction(ran.durationMs)
+                val waiter = settledWaiter
+                val settled = isSettled
+                val waitedMs = if (waiter != null && settled != null) {
+                    when (val r = waiter.awaitSettled(settled)) {
+                        is UiSettledWaiter.Result.Settled -> r.waitedMs
+                        is UiSettledWaiter.Result.Timeout -> r.waitedMs
+                    }
+                } else 0L
+                metrics.markWait(waitedMs)
+                metrics.setStepInfo(
+                    sentImage = ran.picture != null,
+                    imageBytes = ran.picture?.size ?: 0,
+                    clickableNodes = ran.seen?.elements?.count { it.clickable } ?: 0,
+                    historyImages = history.sumOf { m -> m.parts.count { it is Part.Image } },
+                    promptTokens = promptTokens,
+                    completionTokens = completionTokens,
+                )
+            } catch (e: Exception) { }
             val noNewData = newData.after(verb, exec)
             if (noNewData) emit(RunEvent.State(now(), "no_new_data", NewDataTracker.LIMIT.toString()))
             if (verb == Verb.HandToUser && (args["reason"] as? JsonPrimitive)?.contentOrNull == PAYMENT) paymentHandedOver = true
