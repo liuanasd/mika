@@ -83,16 +83,16 @@ class NetProxy(private val source: () -> String) {
      * 针对移动网络与 VPN(如 Clash Meta TUN)做了抗超时加固:
      * - 使用独立 HTTP/1.1 连接而非单连接 HTTP/2 多路复用，避免任一慢流/VPN 断流把多个并发会话和模型探测整条链路拖死；
      * - IPv4 优先 DNS(保留 IPv6 兜底)，规避移动网双栈下 VPN 不通 IPv6 导致的建连黑洞超时；
-     * - 放宽单主机并发上限至 16、空闲保活缩至 30s、建连超时 20s，支持多会话并发且不复用死套接字。
+     * - 放宽单主机并发上限至 16、空闲保活 90s（避免多步任务间 30s 断连触发跨海 1.3s 冷 TLS 握手，网络切换时仍由 [evictConnections] 立即清空）、写超时 60s 保障弱网截图上传。
      */
     fun client(builder: OkHttpClient.Builder = OkHttpClient.Builder()): OkHttpClient =
         builder
             .connectTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .protocols(listOf(Protocol.HTTP_1_1))
             .dns(IPv4FirstDns)
-            .connectionPool(ConnectionPool(16, 30, TimeUnit.SECONDS))
+            .connectionPool(ConnectionPool(16, 90, TimeUnit.SECONDS))
             .dispatcher(Dispatcher().apply {
                 maxRequests = 64
                 maxRequestsPerHost = 16

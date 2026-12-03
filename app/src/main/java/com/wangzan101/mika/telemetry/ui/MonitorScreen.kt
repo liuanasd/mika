@@ -26,6 +26,7 @@ import com.wangzan101.mika.ui.theme.MikaIcons
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 /**
  * 本地运行与资源行为监控页（只读旁路视图，不干扰任何现有任务或聊天流程）。
@@ -209,6 +210,63 @@ fun MonitorScreen(
                         first = idx == 0,
                     )
                 }
+            }
+        }
+
+        GroupLabel("模型链路一键测速（DNS / TLS / 首包 TTFB）")
+        val probeScope = androidx.compose.runtime.rememberCoroutineScope()
+        val probing = remember { androidx.compose.runtime.mutableStateOf(false) }
+        val probeReport = remember {
+            androidx.compose.runtime.mutableStateOf<com.wangzan101.mika.core.net.EndpointLatencyProbe.Report?>(null)
+        }
+        val activeMainCfg = remember(res.sampledAtMs) {
+            runCatching {
+                val store = com.wangzan101.mika.settings.ProviderStore.get(context)
+                val mainId = store.roles.value.main
+                val configs = store.configs.value
+                configs.firstOrNull { it.id == mainId } ?: configs.firstOrNull()
+            }.getOrNull()
+        }
+        GroupCard {
+            val endpointLabel = activeMainCfg?.let { "${it.name.ifBlank { it.model }} · ${it.baseUrl}" }
+                ?: "尚未配置主模型接口"
+            val report = probeReport.value
+            ListRow(
+                MikaIcons.Link,
+                if (probing.value) "正在测速（冷建连 + 热复用）…" else "当前主模型链路",
+                subtitle = report?.summaryLine() ?: endpointLabel,
+                detail = report?.diagnosis
+                    ?: "点击下方按钮实测当前接口 DNS/TCP/TLS/首包 TTFB，快速区分「网络慢」还是「模型推理慢」",
+                first = true,
+            )
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MikaButton(
+                    if (probing.value) "测速中…" else "一键测速当前链路",
+                    {
+                        val baseUrl = activeMainCfg?.baseUrl.orEmpty()
+                        if (baseUrl.isBlank()) {
+                            Toast.makeText(context, "请先在设置中配置主模型接口", Toast.LENGTH_SHORT).show()
+                            return@MikaButton
+                        }
+                        if (probing.value) return@MikaButton
+                        probing.value = true
+                        probeScope.launch {
+                            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                com.wangzan101.mika.core.net.EndpointLatencyProbe.probe(
+                                    com.wangzan101.mika.settings.ProviderStore.modelHttp,
+                                    baseUrl,
+                                )
+                            }
+                            probeReport.value = result
+                            probing.value = false
+                        }
+                    },
+                    Modifier.weight(1f),
+                    size = ButtonSize.Small,
+                )
             }
         }
 
