@@ -75,6 +75,18 @@ data class ModelAuditStat(
     val peakTps: Double = 0.0,
 )
 
+/** 单步四阶段耗时拆解统计（感知 / 模型 / 动作 / 等待）。 */
+@Serializable
+data class StepTimingStat(
+    val steps: Int,
+    val avgPerceiveMs: Long,
+    val avgLlmMs: Long,
+    val avgActMs: Long,
+    val avgWaitMs: Long,
+    val p95TotalMs: Long,
+    val visionSteps: Int,
+)
+
 @Serializable
 data class AuditSummary(
     val generatedAtMs: Long,
@@ -86,6 +98,7 @@ data class AuditSummary(
     val peakJavaHeapMb: Double,
     val alerts: List<String>,
     val latestResource: ResourceSnapshot?,
+    val stepTiming: StepTimingStat? = null,
 )
 
 /** 滚动 NDJSON 审计日志存储（单文件上限 2 MiB，满额自动轮转，任何 IO 失败静默降级）。 */
@@ -235,6 +248,29 @@ object AuditAnalyzer {
             alerts += "前台聊天回话失败：$failedDesk 次"
         }
 
+        val stepEvents = ops.filter { it.opName == "step.timing" }
+        val stepTiming = if (stepEvents.isEmpty()) null else {
+            val n = stepEvents.size
+            val perceives = stepEvents.map { (it.metrics["perceive_ms"] ?: 0.0).toLong() }
+            val llms = stepEvents.map { (it.metrics["llm_ms"] ?: 0.0).toLong() }
+            val acts = stepEvents.map { (it.metrics["act_ms"] ?: 0.0).toLong() }
+            val waits = stepEvents.map { (it.metrics["wait_ms"] ?: 0.0).toLong() }
+            val totals = stepEvents.map {
+                (it.metrics["total_ms"] ?: ((it.metrics["perceive_ms"] ?: 0.0) + (it.metrics["llm_ms"] ?: 0.0) + (it.metrics["act_ms"] ?: 0.0) + (it.metrics["wait_ms"] ?: 0.0))).toLong()
+            }.sorted()
+            val p95Idx = ((totals.size - 1) * 0.95).toInt().coerceIn(0, totals.lastIndex)
+            val visionCount = stepEvents.count { (it.metrics["vision"] ?: 0.0) >= 0.5 }
+            StepTimingStat(
+                steps = n,
+                avgPerceiveMs = perceives.sum() / n,
+                avgLlmMs = llms.sum() / n,
+                avgActMs = acts.sum() / n,
+                avgWaitMs = waits.sum() / n,
+                p95TotalMs = totals[p95Idx],
+                visionSteps = visionCount,
+            )
+        }
+
         return AuditSummary(
             generatedAtMs = nowMs,
             totalOps = ops.size,
@@ -245,6 +281,7 @@ object AuditAnalyzer {
             peakJavaHeapMb = peakJava,
             alerts = alerts,
             latestResource = latestRes,
+            stepTiming = stepTiming,
         )
     }
 
@@ -257,6 +294,10 @@ object AuditAnalyzer {
             appendLine("设备状态: 电量 ${if (r.batteryPct >= 0) "${r.batteryPct}%" else "未知"}${if (r.charging) "(充电中)" else ""} | 温控 ${r.thermalStatus} | 亮屏=${r.screenInteractive} | 活跃任务=${r.activeTasks} | 虚拟屏=${r.activeVirtualDisplays}")
         }
         appendLine("统计操作总数: ${summary.totalOps} | 告警数: ${summary.totalAlerts}")
+        summary.stepTiming?.let { st ->
+            appendLine("\n[单步四阶段耗时拆解 (${st.steps} 步)]")
+            appendLine("- 感知均 ${st.avgPerceiveMs}ms | 模型均 ${st.avgLlmMs}ms | 动作均 ${st.avgActMs}ms | 等待均 ${st.avgWaitMs}ms | 总计 P95 ${st.p95TotalMs}ms | 视觉步 ${st.visionSteps}/${st.steps}")
+        }
         if (summary.alerts.isNotEmpty()) {
             appendLine("\n[异常告警]")
             summary.alerts.forEach { appendLine("- $it") }

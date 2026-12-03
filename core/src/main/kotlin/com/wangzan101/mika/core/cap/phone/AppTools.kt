@@ -246,8 +246,23 @@ private suspend fun skipSplashAd(ctx: ToolContext, p: String, opened: ActionResu
     ctx.phone.splashWatch?.cancel()
     val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext().minusKey(kotlinx.coroutines.Job) + kotlinx.coroutines.SupervisorJob())
     ctx.phone.splashWatch = SplashAdSkipper.watch(scope, ctx.phone.screen, p) { ctx.sessions[ctx.phone.id]?.movedByMika() }
-    if (tapped.isEmpty()) return r
-    return ToolExecution(JsonObject(r.content + ("splashAdSkipped" to JsonPrimitive(tapped.size))), changed = r.changed)
+    // 本地干扰弹窗免疫器：识别升级/领券/好评/青少年模式等非敏感遮罩，免大模型往返秒关
+    var popupDismissed: String? = null
+    val peekSnap = ctx.session.peek()
+    if (peekSnap != null) {
+        PopupAutoDismisser.findCandidate(peekSnap)?.let { cand ->
+            if (ctx.phone.screen.tapRef(cand.ref, peekSnap.snapshotId) is ActionResult.Ok) {
+                popupDismissed = cand.reason
+                ctx.sessions[ctx.phone.id]?.movedByMika()
+            }
+        }
+    }
+    if (tapped.isEmpty() && popupDismissed == null) return r
+    val extra = buildMap<String, kotlinx.serialization.json.JsonElement> {
+        if (tapped.isNotEmpty()) put("splashAdSkipped", JsonPrimitive(tapped.size))
+        if (popupDismissed != null) put("popupDismissed", JsonPrimitive(popupDismissed))
+    }
+    return ToolExecution(JsonObject(r.content + extra), changed = r.changed)
 }
 
 /** 到了前台却读不到窗口(安全窗口、启动画面……):照实说,免得模型以为没打开又去启动。 */

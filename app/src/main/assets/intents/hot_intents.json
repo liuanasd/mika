@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "shortcuts": [
+    {
+      "id": "sys_wifi",
+      "keywords": ["打开wifi设置", "连wifi", "切换wifi", "wifi设置"],
+      "action": "android.settings.WIFI_SETTINGS",
+      "description": "直达系统 Wi-Fi 设置页"
+    },
+    {
+      "id": "sys_bluetooth",
+      "keywords": ["打开蓝牙设置", "连蓝牙", "蓝牙设置"],
+      "action": "android.settings.BLUETOOTH_SETTINGS",
+      "description": "直达系统蓝牙设置页"
+    },
+    {
+      "id": "sys_a11y",
+      "keywords": ["无障碍设置", "打开无障碍"],
+      "action": "android.settings.ACCESSIBILITY_SETTINGS",
+      "description": "直达系统无障碍设置页"
+    },
+    {
+      "id": "sys_battery",
+      "keywords": ["电池优化设置", "忽略电池优化"],
+      "action": "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS",
+      "description": "直达电池优化白名单设置"
+    },
+    {
+      "id": "sys_alarms",
+      "keywords": ["查看闹钟", "打开闹钟列表"],
+      "action": "android.intent.action.SHOW_ALARMS",
+      "description": "直达系统闹钟列表"
+    },
+    {
+      "id": "alipay_scan",
+      "keywords": ["支付宝扫一扫", "打开支付宝扫码"],
+      "action": "android.intent.action.VIEW",
+      "uri": "alipays://platformapi/startapp?saId=10000007",
+      "packageName": "com.eg.android.AlipayGphone",
+      "description": "在虚拟屏直达支付宝扫一扫"
+    },
+    {
+      "id": "alipay_paycode",
+      "keywords": ["支付宝付款码", "打开付款码"],
+      "action": "android.intent.action.VIEW",
+      "uri": "alipays://platformapi/startapp?appId=20000056",
+      "packageName": "com.eg.android.AlipayGphone",
+      "description": "直达支付宝付款码"
+    },
+    {
+      "id": "amap_home",
+      "keywords": ["高德地图导航", "打开高德地图"],
+      "action": "android.intent.action.VIEW",
+      "uri": "androidamap://rootmap?sourceApplication=aura",
+      "packageName": "com.autonavi.minimap",
+      "description": "在虚拟屏直达高德地图首页"
+    },
+    {
+      "id": "meituan_home",
+      "keywords": ["打开美团", "美团外卖"],
+      "action": "android.intent.action.VIEW",
+      "uri": "imeituan://www.meituan.com/home",
+      "packageName": "com.sankuai.meituan",
+      "description": "在虚拟屏直达美团首页"
+    },
+    {
+      "id": "taobao_cart",
+      "keywords": ["淘宝购物车", "打开淘宝购物车"],
+      "action": "android.intent.action.VIEW",
+      "uri": "taobao://cart.m.taobao.com/my_cart.htm",
+      "packageName": "com.taobao.taobao",
+      "description": "在虚拟屏直达淘宝购物车"
+    },
+    {
+      "id": "jd_home",
+      "keywords": ["打开京东", "京东首页"],
+      "action": "android.intent.action.VIEW",
+      "uri": "openapp.jdmobile://virtual",
+      "packageName": "com.jingdong.app.mall",
+      "description": "在虚拟屏直达京东"
+    },
+    {
+      "id": "bilibili_home",
+      "keywords": ["打开b站", "打开哔哩哔哩"],
+      "action": "android.intent.action.VIEW",
+      "uri": "bilibili://root",
+      "packageName": "tv.danmaku.bili",
+      "description": "在虚拟屏直达 B 站"
+    }
+  ]
+}

@@ -127,6 +127,7 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
     models: dict[str, dict[str, Any]] = defaultdict(
         lambda: {"calls": 0, "latencies": [], "in_tokens": 0, "out_tokens": 0, "tps_list": [], "timed_out": 0, "timed_ms": 0}
     )
+    step_timings: list[dict[str, float]] = []
     states: dict[str, int] = defaultdict(int)
     failed_tasks = 0
     succeeded_tasks = 0
@@ -135,7 +136,16 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
         name = str(e.get("opName", ""))
         status = str(e.get("status", "ok"))
         dur = e.get("durationMs")
-        if name.startswith("execute_tool:"):
+        if name == "step.timing":
+            m = e.get("metrics") or {}
+            p = float(m.get("perceive_ms", 0.0))
+            l = float(m.get("llm_ms", 0.0))
+            a = float(m.get("act_ms", 0.0))
+            w = float(m.get("wait_ms", 0.0))
+            tot = float(m.get("total_ms", p + l + a + w))
+            vis = float(m.get("vision", 0.0))
+            step_timings.append({"perceive": p, "llm": l, "act": a, "wait": w, "total": tot, "vision": vis})
+        elif name.startswith("execute_tool:"):
             tname = name.split(":", 1)[1]
             tools[tname]["calls"] += 1
             if status != "ok":
@@ -229,6 +239,21 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
     if failed_tasks > 0:
         alerts.append(f"TASK_FAILURES: {failed_tasks} failed / {succeeded_tasks} succeeded")
 
+    step_timing_summary = None
+    if step_timings:
+        n_st = len(step_timings)
+        totals = sorted(x["total"] for x in step_timings)
+        p95_total = int(totals[int((n_st - 1) * 0.95)])
+        step_timing_summary = {
+            "steps": n_st,
+            "avg_perceive_ms": int(sum(x["perceive"] for x in step_timings) / n_st),
+            "avg_llm_ms": int(sum(x["llm"] for x in step_timings) / n_st),
+            "avg_act_ms": int(sum(x["act"] for x in step_timings) / n_st),
+            "avg_wait_ms": int(sum(x["wait"] for x in step_timings) / n_st),
+            "p95_total_ms": p95_total,
+            "vision_steps": sum(1 for x in step_timings if x["vision"] >= 0.5),
+        }
+
     return {
         "schema": "mika.otel.audit/v1",
         "generated_at_ms": int(time.time() * 1000),
@@ -236,6 +261,7 @@ def analyze_events(events: list[dict[str, Any]], device_live: dict[str, Any] | N
         "total_ops": len(ops),
         "total_resource_samples": len(res_samples),
         "tasks": {"succeeded": succeeded_tasks, "failed": failed_tasks},
+        "step_timing": step_timing_summary,
         "models": model_summary,
         "tools": tool_summary[:15],
         "states": dict(states),
@@ -289,6 +315,14 @@ def render_human(report: dict[str, Any]) -> str:
             lines.append(f"  ! {a}")
     else:
         lines.append("\n[ALERTS] None (Healthy)")
+    if report.get("step_timing"):
+        st = report["step_timing"]
+        lines.append("\n[STEP TIMING BREAKDOWN (4 PHASES)]")
+        lines.append(
+            f"  steps={st['steps']} | perceive={st['avg_perceive_ms']}ms | llm={st['avg_llm_ms']}ms | "
+            f"act={st['avg_act_ms']}ms | wait={st['avg_wait_ms']}ms | p95_total={st['p95_total_ms']}ms | "
+            f"vision={st['vision_steps']}/{st['steps']}"
+        )
     if report["models"]:
         lines.append("\n[MODEL CALLS & TPS]")
         for m in report["models"]:

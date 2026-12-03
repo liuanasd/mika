@@ -201,19 +201,30 @@ class AgentDisplay(
     }
 
     /**
-     * 最新一帧的紧凑 JPEG (quality 60-70, 目标 50-100KB); 跳过高开销 PNG 编解码。
-     * 超出 [maxBytes] 时自动降档质量至 55，保证单图体积可控。
+     * 最新一帧的紧凑 JPEG（先等比缩放到短边 ≤720 / 长边 ≤1280，再按 quality 65/55 压至目标 ≤90KB）；
+     * 跳过高开销全分辨率 PNG 编解码，并在 finally 中严格回收所有临时 Bitmap。
      */
-    fun latestFrameJpeg(quality: Int = DEFAULT_JPEG_QUALITY, maxBytes: Int = MAX_JPEG_BYTES): ByteArray? {
+    fun latestFrameJpeg(
+        quality: Int = DEFAULT_JPEG_QUALITY,
+        maxBytes: Int = MAX_JPEG_BYTES,
+        maxShortEdge: Int = MODEL_MAX_SHORT_EDGE,
+        maxLongEdge: Int = MODEL_MAX_LONG_EDGE,
+    ): ByteArray? {
         val crop = latestFrameBitmap() ?: return null
+        var scaled: Bitmap? = null
         return try {
+            val (tw, th) = FrameMath.computeScaledSize(crop.width, crop.height, maxShortEdge, maxLongEdge)
+            val target = if (tw < crop.width || th < crop.height) {
+                Bitmap.createScaledBitmap(crop, tw, th, true).also { scaled = it }
+            } else crop
             val q0 = quality.coerceIn(50, 75)
-            var bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, q0, it) }.toByteArray()
+            var bytes = ByteArrayOutputStream().also { target.compress(Bitmap.CompressFormat.JPEG, q0, it) }.toByteArray()
             if (bytes.size > maxBytes && q0 > 55) {
-                bytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 55, it) }.toByteArray()
+                bytes = ByteArrayOutputStream().also { target.compress(Bitmap.CompressFormat.JPEG, 55, it) }.toByteArray()
             }
             bytes
         } finally {
+            scaled?.recycle()
             crop.recycle()
         }
     }
@@ -263,7 +274,9 @@ class AgentDisplay(
         private const val IMAGE_READER_MAX_IMAGES = 4
         private const val DEFAULT_PREVIEW_LIMIT = 480
         private const val DEFAULT_JPEG_QUALITY = 65
-        private const val MAX_JPEG_BYTES = 100 * 1024
+        private const val MAX_JPEG_BYTES = 90 * 1024
+        private const val MODEL_MAX_SHORT_EDGE = 720
+        private const val MODEL_MAX_LONG_EDGE = 1280
 
         /** 最近一次采样的活跃 AI 虚拟屏实际输出帧率（供监控面板与审计脚本旁路读取）。 */
         @Volatile var activeDisplayFps: Double = 0.0

@@ -129,6 +129,18 @@ fun MonitorScreen(
             }
         }
 
+        summary.stepTiming?.let { st ->
+            GroupLabel("单步四阶段耗时拆解（共 ${st.steps} 步）")
+            GroupCard {
+                ListRow(
+                    MikaIcons.Clock,
+                    "感知 ${st.avgPerceiveMs}ms · 模型 ${st.avgLlmMs}ms · 动作 ${st.avgActMs}ms · 等待 ${st.avgWaitMs}ms",
+                    subtitle = "单步总耗时 P95：${st.p95TotalMs}ms · 触发截屏视觉步：${st.visionSteps}/${st.steps}",
+                    first = true,
+                )
+            }
+        }
+
         if (summary.modelStats.isNotEmpty()) {
             GroupLabel("模型调用与 TPS 吞吐统计")
             GroupCard {
@@ -198,6 +210,48 @@ fun MonitorScreen(
                     )
                 }
             }
+        }
+
+        GroupLabel("OriginOS / 后台保活与直达能力自检")
+        val keepAlive = remember(res.sampledAtMs) { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.inspect(context) }
+        val skillCount = remember(res.sampledAtMs) {
+            runCatching { com.wangzan101.mika.skills.SqliteSkillStore.shared(context).count() }.getOrDefault(0)
+        }
+        val intentCount = remember(res.sampledAtMs) {
+            runCatching { com.wangzan101.mika.cap.phone.AndroidHotIntentLoader(context).shortcuts().size }.getOrDefault(0)
+        }
+        val groundingCfg = remember(res.sampledAtMs) {
+            com.wangzan101.mika.settings.FeatureFlags.get(context).groundingConfig()
+        }
+        GroupCard {
+            ListRow(
+                MikaIcons.ListChecks,
+                "后台保活自检（${keepAlive.readyCount}/${keepAlive.totalChecks} 项就绪）",
+                subtitle = "电池白名单=${if (keepAlive.ignoringBatteryOpt) "已开" else "待开"} · 悬浮窗=${if (keepAlive.overlayGranted) "已开" else "待开"} · 无障碍=${if (keepAlive.accessibilityAlive) "存活" else "未开"}",
+                detail = if (keepAlive.isOriginOsDevice) "检测到 vivo/OriginOS：点此前往电池优化，建议同时在多任务页下拉锁卡" else "点击前往系统电池优化白名单设置",
+                first = true,
+                onClick = { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.openBatteryOptimization(context) },
+            )
+            if (keepAlive.isOriginOsDevice) {
+                ListRow(
+                    MikaIcons.Clock,
+                    "OriginOS 后台高耗电允许（防息屏冻结）",
+                    subtitle = "点击直达「后台高耗电管理」勾选 Aura",
+                    onClick = { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.openOriginOsHighPower(context) },
+                )
+                ListRow(
+                    MikaIcons.Clock,
+                    "OriginOS 自启动管理（防重启断联）",
+                    subtitle = "点击直达「自启动管理」开启 Aura",
+                    onClick = { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.openOriginOsAutostart(context) },
+                )
+            }
+            ListRow(
+                MikaIcons.Link,
+                "本地技能库 / Intent 直达 / 视觉定位双栈",
+                subtitle = "SQLite 技能：$skillCount 条 · 热更新直达：$intentCount 条",
+                detail = if (groundingCfg.isConfigured) "视觉定位模型：${groundingCfg.model}" else "视觉定位模型：未单独配置（自动零报错回退主规划模型）",
+            )
         }
 
         GroupLabel("内置监控脚本与日志文件")

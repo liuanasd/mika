@@ -234,7 +234,17 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
 
     suspend fun waitStable(timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext true
-        screen.withEventClock { clock -> clock.awaitQuiet(AndroidScreen.QUIET_MS, timeoutMs) }
+        val eventFlow = screen.a11y.eventsFor(screen.displayId)
+            .filter { it.eventType and AndroidScreen.IGNORED_EVENTS == 0 }
+            .map { Unit }
+        EventDrivenSettler.awaitSettled(
+            events = eventFlow,
+            now = SystemClock::uptimeMillis,
+            sleep = { delay(it) },
+            quietMs = EventDrivenSettler.DEFAULT_QUIET_MS,
+            minWaitMs = EventDrivenSettler.DEFAULT_MIN_WAIT_MS,
+            capMs = timeoutMs.coerceAtLeast(0L),
+        ).settled
     }
 
     /** 这块虚拟屏的下一条界面事件(悬停一类不算);屏还没开时等满时限。 */

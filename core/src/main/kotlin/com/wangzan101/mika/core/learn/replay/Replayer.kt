@@ -83,11 +83,19 @@ class Replayer(
             step.before.packageName?.let { if (snap.packageName != it) return diverged("the foreground app is not $it", seen) }
             val names = snap.elements.map { it.name.trim() }.toSet()
             val need = minOf(2, step.before.texts.size)
-            if (step.before.texts.count { it in names } < need) return diverged("the page before the action does not match", seen)
+            val matchedAnchors = step.before.texts.count { it in names }
+            if (matchedAnchors < need) return diverged("the page before the action does not match", seen)
+            // 遇非预期弹窗遮挡时立即中断回放，交还大模型或弹窗处理器接管，绝不盲点
+            if (com.wangzan101.mika.core.cap.phone.PopupAutoDismisser.findCandidate(snap) != null) {
+                return diverged("an unexpected popup appeared on screen", seen)
+            }
+            val strongAnchors = step.before.packageName != null && snap.packageName == step.before.packageName &&
+                step.before.texts.size >= 2 && matchedAnchors == step.before.texts.size
 
             val args = build(step, choice.slots) ?: return diverged("the slots in the arguments cannot be filled", seen)
             val target = step.target?.let { sel ->
-                find(snap, sel, choice.slots) ?: return diverged("the target element is not unique or not found", seen)
+                find(snap, sel, choice.slots, allowCoordFallback = strongAnchors)
+                    ?: return diverged("the target element is not unique or not found", seen)
             }
             if (verb == Verb.Tap && target == null) return diverged("the tap has no target to check", seen)
             // 链接只开参考资料里此刻还在的:资料改过,路线里记着的链接就不再放行
@@ -183,12 +191,28 @@ class Replayer(
      * 在当前屏里按选择器找唯一的目标。名字为空不比名字;`{n}` 先换成槽值。
      * 记录时唯一、现在却不止一个:页面已不是那时的样子(如列表里多了同名条目),不认。
      * 记录时就不唯一:取同序号的那个,且只有它离记录时的位置不超过屏宽 15% 才认。
+     * 当 [allowCoordFallback] 为 true（前台包名与全部 ≥2 个页面锚点完全吻合）且按节点文本/ID 未找到时，
+     * 允许在同角色可交互元素中以紧致相对坐标半径（[COORD_FALLBACK_RADIUS]）做唯一兜底命中。
      */
-    private fun find(s: ScreenSnapshot, sel: Selector, slots: List<String>): UiElement? {
+    private fun find(s: ScreenSnapshot, sel: Selector, slots: List<String>, allowCoordFallback: Boolean = false): UiElement? {
         val name = fill(sel.name, slots) ?: return null
         val same = s.elements.filter { it.role == sel.role && it.resourceId == sel.resourceId && (name.isEmpty() || it.name.trim() == name) }
         if (same.size == 1) return same.single()
-        if (same.isEmpty() || sel.uniqueAtRecord || sel.bounds.size != 4) return null
+        if (same.isEmpty()) {
+            if (!allowCoordFallback || sel.bounds.size != 4) return null
+            val roleCandidates = s.elements.filter { e ->
+                e.role == sel.role && (e.clickable || e.editable) && e.bounds.size == 4
+            }
+            val tight = roleCandidates.filter { e ->
+                hypot(cx(e.bounds) - cx(sel.bounds), cy(e.bounds) - cy(sel.bounds)) <= COORD_FALLBACK_RADIUS
+            }
+            if (tight.size != 1) return null
+            val nearbyAmbiguous = roleCandidates.count { e ->
+                hypot(cx(e.bounds) - cx(sel.bounds), cy(e.bounds) - cy(sel.bounds)) <= COORD_FALLBACK_RADIUS * 2.0
+            }
+            return if (nearbyAmbiguous == 1) tight.single() else null
+        }
+        if (sel.uniqueAtRecord || sel.bounds.size != 4) return null
         fun near(e: UiElement) = e.bounds.size == 4 && hypot(cx(e.bounds) - cx(sel.bounds), cy(e.bounds) - cy(sel.bounds)) <= NEAR
         val pick = same.getOrNull(sel.ordinal)?.takeIf(::near) ?: return null
         return pick.takeIf { same.count(::near) == 1 }
@@ -214,6 +238,8 @@ class Replayer(
 
         /** 屏宽 15%(0–999 坐标)。 */
         private const val NEAR = 150.0
+        /** 页面包名与稳定锚点完全匹配时的受控相对坐标兜底半径（6.5% 屏宽，0–999 坐标）。 */
+        private const val COORD_FALLBACK_RADIUS = 65.0
         private const val PROTECTED_SEEN = "a protected page"
         private val SLOT = Regex("\\{(\\d+)\\}")
 

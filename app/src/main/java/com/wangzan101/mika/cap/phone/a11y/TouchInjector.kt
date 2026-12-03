@@ -74,16 +74,16 @@ internal suspend fun AndroidScreen.touch(at: Pair<Int, Int>): Boolean {
     if (prefersTouchGesture() && gp.paced) {
         if (injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
         if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
-        return shell.injectTap(displayId, x, y)
+        return safeInjectTap(x, y)
     }
     if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
     if (gp.paced && injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
-    return shell.injectTap(displayId, x, y)
+    return safeInjectTap(x, y)
 }
 
 /**
  * 一根手指沿 [points] 滑动。有节奏时按 [GesturePacing.stroke] 排好每个点的时刻,由内置助手逐点注入(App 看到先快后慢的真实速度);
- * 助手注不了时退回无障碍手势沿同一条弧线走(系统按路径匀速走,只少了快慢)。不加节奏时和以前一样:无障碍手势按给定时长匀速走折线。
+ * 助手断开或注不了时瞬间热降级回无障碍手势沿同一条弧线走。不加节奏时和以前一样:无障碍手势按给定时长匀速走折线。
  */
 internal suspend fun AndroidScreen.drag(points: List<Pair<Int, Int>>, durationMs: Long, bow: Boolean): Boolean {
     val gp = currentGesturePacing()
@@ -94,14 +94,27 @@ internal suspend fun AndroidScreen.drag(points: List<Pair<Int, Int>>, durationMs
     return a11y.gesture(displayId, pathOf(stroke.points.map { it.x.roundToInt() to it.y.roundToInt() }), stroke.durationMs)
 }
 
-internal fun AndroidScreen.injectStroke(points: List<GesturePacing.Point>): Boolean = runCatching {
-    shell.injectStroke(
-        displayId,
-        IntArray(points.size) { points[it].x.roundToInt() },
-        IntArray(points.size) { points[it].y.roundToInt() },
-        LongArray(points.size) { points[it].t },
-    )
+/** 快速检查 app_process 助手 Binder 是否存活，断开时零等待热降级回无障碍通道。 */
+internal fun AndroidScreen.isShellBinderAlive(): Boolean = runCatching {
+    shell.asBinder()?.isBinderAlive == true
 }.getOrDefault(false)
+
+internal fun AndroidScreen.safeInjectTap(x: Int, y: Int): Boolean {
+    if (!isShellBinderAlive()) return false
+    return runCatching { shell.injectTap(displayId, x, y) }.getOrDefault(false)
+}
+
+internal fun AndroidScreen.injectStroke(points: List<GesturePacing.Point>): Boolean {
+    if (!isShellBinderAlive()) return false
+    return runCatching {
+        shell.injectStroke(
+            displayId,
+            IntArray(points.size) { points[it].x.roundToInt() },
+            IntArray(points.size) { points[it].y.roundToInt() },
+            LongArray(points.size) { points[it].t },
+        )
+    }.getOrDefault(false)
+}
 
 internal fun AndroidScreen.pathOf(points: List<Pair<Int, Int>>) = Path().apply {
     moveTo(points.first().first.toFloat(), points.first().second.toFloat())

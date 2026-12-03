@@ -56,5 +56,25 @@ object FrameMath {
         return dark * 1000 >= total * 995
     }
 
+    /**
+     * 端侧视觉输入等比缩放计算：保证短边 ≤ [maxShortEdge] 且长边 ≤ [maxLongEdge]，
+     * 避免高分屏（如 1440×3200）整帧编码造成高延迟与 Token 膨胀。
+     */
+    fun computeScaledSize(
+        width: Int,
+        height: Int,
+        maxShortEdge: Int = 720,
+        maxLongEdge: Int = 1280,
+    ): Pair<Int, Int> {
+        if (width <= 0 || height <= 0) return width to height
+        val shortEdge = minOf(width, height)
+        val longEdge = maxOf(width, height)
+        if (shortEdge <= maxShortEdge && longEdge <= maxLongEdge) return width to height
+        val scale = minOf(maxShortEdge.toDouble() / shortEdge, maxLongEdge.toDouble() / longEdge)
+        val w = (width * scale).toInt().coerceAtLeast(1)
+        val h = (height * scale).toInt().coerceAtLeast(1)
+        return w to h
+    }
+
     private fun luma(p: Int) = ((p shr 16 and 0xff) * 3 + (p shr 8 and 0xff) * 6 + (p and 0xff)) / 10
 }

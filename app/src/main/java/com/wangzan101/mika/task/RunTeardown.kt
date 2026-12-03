@@ -194,14 +194,17 @@ internal class RunTeardown(
         }
     }
 
-    /** 办成的运行记成路线;记不成(不该记、写盘失败)不影响任务结局。 */
+    /** 办成的运行记成路线并做离线轨迹蒸馏（去噪 + 槽位泛化），同步写入 SQLite 技能表与兼容路由库。 */
     private suspend fun saveRoute(goal: String, events: List<RunEvent>, tools: ToolIndex) = withContext(Dispatchers.IO) {
         runCatching {
-            val route = RouteRecorder.record(goal, events, System.currentTimeMillis(), tools) ?: return@runCatching
-            val versions = route.packages.mapNotNull { p ->
+            val rawRoute = RouteRecorder.record(goal, events, System.currentTimeMillis(), tools) ?: return@runCatching
+            val distilled = com.wangzan101.mika.core.learn.replay.TrajectoryDistiller.distill(rawRoute).route
+            val versions = distilled.packages.mapNotNull { p ->
                 runCatching { service.packageManager.getPackageInfo(p, 0).versionName }.getOrNull()?.let { p to it }
             }.toMap()
-            routeStore.putReplacing(route.copy(appVersions = versions))
+            val finalRoute = distilled.copy(appVersions = versions)
+            routeStore.putReplacing(finalRoute)
+            runCatching { com.wangzan101.mika.skills.SqliteSkillStore.shared(service).putReplacing(finalRoute) }
         }.onFailure { Log.w(TAG, "route not saved", it) }
     }
 

@@ -66,6 +66,24 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         edit.commit()
     }
 
+    /** 可选视觉定位（Grounding）模型配置；未配置时快慢双栈自动零报错降级回主规划模型。 */
+    fun groundingConfig(): com.wangzan101.mika.core.agent.VisualGroundingClient.GroundingConfig =
+        com.wangzan101.mika.core.agent.VisualGroundingClient.GroundingConfig(
+            baseUrl = prefs.getString(GROUNDING_BASE_URL, "").orEmpty().trim(),
+            apiKey = prefs.getString(GROUNDING_API_KEY, "").orEmpty().trim(),
+            model = prefs.getString(GROUNDING_MODEL, "").orEmpty().trim(),
+            timeoutMs = prefs.getLong(GROUNDING_TIMEOUT_MS, com.wangzan101.mika.core.agent.VisualGroundingClient.DEFAULT_TIMEOUT_MS),
+        )
+
+    fun setGroundingConfig(baseUrl: String, model: String, apiKey: String, timeoutMs: Long = com.wangzan101.mika.core.agent.VisualGroundingClient.DEFAULT_TIMEOUT_MS) {
+        prefs.edit()
+            .putString(GROUNDING_BASE_URL, baseUrl.trim())
+            .putString(GROUNDING_MODEL, model.trim())
+            .putString(GROUNDING_API_KEY, apiKey.trim())
+            .putLong(GROUNDING_TIMEOUT_MS, timeoutMs.coerceIn(1_500L, 15_000L))
+            .apply()
+    }
+
     /** 最多几个任务同时操作手机(手机座位,用户设定,1–3);真正的座位数还要看设备,见 ParallelCapability。 */
     fun parallelMax(): Int = prefs.getInt(PARALLEL_MAX, ParallelCapability.DEFAULT_MAX)
 
@@ -563,7 +581,12 @@ class FeatureFlags(private val prefs: SharedPreferences) {
             "speed_defaults_applied_v4" to { f -> f.copy(lightSteps = true) },
             "speed_defaults_applied_v5" to { f -> f.copy(tablesAtBirth = true) },
             "speed_defaults_applied_v6" to { f -> f.copy(leanContext = true) },
+            "speed_defaults_applied_v7" to { f -> f.copy(deepLinks = true) },
         )
+        private const val GROUNDING_BASE_URL = "visual_grounding_base_url"
+        private const val GROUNDING_MODEL = "visual_grounding_model"
+        private const val GROUNDING_API_KEY = "visual_grounding_api_key"
+        private const val GROUNDING_TIMEOUT_MS = "visual_grounding_timeout_ms"
         private const val PARALLEL_MAX = "parallel_max"
         private const val TASK_STEP_LIMIT = "task_step_limit"
         private const val TRIGGER_RUN_LIMIT = "trigger_run_limit_minutes"

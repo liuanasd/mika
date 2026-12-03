@@ -171,6 +171,12 @@ object HistoryPruner {
         }
     }
 
+    /** 历史旧图严格剥离：保留最新 1 帧助手画面（用户主动发的图不受影响），其余旧截图全部换为纯文本占位。 */
+    fun stripHistoricalScreenImages(messages: List<Message>): List<Message> {
+        val userImages = messages.filter { it.author == Author.User }.sumOf { m -> m.parts.count { it is Part.Image } }
+        return limitImages(messages, userImages + 1)
+    }
+
     private fun shrinkMessage(m: Message, names: Map<String, Verb?>, screens: Map<String, Boolean>): Message {
         val parts = m.parts.map { p ->
             when (p) {

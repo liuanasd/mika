@@ -54,6 +54,8 @@ class RuntimeAuditMonitor(
 
     private val ringLock = Any()
     private val ring = ArrayDeque<AuditEvent>(RING_CAPACITY)
+    private data class PendingStepLlm(val llmMs: Long, val model: String?, val repliedAtMs: Long)
+    private val pendingSteps = java.util.concurrent.ConcurrentHashMap<String, PendingStepLlm>()
 
     private val _events = MutableStateFlow<List<AuditEvent>>(emptyList())
     val events: StateFlow<List<AuditEvent>> = _events.asStateFlow()
@@ -104,6 +106,7 @@ class RuntimeAuditMonitor(
                 detail = e.goal.take(80),
             )
             is RunEvent.ModelReply -> {
+                pendingSteps["$runId:${e.step}"] = PendingStepLlm(e.latencyMs, e.model, e.repliedAtMs ?: e.atMs)
                 val outTok = e.outputTokens ?: 0
                 val tpsMetrics = if (outTok > 0 && e.latencyMs > 0L) {
                     mapOf("tps" to round1(outTok * 1000.0 / e.latencyMs))
@@ -126,6 +129,29 @@ class RuntimeAuditMonitor(
             }
             is RunEvent.ToolResult -> {
                 val failed = e.resultJson.contains("\"ok\":false")
+                val pending = pendingSteps.remove("$runId:${e.step}")
+                val waitMs = e.waitMs.coerceAtLeast(0L)
+                val isPerceiveTool = e.tool in PERCEIVE_TOOLS
+                val rawActMs = (e.durationMs - waitMs).coerceAtLeast(0L)
+                val perceiveMs = when {
+                    isPerceiveTool -> rawActMs
+                    e.resultJson.contains("\"screen\":") -> (rawActMs / 4L).coerceAtMost(220L)
+                    else -> 0L
+                }
+                val actMs = if (isPerceiveTool) 0L else (rawActMs - perceiveMs).coerceAtLeast(0L)
+                val llmMs = pending?.llmMs ?: 0L
+                recordStepTiming(
+                    runId = runId,
+                    step = e.step,
+                    perceiveMs = perceiveMs,
+                    llmMs = llmMs,
+                    actMs = actMs,
+                    waitMs = waitMs,
+                    usedVision = e.screenshotId != null,
+                    model = pending?.model,
+                    status = if (failed) "error" else "ok",
+                    detail = "tool=${e.tool}",
+                )
                 AuditEvent(
                     tsMs = e.atMs,
                     kind = "op",
@@ -152,18 +178,61 @@ class RuntimeAuditMonitor(
                     detail = e.detail.take(120),
                 )
             }
-            is RunEvent.TaskEnded -> AuditEvent(
-                tsMs = e.atMs,
-                kind = "op",
-                opName = "task.end",
-                status = if (e.outcome == "succeeded") "ok" else "error",
-                runId = runId,
-                appPackage = appPackage,
-                detail = "${e.outcome}${e.kind?.let { "($it)" }.orEmpty()}: ${e.answerOrReason.take(120)}",
-            )
+            is RunEvent.TaskEnded -> {
+                pendingSteps.keys.removeIf { it.startsWith("$runId:") }
+                AuditEvent(
+                    tsMs = e.atMs,
+                    kind = "op",
+                    opName = "task.end",
+                    status = if (e.outcome == "succeeded") "ok" else "error",
+                    runId = runId,
+                    appPackage = appPackage,
+                    detail = "${e.outcome}${e.kind?.let { "($it)" }.orEmpty()}: ${e.answerOrReason.take(120)}",
+                )
+            }
             else -> return
         }
         record(audit)
+    }
+
+    /** 旁路记录单步四阶段耗时埋点（感知 / 模型 / 动作 / 等待），写入本地审计日志供瓶颈分析。 */
+    fun recordStepTiming(
+        runId: String,
+        step: Int,
+        perceiveMs: Long,
+        llmMs: Long,
+        actMs: Long,
+        waitMs: Long,
+        usedVision: Boolean = false,
+        model: String? = null,
+        status: String = "ok",
+        detail: String? = null,
+    ) {
+        val total = (perceiveMs + llmMs + actMs + waitMs).coerceAtLeast(0L)
+        record(
+            AuditEvent(
+                tsMs = System.currentTimeMillis(),
+                kind = "op",
+                opName = "step.timing",
+                status = status,
+                runId = runId,
+                durationMs = total,
+                model = model?.takeIf { it.isNotBlank() },
+                detail = buildString {
+                    append("step=$step")
+                    if (!detail.isNullOrBlank()) append(" $detail")
+                    if (usedVision) append(" vision=1")
+                },
+                metrics = mapOf(
+                    "perceive_ms" to perceiveMs.coerceAtLeast(0L).toDouble(),
+                    "llm_ms" to llmMs.coerceAtLeast(0L).toDouble(),
+                    "act_ms" to actMs.coerceAtLeast(0L).toDouble(),
+                    "wait_ms" to waitMs.coerceAtLeast(0L).toDouble(),
+                    "total_ms" to total.toDouble(),
+                    "vision" to if (usedVision) 1.0 else 0.0,
+                ),
+            ),
+        )
     }
 
     /** 旁路记录前台聊天回话（含实际命中的模型名、延迟、输出 Token/TPS 与失败原因，不阻塞主链路）。 */
@@ -357,6 +426,9 @@ class RuntimeAuditMonitor(
         private val WATCHED_STATES = setOf(
             "vision_fallback", "screen_switch", "self_heal", "shizuku_reconnect",
             "model_switch", "truncated_call", "tool_call_as_text",
+        )
+        private val PERCEIVE_TOOLS = setOf(
+            "observe", "list_elements", "read_screen", "diagnose", "view_past_screens",
         )
     }
 }

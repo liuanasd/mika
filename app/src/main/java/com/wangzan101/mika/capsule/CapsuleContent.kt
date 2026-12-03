@@ -294,12 +294,20 @@ private fun Ring(kind: CapsuleKind, need: Boolean, modifier: Modifier) {
     ).value
     val strength = if (need) 0.45f + 0.55f * breathe(still = 1f) else 1f
     Canvas(modifier.testTag("capsule-ring")) {
-        val stroke = 2.dp.toPx()
+        val stroke = if (spin) 2.4.dp.toPx() else 2.dp.toPx()
         val topLeft = Offset(stroke / 2, stroke / 2)
         val box = Size(size.width - stroke, size.height - stroke)
         if (spin) {
             drawArc(c.accentSoft, 0f, 360f, useCenter = false, topLeft = topLeft, size = box, style = Stroke(stroke))
-            drawArc(color, angle - 90f, 100f, useCenter = false, topLeft = topLeft, size = box, style = Stroke(stroke, cap = StrokeCap.Round))
+            val aurora = androidx.compose.ui.graphics.Brush.sweepGradient(
+                listOf(
+                    androidx.compose.ui.graphics.Color(0xFF38BDF8),
+                    androidx.compose.ui.graphics.Color(0xFF6366F1),
+                    androidx.compose.ui.graphics.Color(0xFFD946EF),
+                    androidx.compose.ui.graphics.Color(0xFF38BDF8),
+                ),
+            )
+            drawArc(aurora, angle - 90f, 145f, useCenter = false, topLeft = topLeft, size = box, style = Stroke(stroke, cap = StrokeCap.Round))
         } else {
             drawArc(color.copy(alpha = strength), 0f, 360f, useCenter = false, topLeft = topLeft, size = box, style = Stroke(stroke))
         }
