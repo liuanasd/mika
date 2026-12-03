@@ -107,6 +107,15 @@ internal fun CapsuleController.spoken(drop: CapsuleVoice.Drop, state: HoldToTalk
  * 那张卡片没有输入框(要你接管、同意)时不发,展开卡片,字先放进输入框。给了 [into](扇形「说话」)时发给它,不再挑。
  */
 internal fun CapsuleController.sendSpoken(text: String, into: CardView.Chat? = null) {
+    // 0 延迟自定义语音启动软件拦截：命中自定义词或“打开<应用名>”直接本地秒开，不走大模型往返
+    val quickLaunch = runCatching {
+        com.wangzan101.mika.voice.launcher.AndroidVoiceAppLauncher(context).tryLaunch(text, requireWakePrefix = false)
+    }.getOrNull()
+    if (quickLaunch != null && quickLaunch.launched) {
+        showNote("已语音秒开：${quickLaunch.label}", CapsuleKind.Done, opensMika = false, NOTE_SENT_MS)
+        refresh()
+        return
+    }
     val target = into ?: CapsuleCards.of(model.cardRuns(), follow, idle)
     val kind = target?.let(CapsuleCards::input)?.kind
     if (target == null || kind == null) {

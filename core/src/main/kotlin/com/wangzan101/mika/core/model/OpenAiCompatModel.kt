@@ -103,7 +103,12 @@ class OpenAiCompatModel(
     private suspend fun request(system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean, includeUsage: Boolean = true, key: String? = resolveKey()): Request {
         val payload = buildJsonObject {
             put("model", model)
-            reasoningEffort?.let { put("reasoning_effort", it) }
+            reasoningEffort?.let { effort ->
+                put("reasoning_effort", effort)
+                if (effort.equals("none", ignoreCase = true) || effort.equals("off", ignoreCase = true)) {
+                    put("enable_thinking", false)
+                }
+            }
             // 思考只在带工具的请求里回传(工具调用一步接一步时要接着想);不带工具的旁路调用不需要
             val replayReasoning = tools.isNotEmpty()
             // 末尾每次都变的 uncached 消息不参与标记:移动的缓存标记落在它们前面

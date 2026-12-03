@@ -269,6 +269,119 @@ fun MonitorScreen(
             )
         }
 
+        GroupLabel("自定义语音启动软件（C++ sherpa-onnx 离线直达）")
+        val voiceLauncher = remember { com.wangzan101.mika.voice.launcher.AndroidVoiceAppLauncher(context) }
+        val wakeRunning by com.wangzan101.mika.voice.launcher.VoiceWakeListener.running.collectAsState()
+        val lastHeard by com.wangzan101.mika.voice.launcher.VoiceWakeListener.lastHeard.collectAsState()
+        val voiceRefresh = remember { androidx.compose.runtime.mutableIntStateOf(0) }
+        val showAddRuleDialog = remember { androidx.compose.runtime.mutableStateOf(false) }
+        val voiceRules = remember(voiceRefresh.intValue, res.sampledAtMs) { voiceLauncher.loadRules() }
+        val wakePrefix = remember(voiceRefresh.intValue) { voiceLauncher.wakePrefix() }
+
+        GroupCard {
+            ListRow(
+                MikaIcons.Clock,
+                "离线语音唤醒监听（${if (wakeRunning) "监听中" else "未开启"}）",
+                subtitle = "唤醒前缀：「$wakePrefix」· 悬浮胶囊语音也支持 0 延迟秒开（免大模型）",
+                detail = lastHeard?.let { "最近识别：$it" } ?: "静音期近零耗电；点击一键开启/关闭离线语音启动",
+                first = true,
+                onClick = {
+                    if (wakeRunning) {
+                        com.wangzan101.mika.voice.launcher.VoiceWakeListener.stop(context)
+                        Toast.makeText(context, "已停止离线语音唤醒监听", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val err = com.wangzan101.mika.voice.launcher.VoiceWakeListener.start(context)
+                        Toast.makeText(context, err ?: "已开启离线语音启动（说「$wakePrefix 打开微信」）", Toast.LENGTH_SHORT).show()
+                    }
+                    voiceRefresh.intValue++
+                },
+            )
+            ListRow(
+                MikaIcons.ListChecks,
+                "新增自定义语音启动词（当前 ${voiceRules.size} 条）",
+                subtitle = voiceRules.take(4).joinToString(" · ") { "${it.triggers.firstOrNull().orEmpty()}→${it.appLabel}" },
+                detail = "点击添加自定义唤醒词/语音口令映射任意已安装软件",
+                onClick = { showAddRuleDialog.value = true },
+            )
+        }
+
+        if (showAddRuleDialog.value) {
+            val installedApps = remember {
+                runCatching { com.wangzan101.mika.cap.phone.a11y.launchableApps(context.packageManager, context.packageName) }
+                    .getOrDefault(emptyList())
+            }
+            val triggerInput = remember { androidx.compose.runtime.mutableStateOf("") }
+            val appQuery = remember { androidx.compose.runtime.mutableStateOf("") }
+            val prefixInput = remember { androidx.compose.runtime.mutableStateOf(wakePrefix) }
+            val selectedPkg = remember { androidx.compose.runtime.mutableStateOf(installedApps.firstOrNull()) }
+            val filteredApps = remember(appQuery.value, installedApps) {
+                val q = appQuery.value.trim().lowercase()
+                if (q.isEmpty()) installedApps.take(6)
+                else installedApps.filter { it.second.lowercase().contains(q) || it.first.lowercase().contains(q) }.take(6)
+            }
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showAddRuleDialog.value = false },
+                title = { androidx.compose.material3.Text("自定义语音启动规则") },
+                text = {
+                    androidx.compose.foundation.layout.Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        androidx.compose.material3.OutlinedTextField(
+                            value = prefixInput.value,
+                            onValueChange = { prefixInput.value = it },
+                            label = { androidx.compose.material3.Text("离线唤醒前缀（如：小极光）") },
+                            singleLine = true,
+                        )
+                        androidx.compose.material3.OutlinedTextField(
+                            value = triggerInput.value,
+                            onValueChange = { triggerInput.value = it },
+                            label = { androidx.compose.material3.Text("语音触发词（如：启动老板 / 听歌）") },
+                            singleLine = true,
+                        )
+                        androidx.compose.material3.OutlinedTextField(
+                            value = appQuery.value,
+                            onValueChange = { appQuery.value = it },
+                            label = { androidx.compose.material3.Text("搜索目标软件（已选：${selectedPkg.value?.second ?: "无"}）") },
+                            singleLine = true,
+                        )
+                        filteredApps.forEach { pair ->
+                            val picked = selectedPkg.value?.first == pair.first
+                            MikaButton(
+                                if (picked) "✓ ${pair.second}" else pair.second,
+                                { selectedPkg.value = pair },
+                                kind = if (picked) ButtonKind.Primary else ButtonKind.Secondary,
+                                size = ButtonSize.Small,
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    MikaButton(
+                        "保存规则",
+                        {
+                            voiceLauncher.setWakePrefix(prefixInput.value)
+                            val target = selectedPkg.value
+                            if (triggerInput.value.isNotBlank() && target != null) {
+                                voiceLauncher.addOrUpdateRule(triggerInput.value, target.first, target.second)
+                                Toast.makeText(context, "已保存：「${triggerInput.value.trim()}」→ ${target.second}", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "已更新唤醒前缀：「${voiceLauncher.wakePrefix()}」", Toast.LENGTH_SHORT).show()
+                            }
+                            voiceRefresh.intValue++
+                            showAddRuleDialog.value = false
+                        },
+                        size = ButtonSize.Small,
+                    )
+                },
+                dismissButton = {
+                    MikaButton(
+                        "取消",
+                        { showAddRuleDialog.value = false },
+                        kind = ButtonKind.Secondary,
+                        size = ButtonSize.Small,
+                    )
+                },
+            )
+        }
+
         GroupLabel("内置监控脚本与日志文件")
         GroupCard {
             ListRow(

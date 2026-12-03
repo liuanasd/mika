@@ -411,11 +411,11 @@ class ContextCompressor(
         const val MAX_SLIDING_WINDOW_IMAGES = 2
         /** 非压缩步允许累积的额外截图缓冲(锯齿压缩: 最多 2 帧, 触发后压回 1 帧): 避免每步改写前缀破坏 KV Prompt Cache。 */
         const val IMAGE_CACHE_SLACK = 1
-        /** leanContext 模式下的紧凑上下文参数: 将真实长任务输入控制在 ~10K-18K，显著降低单步大模型首字与生成延迟。 */
-        const val LEAN_TRIGGER_TOKENS = 16_000
-        const val LEAN_HISTORY_BUDGET = 10_000
-        const val LEAN_KEEP_RECENT = 4
-        const val LEAN_FOLD_EVERY = 6
+        /** leanContext 模式下的紧凑上下文参数: 将真实长任务输入控制在 ~8K-14K，显著降低单步大模型首字与生成延迟。 */
+        const val LEAN_TRIGGER_TOKENS = 14_000
+        const val LEAN_HISTORY_BUDGET = 8_500
+        const val LEAN_KEEP_RECENT = 3
+        const val LEAN_FOLD_EVERY = 5
         const val LEAN_SCREEN_PRUNE_WINDOW = 1
         /**
          * 还没有真实用量可校准时估算乘的比值。粗估对英文、JSON 常偏少(分词器切得更碎),宁可早一点压,不要先超长再狠压。

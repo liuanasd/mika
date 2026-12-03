@@ -16,8 +16,10 @@ import kotlinx.serialization.json.contentOrNull
  * 3. 对系统提示词做确定性空白折叠与注释清理(绝不引入时间戳等动态字段),保证字节级前缀 100% 稳定。
  */
 object PromptTokenOptimizer {
-    private const val MAX_TOOL_DESC_CHARS = 140
-    private const val MAX_PARAM_DESC_CHARS = 60
+    private const val MAX_TOOL_DESC_CHARS = 72
+    private const val MAX_PARAM_DESC_CHARS = 32
+    internal const val TURBO_DIRECTIVE =
+        "[Turbo] For routine UI actions (tap/back/scroll/type/observe), call the tool directly with minimal reasoning (<=1 short sentence); never write long prose or extended thoughts before UI tool calls."
 
     private val json = Json { ignoreUnknownKeys = true }
     private val HTML_COMMENT = Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL)
@@ -37,15 +39,15 @@ object PromptTokenOptimizer {
             }
     }
 
-    /** 确定性压缩系统提示词:去注释、折叠多余空行与冗长示例块,保持所有核心规则与前缀 100% 稳定。 */
+    /** 确定性压缩系统提示词:去注释、折叠多余空行与冗长示例块,附加极速行动指令压制冗余思考,保持前缀 100% 稳定。 */
     fun compactSystemPrompt(prompt: String): String {
         if (prompt.isBlank()) return prompt
         var s = HTML_COMMENT.replace(prompt, "")
         s = TRAILING_SPACES.replace(s, "\n")
-        // 去掉过长的纯演示代码块(>= 240 字符且不含工具名/JSON Schema 定义时)
+        // 去掉过长的纯演示代码块(>= 180 字符且不含工具名/JSON Schema 定义时)
         s = stripVerboseExamples(s)
-        s = MULTI_BLANK.replace(s, "\n\n")
-        return s.trim()
+        s = MULTI_BLANK.replace(s, "\n\n").trim()
+        return if (TURBO_DIRECTIVE in s) s else "$s\n\n$TURBO_DIRECTIVE"
     }
 
     private fun stripVerboseExamples(text: String): String {
