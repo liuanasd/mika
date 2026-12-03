@@ -15,7 +15,7 @@ jobs:
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
       - name: Run unit tests & build APK
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon --console=plain
+        run: ./gradlew :core:test testDebugUnitTest assembleDebug --no-daemon --console=plain
       - name: Upload test report & APK
         if: always()
         uses: actions/upload-artifact@v4
@@ -23,4 +23,5 @@ jobs:
           name: mika-test-and-apk
           path: |
             app/build/reports/tests/testDebugUnitTest/
+            core/build/reports/tests/test/
             app/build/outputs/apk/debug/*.apk
