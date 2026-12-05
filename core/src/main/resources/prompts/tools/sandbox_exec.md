@@ -1,0 +1,1 @@
+Execute a non-interactive shell command inside the user's isolated VPS compute sandbox container with /workspace as the working directory. Supports timeoutSec (1-300, default configured by the user). Returns stdout, stderr, exit_code, timed_out, and duration_ms. Use this for Python scripts, data processing, builds, or heavy compute jobs.

@@ -1,0 +1,67 @@
+# Aura BYO-VPS Sandbox Server (`aura-sandboxd`)
+
+`sandbox-server` 是 Aura（mika）用户自配 VPS 计算沙盒的服务端组件，采用 **「SSH 仅做加密本地端口转发隧道 + Loopback Go 守护进程 + 受限容器」** 架构，零公网端口暴露、零模型密钥注入。
+
+## 安全边界设计
+
+1. **零公网暴露**：`aura-sandboxd` 强制校验并仅监听 `127.0.0.1:18765`（拒绝绑定非回环地址），不需要域名、HTTPS 证书或开放入站防火墙端口。
+2. **SSH 无 Shell 最小权限**：
+   - 专用账号 `aura-tunnel` 设为 `/sbin/nologin` 并锁定密码；
+   - `authorized_keys` 强制附带 `restrict,port-forwarding,permitopen="127.0.0.1:18765"`；
+   - `/etc/ssh/sshd_config.d/99-aura-tunnel.conf` 通过 `Match User aura-tunnel` 锁死 `AllowTcpForwarding local`、`PermitOpen 127.0.0.1:18765`、`X11Forwarding no`、`PermitTTY no`、`PasswordAuthentication no`。
+3. **受限容器运行时**：
+   - 优先使用 **gVisor (`runsc`)**，宿主内核不支持时平滑降级为标准加固 Docker；
+   - 容器参数：`--read-only`、`--user 1000:1000`、`--cap-drop=ALL`、`--security-opt=no-new-privileges`、`--tmpfs /tmp:size=64m`、仅挂载单会话 `/workspace`；
+   - 隔离网卡（`aura-sb-<sid>-iso`, `--network=none`）与可选联网网卡（`aura-sb-<sid>-net`, `--network=aura-sandbox-net`）严格分槽；
+   - `-net` 专用网桥 `aura-sandbox-net`（`br-aura-sb`）挂载 `DOCKER-USER`（`AURA-SANDBOX-FWD`）与 `INPUT`（`AURA-SANDBOX-IN`）iptables 规则：禁止访问宿主机、回环与内网保留段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.169.254` 等），仅放行公网出站 DNS(53) 与 HTTP/HTTPS(80/443)；
+   - 预装工具：`jq`、`sqlite3`、`zip`/`unzip`、`curl`、`git`、文泉驿正黑中文字体（`fonts-wqy-zenhei`）及 Python 库（`requests`、`beautifulsoup4`、`openpyxl`、`pypdf`、`python-docx`、`pillow`、`matplotlib`）；配置 `HOME=/workspace` 与 `PIP_TARGET=/workspace/.pylib`，联网时可直接临时 `pip install` 且随会话重置一并清理；
+   - 根据宿主机内存自动配额：1G 级 VPS 限制 `384m` / `pids-limit=64`；2G+ VPS 限制 `768m` / `pids-limit=128`；空闲 15 分钟自动回收容器（保留 `/workspace` 文件）。
+
+## 一行安装（Linux VPS，root 执行）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+安装完成后终端会打印：
+- `aura-sandbox://v1?...` 加密配对串（包含 VPS IP、SSH 端口、Bearer Token、Ed25519 私钥与主机指纹）；
+- 终端 ASCII 二维码（在 Aura App「设置 → 高级与实验功能 → 计算沙盒」直接扫码或粘贴即可）。
+
+### 卸载
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/uninstall.sh | sudo bash
+```
+
+## 本地构建与单元测试
+
+```bash
+cd sandbox-server
+go vet ./...
+go test -v ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o aura-sandboxd ./cmd/aura-sandboxd
+```
+
+## HTTP 接口一览（均需 `Authorization: Bearer <token>`）
+
+| 接口 | 说明 |
+| :--- | :--- |
+| `GET /health` | 返回在线状态、隔离模式（`gvisor` / `docker`）、剩余/总内存、单容器限额与活跃容器数 |
+| `POST /exec` | 执行命令；8 秒内返回 HTTP `200`，超时切换后台异步并返回 HTTP `202` + `task_id` |
+| `GET /tasks/{task_id}` | 轮询异步任务状态与输出（断网重连后不丢结果） |
+| `POST /tasks/{task_id}/kill` | 强制中止运行中任务并清理容器内对应子进程 |
+| `POST /files/upload` | 写入 `/workspace` 文件（防 `..` 及 symlink 越界） |
+| `GET /files/download` | 读取 `/workspace` 文件 |
+| `POST /sandbox/reset` | 销毁并重建当前会话容器与 `/workspace` |
+
+## 常见问题排查
+
+1. **三项自检第 1 步（SSH 隧道连通性）失败**：
+   - 检查 VPS 安全组/防火墙是否放行 SSH 端口（默认 22）；
+   - 检查 `sshd -T -C user=aura-tunnel` 确认 `allowtcpforwarding local`、`permitopen 127.0.0.1:18765` 生效；
+   - 若 VPS 重装系统导致主机密钥变化，在 VPS 重新运行 `install.sh` 或清除后重新扫码配对。
+2. **第 2 步（容器内 `echo ok` 执行）失败**：
+   - 执行 `systemctl status aura-sandboxd` 与 `journalctl -u aura-sandboxd -n 50` 查看容器启动报错；
+   - 若启用了 gVisor 后个别云主机内核不兼容 `runsc`，可在 `/etc/docker/daemon.json` 移除 `runsc` 运行时后执行 `systemctl restart docker aura-sandboxd`，将自动降级为标准 Docker。
+3. **手机端开启了代理/VPN 后连接超慢或失败**：
+   - Aura 内置回环客户端已配置 `Proxy.NO_PROXY` 绕过本地代理，SSH 公网握手仍受手机到 VPS 的网络链路质量影响。

@@ -180,4 +180,10 @@
     <string name="desk_report_cancelled">Cancelled</string>
     <string name="desk_task_not_started">The task never started. Open Mika and try again.</string>
     <string name="sheet_no_matches">No matches</string>
+    <string name="compute_sandbox_title">Compute sandbox</string>
+    <string name="compute_sandbox_sub">Isolated remote execution via BYO Linux VPS</string>
+    <string name="compute_sandbox_disabled">Off</string>
+    <string name="compute_sandbox_ready_gvisor">On · gVisor</string>
+    <string name="compute_sandbox_ready_docker">On · Docker</string>
+    <string name="compute_sandbox_unverified">Pending check</string>
 </resources>

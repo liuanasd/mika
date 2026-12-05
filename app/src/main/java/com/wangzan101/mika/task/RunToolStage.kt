@@ -102,6 +102,9 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
                 webIdleScroll = { IdleScroll(Random.Default) },
                 appPacing = { pace.appPacing() }, appTempo = { pace.of(it).tempo }, appCapped = { pace.capped(it) }, appIdleScroll = { IdleScroll(Random.Default) },
                 sandbox = sandbox, workspace = { workspaceKey.wire }, runSpec = childSpec,
+                computeSandbox = (service.application as MikaApp).computeSandbox.provider(),
+                computeSandboxTimeoutSec = { (service.application as MikaApp).computeSandbox.config.value.defaultTimeoutSec },
+                computeSandboxAllowNetwork = { (service.application as MikaApp).computeSandbox.config.value.allowNetwork },
                 conversationId = conversationId, inlineScreen = speed.inlineScreen,
                 sandboxBudgetMs = sandboxBudgetMs,
                 adaptiveVision = speed.adaptiveVision)
@@ -217,6 +220,9 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         runRecords = RunStore(service).reader(),
         // 跨会话只读检索端口(ChatGPT 式跨会话记忆/进度互查)
         crossSession = com.wangzan101.mika.chat.AppCrossSessionStore(ConversationStore.shared(service), (service.application as MikaApp).taskState),
+        computeSandbox = if (!conditionCheck) (service.application as MikaApp).computeSandbox.provider() else null,
+        computeSandboxTimeoutSec = { (service.application as MikaApp).computeSandbox.config.value.defaultTimeoutSec },
+        computeSandboxAllowNetwork = { (service.application as MikaApp).computeSandbox.config.value.allowNetwork },
         // 这两天的通知原文和存着的各天、各周、各月的归纳(主动能力攒下的):只给用户在手机上发起的任务;主动能力没开时不去碰它
         notices = if (provenance.origin == RunOrigin.Ui && !conditionCheck && FeatureFlags.get(service).proactive()) {
             (service.application as MikaApp).proactive.noticeSource()

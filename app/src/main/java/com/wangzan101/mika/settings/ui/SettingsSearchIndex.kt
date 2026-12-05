@@ -133,6 +133,7 @@ internal object SettingsSearchIndex {
         SettingsSearchEntry("proxy", SettingsDestination.Proxy, R.string.net_proxy, listOf(ADVANCED, R.string.settings_network)),
         SettingsSearchEntry("web_search", SettingsDestination.WebSearch, R.string.web_search_title, listOf(ADVANCED, R.string.settings_network)),
         SettingsSearchEntry("sandbox", Page(SettingsPage.Sandbox), R.string.settings_sandbox, listOf(ADVANCED, R.string.settings_runtime), SettingsRequirement.Sandbox),
+        SettingsSearchEntry("compute_sandbox", Page(SettingsPage.ComputeSandbox), R.string.compute_sandbox_title, listOf(ADVANCED, R.string.settings_runtime)),
         pageItem(SettingsPage.Sandbox, SettingsFocusKey.SANDBOX_NETWORK, R.string.sandbox_network, listOf(ADVANCED, R.string.settings_sandbox), SettingsRequirement.Sandbox),
         pageItem(SettingsPage.Sandbox, SettingsFocusKey.SANDBOX_USAGE, R.string.sandbox_usage, listOf(ADVANCED, R.string.settings_sandbox), SettingsRequirement.Sandbox),
         pageItem(SettingsPage.Sandbox, SettingsFocusKey.SANDBOX_RESET, R.string.sandbox_reset, listOf(ADVANCED, R.string.settings_sandbox), SettingsRequirement.Sandbox),

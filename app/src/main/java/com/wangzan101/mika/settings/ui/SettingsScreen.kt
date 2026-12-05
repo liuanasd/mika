@@ -361,21 +361,31 @@ fun SettingsScreen(
             searchAvailable = searchAvailable, onOpenSearchResult = openSearchResult,
             scrollState = pageScrolls.of(SettingsPage.Home),
         )
-        SettingsPage.Advanced -> AdvancedSettingsContent(
-            proxy = proxy, proxyNote = proxy?.let { NetProxyCopy.subtitle(it, browserProxy) }, onOpenProxy = { editingProxy = true },
-            webSearch = webSearch, onOpenWebSearch = { editingSearch = true },
-            sandbox = sandboxStatus, onOpenSandbox = { page = SettingsPage.Sandbox },
-            pluginsCount = pluginRecords.size, onOpenPlugins = { page = SettingsPage.Plugins },
-            onOpenEnvVars = { page = SettingsPage.EnvVars },
-            showRecovery = status.sdkInt >= Prerequisites.MIN_SDK, onOpenRecovery = { page = SettingsPage.Recovery },
-            computerAccess = mcpOn, onOpenComputerAccess = { page = SettingsPage.ComputerAccess },
-            mcpServersCount = mcpServerList?.size, onOpenMcpServers = { page = SettingsPage.McpServers },
-            showRoot = rootState.suPresent, rootCommands = rootState.commands, onOpenRoot = { page = SettingsPage.Root },
-            showDeveloper = showDeveloper, onOpenDeveloper = { page = SettingsPage.Developer },
-            onBack = back,
-            onQuit = { confirmingQuit = true },
-            scrollState = pageScrolls.of(SettingsPage.Advanced),
-        )
+        SettingsPage.Advanced -> {
+            val csCfg by (context.applicationContext as com.wangzan101.mika.MikaApp).computeSandbox.config.collectAsState()
+            val csValue = when {
+                csCfg.enabled && csCfg.verified && csCfg.lastIsolationMode == "gvisor" -> stringResource(R.string.compute_sandbox_ready_gvisor)
+                csCfg.enabled && csCfg.verified -> stringResource(R.string.compute_sandbox_ready_docker)
+                csCfg.host.isNotBlank() && !csCfg.verified -> stringResource(R.string.compute_sandbox_unverified)
+                else -> stringResource(R.string.compute_sandbox_disabled)
+            }
+            AdvancedSettingsContent(
+                proxy = proxy, proxyNote = proxy?.let { NetProxyCopy.subtitle(it, browserProxy) }, onOpenProxy = { editingProxy = true },
+                webSearch = webSearch, onOpenWebSearch = { editingSearch = true },
+                sandbox = sandboxStatus, onOpenSandbox = { page = SettingsPage.Sandbox },
+                computeSandboxValue = csValue, onOpenComputeSandbox = { page = SettingsPage.ComputeSandbox },
+                pluginsCount = pluginRecords.size, onOpenPlugins = { page = SettingsPage.Plugins },
+                onOpenEnvVars = { page = SettingsPage.EnvVars },
+                showRecovery = status.sdkInt >= Prerequisites.MIN_SDK, onOpenRecovery = { page = SettingsPage.Recovery },
+                computerAccess = mcpOn, onOpenComputerAccess = { page = SettingsPage.ComputerAccess },
+                mcpServersCount = mcpServerList?.size, onOpenMcpServers = { page = SettingsPage.McpServers },
+                showRoot = rootState.suPresent, rootCommands = rootState.commands, onOpenRoot = { page = SettingsPage.Root },
+                showDeveloper = showDeveloper, onOpenDeveloper = { page = SettingsPage.Developer },
+                onBack = back,
+                onQuit = { confirmingQuit = true },
+                scrollState = pageScrolls.of(SettingsPage.Advanced),
+            )
+        }
         SettingsPage.AppAccess -> AppAccessScreen(onBack = back)
         SettingsPage.SmsLogin -> SmsLoginSettingsScreen(onBack = back)
         SettingsPage.Wechat -> WechatSettingsScreen(wechat, onBack = back)
@@ -439,6 +449,7 @@ fun SettingsScreen(
         SettingsPage.Plugins -> PluginsScreen(pluginRegistry, onBack = back)
         SettingsPage.EnvVars -> EnvVarSettingsScreen(remember { com.wangzan101.mika.settings.EnvVarStore.get(context) }, onBack = back)
         SettingsPage.Sandbox -> SandboxScreen(onBack = back)
+        SettingsPage.ComputeSandbox -> ComputeSandboxScreen(onBack = back)
         SettingsPage.Recovery -> RecoveryScreen(
             onBack = back, onOpenSelfCheck = { page = SettingsPage.SelfCheck }, scrollState = pageScrolls.of(SettingsPage.Recovery),
         )
@@ -767,6 +778,8 @@ fun AdvancedSettingsContent(
     onOpenWebSearch: () -> Unit = {},
     sandbox: SandboxStatus? = null,
     onOpenSandbox: () -> Unit = {},
+    computeSandboxValue: String = "",
+    onOpenComputeSandbox: () -> Unit = {},
     pluginsCount: Int? = null,
     onOpenPlugins: () -> Unit = {},
     onOpenEnvVars: () -> Unit = {},
@@ -834,12 +847,23 @@ fun AdvancedSettingsContent(
                 }
             }
         }
-        if (sandboxRow != null) {
-            GroupLabel(stringResource(R.string.settings_runtime))
-            GroupCard {
-                ListRow(MikaIcons.Terminal, stringResource(R.string.settings_sandbox), first = true, onClick = onOpenSandbox) {
+        GroupLabel(stringResource(R.string.settings_runtime))
+        GroupCard {
+            var first = true
+            fun take(): Boolean = first.also { first = false }
+            if (sandboxRow != null) {
+                ListRow(MikaIcons.Terminal, stringResource(R.string.settings_sandbox), first = take(), onClick = onOpenSandbox) {
                     RowValue(sandboxValue(sandboxRow)); RowChevron()
                 }
+            }
+            ListRow(
+                MikaIcons.Code,
+                stringResource(R.string.compute_sandbox_title),
+                stringResource(R.string.compute_sandbox_sub),
+                first = take(),
+                onClick = onOpenComputeSandbox,
+            ) {
+                RowValue(computeSandboxValue); RowChevron()
             }
         }
         if (showRecovery) {

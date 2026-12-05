@@ -187,6 +187,11 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     }
     val childRuns by lazy { FileChildRunStore(java.io.File(filesDir, "children-v3.json")) }
 
+    /** 用户自配 VPS 计算沙盒（SSH 仅做加密本地端口转发 + 容器隔离，凭据仅存本地 Keystore）。 */
+    val computeSandbox by lazy {
+        com.wangzan101.mika.cap.computesandbox.ComputeSandboxManager(this, scope)
+    }
+
     /** 外部 MCP server 的设置(与「连接电脑」的 inbound 设置分开)。 */
     val mcpServers by lazy {
         com.wangzan101.mika.settings.McpServerStore(

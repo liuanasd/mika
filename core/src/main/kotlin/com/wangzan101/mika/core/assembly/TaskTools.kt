@@ -199,6 +199,10 @@ fun toolDispatcher(
     folderFileImporter: FolderFileImporter? = null,
     /** 跨会话只读检索端口;给了才提供 conversation_search / conversation_read。 */
     crossSession: com.wangzan101.mika.core.learn.memory.CrossSessionStore? = null,
+    /** 用户自配远程计算沙盒提供方（SSH 加密转发 + 容器隔离，或兼容云沙盒）。 */
+    computeSandbox: com.wangzan101.mika.core.cap.computesandbox.SandboxProvider? = null,
+    computeSandboxTimeoutSec: () -> Int = { 60 },
+    computeSandboxAllowNetwork: () -> Boolean = { false },
 ): ToolDispatcher {
     val attendedUi = runSpec.provenance.origin == RunOrigin.Ui && runSpec.provenance.attendance != Attendance.Unattended
     val helper = deviceFiles?.takeIf { attendedUi && (runSpec.capabilities == null || DEVICE_FILES in runSpec.capabilities) }
@@ -283,6 +287,16 @@ fun toolDispatcher(
             override val id = "plugin"
             override fun open(spec: RunSpec) = PluginCapability(pluginTools.map { PluginScriptTool(it, runner, pluginArgsDir) })
         }
+    }, computeSandbox?.let { csProvider ->
+        object : CapabilityProvider {
+            override val id = com.wangzan101.mika.core.cap.computesandbox.COMPUTE_SANDBOX
+            override fun open(spec: RunSpec) = com.wangzan101.mika.core.cap.computesandbox.ComputeSandboxCapability(
+                provider = csProvider,
+                sessionId = workspace,
+                defaultTimeoutSec = computeSandboxTimeoutSec,
+                allowNetwork = computeSandboxAllowNetwork,
+            )
+        }
     }) + mcpServers.map(::McpClientProvider)
     return RunAssembler(providers).assemble(runSpec, config, stableRefs, FORMER_PREFIX, RENAMED, RETIRED, MOVED)
 }
@@ -329,7 +343,7 @@ fun recordedTools(): ToolIndex = legacyNames().let { legacy -> ToolIndex(allTool
 
 /** Mika 所有可能提供的工具,按发给模型的顺序。 */
 internal fun allTools(): List<AgentTool> =
-    GeneralGroup.tools + PhoneCapability.tools() + WebGroup.tools + SandboxGroup.tools + com.wangzan101.mika.core.cap.audio.AudioGroup.tools + com.wangzan101.mika.core.cap.transcribe.TranscribeGroup.tools + com.wangzan101.mika.core.cap.image.ImageGroup.tools + com.wangzan101.mika.core.cap.video.VideoGroup.tools + RootGroup.tools + com.wangzan101.mika.core.calls.callAgentTools + com.wangzan101.mika.core.cap.phonedata.PhoneDataGroup.tools + CopyMediaToWorkspace + helperFileTools + com.wangzan101.mika.core.cap.wechat.wechatOwnerAgentTools
+    GeneralGroup.tools + PhoneCapability.tools() + WebGroup.tools + SandboxGroup.tools + com.wangzan101.mika.core.cap.computesandbox.ComputeSandboxGroup.tools + com.wangzan101.mika.core.cap.audio.AudioGroup.tools + com.wangzan101.mika.core.cap.transcribe.TranscribeGroup.tools + com.wangzan101.mika.core.cap.image.ImageGroup.tools + com.wangzan101.mika.core.cap.video.VideoGroup.tools + RootGroup.tools + com.wangzan101.mika.core.calls.callAgentTools + com.wangzan101.mika.core.cap.phonedata.PhoneDataGroup.tools + CopyMediaToWorkspace + helperFileTools + com.wangzan101.mika.core.cap.wechat.wechatOwnerAgentTools
 
 /** Mika 所有可能提供的工具的声明。 */
 fun knownTools(): ToolIndex = ToolIndex(allTools())

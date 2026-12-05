@@ -1,0 +1,150 @@
+package com.wangzan101.mika.core.cap.computesandbox
+
+import java.io.Closeable
+import kotlinx.serialization.Serializable
+
+enum class SandboxProviderKind {
+    DISABLED,
+    SSH_TUNNEL_VPS,
+    HTTP_CLOUD,
+}
+
+@Serializable
+data class SandboxHealth(
+    val ok: Boolean,
+    val status: String,
+    val isolationMode: String = "docker",
+    val freeMemMb: Long = 0L,
+    val totalMemMb: Long = 0L,
+    val memLimit: String = "",
+    val pidsLimit: Int = 0,
+    val activeContainers: Int = 0,
+    val error: String? = null,
+)
+
+@Serializable
+data class SandboxExecResult(
+    val ok: Boolean,
+    val taskId: String = "",
+    val status: String = "",
+    val stdout: String = "",
+    val stderr: String = "",
+    val exitCode: Int = -1,
+    val timedOut: Boolean = false,
+    val durationMs: Long = 0L,
+    val error: String? = null,
+)
+
+@Serializable
+data class SandboxFileWriteResult(
+    val ok: Boolean,
+    val path: String = "",
+    val size: Int = 0,
+    val error: String? = null,
+)
+
+@Serializable
+data class SandboxFileReadResult(
+    val ok: Boolean,
+    val path: String = "",
+    val content: String = "",
+    val size: Int = 0,
+    val truncated: Boolean = false,
+    val error: String? = null,
+)
+
+@Serializable
+data class SandboxResetResult(
+    val ok: Boolean,
+    val status: String = "",
+    val error: String? = null,
+)
+
+data class SandboxCheckStep(
+    val index: Int,
+    val title: String,
+    val passed: Boolean,
+    val detail: String,
+)
+
+data class SandboxCheckReport(
+    val passed: Boolean,
+    val steps: List<SandboxCheckStep>,
+    val health: SandboxHealth? = null,
+    val errorSummary: String? = null,
+)
+
+/**
+ * 可插拔计算沙盒提供方抽象：
+ * - [DisabledProvider]：未启用；
+ * - App 侧 `SshTunnelVpsProvider`：用户自配 Linux VPS（SSH 仅转发 127.0.0.1:18765）；
+ * - [HttpCloudSandboxProvider]：预留给第三方托管或官方云沙盒 HTTP API。
+ */
+interface SandboxProvider : Closeable {
+    val id: String
+    val kind: SandboxProviderKind
+
+    /** 仅当用户在设置中开启沙盒且健康自检通过时返回 true，决定 Agent 是否看得到沙盒工具。 */
+    fun isEnabledAndHealthy(): Boolean
+
+    suspend fun health(): SandboxHealth
+
+    suspend fun exec(
+        sessionId: String,
+        command: String,
+        timeoutSec: Int = 60,
+        allowNetwork: Boolean = false,
+        sync: Boolean = false,
+    ): SandboxExecResult
+
+    suspend fun writeFile(
+        sessionId: String,
+        path: String,
+        content: String,
+    ): SandboxFileWriteResult
+
+    suspend fun readFile(
+        sessionId: String,
+        path: String,
+        maxBytes: Int = 256 * 1024,
+    ): SandboxFileReadResult
+
+    suspend fun reset(sessionId: String): SandboxResetResult
+
+    suspend fun runSelfCheck(): SandboxCheckReport
+
+    override fun close() {}
+}
+
+object DisabledProvider : SandboxProvider {
+    override val id: String = "disabled"
+    override val kind: SandboxProviderKind = SandboxProviderKind.DISABLED
+
+    override fun isEnabledAndHealthy(): Boolean = false
+
+    override suspend fun health(): SandboxHealth =
+        SandboxHealth(ok = false, status = "disabled", error = "计算沙盒未启用")
+
+    override suspend fun exec(
+        sessionId: String,
+        command: String,
+        timeoutSec: Int,
+        allowNetwork: Boolean,
+        sync: Boolean,
+    ): SandboxExecResult = SandboxExecResult(ok = false, status = "disabled", error = "计算沙盒未启用或尚未通过健康自检")
+
+    override suspend fun writeFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
+        SandboxFileWriteResult(ok = false, path = path, error = "计算沙盒未启用或尚未通过健康自检")
+
+    override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult =
+        SandboxFileReadResult(ok = false, path = path, error = "计算沙盒未启用或尚未通过健康自检")
+
+    override suspend fun reset(sessionId: String): SandboxResetResult =
+        SandboxResetResult(ok = false, error = "计算沙盒未启用")
+
+    override suspend fun runSelfCheck(): SandboxCheckReport = SandboxCheckReport(
+        passed = false,
+        steps = listOf(SandboxCheckStep(1, "沙盒状态检查", false, "当前为未启用状态")),
+        errorSummary = "请先配置并启用计算沙盒",
+    )
+}

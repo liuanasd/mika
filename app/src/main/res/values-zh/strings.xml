@@ -162,4 +162,10 @@
     <string name="desk_report_cancelled">已取消</string>
     <string name="desk_task_not_started">任务没能开始，打开 Mika 再试一次</string>
     <string name="sheet_no_matches">没有匹配的项</string>
+    <string name="compute_sandbox_title">计算沙盒</string>
+    <string name="compute_sandbox_sub">连接自备 Linux VPS，为 Agent 提供强隔离代码执行环境</string>
+    <string name="compute_sandbox_disabled">未启用</string>
+    <string name="compute_sandbox_ready_gvisor">已启用 · gVisor</string>
+    <string name="compute_sandbox_ready_docker">已启用 · Docker</string>
+    <string name="compute_sandbox_unverified">待自检</string>
 </resources>

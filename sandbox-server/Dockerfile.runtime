@@ -1,0 +1,42 @@
+FROM python:3.11-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        fontconfig \
+        fonts-wqy-zenhei \
+        git \
+        jq \
+        procps \
+        sqlite3 \
+        unzip \
+        zip \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir \
+        beautifulsoup4 \
+        matplotlib \
+        openpyxl \
+        pillow \
+        pypdf \
+        python-docx \
+        requests \
+    && groupadd -g 1000 sandbox \
+    && useradd -m -u 1000 -g 1000 -d /workspace -s /bin/bash sandbox \
+    && mkdir -p /workspace/.pylib \
+    && chown -R 1000:1000 /workspace
+
+ENV HOME=/workspace \
+    PIP_TARGET=/workspace/.pylib \
+    PYTHONPATH=/workspace/.pylib \
+    PATH=/workspace/.pylib/bin:/usr/local/bin:/usr/bin:/bin \
+    PIP_CACHE_DIR=/tmp/pip-cache \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8
+
+WORKDIR /workspace
+USER 1000:1000
+CMD ["sleep", "infinity"]
