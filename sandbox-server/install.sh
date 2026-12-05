@@ -13,7 +13,7 @@ SERVICE_FILE="/etc/systemd/system/aura-sandboxd.service"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/99-aura-tunnel.conf"
 NET_SCRIPT="/usr/local/bin/aura-sandbox-net.sh"
 
-log() { printf '[aura-sandbox] %s\n' "$*"; }
+log() { printf '[aura-sandbox] %s\n' "$*" >&2; }
 warn() { printf '[aura-sandbox][WARN] %s\n' "$*" >&2; }
 die() { printf '[aura-sandbox][ERR] %s\n' "$*" >&2; exit 1; }
 
@@ -81,14 +81,17 @@ try_setup_gvisor() {
   local base_url="https://storage.googleapis.com/gvisor/releases/release/latest/${gvisor_arch}"
   local tmp_dir
   tmp_dir="$(mktemp -d)"
-  if curl -fsSL --connect-timeout 8 --max-time 45 "${base_url}/runsc" -o "${tmp_dir}/runsc" \
-    && curl -fsSL --connect-timeout 8 --max-time 45 "${base_url}/containerd-shim-runsc-v1" -o "${tmp_dir}/containerd-shim-runsc-v1"; then
-    chmod 755 "${tmp_dir}/runsc" "${tmp_dir}/containerd-shim-runsc-v1"
-    if "${tmp_dir}/runsc" --version >/dev/null 2>&1; then
-      mv "${tmp_dir}/runsc" /usr/local/bin/runsc
-      mv "${tmp_dir}/containerd-shim-runsc-v1" /usr/local/bin/containerd-shim-runsc-v1
-      mkdir -p /etc/docker
-      python3 - <<'PY'
+  if command -v zstd >/dev/null 2>&1 \
+    && curl -fsSL --connect-timeout 8 --max-time 60 "${base_url}/gvisor.tar.zstd" -o "${tmp_dir}/gvisor.tar.zstd" 2>/dev/null \
+    && curl -fsSL --connect-timeout 8 --max-time 20 "${base_url}/gvisor.tar.zstd.sha512" -o "${tmp_dir}/gvisor.tar.zstd.sha512" 2>/dev/null \
+    && (cd "$tmp_dir" && sha512sum -c gvisor.tar.zstd.sha512 >/dev/null 2>&1) \
+    && zstd -dc "${tmp_dir}/gvisor.tar.zstd" | tar -xf - -C /usr/local/bin 2>/dev/null; then
+    chmod 755 /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1 2>/dev/null || true
+    chmod -R a+rX /usr/local/bin/gvisor-bin 2>/dev/null || true
+    if /usr/local/bin/runsc --version >/dev/null 2>&1; then
+      if ! /usr/local/bin/runsc install >/dev/null 2>&1; then
+        mkdir -p /etc/docker
+        python3 - <<'PY'
 import json, os
 path = "/etc/docker/daemon.json"
 data = {}
@@ -106,7 +109,8 @@ with open(path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
 PY
-      if systemctl restart docker; then
+      fi
+      if systemctl restart docker >/dev/null 2>&1; then
         local restarted_runtimes
         restarted_runtimes="$(docker info --format '{{json .Runtimes}}' 2>/dev/null || true)"
         if grep -q '"runsc"' <<< "$restarted_runtimes"; then
@@ -334,9 +338,24 @@ EOF
 }
 
 detect_ssh_port() {
-  local p
-  p="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}' || true)"
-  if [ -z "$p" ]; then
+  local p=""
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    p="$(awk '{print $4}' <<< "$SSH_CONNECTION" || true)"
+  fi
+  if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+    local sshd_bin
+    sshd_bin="$(command -v sshd || printf '/usr/sbin/sshd')"
+    if [ -x "$sshd_bin" ]; then
+      p="$("$sshd_bin" -T -C "user=root,host=localhost,addr=127.0.0.1" 2>/dev/null | awk '/^port / {print $2; exit}' || true)"
+    fi
+  fi
+  if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+    p="$(grep -h -E '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2; exit}' || true)"
+  fi
+  if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+    p="$(ss -tlnp 2>/dev/null | awk '/"sshd"/ { n = split($4, a, ":"); print a[n]; exit }' || true)"
+  fi
+  if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
     p="22"
   fi
   printf '%s' "$p"
@@ -415,6 +434,7 @@ main() {
   install_pkg_if_missing curl curl
   install_pkg_if_missing openssl openssl
   install_pkg_if_missing python3 python3
+  install_pkg_if_missing zstd zstd || true
   install_pkg_if_missing qrencode qrencode || true
 
   ensure_docker
