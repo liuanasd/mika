@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -105,6 +105,14 @@ Depois, experimente dizer: "Coloque alarmes para 9:40 e 10:00 amanhã de manhã"
 
 > 💡 Tem um computador por perto? Mande isto para o agente de IA dele, e ele configura tudo para você:<br/>
 > `Siga https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.en.md para instalar o Mika no celular Android conectado por USB.`
+
+### Remote Compute Sandbox (BYO-VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+See [sandbox-server/README.md](../../sandbox-server/README.md).
 
 ## E tem mais
 

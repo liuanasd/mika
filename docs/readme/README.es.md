@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 
 <div align="center">
 
@@ -106,6 +106,14 @@ Después, prueba a decirle: «Pon alarmas mañana a las 9:40 y a las 10:00».
 
 > 💡 ¿Tienes un ordenador a mano? Envía esta frase al agente de IA de tu ordenador y lo instalará todo por ti:<br/>
 > `Sigue los pasos de https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.en.md para instalar Mika en el móvil Android conectado por USB.`
+
+### Remote Compute Sandbox (BYO-VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+See [sandbox-server/README.md](../../sandbox-server/README.md).
 
 ## Y más
 

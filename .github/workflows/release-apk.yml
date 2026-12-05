@@ -52,10 +52,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          RELEASE_NOTES=$(cat <<EOF
+          Auto-built APK from \`main\` (\`${GITHUB_SHA::7}\`). Download \`Mika-latest.apk\` directly on Android.
+
+          ### Remote Compute Sandbox (BYO-VPS One-Line Install)
+          Run on your Linux VPS (as root) to enable the isolated SSH-forwarded compute sandbox (\`127.0.0.1:18765\`, gVisor / hardened Docker):
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+          \`\`\`
+
+          Then scan or paste the printed \`aura-sandbox://v1?...\` pairing string in **Settings › Advanced & Experimental › Compute Sandbox**.
+          EOF
+          )
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest dist/Mika-latest.apk dist/SHA256SUMS.txt --clobber
+            gh release edit latest --title "Mika Latest Build" --notes "$RELEASE_NOTES"
           else
             gh release create latest dist/Mika-latest.apk dist/SHA256SUMS.txt \
               --title "Mika Latest Build" \
-              --notes "Auto-built APK from main (${GITHUB_SHA::7}). Download Mika-latest.apk directly on Android."
+              --notes "$RELEASE_NOTES"
           fi

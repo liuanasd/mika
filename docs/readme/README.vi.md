@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -105,6 +105,14 @@ Sau đó thử nói: "Đặt báo thức lúc 9:40 và 10:00 sáng mai".
 
 > 💡 Có máy tính bên cạnh? Gửi câu này cho AI agent trên máy tính của bạn và nó sẽ cài đặt mọi thứ giúp bạn:<br/>
 > `Làm theo https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.en.md để cài Mika lên điện thoại Android đang kết nối qua USB.`
+
+### Remote Compute Sandbox (BYO-VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+See [sandbox-server/README.md](../../sandbox-server/README.md).
 
 ## Còn nữa
 

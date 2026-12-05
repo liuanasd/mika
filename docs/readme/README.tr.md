@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -103,6 +103,14 @@ Sonra şunu söylemeyi dene: "Yarın sabah 9:40 ve 10:00 için alarm kur".
 
 > 💡 Yanında bir bilgisayar mı var? Bunu bilgisayardaki AI ajanına gönder, her şeyi senin için kursun:<br/>
 > `Follow https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.en.md to install Mika on the Android phone connected over USB.`
+
+### Remote Compute Sandbox (BYO-VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+See [sandbox-server/README.md](../../sandbox-server/README.md).
 
 ## Dahası
 

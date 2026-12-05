@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 
 <div align="center">
 
@@ -106,6 +106,14 @@
 
 > 💡 手邊有電腦？把這句話傳給電腦上的 AI 助手，它會幫你裝好：<br/>
 > `請依照 https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.md 的步驟，幫我把 Mika 安裝到透過 USB 連著的 Android 手機上。`
+
+### Remote Compute Sandbox (BYO-VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+See [sandbox-server/README.md](../../sandbox-server/README.md).
 
 ## 還有這些
 

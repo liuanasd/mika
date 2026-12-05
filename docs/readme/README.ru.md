@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -105,6 +105,14 @@
 
 > 💡 Есть под рукой компьютер? Отправьте это ИИ-агенту на нём, и он всё настроит за вас:<br/>
 > `Следуя https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.en.md, установи Mika на Android-телефон, подключённый по USB.`
+
+### Remote Compute Sandbox (BYO-VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+See [sandbox-server/README.md](../../sandbox-server/README.md).
 
 ## И это ещё не всё
 

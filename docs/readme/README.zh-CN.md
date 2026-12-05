@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 
 <div align="center">
 
@@ -102,6 +102,16 @@
 
 > 💡 手边有电脑？把下面这句话发给电脑上的 AI 助手，它会替你装好：<br/>
 > `请按 https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.md 的步骤，帮我把 Mika 安装到通过 USB 连着的安卓手机上。`
+
+### 可选：远程计算沙盒（自配 Linux VPS 一键部署）
+
+如需将重度 Python 数据分析、Excel/PDF/Word/PPT 生成、OCR 识别与中文图表渲染卸载到自己的 Linux VPS（零公网端口暴露、SSH 本地转发 `127.0.0.1:18765` + gVisor / 加固 Docker 隔离），在 VPS 上以 root 执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+完成后在 App「设置 › 高级与实验功能 › 计算沙盒」扫码或粘贴终端输出的 `aura-sandbox://v1?...` 配对串即可（详见 [sandbox-server/README.md](../../sandbox-server/README.md)）。
 
 ## 还有这些
 

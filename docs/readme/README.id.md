@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5011961c26fb -->
+<!-- translated-from: README.md @ 8c8d2fca6150 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -105,6 +105,14 @@ Lalu coba ucapkan: "Pasang alarm jam 9.40 dan 10.00 besok pagi".
 
 > 💡 Ada komputer di dekat Anda? Kirim kalimat ini ke agen AI di komputer itu dan ia akan menyiapkan semuanya untuk Anda:<br/>
 > `Ikuti https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.en.md untuk memasang Mika di ponsel Android yang tersambung lewat USB.`
+
+### Remote Compute Sandbox (BYO-VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+See [sandbox-server/README.md](../../sandbox-server/README.md).
 
 ## Dan lainnya
 
