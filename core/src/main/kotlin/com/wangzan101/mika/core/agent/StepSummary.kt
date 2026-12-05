@@ -24,6 +24,8 @@ data class StepSummary(
     val notes: List<String> = emptyList(),
     /** 任务进行中用户插话/纠偏给出的硬约束(独立于 notes 保留,不会因后续步骤过多被挤掉)。 */
     val constraints: List<String> = emptyList(),
+    /** 折叠段内已交互过且生效的非通用目标（如已领取的活动页/已点的列表项），防止折叠后反复重做。 */
+    val visitedTargets: List<String> = emptyList(),
 ) {
     /** 折进一轮:[line] 是这一步的进展行(以「→ 结局」结尾),[results] 是这一轮成功的工具结果,[said] 是模型这一轮说的话。 */
     fun next(line: String, results: List<JsonObject>, said: String?, steers: List<String> = emptyList()): StepSummary {
@@ -53,7 +55,9 @@ data class StepSummary(
             val cleaned = clip(rawSteer.removePrefix(AgentLoop.STEER_MARKER).trim())
             if (cleaned.isNotEmpty()) nextConstraints = ((nextConstraints - cleaned) + cleaned).takeLast(MAX_CONSTRAINTS)
         }
-        return StepSummary(goal, f, p, e, clippedSaid ?: intent, nextNotes, nextConstraints)
+        val visited = extractVisitedTarget(line)
+        val nextVisited = if (visited != null) ((visitedTargets - visited) + visited).takeLast(MAX_VISITED) else visitedTargets
+        return StepSummary(goal, f, p, e, clippedSaid ?: intent, nextNotes, nextConstraints, nextVisited)
     }
 
     fun render(header: String): String = buildString {
@@ -67,6 +71,10 @@ data class StepSummary(
         appendLine("Confirmed facts:")
         if (facts.isEmpty()) appendLine("- (none yet)")
         FACT_KEYS.values.forEach { kind -> facts[kind]?.let { appendLine("- $kind: ${it.joinToString(", ")}") } }
+        if (visitedTargets.isNotEmpty()) {
+            appendLine("Already visited / attempted targets (do NOT repeat unless explicitly needed):")
+            appendLine("- ${visitedTargets.joinToString(", ")}")
+        }
         if (notes.isNotEmpty()) {
             appendLine("Working memory (completed / noted):")
             notes.forEach { appendLine("- $it") }
@@ -78,16 +86,36 @@ data class StepSummary(
         intent?.let { append(" (last stated plan before folding: $it)") }
     }
 
-    private companion object {
+    internal companion object {
         /** 结果里能当事实记下的短字段 → 事实种类。 */
         val FACT_KEYS = linkedMapOf("currentApp" to "apps visited", "url" to "pages opened", "path" to "files read or written")
         const val MAX_FACT_VALUES = 4
         const val MAX_PROGRESS = 15
         const val MAX_NOTES = 24
         const val MAX_CONSTRAINTS = 8
+        const val MAX_VISITED = 40
         const val MAX_EARLIER_KINDS = 5
         const val OTHER = "other"
         const val CLIP = 100
+        private val INTERACTIVE_PREFIXES = listOf("phone_tap(", "web_click(", "phone_launch_app(", "phone_run(")
+        private val COORD_ONLY = Regex("""\d{1,4}\s*,\s*\d{1,4}""")
+        private val GENERIC_NAV_TARGETS = setOf(
+            "返回", "左上返回", "左上角返回", "返回箭头", "左上返回箭头", "关闭", "弹窗关闭", "取消",
+            "确定", "确认", "跳过", "×", "x", "X", "知道了", "我知道了", "同意", "继续", "下一步",
+        )
+
+        internal fun extractVisitedTarget(line: String): String? {
+            if (!line.endsWith("→ applied")) return null
+            val body = line.removePrefix("Step ").substringAfter(' ', "")
+            val prefix = INTERACTIVE_PREFIXES.firstOrNull { body.startsWith(it) } ?: return null
+            val afterPrefix = body.removePrefix(prefix)
+            val closeIdx = afterPrefix.lastIndexOf(')')
+            if (closeIdx <= 0) return null
+            val target = afterPrefix.substring(0, closeIdx).trim()
+            if (target.isEmpty() || COORD_ONLY.matches(target)) return null
+            if (target in GENERIC_NAV_TARGETS || target.lowercase() in GENERIC_NAV_TARGETS) return null
+            return target
+        }
 
         fun clip(s: String): String {
             val one = s.replace('\n', ' ').trim()

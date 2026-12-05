@@ -125,11 +125,16 @@ class ContextCompressor(
         val sentImages = sent.sumOf { m -> m.parts.count { it is Part.Image } }
         val imagesOver = slidingWindowImages < Int.MAX_VALUE && sentImages > slidingWindowImages + IMAGE_CACHE_SLACK
         val compact = (last != null && view == null) || (aggressive && view?.aggressive != true) || size > trigger
-        val roundOver = (foldEvery != null && toolRounds(sent) > keepRecent + foldEvery) || imagesOver
+        val roundOver = foldEvery != null && toolRounds(sent) > keepRecent + foldEvery
         if (!compact && !roundOver) {
-            // 只在超过服务商硬上限 maxImages 时才迫不得已截断，否则原样保持前缀 100% 稳定以吃满缓存
-            val safe = if (maxImages < Int.MAX_VALUE && sentImages > maxImages) HistoryPruner.limitImages(sent, maxImages) else sent
-            return Compressed(safe, view?.folded ?: 0)
+            // 仅截图数量超过滑动窗口时，只把最早的旧截图换成文本占位，绝不借此折叠最近对话与工作记忆；
+            // 常规步保持前缀稳定以吃满服务商 Prompt Cache。
+            val trimmed = when {
+                imagesOver -> HistoryPruner.limitImages(sent, effectiveMaxImages)
+                maxImages < Int.MAX_VALUE && sentImages > maxImages -> HistoryPruner.limitImages(sent, maxImages)
+                else -> sent
+            }
+            return Compressed(trimmed, view?.folded ?: 0)
         }
         val rawNext = if (compact) compact(history, limits, fixedOverhead, aggressive) else foldToRecent(history)
         val prunedBase = if (screenPruneWindow != null) HistoryPruner.prune(rawNext.base, tools, HistoryPruner.Cut(screenPruneWindow)) else rawNext.base
@@ -411,11 +416,11 @@ class ContextCompressor(
         const val MAX_SLIDING_WINDOW_IMAGES = 2
         /** 非压缩步允许累积的额外截图缓冲(锯齿压缩: 最多 2 帧, 触发后压回 1 帧): 避免每步改写前缀破坏 KV Prompt Cache。 */
         const val IMAGE_CACHE_SLACK = 1
-        /** leanContext 模式下的紧凑上下文参数: 将真实长任务输入控制在 ~8K-14K，显著降低单步大模型首字与生成延迟。 */
+        /** leanContext 模式下的紧凑上下文参数: 保留最近 6 步原样、每 10 轮折叠一次，兼顾首字延迟与跨页面记忆连贯性。 */
         const val LEAN_TRIGGER_TOKENS = 14_000
         const val LEAN_HISTORY_BUDGET = 8_500
-        const val LEAN_KEEP_RECENT = 3
-        const val LEAN_FOLD_EVERY = 5
+        const val LEAN_KEEP_RECENT = 6
+        const val LEAN_FOLD_EVERY = 10
         const val LEAN_SCREEN_PRUNE_WINDOW = 1
         /**
          * 还没有真实用量可校准时估算乘的比值。粗估对英文、JSON 常偏少(分词器切得更碎),宁可早一点压,不要先超长再狠压。

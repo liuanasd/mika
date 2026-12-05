@@ -23,6 +23,7 @@ zxing = "3.5.3"
 shizuku = "13.1.5"
 otelProto = "1.11.1-alpha"
 protobufPlugin = "0.9.5"
+konfettiCompose = "2.0.5"
 
 [libraries]
 protobuf-lite = { module = "com.google.protobuf:protobuf-javalite", version.ref = "protobuf" }
@@ -57,6 +58,7 @@ mlkit-text-recognition-chinese = { module = "com.google.mlkit:text-recognition-c
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 shizuku-api = { module = "dev.rikka.shizuku:api", version.ref = "shizuku" }
 shizuku-provider = { module = "dev.rikka.shizuku:provider", version.ref = "shizuku" }
+konfetti-compose = { module = "nl.dionsegijn:konfetti-compose", version.ref = "konfettiCompose" }
 
 [plugins]
 protobuf = { id = "com.google.protobuf", version.ref = "protobufPlugin" }

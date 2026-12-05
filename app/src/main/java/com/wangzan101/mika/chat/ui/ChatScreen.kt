@@ -421,7 +421,20 @@ fun ChatScreen(
     val menuOpen = menu != null
     /** 空对话:只有问候和推荐卡片,左右不套消息列表那圈留白,由卡片自己和输入栏对齐。 */
     val emptyConversation = ui.exchanges.isEmpty() && ui.blocked == null && calls.isEmpty()
+    val taskWorking = WorkingParticleState.isActive(
+        composerBusy = ui.composer == ComposerMode.Busy,
+        operatingPhone = ui.operatingPhone,
+        hasWorkingExchange = ui.exchanges.any { it.status == ExchangeStatus.Working },
+        hasRunningDeskTask = ui.deskTasks.any { it.state == DeskTaskPhase.Running },
+        reduceMotion = reduceMotion,
+        scrolling = listState.isScrollInProgress,
+    )
     PageBackground {
+        WorkingParticlesOverlay(
+            active = taskWorking,
+            darkTheme = c.isDark,
+            modifier = Modifier.fillMaxSize(),
+        )
         CompositionLocalProvider(LocalMessageMenu provides menuHost) {
             LazyColumn(
                 Modifier.fillMaxSize().testTag("chat-list").behindMenu(menuOpen) { lift.value }.voiceDim(voiceHolding, reduceMotion).glassSource(backdrop),

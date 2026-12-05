@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 import kotlin.math.abs
@@ -113,9 +114,25 @@ class OperationGuards(private val stepBudget: Int? = null) {
 
     private fun <T> ArrayDeque<T>.pushCapped(v: T, cap: Int = 10) { addLast(v); if (size > cap) removeFirst() }
 
-    /** 保留调用入口；动作签名不参与停滞判定。 */
+    /**
+     * 轻量重复点击提醒：仅跟踪交互点击工具（phone_tap / web_click），忽略返回/关闭等通用导航按钮，
+     * 也绝不阻塞或叫停滚动、等待、读屏等常规浏览翻页操作。
+     */
     fun beforeAction(tool: String, args: JsonObject, diagnostic: Boolean = false, scope: GuardScope = reads): List<GuardVerdict> {
-        // 相同动作可以逐页读取新内容；仅凭动作签名不能判断任务停滞。
+        if (diagnostic || tool !in REPEAT_TRACKED_TOOLS) return emptyList()
+        val label = ((args["target"] ?: args["text"]) as? JsonPrimitive)?.contentOrNull?.trim()
+        if (label != null && label in GENERIC_NAV_LABELS) return emptyList()
+        val sig = actionSignature(tool, args)
+        scope.loop.addLast(sig)
+        while (scope.loop.size > REPEAT_WINDOW) scope.loop.removeFirst()
+        val count = scope.loop.count { it == sig }
+        val lastWarned = scope.loopWarnedCounts[sig] ?: 0
+        if (count in REPEAT_WARN_THRESHOLDS && count > lastWarned) {
+            scope.loopWarnedCounts[sig] = count
+            return verdict("repeating_action", Severity.Warn, buildJsonObject {
+                put("tool", tool); put("count", count); put("signature", sig.take(120))
+            }, count)
+        }
         return emptyList()
     }
 
@@ -282,6 +299,13 @@ class OperationGuards(private val stepBudget: Int? = null) {
 
     private companion object {
         const val NO_EFFECT = "no_effect"
+        const val REPEAT_WINDOW = 14
+        val REPEAT_TRACKED_TOOLS = setOf("phone_tap", "web_click")
+        val REPEAT_WARN_THRESHOLDS = setOf(3, 5, 7)
+        val GENERIC_NAV_LABELS = setOf(
+            "返回", "左上返回", "左上角返回", "返回箭头", "左上返回箭头", "关闭", "弹窗关闭",
+            "取消", "确定", "确认", "跳过", "×", "x", "X", "知道了", "继续",
+        )
         /** 记最近多少个状态(够看出最长的兜圈安全网)。 */
         const val TRAIL_KEEP = 64
 
@@ -301,6 +325,7 @@ class OperationGuards(private val stepBudget: Int? = null) {
 class GuardScope(val canStop: Boolean) {
     internal val loop = ArrayDeque<String>()
     internal var loopWarnedAt = 0
+    internal val loopWarnedCounts = HashMap<String, Int>()
     internal val seen = HashSet<Long>()
     internal var rereads = 0
     internal var warnedAt = 0

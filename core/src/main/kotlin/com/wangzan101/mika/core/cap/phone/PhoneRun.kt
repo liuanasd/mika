@@ -37,9 +37,9 @@ internal object PhoneRun : PhoneTool {
                 put("type", "object")
                 put("properties", buildJsonObject {
                     put("op", buildJsonObject { put("type", "string"); put("enum", JsonArray(listOf("launch", "tap", "type", "clear", "scroll", "swipe", "key", "back", "wait", "assert", "observe").map(::JsonPrimitive))) })
-                    for (key in listOf("targetText", "resourceId", "role", "text", "packageName", "direction", "whenText", "key"))
+                    for (key in listOf("targetText", "target", "resourceId", "role", "text", "packageName", "direction", "whenText", "key"))
                         put(key, buildJsonObject { put("type", "string") })
-                    for (key in listOf("x", "y", "amount", "timeoutMs", "startX", "startY", "endX", "endY", "durationMs"))
+                    for (key in listOf("x", "y", "amount", "timeoutMs", "seconds", "startX", "startY", "endX", "endY", "durationMs"))
                         put(key, buildJsonObject { put("type", "integer") })
                     put("present", buildJsonObject { put("type", "boolean") })
                     put("pressEnter", buildJsonObject { put("type", "boolean") })
@@ -87,7 +87,7 @@ internal object PhoneRun : PhoneTool {
                         target.ref?.let { put("ref", it); put("snapshotId", target.snapshotId!!) }
                         if (target.ref == null) {
                             put("x", command.integer("x")!!); put("y", command.integer("y")!!)
-                            command.string("targetText")?.let { put("target", it) }
+                            (command.string("targetText") ?: command.string("target"))?.let { put("target", it) }
                         }
                     } else buildJsonObject {
                         if (op == "type") {
@@ -118,13 +118,28 @@ internal object PhoneRun : PhoneTool {
                         command.integer("durationMs")?.let { put("durationMs", it) }
                     })
                 }
-                "wait", "assert" -> {
-                    val text = command.string("targetText") ?: throw ArgError("commands[$index].targetText", "required")
-                    val present = command.boolean("present") ?: true
-                    val timeout = if (op == "assert") 0 else command.integer("timeoutMs") ?: 5_000
+                "wait" -> {
+                    val text = command.string("targetText") ?: command.string("text") ?: command.string("target")
+                    val timeout = command.integer("timeoutMs")
+                        ?: command.integer("seconds")?.let { it * 1_000 }
+                        ?: if (text == null) 1_000 else 5_000
                     if (timeout !in 0..10_000) throw ArgError("commands[$index].timeoutMs", "must be 0-10000")
-                    // 等的时候用户插了话:不再等,这一条和后面的都不做,先读那句话
-                    val found = awaitText(ctx, text, present, timeout)
+                    if (text == null) {
+                        val completed = waitOrSteer { kotlinx.coroutines.delay(timeout.toLong()); true }
+                        if (completed == null) failCode(SKIPPED_FOR_NEW_MESSAGE)
+                        else ToolExecution(buildJsonObject { put("ok", true); put("waitedMs", timeout) })
+                    } else {
+                        val present = command.boolean("present") ?: true
+                        val found = awaitText(ctx, text, present, timeout)
+                        if (found == null) failCode(SKIPPED_FOR_NEW_MESSAGE)
+                        else ToolExecution(buildJsonObject { put("ok", found); if (!found) put("error", "condition_unmet") })
+                    }
+                }
+                "assert" -> {
+                    val text = command.string("targetText") ?: command.string("text") ?: command.string("target")
+                        ?: throw ArgError("commands[$index].targetText", "required")
+                    val present = command.boolean("present") ?: true
+                    val found = awaitText(ctx, text, present, 0)
                     if (found == null) failCode(SKIPPED_FOR_NEW_MESSAGE)
                     else ToolExecution(buildJsonObject { put("ok", found); if (!found) put("error", "condition_unmet") })
                 }
@@ -163,7 +178,7 @@ internal object PhoneRun : PhoneTool {
         val directRef = command.string("ref")
         val directSid = command.string("snapshotId")
         if (directRef != null && directSid != null) return Target(ref = directRef, snapshotId = directSid)
-        val text = command.string("targetText")
+        val text = command.string("targetText") ?: command.string("target") ?: if (!editable) command.string("text") else null
         val id = command.string("resourceId")
         val role = command.string("role")
         if (text == null && id == null && role == null) {
