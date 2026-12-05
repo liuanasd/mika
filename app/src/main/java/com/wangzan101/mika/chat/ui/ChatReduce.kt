@@ -80,11 +80,13 @@ internal object ChatReduce {
                 status = ExchangeStatus.Working, waitingForModel = waiting, draft = s.preview, goals = goals ?: ex.goals,
                 line = if (waiting) "" else progress ?: said.orEmpty(),
                 notes = if (s.step > 0 && said != null) ex.notes + (s.step to said) else ex.notes,
+                liveTool = s.mcpConnector ?: s.tool,
+                thinking = s.thinking?.takeIf(String::isNotBlank) ?: ex.thinking,
             )
         }
         // 等手机座位:仍在干活,那一行写在等谁
         is TaskState.Held -> if (s.reason.waitingSeat) {
-            ex.copy(status = ExchangeStatus.Working, waitingForModel = false, draft = null, line = s.reason.why, seatHolder = s.reason.ref)
+            ex.copy(status = ExchangeStatus.Working, waitingForModel = false, draft = null, line = s.reason.why, seatHolder = s.reason.ref, liveTool = null)
         } else ex.copy(
             // 等能力的前置条件:锁屏时自动继续;排队等开始;其余能点继续的才给继续
             status = when {
@@ -92,14 +94,15 @@ internal object ChatReduce {
                 s.reason.queued -> ExchangeStatus.Queued(s.reason.why)
                 else -> ExchangeStatus.Paused(s.reason.why, s.reason.resumable)
             },
-            waitingForModel = false, draft = null,
+            waitingForModel = false, draft = null, liveTool = null,
         )
         is TaskState.WaitingTakeover ->
-            ex.copy(status = ExchangeStatus.NeedsTakeover(s.reason, s.message, s.item, s.amount, s.address), waitingForModel = false, draft = null)
-        is TaskState.WaitingInput -> ex.copy(status = ExchangeStatus.NeedsInput(s.prompt, s.options), waitingForModel = false, draft = null)
+            ex.copy(status = ExchangeStatus.NeedsTakeover(s.reason, s.message, s.item, s.amount, s.address), waitingForModel = false, draft = null, liveTool = null)
+        is TaskState.WaitingInput -> ex.copy(status = ExchangeStatus.NeedsInput(s.prompt, s.options), waitingForModel = false, draft = null, liveTool = null)
         is TaskState.WaitingConfirmation -> ex.copy(
             waitingForModel = false,
             draft = null,
+            liveTool = null,
             status = ExchangeStatus.NeedsConfirmation(
                 ConfirmationCopy.title(s.request), ConfirmationCopy.detail(s.request, appLabel(s.request.app)),
                 ConfirmationNotifier.requestKey(s),
@@ -107,9 +110,9 @@ internal object ChatReduce {
         )
         // 回答原样显示(不再有模型写的依据段);来源由运行记录里代码记下的那份给出
         is TaskState.Succeeded -> ex.copy(status = ExchangeStatus.Done(s.answer.trim(), null, s.verified, s.note, s.unconfirmed, s.reviewed),
-            waitingForModel = false, draft = null, line = "")
-        is TaskState.Failed -> ex.copy(status = ExchangeStatus.Failed(s.reason), waitingForModel = false, draft = null, line = "")
-        TaskState.Cancelled -> ex.copy(status = ExchangeStatus.Cancelled(), waitingForModel = false, draft = null, line = "")
+            waitingForModel = false, draft = null, line = "", liveTool = null)
+        is TaskState.Failed -> ex.copy(status = ExchangeStatus.Failed(s.reason), waitingForModel = false, draft = null, line = "", liveTool = null)
+        TaskState.Cancelled -> ex.copy(status = ExchangeStatus.Cancelled(), waitingForModel = false, draft = null, line = "", liveTool = null)
     }
 
     /**
@@ -163,11 +166,14 @@ internal object ChatReduce {
     }
 
     internal fun fromTurn(t: Turn): Exchange {
+        val restoredActivities = t.toolCalls.mapIndexed { i, tc ->
+            RunEvent.Activity(t.atMs ?: 0L, i + 1, "act", tc.label, failed = tc.failed, durationMs = tc.durationMs)
+        }
         // 前台写的一轮(聊天、通话里前台回的话,和它的汇报):画成前台的一行,派出的任务各画一张卡片
         if (DeskTurn.isDesk(t)) {
             val status = DeskTurn.failure(t)?.let { ExchangeStatus.Failed(it) } ?: ExchangeStatus.Done(t.outcome, null)
             return Exchange(t.userText, emptyList(), status, live = false, runId = t.runId, deskReply = t.outcome, deskTasks = t.deskTasks,
-                callId = t.callId, atMs = t.atMs)
+                callId = t.callId, atMs = t.atMs, activities = restoredActivities, thinking = t.thinking)
         }
         val status = when (t.status) {
             "succeeded" -> answerParts(t.outcome).let { (a, e) -> ExchangeStatus.Done(a, e) }
@@ -187,6 +193,8 @@ internal object ChatReduce {
             photos = t.photos,
             videos = t.videos,
             keptPage = t.keptPage, keptPageClosed = t.keptPageClosed, atMs = t.atMs,
+            activities = restoredActivities,
+            thinking = t.thinking,
             steers = t.steers.mapIndexed { i, text ->
                 SteerNote("turn-$i", text, SteerState.Joined, t.interruptedReplies.getOrNull(i)?.takeIf(String::isNotEmpty),
                     t.finishedReplies.getOrNull(i)?.takeIf(String::isNotEmpty))

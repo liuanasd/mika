@@ -31,6 +31,11 @@
     <string name="tool_search_files">Поиск по файлам</string>
     <string name="tool_edit_file">Изменить файл</string>
     <string name="tool_list_files">Список файлов</string>
+    <string name="tool_sandbox_exec">Выполнить в вычислительной песочнице</string>
+    <string name="tool_sandbox_write_file">Записать файл в песочницу</string>
+    <string name="tool_sandbox_read_file">Прочитать файл из песочницы</string>
+    <string name="tool_sandbox_sync_from_phone">Отправить файл с телефона в песочницу</string>
+    <string name="tool_sandbox_pull_to_phone">Забрать файл из песочницы на телефон</string>
     <string name="tool_job_status">Проверить фоновую команду</string>
     <string name="tool_job_output">Прочитать фоновый вывод</string>
     <string name="tool_job_stop">Остановить фоновую команду</string>

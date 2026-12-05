@@ -188,7 +188,11 @@ internal fun TaskService.recordTurn(store: ConversationStore, run: TaskRun, end:
         TaskState.Cancelled -> Turn(goal, Conversation.CANCELLED_OUTCOME, "cancelled", outcomeSystemType = "task_cancelled")
         else -> return
     }.copy(runId = runId, remoteTaskId = run.mcpExternalId, steers = steers, groups = groups, interruptedReplies = interrupted, finishedReplies = finished,
-        audios = audios, photos = photos, videos = videos)
+        audios = audios, photos = photos, videos = videos,
+        toolCalls = run.activities.value.map {
+            com.wangzan101.mika.core.agent.ToolCallSummary(it.mcpConnector ?: it.label, it.durationMs, it.failed)
+        },
+        thinking = (run.state.value as? TaskState.Running)?.thinking?.takeIf(String::isNotBlank))
         // 这一轮留下了一页:记下站点(已经关了的连同原因),对话页那一轮下面据此显示
         .let { t -> keeper.recordFor(runId)?.let { (host, closed) -> t.copy(keptPage = host, keptPageClosed = closed) } ?: t }
     runCatching { store.append(run.conversationId, turn, files) }.onFailure { Log.w(TAG, "could not save conversation turn", it) }

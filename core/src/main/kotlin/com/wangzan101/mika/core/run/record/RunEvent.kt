@@ -188,6 +188,8 @@ sealed interface RunEvent {
         val outward: Boolean = false,
         /** 这次调用走过的外部 MCP 连接器(配置里的名字);没走 MCP 为 null。 */
         val mcpConnector: String? = null,
+        /** 这次工具调用耗时(毫秒);未记录时为 0。 */
+        val durationMs: Long = 0L,
     ) : RunEvent
 
     @Serializable @SerialName("state")

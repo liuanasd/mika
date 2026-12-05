@@ -64,13 +64,15 @@ class GeminiModel(
     override suspend fun completeStreaming(
         system: String, messages: List<Message>, tools: List<ToolSpec>, onText: (String) -> Unit,
     ): ModelReply {
-        var stream = GeminiStream(onText, ::parse, ::parseUsage)
+        val onThinking = kotlin.coroutines.coroutineContext[ModelCallHint]?.onThinking
+        var stream = GeminiStream(onText, onThinking, ::parse, ::parseUsage)
         val (status, retryAfter, text) = requestWithKeyRotation(::resolveKey, onKeyRejected) { key ->
-            stream = GeminiStream(onText, ::parse, ::parseUsage)
+            stream = GeminiStream(onText, onThinking, ::parse, ::parseUsage)
             HttpSupport.stream(http, request(system, messages, tools, stream = true, key = key.orEmpty()), stream::accept)
         }
         if (status !in 200..299) throw mapError(status, retryAfter, text)
         if (text.isNotEmpty()) return parse(text).also { reply ->
+            reply.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }.takeIf(String::isNotEmpty)?.let { t -> onThinking?.invoke(t) }
             reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.takeIf(String::isNotEmpty)?.let(onText)
         }
         return stream.finish()
@@ -363,6 +365,7 @@ class GeminiModel(
 
 private class GeminiStream(
     private val onText: (String) -> Unit,
+    private val onThinking: ((String) -> Unit)?,
     private val parseChunk: (String) -> ModelReply,
     private val usageOf: (JsonElement?) -> Usage?,
 ) {
@@ -389,7 +392,10 @@ private class GeminiStream(
         reply.parts.forEach { part ->
             when (part) {
                 is Part.Text -> { visible.append(part.text); onText(visible.toString()) }
-                is Part.Thinking -> thinking.append(part.text)
+                is Part.Thinking -> {
+                    thinking.append(part.text)
+                    onThinking?.invoke(thinking.toString())
+                }
                 is Part.ToolCall -> {
                     calls += if (part.id == "gemini-$chunkCalls-${part.name}") part.copy(id = "gemini-${calls.size}-${part.name}") else part
                     chunkCalls++

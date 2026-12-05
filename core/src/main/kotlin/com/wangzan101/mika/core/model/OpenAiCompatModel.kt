@@ -19,6 +19,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import kotlin.coroutines.coroutineContext
 
 /**
  * OpenAI Chat Completions 兼容端点(DeepSeek/Qwen/Kimi/GLM/OpenRouter/本地服务等)。差异只放在 [capabilities]。
@@ -44,9 +45,14 @@ class OpenAiCompatModel(
     private val keySupplier: (() -> String?)? = null,
     /** 密钥被上游拒绝(429/401/403)时带上 HTTP 状态码回调;接线处按状态决定冷却(429)还是标耗尽(401/403)。 */
     private val onKeyRejected: ((key: String, retryAfterMs: Long?, status: Int) -> Unit)? = null,
+    /** 单次最大输出 token 上限(含思考 token);为 null 时不主动发(如连接测试或单测默认)。 */
+    private val maxTokens: Int? = null,
 ) : StreamingChatModel {
     override val name: String get() = model
     private val endpoint = baseUrl.trimEnd('/') + "/chat/completions"
+    @Volatile private var useMaxCompletionTokens = false
+    @Volatile private var omitMaxTokens = false
+    @Volatile private var rejectAutoReasoningEffort = false
     private val declaredVia = ReasoningVia.ofField(reasoningField)
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -59,51 +65,117 @@ class OpenAiCompatModel(
         const val STREAM_DONE = "[DONE]"
     }
 
-    override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
-        val response = requestWithKeyRotation(::resolveKey, onKeyRejected) { key ->
-            HttpSupport.execute(http, request(system, messages, tools, stream = false, key = key))
+    private data class BuiltRequest(val http: Request, val autoEffortUsed: Boolean, val capUsed: Int?)
+
+    private fun adaptParams(status: Int, body: String, autoEffortUsed: Boolean, capUsed: Int?): Boolean {
+        if (status != 400) return false
+        if (autoEffortUsed && !rejectAutoReasoningEffort && ModelHttp.reasoningEffortRejected(status, body) != null) {
+            rejectAutoReasoningEffort = true
+            return true
         }
-        val (status, retryAfter, text) = response
-        if (status !in 200..299) throw mapError(status, retryAfter, text)
-        // 有的兼容端点不守 OpenAI 的默认值:没让流式也照样回 SSE(本地、局域网上的自建服务常见)。按流读完再拼,别把 `data:` 当成坏 JSON。
-        if (!looksLikeEvents(text)) return parse(text)
-        val stream = OpenAiStream({}, ::parseUsage, ::thinking)
-        response.replay(eventsOf(text), stream::accept)
-        return stream.finish()
+        if (capUsed != null && !omitMaxTokens) {
+            val lower = body.lowercase()
+            if ("exceed" !in lower && "context" !in lower) {
+                if (!useMaxCompletionTokens && "max_completion_tokens" in lower) {
+                    useMaxCompletionTokens = true
+                    return true
+                }
+                if (("max_tokens" in lower || "max_completion_tokens" in lower) &&
+                    ("unsupported" in lower || "unknown" in lower || "unrecognized" in lower ||
+                        "extra" in lower || "not permitted" in lower || "not allowed" in lower || "invalid" in lower)
+                ) {
+                    omitMaxTokens = true
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
+        var adaptTries = 0
+        while (true) {
+            var lastAutoEffort = false
+            var lastCap: Int? = null
+            val response = requestWithKeyRotation(::resolveKey, onKeyRejected) { key ->
+                val built = request(system, messages, tools, stream = false, key = key)
+                lastAutoEffort = built.autoEffortUsed
+                lastCap = built.capUsed
+                HttpSupport.execute(http, built.http)
+            }
+            val (status, retryAfter, text) = response
+            if (status !in 200..299) {
+                if (++adaptTries < 3 && adaptParams(status, text, lastAutoEffort, lastCap)) continue
+                throw mapError(status, retryAfter, text)
+            }
+            // 有的兼容端点不守 OpenAI 的默认值:没让流式也照样回 SSE(本地、局域网上的自建服务常见)。按流读完再拼,别把 `data:` 当成坏 JSON。
+            if (!looksLikeEvents(text)) return parse(text)
+            val stream = OpenAiStream({}, coroutineContext[ModelCallHint]?.onThinking, ::parseUsage, ::thinking)
+            response.replay(eventsOf(text), stream::accept)
+            return stream.finish()
+        }
     }
 
     override suspend fun completeStreaming(
         system: String, messages: List<Message>, tools: List<ToolSpec>, onText: (String) -> Unit,
     ): ModelReply {
-        var stream = OpenAiStream(onText, ::parseUsage, ::thinking)
-        val response = requestWithKeyRotation(::resolveKey, onKeyRejected) { key ->
-            stream = OpenAiStream(onText, ::parseUsage, ::thinking)
-            var raw = HttpSupport.stream(http, request(system, messages, tools, stream = true, key = key), stream::accept)
-            if (raw.status == 400 && raw.body.contains("stream_options")) {
-                // 一些兼容端点能流式生成，却没有用量选项。
-                stream = OpenAiStream(onText, ::parseUsage, ::thinking)
-                raw = HttpSupport.stream(http, request(system, messages, tools, stream = true, includeUsage = false, key = key), stream::accept)
+        val onThinking = coroutineContext[ModelCallHint]?.onThinking
+        var adaptTries = 0
+        while (true) {
+            var stream = OpenAiStream(onText, onThinking, ::parseUsage, ::thinking)
+            var lastAutoEffort = false
+            var lastCap: Int? = null
+            val response = requestWithKeyRotation(::resolveKey, onKeyRejected) { key ->
+                stream = OpenAiStream(onText, onThinking, ::parseUsage, ::thinking)
+                val built = request(system, messages, tools, stream = true, key = key)
+                lastAutoEffort = built.autoEffortUsed
+                lastCap = built.capUsed
+                var raw = HttpSupport.stream(http, built.http, stream::accept)
+                if (raw.status == 400 && raw.body.contains("stream_options")) {
+                    // 一些兼容端点能流式生成，却没有用量选项。
+                    stream = OpenAiStream(onText, onThinking, ::parseUsage, ::thinking)
+                    val fallbackBuilt = request(system, messages, tools, stream = true, includeUsage = false, key = key)
+                    lastAutoEffort = fallbackBuilt.autoEffortUsed
+                    lastCap = fallbackBuilt.capUsed
+                    raw = HttpSupport.stream(http, fallbackBuilt.http, stream::accept)
+                }
+                raw
             }
-            raw
-        }
-        val (status, retryAfter, text) = response
-        if (status !in 200..299) {
-            // 不支持流式传输的兼容端点仍可按原接口完成任务。
-            if (status == 400 && text.contains("stream", ignoreCase = true)) return complete(system, messages, tools).also {
-                it.parts.filterIsInstance<Part.Text>().joinToString("") { part -> part.text }.takeIf(String::isNotEmpty)?.let(onText)
+            val (status, retryAfter, text) = response
+            if (status !in 200..299) {
+                if (++adaptTries < 3 && adaptParams(status, text, lastAutoEffort, lastCap)) continue
+                // 不支持流式传输的兼容端点仍可按原接口完成任务。
+                if (status == 400 && text.contains("stream", ignoreCase = true)) return complete(system, messages, tools).also {
+                    it.parts.filterIsInstance<Part.Thinking>().joinToString("") { part -> part.text }.takeIf(String::isNotEmpty)?.let { t -> onThinking?.invoke(t) }
+                    it.parts.filterIsInstance<Part.Text>().joinToString("") { part -> part.text }.takeIf(String::isNotEmpty)?.let(onText)
+                }
+                throw mapError(status, retryAfter, text)
             }
-            throw mapError(status, retryAfter, text)
+            if (text.isNotEmpty()) return parse(text).also { reply ->
+                reply.parts.filterIsInstance<Part.Thinking>().joinToString("") { part -> part.text }.takeIf(String::isNotEmpty)?.let { t -> onThinking?.invoke(t) }
+                reply.parts.filterIsInstance<Part.Text>().joinToString("") { part -> part.text }.takeIf(String::isNotEmpty)?.let(onText)
+            }
+            return stream.finish()
         }
-        if (text.isNotEmpty()) return parse(text).also { reply ->
-            reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.takeIf(String::isNotEmpty)?.let(onText)
-        }
-        return stream.finish()
     }
 
-    private suspend fun request(system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean, includeUsage: Boolean = true, key: String? = resolveKey()): Request {
+    private suspend fun request(system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean, includeUsage: Boolean = true, key: String? = resolveKey()): BuiltRequest {
+        val hint = coroutineContext[ModelCallHint]
+        val configuredOff = reasoningEffort != null && (reasoningEffort.equals("none", ignoreCase = true) || reasoningEffort.equals("off", ignoreCase = true))
+        val (effectiveEffort, autoEffortUsed) = when {
+            configuredOff -> reasoningEffort to false
+            hint?.reasoningEffort != null && !hint.autoReasoningEffort -> hint.reasoningEffort to false
+            reasoningEffort != null -> reasoningEffort to false
+            hint?.reasoningEffort != null && capabilities.reasoning && !rejectAutoReasoningEffort -> hint.reasoningEffort to hint.autoReasoningEffort
+            else -> null to false
+        }
+        val capUsed = (hint?.maxTokens ?: maxTokens)?.takeIf { !omitMaxTokens }
         val payload = buildJsonObject {
             put("model", model)
-            reasoningEffort?.let { effort ->
+            if (capUsed != null) {
+                put(if (useMaxCompletionTokens) "max_completion_tokens" else "max_tokens", capUsed)
+            }
+            effectiveEffort?.let { effort ->
                 put("reasoning_effort", effort)
                 if (effort.equals("none", ignoreCase = true) || effort.equals("off", ignoreCase = true)) {
                     put("enable_thinking", false)
@@ -126,12 +198,13 @@ class OpenAiCompatModel(
                 put("stream", false)
             }
         }
-        return Request.Builder().url(endpoint)
+        val req = Request.Builder().url(endpoint)
             .withHeaders(headers)
             .header("Accept", if (stream) "text/event-stream" else "application/json")
             .apply { if (!key.isNullOrEmpty()) headerOrReject("Authorization", "Bearer $key") }
             .postInference(InferenceProtocol.Chat, payload)
             .build()
+        return BuiltRequest(req, autoEffortUsed, capUsed)
     }
 
     /**
@@ -336,6 +409,7 @@ class OpenAiCompatModel(
 /** Chat Completions 的 delta 可以把同一个工具的名称与参数拆成多帧。 */
 private class OpenAiStream(
     private val onText: (String) -> Unit,
+    private val onThinking: ((String) -> Unit)?,
     private val usageOf: (JsonElement?) -> Usage?,
     private val thinkingOf: (String, ReasoningVia) -> Part.Thinking,
 ) {
@@ -391,7 +465,10 @@ private class OpenAiStream(
     private fun appendThinking(t: String, via: ReasoningVia) {
         if (t.isEmpty()) return
         if (thinkingVia == null) thinkingVia = via
-        if (via == thinkingVia) thinking.append(t)
+        if (via == thinkingVia) {
+            thinking.append(t)
+            onThinking?.invoke(thinking.toString())
+        }
     }
 
     private fun appendVisible(t: String) {

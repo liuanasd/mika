@@ -107,6 +107,7 @@ class ToolRiskTest {
                 "mika_open_in_browser", "mika_search_in_browser", "mika_login_site", "mika_confirm_login", "mika_favorites",
                 "phone_call_state", "phone_call_dial", "phone_call_answer", "phone_call_hangup", "phone_call_takeover",
                 "list_device_files", "copy_device_file", "search_device_files", "list_device_directory_hints", "update_device_directory_description",
+                "sandbox_exec", "sandbox_write_file", "sandbox_read_file", "sandbox_sync_from_phone", "sandbox_pull_to_phone",
                 "audio_generate", "audio_save", "audio_transcribe", "speak",
                 "image_generate", "image_edit", "image_save",
                 "video_frames", "video_info", "video_save", "video_generate", "wechat_send_owner",
@@ -132,6 +133,16 @@ class ToolRiskTest {
             override suspend fun sendSms(to: String, text: String, sim: String?): JsonObject = error("read call reached phone data")
         }, mediaImporter = com.wangzan101.mika.core.cap.phonedata.MediaImporter { _, _ -> error("read call reached media import") }, wechatOwner = com.wangzan101.mika.core.cap.wechat.WechatOwnerPort {
             com.wangzan101.mika.core.cap.wechat.WechatOwnerResult(com.wangzan101.mika.core.cap.wechat.WechatOwnerResult.Status.Unavailable)
+        }, sandbox = com.wangzan101.mika.core.cap.sandbox.FakeSandbox(), computeSandbox = object : com.wangzan101.mika.core.cap.computesandbox.SandboxProvider {
+            override val id = "test_compute_sandbox"
+            override val kind = com.wangzan101.mika.core.cap.computesandbox.SandboxProviderKind.HTTP_CLOUD
+            override fun isEnabledAndHealthy() = true
+            override suspend fun health() = error("read call reached compute sandbox")
+            override suspend fun exec(sessionId: String, command: String, timeoutSec: Int, allowNetwork: Boolean, sync: Boolean) = error("read call reached compute sandbox")
+            override suspend fun writeFile(sessionId: String, path: String, content: String) = error("read call reached compute sandbox")
+            override suspend fun readFile(sessionId: String, path: String, maxBytes: Int) = error("read call reached compute sandbox")
+            override suspend fun reset(sessionId: String) = error("read call reached compute sandbox")
+            override suspend fun runSelfCheck() = error("read call reached compute sandbox")
         })
         for (name in names) {
             val r = d.executeRead(Part.ToolCall("c", name, "{}")).content

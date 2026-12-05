@@ -80,7 +80,7 @@ try_setup_gvisor() {
   log "Checking gVisor (runsc) support for ${gvisor_arch}..."
   local base_url="https://storage.googleapis.com/gvisor/releases/release/latest/${gvisor_arch}"
   local tmp_dir
-  tmp_dir="$(mktemp -d)"
+  tmp_dir="$(mktemp -d /var/tmp/aura-gvisor.XXXXXX)"
   if command -v zstd >/dev/null 2>&1 \
     && curl -fsSL --connect-timeout 8 --max-time 60 "${base_url}/gvisor.tar.zstd" -o "${tmp_dir}/gvisor.tar.zstd" 2>/dev/null \
     && curl -fsSL --connect-timeout 8 --max-time 20 "${base_url}/gvisor.tar.zstd.sha512" -o "${tmp_dir}/gvisor.tar.zstd.sha512" 2>/dev/null \
@@ -137,9 +137,13 @@ prepare_source_dir() {
   fi
 
   local tmp_src
-  tmp_src="$(mktemp -d)"
+  tmp_src="$(mktemp -d /var/tmp/aura-sandbox-src.XXXXXX)"
   log "Downloading sandbox-server sources..."
-  curl -fsSL "$REPO_TARBALL_URL" | tar -xz -C "$tmp_src" --strip-components=1
+  if grep -q -- '--wildcards' < <(tar --help 2>&1 || true); then
+    curl -fsSL "$REPO_TARBALL_URL" | tar -xz -C "$tmp_src" --strip-components=1 --wildcards '*/sandbox-server/*'
+  else
+    curl -fsSL "$REPO_TARBALL_URL" | tar -xz -C "$tmp_src" --strip-components=1
+  fi
   if [ ! -f "${tmp_src}/sandbox-server/go.mod" ]; then
     rm -rf "$tmp_src"
     die "Failed to locate sandbox-server/go.mod in downloaded archive."

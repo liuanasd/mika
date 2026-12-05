@@ -31,6 +31,11 @@
     <string name="tool_search_files">Cari berkas</string>
     <string name="tool_edit_file">Edit berkas</string>
     <string name="tool_list_files">Daftar berkas</string>
+    <string name="tool_sandbox_exec">Jalankan di sandbox komputasi</string>
+    <string name="tool_sandbox_write_file">Tulis berkas sandbox</string>
+    <string name="tool_sandbox_read_file">Baca berkas sandbox</string>
+    <string name="tool_sandbox_sync_from_phone">Sinkronkan berkas ponsel ke sandbox</string>
+    <string name="tool_sandbox_pull_to_phone">Tarik berkas sandbox ke ponsel</string>
     <string name="tool_job_status">Periksa perintah latar belakang</string>
     <string name="tool_job_output">Baca keluaran latar belakang</string>
     <string name="tool_job_stop">Hentikan perintah latar belakang</string>

@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.frontdesk
 
 import com.wangzan101.mika.core.agent.TaskState
+import com.wangzan101.mika.core.run.record.RunEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
@@ -51,6 +52,12 @@ data class DeskTaskView(
     val updatedAt: Long = 0L,
     /** 在等手机座位时占着手机的那个对话:点这一行跳过去;不在等座位时为 null。 */
     val jumpTo: String? = null,
+    /** 当前步实时流出的思考文本;没流出时为 null。 */
+    val thinking: String? = null,
+    /** 当前正在执行的工具名(执行完前非空)。 */
+    val liveTool: String? = null,
+    /** 已完成工具调用列表(含耗时/失败状态)。 */
+    val activities: List<RunEvent.Activity> = emptyList(),
 )
 
 /**
@@ -131,19 +138,29 @@ class FrontDesk(
         // 接回时已收尾的只标终态;刚派出就收尾的(很快失败)照常汇报这一条。
         if (!report && current is TaskState.Terminal) return
         scope.launch {
-            var previous: TaskState? = if (report) null else current
-            // 排过队才说「开始了」:派单当场就开始的,派单结果里已经告诉用户在办了,再说一遍是重复。
-            var queued = phaseOf(taskId, current) == DeskTaskPhase.Queued
-            // 收到终态那一条就停止订阅,之后状态流再变也不再理会。
-            states.transformWhile { emit(it); it !is TaskState.Terminal }.collect { next ->
-                val event = DeskEvents.classify(taskId, previous, next)
-                previous = next
-                updateView(taskId, title, next)
-                val wasQueued = queued
-                if (phaseOf(taskId, next) == DeskTaskPhase.Queued) queued = true
-                // 不说的「开始了」也照样过一遍汇报规则,进度的安静期从开始时算起,不会一开始就紧跟着报一句进度。
-                val say = event != null && policy.shouldReport(event) && (event !is DeskEvent.Started || wasQueued)
-                if (say) reports.trySend(DeskReport(event!!, title))
+            val actJob = tasks.activities(taskId)?.let { actsFlow ->
+                scope.launch {
+                    actsFlow.collect { acts -> updateActivities(taskId, acts) }
+                }
+            }
+            try {
+                var previous: TaskState? = if (report) null else current
+                // 排过队才说「开始了」:派单当场就开始的,派单结果里已经告诉用户在办了,再说一遍是重复。
+                var queued = phaseOf(taskId, current) == DeskTaskPhase.Queued
+                // 收到终态那一条就停止订阅,之后状态流再变也不再理会。
+                states.transformWhile { emit(it); it !is TaskState.Terminal }.collect { next ->
+                    val event = DeskEvents.classify(taskId, previous, next)
+                    previous = next
+                    updateView(taskId, title, next)
+                    val wasQueued = queued
+                    if (phaseOf(taskId, next) == DeskTaskPhase.Queued) queued = true
+                    // 不说的「开始了」也照样过一遍汇报规则,进度的安静期从开始时算起,不会一开始就紧跟着报一句进度。
+                    val say = event != null && policy.shouldReport(event) && (event !is DeskEvent.Started || wasQueued)
+                    if (say) reports.trySend(DeskReport(event!!, title))
+                }
+            } finally {
+                tasks.activities(taskId)?.value?.let { updateActivities(taskId, it) }
+                actJob?.cancel()
             }
         }
     }
@@ -172,16 +189,29 @@ class FrontDesk(
             }
             val startedAt = old?.startedAt ?: now.takeIf { phase != DeskTaskPhase.Queued }
             val changed = old == null || old.state != phase || old.line != line
+            val running = state as? TaskState.Running
+            val thinking = running?.thinking?.takeIf { it.isNotBlank() } ?: old?.thinking
+            val liveTool = running?.tool
+            val acts = tasks.activities(taskId)?.value ?: old?.activities.orEmpty()
             val view = DeskTaskView(
                 taskId, title, phase, line, null, recent,
                 goal = old?.goal ?: ledger.get(taskId)?.words?.ifBlank { null },
                 startedAt = startedAt, steps = steps, need = needOf(state),
                 updatedAt = if (changed) now else old!!.updatedAt,
                 jumpTo = (state as? TaskState.Held)?.reason?.takeIf { it.waitingSeat }?.ref,
+                thinking = thinking,
+                liveTool = liveTool,
+                activities = acts,
             )
             val replaced = if (old != null) list.map { if (it.taskId == taskId) view else it } else list + view
             // 一件任务开始会让后面排队的往前挪,排队位置每次都整体重取。
             replaced.map { it.copy(position = if (it.state == DeskTaskPhase.Queued) tasks.queuePosition(it.taskId) else null) }
+        }
+    }
+
+    private fun updateActivities(taskId: String, acts: List<RunEvent.Activity>) {
+        views.update { list ->
+            list.map { if (it.taskId == taskId) it.copy(activities = acts) else it }
         }
     }
 

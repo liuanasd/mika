@@ -134,6 +134,16 @@ internal fun DeskTray(
                 head.startedAt?.let { Text(ChatCopy.clock((now - it).coerceAtLeast(0L)), style = ClockText, color = c.ink3, maxLines = 1) }
                 Icon(MikaIcons.Chevron, null, Modifier.size(16.dp).rotate(if (expanded) 90f else -90f), tint = c.ink3)
             }
+            if (head.activities.isNotEmpty() || !head.liveTool.isNullOrBlank()) {
+                Box(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp)) {
+                    ToolCapsulesRow(
+                        activities = head.activities,
+                        liveTool = head.liveTool,
+                        scrollableSingleRow = true,
+                        onClick = { expanded = !expanded },
+                    )
+                }
+            }
             if (expanded) {
                 HorizontalDivider(thickness = 0.5.dp, color = c.hair)
                 Column(Modifier.fillMaxWidth().heightIn(max = 330.dp).verticalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 6.dp)) {
@@ -152,7 +162,11 @@ private val TrayText = MikaType.Caption.copy(fontSize = 13.sp, lineHeight = 18.s
 /** 此刻这一步:任务报的这一句,没有就是记下的最后一步,再没有就是阶段名。 */
 @Composable
 private fun currentStep(view: DeskTaskView): String =
-    view.line ?: view.steps.lastOrNull()?.text ?: deskPhaseStyle(view).label
+    view.liveTool?.let { ToolPillFormat.runningCapsuleText(ToolPillFormat.displayName(it)) }
+        ?: view.line
+        ?: ToolPillFormat.latestLine(view.thinking)?.let { "思考：$it" }
+        ?: view.steps.lastOrNull()?.text
+        ?: deskPhaseStyle(view).label
 
 /** 展开后的一件。 */
 @Composable
@@ -172,6 +186,15 @@ private fun TrayTask(view: DeskTaskView, onStop: () -> Unit, onDetail: () -> Uni
         }
         view.goal?.takeIf { it.isNotBlank() }?.let {
             Text(it, Modifier.padding(top = 2.dp), style = MikaType.Hint, color = c.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (!view.thinking.isNullOrBlank()) {
+            Box(Modifier.padding(top = 6.dp)) {
+                ThinkingDisclosure(
+                    thinking = view.thinking,
+                    live = view.state == DeskTaskPhase.Running,
+                    stateKey = "tray-think-${view.taskId}",
+                )
+            }
         }
         if (view.steps.isNotEmpty()) {
             // 等手机座位时点步骤跳到占着手机的那个对话

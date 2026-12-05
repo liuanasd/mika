@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.frontdesk
 
 import com.wangzan101.mika.core.agent.TaskState
+import com.wangzan101.mika.core.run.record.RunEvent
 import kotlinx.coroutines.flow.StateFlow
 
 /** 前台能对后台任务做的几件事;任务编号就是这件任务的子会话编号。 */
@@ -18,6 +19,9 @@ interface DeskTaskPort {
 
     /** 这件任务的状态;不认识这个编号时为 null。 */
     fun state(taskId: String): StateFlow<TaskState>?
+
+    /** 这件任务已执行的工具活动流(含耗时/失败状态);不支持时为 null。 */
+    fun activities(taskId: String): StateFlow<List<RunEvent.Activity>>? = null
 
     /**
      * 运行 [runKey] 是不是这个端口正跟着的那件任务的运行,是的话给出任务编号。一件任务的子会话里之后再开的运行

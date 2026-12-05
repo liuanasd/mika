@@ -31,6 +31,11 @@
     <string name="tool_search_files">Buscar archivos</string>
     <string name="tool_edit_file">Editar archivo</string>
     <string name="tool_list_files">Listar archivos</string>
+    <string name="tool_sandbox_exec">Ejecutar en sandbox de cómputo</string>
+    <string name="tool_sandbox_write_file">Escribir archivo en sandbox</string>
+    <string name="tool_sandbox_read_file">Leer archivo del sandbox</string>
+    <string name="tool_sandbox_sync_from_phone">Sincronizar archivo al sandbox</string>
+    <string name="tool_sandbox_pull_to_phone">Traer archivo del sandbox al teléfono</string>
     <string name="tool_job_status">Ver comando en segundo plano</string>
     <string name="tool_job_output">Leer salida en segundo plano</string>
     <string name="tool_job_stop">Detener comando en segundo plano</string>

@@ -31,6 +31,11 @@
     <string name="tool_search_files">جست‌وجوی فایل‌ها</string>
     <string name="tool_edit_file">ویرایش فایل</string>
     <string name="tool_list_files">فهرست فایل‌ها</string>
+    <string name="tool_sandbox_exec">اجرا در محیط ایزوله محاسباتی</string>
+    <string name="tool_sandbox_write_file">نوشتن فایل در محیط ایزوله</string>
+    <string name="tool_sandbox_read_file">خواندن فایل از محیط ایزوله</string>
+    <string name="tool_sandbox_sync_from_phone">همگام‌سازی فایل گوشی به محیط ایزوله</string>
+    <string name="tool_sandbox_pull_to_phone">انتقال فایل محیط ایزوله به گوشی</string>
     <string name="tool_job_status">بررسی فرمان پس‌زمینه</string>
     <string name="tool_job_output">خواندن خروجی پس‌زمینه</string>
     <string name="tool_job_stop">توقف فرمان پس‌زمینه</string>

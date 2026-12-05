@@ -45,10 +45,11 @@ internal suspend fun AgentLoop.keepFinished(history: MutableList<Message>, inbox
 internal suspend fun AgentLoop.routedOrRedirect(
     inbox: RunInbox?, history: List<Message>, specs: List<ToolSpec>, track: StepTrack, step: Int, restarted: (Long) -> Unit,
     onText: ((String) -> Unit)?,
+    onThinking: ((String) -> Unit)? = null,
 ): Pair<ModelReply, ChatModel>? {
-    if (inbox == null) return caller.routed(history, specs, track, step, restarted, onText)
+    if (inbox == null) return caller.routed(history, specs, track, step, restarted, onText, onThinking)
     return coroutineScope {
-        val pending = async { caller.routed(history, specs, track, step, restarted, onText) }
+        val pending = async { caller.routed(history, specs, track, step, restarted, onText, onThinking) }
         select<Pair<ModelReply, ChatModel>?> {
             pending.onAwait { it }
             inbox.redirects.onReceive {

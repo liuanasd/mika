@@ -1,1 +1,1 @@
-Write or overwrite a UTF-8 text file inside the remote compute sandbox's session /workspace directory. Paths must stay relative to /workspace (path traversal outside /workspace is blocked).
+Proactively write or overwrite a UTF-8 script, data file, or document source inside the remote compute sandbox's session /workspace directory (relative path under /workspace; path traversal is blocked). Use directly to persist multi-line Python scripts or structured inputs before running them via sandbox_exec instead of cramming complex code into shell quotes.

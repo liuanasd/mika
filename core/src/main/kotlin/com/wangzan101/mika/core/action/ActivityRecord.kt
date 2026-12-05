@@ -21,7 +21,7 @@ internal object ActivityRecord {
 
     fun of(
         tools: ToolDispatcher, tool: String, args: JsonObject, exec: ToolExecution,
-        step: Int, source: String, callId: String, atMs: Long, outward: Boolean = false,
+        step: Int, source: String, callId: String, atMs: Long, outward: Boolean = false, durationMs: Long = 0L,
     ): RunEvent.Activity? {
         val verb = tools.verb(tool)
         if (verb in controls) return null
@@ -43,6 +43,7 @@ internal object ActivityRecord {
             exec.observations.lastOrNull { !it.title.isNullOrBlank() }?.title?.let { RunEvent.clip(Redactor.text(it)) },
             failed, outward,
             mcpConnector = (exec.record["mcpConnector"] as? JsonPrimitive)?.contentOrNull?.let { RunEvent.clip(Redactor.text(it)) },
+            durationMs = durationMs,
         )
     }
 }

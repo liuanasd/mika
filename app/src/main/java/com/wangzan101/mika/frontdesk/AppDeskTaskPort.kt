@@ -6,6 +6,7 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.agent.Turn
 import com.wangzan101.mika.core.frontdesk.DeskTaskPort
 import com.wangzan101.mika.core.frontdesk.DispatchOutcome
+import com.wangzan101.mika.core.run.record.RunEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -37,6 +38,7 @@ interface DeskRun {
     /** 这次运行在任务服务里的编号;同一个子会话里先后开的几次运行各不相同。 */
     val key: String
     val state: StateFlow<TaskState>
+    val activities: StateFlow<List<RunEvent.Activity>>? get() = null
 
     /** 补一句用户的话;任务收下了返回 true。 */
     fun steer(words: String): Boolean
@@ -66,7 +68,12 @@ class AppDeskTaskPort(
     private val startTimeoutMs: Long = DESK_START_TIMEOUT_MS,
 ) : DeskTaskPort {
     /** [adopted]:不是这里派的,是重开会话时接回的;它在不在服务里只看服务那份,不当成刚派出的占位。 */
-    private class Followed(val state: MutableStateFlow<TaskState>, val queuedAt: Int?, val adopted: Boolean = false) {
+    private class Followed(
+        val state: MutableStateFlow<TaskState>,
+        val queuedAt: Int?,
+        val adopted: Boolean = false,
+        val activities: MutableStateFlow<List<RunEvent.Activity>> = MutableStateFlow(emptyList()),
+    ) {
         /** 任务服务里已经看到过它。 */
         @Volatile var seen = false
         /** 跟着的是哪次运行(任务服务里登记后才有);子会话里之后再开的运行不是它。 */
@@ -147,6 +154,9 @@ class AppDeskTaskPort(
     @Synchronized
     override fun followedTaskOf(runKey: String): String? = followed.entries.firstOrNull { it.value.runKey == runKey }?.key
 
+    @Synchronized
+    override fun activities(taskId: String): StateFlow<List<RunEvent.Activity>>? = followed[taskId]?.activities?.asStateFlow()
+
     override fun queuePosition(taskId: String): Int? {
         val live = current()
         val run = live.firstOrNull { it.conversationId == taskId }
@@ -199,7 +209,17 @@ class AppDeskTaskPort(
             }
             entry.runKey = run.key
             entry.seen = true
-            run.state.transformWhile { emit(it); it !is TaskState.Terminal }.collect { entry.state.value = it }
+            val actJob = run.activities?.let { acts ->
+                scope.launch {
+                    acts.collect { entry.activities.value = it }
+                }
+            }
+            try {
+                run.state.transformWhile { emit(it); it !is TaskState.Terminal }.collect { entry.state.value = it }
+            } finally {
+                run.activities?.value?.let { entry.activities.value = it }
+                actJob?.cancel()
+            }
         }
     }
 

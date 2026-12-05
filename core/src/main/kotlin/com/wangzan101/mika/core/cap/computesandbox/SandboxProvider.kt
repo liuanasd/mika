@@ -19,6 +19,8 @@ data class SandboxHealth(
     val memLimit: String = "",
     val pidsLimit: Int = 0,
     val activeContainers: Int = 0,
+    val preinstalledTools: List<String> = emptyList(),
+    val netIsolatedBridge: String = "",
     val error: String? = null,
 )
 
@@ -48,6 +50,15 @@ data class SandboxFileReadResult(
     val ok: Boolean,
     val path: String = "",
     val content: String = "",
+    val size: Int = 0,
+    val truncated: Boolean = false,
+    val error: String? = null,
+)
+
+class SandboxBinaryReadResult(
+    val ok: Boolean,
+    val path: String = "",
+    val bytes: ByteArray = ByteArray(0),
     val size: Int = 0,
     val truncated: Boolean = false,
     val error: String? = null,
@@ -87,6 +98,9 @@ interface SandboxProvider : Closeable {
     /** 仅当用户在设置中开启沙盒且健康自检通过时返回 true，决定 Agent 是否看得到沙盒工具。 */
     fun isEnabledAndHealthy(): Boolean
 
+    /** 供系统提示词动态展示的预装工具与 Python 库列表（来自 /health）。 */
+    fun preinstalledTools(): List<String> = emptyList()
+
     suspend fun health(): SandboxHealth
 
     suspend fun exec(
@@ -108,6 +122,28 @@ interface SandboxProvider : Closeable {
         path: String,
         maxBytes: Int = 256 * 1024,
     ): SandboxFileReadResult
+
+    suspend fun writeFileBytes(
+        sessionId: String,
+        path: String,
+        bytes: ByteArray,
+    ): SandboxFileWriteResult = writeFile(sessionId, path, String(bytes, Charsets.UTF_8))
+
+    suspend fun readFileBytes(
+        sessionId: String,
+        path: String,
+        maxBytes: Int = 16 * 1024 * 1024,
+    ): SandboxBinaryReadResult {
+        val textRes = readFile(sessionId, path, maxBytes)
+        return SandboxBinaryReadResult(
+            ok = textRes.ok,
+            path = textRes.path,
+            bytes = textRes.content.toByteArray(Charsets.UTF_8),
+            size = textRes.size,
+            truncated = textRes.truncated,
+            error = textRes.error,
+        )
+    }
 
     suspend fun reset(sessionId: String): SandboxResetResult
 
@@ -138,6 +174,12 @@ object DisabledProvider : SandboxProvider {
 
     override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult =
         SandboxFileReadResult(ok = false, path = path, error = "计算沙盒未启用或尚未通过健康自检")
+
+    override suspend fun writeFileBytes(sessionId: String, path: String, bytes: ByteArray): SandboxFileWriteResult =
+        SandboxFileWriteResult(ok = false, path = path, error = "计算沙盒未启用或尚未通过健康自检")
+
+    override suspend fun readFileBytes(sessionId: String, path: String, maxBytes: Int): SandboxBinaryReadResult =
+        SandboxBinaryReadResult(ok = false, path = path, error = "计算沙盒未启用或尚未通过健康自检")
 
     override suspend fun reset(sessionId: String): SandboxResetResult =
         SandboxResetResult(ok = false, error = "计算沙盒未启用")

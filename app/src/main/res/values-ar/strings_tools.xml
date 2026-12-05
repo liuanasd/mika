@@ -31,6 +31,11 @@
     <string name="tool_search_files">البحث في الملفات</string>
     <string name="tool_edit_file">تعديل الملف</string>
     <string name="tool_list_files">عرض الملفات</string>
+    <string name="tool_sandbox_exec">تنفيذ في بيئة الحوسبة المعزولة</string>
+    <string name="tool_sandbox_write_file">كتابة ملف في البيئة المعزولة</string>
+    <string name="tool_sandbox_read_file">قراءة ملف من البيئة المعزولة</string>
+    <string name="tool_sandbox_sync_from_phone">مزامنة ملف الهاتف إلى البيئة المعزولة</string>
+    <string name="tool_sandbox_pull_to_phone">سحب ملف البيئة المعزولة إلى الهاتف</string>
     <string name="tool_job_status">التحقق من أمر الخلفية</string>
     <string name="tool_job_output">قراءة مخرجات الخلفية</string>
     <string name="tool_job_stop">إيقاف أمر الخلفية</string>

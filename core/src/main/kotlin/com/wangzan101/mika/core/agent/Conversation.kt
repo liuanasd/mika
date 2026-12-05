@@ -15,6 +15,12 @@ import com.wangzan101.mika.core.model.Role
  * [memoryNotes]/[usedMemory]/[skillNotes]:结果卡片下的记忆与技能提示,任务结束后补上;不进给模型的上文。
  * [result]:交出回答后判的结局([RunOutcome.wire]),后台补上;没判过为 null。
  */
+data class ToolCallSummary(
+    val label: String,
+    val durationMs: Long = 0L,
+    val failed: Boolean = false,
+)
+
 data class Turn(
     val userText: String, val outcome: String, val status: String, val note: String? = null, val runId: String? = null,
     val memoryNotes: List<com.wangzan101.mika.core.learn.memory.MemoryNote> = emptyList(),
@@ -52,6 +58,10 @@ data class Turn(
     val deskTasks: List<String> = emptyList(),
     /** 这一轮是哪一通语音通话里说的(通话记录的编号);打字聊的为 null。只给界面画通话的起止线,不进给模型的上文。 */
     val callId: String? = null,
+    /** 这一轮实际调用过的工具摘要(名称/耗时/状态);只给界面胶囊展示,不进给模型的上文。 */
+    val toolCalls: List<ToolCallSummary> = emptyList(),
+    /** 这一轮的模型思考过程摘要(折叠态按需展开);只给界面展示,不进给模型的上文。 */
+    val thinking: String? = null,
 )
 
 object Conversation {

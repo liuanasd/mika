@@ -126,6 +126,8 @@ internal fun StatusCard(
     /** 回答里的 /workspace 引用卡片点开要走这个对话的工作区。 */
     conversationId: String?,
     recover: (Boolean) -> Unit = {},
+    ex: Exchange? = null,
+    openRun: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -151,7 +153,14 @@ internal fun StatusCard(
             CardButton(stringResource(R.string.action_cancel_task), onClick = vm::cancel)
         }
         // 长按整块回答弹菜单;复制、引用的只是回答的字,不带上面的提示。和前台的回话同一种灰块:没有头、没有尾部按钮,短的贴字宽
-        is ExchangeStatus.Done -> Box(Modifier.padding(bottom = ReplyGap)) {
+        is ExchangeStatus.Done -> Column(Modifier.fillMaxWidth().padding(bottom = ReplyGap)) {
+            CompletedProcessHeader(
+                activities = ex?.activities.orEmpty(),
+                thinking = ex?.thinking,
+                stepActions = ex?.stepActions.orEmpty(),
+                stateKey = key,
+                openRun = runId?.let { id -> openRun?.let { fn -> { fn(id) } } },
+            )
             AnswerArea(key, status.answer, Modifier.answerSurface()) {
                 Column {
                     status.unverifiedLine?.let { line ->
@@ -171,6 +180,13 @@ internal fun StatusCard(
             }
         }
         is ExchangeStatus.Failed -> Column(Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, bottom = 12.dp)) {
+            CompletedProcessHeader(
+                activities = ex?.activities.orEmpty(),
+                thinking = ex?.thinking,
+                stepActions = ex?.stepActions.orEmpty(),
+                stateKey = key,
+                openRun = runId?.let { id -> openRun?.let { fn -> { fn(id) } } },
+            )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(8.dp).background(MikaTheme.colors.bad, CircleShape))
                 Text(stringResource(R.string.chat_not_done), style = MikaType.BodyStrong, color = MikaTheme.colors.ink)
@@ -180,6 +196,13 @@ internal fun StatusCard(
         }
         // 停止后补上的交代当作这一轮的回答,排在「已停止」下面;还在写时一行小字
         is ExchangeStatus.Cancelled -> Column(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+            CompletedProcessHeader(
+                activities = ex?.activities.orEmpty(),
+                thinking = ex?.thinking,
+                stepActions = ex?.stepActions.orEmpty(),
+                stateKey = key,
+                openRun = runId?.let { id -> openRun?.let { fn -> { fn(id) } } },
+            )
             Text(stringResource(R.string.chat_stopped), Modifier.padding(start = 2.dp), style = MikaType.Body, color = MikaTheme.colors.ink2)
             if (status.summarizing) Text(
                 StatusCopy.STOP_SUMMARIZING, Modifier.padding(start = 2.dp, top = 4.dp), style = MikaType.Caption, color = MikaTheme.colors.ink3,

@@ -1,0 +1,1 @@
+Pull a file (such as a generated chart PNG, Excel workbook, PDF report, or processed data file) from the remote VPS compute sandbox /workspace back into the phone local workspace so you can show it to the user in chat (`![desc](/workspace/...)` or `[name](/workspace/...)`) or export it with share_file.

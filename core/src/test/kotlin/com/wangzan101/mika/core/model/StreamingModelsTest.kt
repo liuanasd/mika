@@ -223,4 +223,63 @@ class StreamingModelsTest {
         assertTrue(retried.contains("\"stream\":true"))
         assertTrue(!retried.contains("stream_options"))
     }
+
+    @Test fun openAiStreamsThinkingIncrementallyViaModelCallHint() = runTest {
+        server.enqueue(stream(
+            """{"choices":[{"delta":{"reasoning_content":"先算"}}]}""",
+            """{"choices":[{"delta":{"reasoning_content":"一下"}}]}""",
+            """{"choices":[{"delta":{"content":"答案"}}]}""",
+            """{"choices":[{"delta":{},"finish_reason":"stop"}]}""",
+            "[DONE]",
+        ))
+        val thoughts = mutableListOf<String>()
+        val texts = mutableListOf<String>()
+        val model = OpenAiCompatModel(
+            server.url("/v1").toString().trimEnd('/'),
+            "k",
+            "m",
+            caps.copy(reasoning = true),
+            OkHttpClient(),
+            maxTokens = 8192,
+        )
+        val reply = kotlinx.coroutines.withContext(ModelCallHint(reasoningEffort = "low", autoReasoningEffort = true, onThinking = thoughts::add)) {
+            model.completeStreaming("s", user, listOf(ToolSpec("sandbox_exec", "exec", """{"type":"object"}""")), texts::add)
+        }
+        assertEquals(listOf("先算", "先算一下"), thoughts)
+        assertEquals(listOf("答案"), texts)
+        assertEquals(StopReason.EndTurn, reply.stopReason)
+        val reqBody = server.takeRequest().body.readUtf8()
+        assertTrue(reqBody.contains("\"max_tokens\":8192"))
+        assertTrue(reqBody.contains("\"reasoning_effort\":\"low\""))
+    }
+
+    @Test fun openAiAdaptsMaxTokensAndAutoReasoningEffortWhenRejected() = runTest {
+        // 1) Upstream rejects auto reasoning_effort -> silently drops it on retry without failing
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"param":"reasoning_effort","message":"Unsupported parameter reasoning_effort"}}"""))
+        // 2) Upstream deprecates max_tokens -> switches cleanly to max_completion_tokens
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"The parameter max_tokens is deprecated, use max_completion_tokens"}}"""))
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json")
+            .setBody("""{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"""))
+
+        val model = OpenAiCompatModel(
+            server.url("/v1").toString().trimEnd('/'),
+            "k",
+            "m",
+            caps.copy(reasoning = true),
+            OkHttpClient(),
+            maxTokens = 8192,
+        )
+        val reply = kotlinx.coroutines.withContext(ModelCallHint(reasoningEffort = "low", autoReasoningEffort = true)) {
+            model.complete("s", user, emptyList())
+        }
+        assertEquals(listOf(Part.Text("ok")), reply.parts)
+        val req1 = server.takeRequest().body.readUtf8()
+        val req2 = server.takeRequest().body.readUtf8()
+        val req3 = server.takeRequest().body.readUtf8()
+        assertTrue(req1.contains("\"reasoning_effort\":\"low\""))
+        assertTrue(!req2.contains("reasoning_effort"))
+        assertTrue(req2.contains("\"max_tokens\":8192"))
+        assertTrue(req3.contains("\"max_completion_tokens\":8192"))
+        assertTrue(!req3.contains("\"max_tokens\""))
+    }
 }

@@ -46,6 +46,7 @@ sealed interface TaskState {
         val narration: String? = null,
         val preview: String? = null,
         val mcpConnector: String? = null,
+        val thinking: String? = null,
     ) : TaskState
     /** 一个能力的前置条件此刻不满足,停在这里等(见 [GateReason]);条件满足或用户点了继续后恢复 Running。 */
     data class Held(val reason: GateReason) : TaskState

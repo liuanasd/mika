@@ -31,6 +31,11 @@
     <string name="tool_search_files">ファイルを検索</string>
     <string name="tool_edit_file">ファイルを編集</string>
     <string name="tool_list_files">ファイルを一覧表示</string>
+    <string name="tool_sandbox_exec">計算サンドボックスで実行</string>
+    <string name="tool_sandbox_write_file">サンドボックスファイルを書き込み</string>
+    <string name="tool_sandbox_read_file">サンドボックスファイルを読み取り</string>
+    <string name="tool_sandbox_sync_from_phone">端末ファイルをサンドボックスへ同期</string>
+    <string name="tool_sandbox_pull_to_phone">サンドボックスファイルを端末へ取得</string>
     <string name="tool_job_status">バックグラウンドコマンドを確認</string>
     <string name="tool_job_output">バックグラウンド出力を読む</string>
     <string name="tool_job_stop">バックグラウンドコマンドを停止</string>

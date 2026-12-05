@@ -1,1 +1,1 @@
-Read a UTF-8 file from the remote compute sandbox's session /workspace directory. Supports optional maxBytes (1024-1048576). Paths must stay inside /workspace.
+Proactively read a UTF-8 file, generated report, CSV/JSON/SQLite export, or log from the remote compute sandbox's session /workspace directory (optional maxBytes 1024-1048576). Use directly after sandbox_exec writes outputs so you can verify exact contents before answering.

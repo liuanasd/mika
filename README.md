@@ -103,6 +103,16 @@ Then try saying: "Set alarms for 9:40 and 10:00 tomorrow morning".
 > 💡 Have a computer handy? Send this to the AI agent on it and it will set everything up for you:<br/>
 > `Follow https://github.com/wangzan101/Mika/blob/main/docs/install-with-agent.en.md to install Mika on the Android phone connected over USB.`
 
+### Optional: Remote Compute Sandbox (BYO-VPS)
+
+For heavy Python data analysis, Excel/PDF/Word/PPT generation, OCR, and chart rendering offloaded to your own Linux VPS over a zero-exposed-port SSH tunnel (`127.0.0.1:18765`, gVisor / hardened Docker):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+```
+
+Then scan or paste the generated `aura-sandbox://v1?...` pairing string in **Settings › Advanced & Experimental › Compute Sandbox** (see [sandbox-server/README.md](sandbox-server/README.md)).
+
 ## And more
 
 <table>

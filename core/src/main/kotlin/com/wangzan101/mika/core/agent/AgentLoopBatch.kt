@@ -89,6 +89,26 @@ internal fun AgentLoop.previewFor(step: Int): ((String) -> Unit)? = if (!streamR
     if (current?.step == step && interruptedStep != step) _state.value = current.copy(preview = preview.takeIf(String::isNotEmpty))
 }
 
+internal fun AgentLoop.thinkingFor(step: Int): ((String) -> Unit) {
+    var lastEmitMs = 0L
+    return { raw ->
+        val current = _state.value as? TaskState.Running
+        if (current?.step == step && interruptedStep != step) {
+            val cleaned = raw.trim()
+            val t = now()
+            if (cleaned.isEmpty()) {
+                if (current.thinking != null) {
+                    lastEmitMs = t
+                    _state.value = current.copy(thinking = null)
+                }
+            } else if (lastEmitMs == 0L || t - lastEmitMs >= 75L) {
+                lastEmitMs = t
+                _state.value = current.copy(thinking = cleaned)
+            }
+        }
+    }
+}
+
 /** do_steps 的结果里至少有一个子步真的执行了(没执行的停止项标着 executed=false)。 */
 internal fun AgentLoop.ranAnyStep(content: JsonObject): Boolean =
     (content["steps"] as? JsonArray)?.any { (it as? JsonObject)?.get("executed") != JsonPrimitive(false) } == true

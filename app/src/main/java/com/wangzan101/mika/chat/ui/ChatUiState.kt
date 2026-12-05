@@ -158,6 +158,10 @@ data class Exchange(
     val tps: Double? = null,
     /** 首字延迟（毫秒，TTFT）。 */
     val ttftMs: Long? = null,
+    /** 当前/本轮流式思考文本;默认折叠,按需展开。 */
+    val thinking: String? = null,
+    /** 此刻正在执行的工具名(用于实时胶囊「正在运行：…」)。 */
+    val liveTool: String? = null,
 )
 
 /**

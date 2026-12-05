@@ -21,6 +21,7 @@ import com.wangzan101.mika.core.model.usage.UsageSource
 import com.wangzan101.mika.core.model.usage.metered
 import java.util.concurrent.TimeUnit
 import com.wangzan101.mika.settings.ProviderStore.Companion.http
+import com.wangzan101.mika.settings.ProviderStore.Companion.PROBE_ID
 import com.wangzan101.mika.settings.ProviderStore.Companion.XAI_ACCOUNT
 import com.wangzan101.mika.settings.ProviderStore.Companion.adapterFor
 import com.wangzan101.mika.settings.ProviderStore.Companion.get
@@ -254,6 +255,9 @@ fun ProviderStore.clientHeaders(p: Provider): Map<String, String> = headers(p.se
  * 读超时([ClientSetup.readTimeoutSeconds])配置了的按它派生 client(共享连接池与代理),慢速本地推理可调大(#295);
  * 没配置用全局默认(120 秒)。派生只在建模型时发生一次,不影响别的模型。
  */
+/** Chat Completions 运行时默认最大输出上限(含思考 token);连接测试(PROBE_ID)保持不发。 */
+internal const val DEFAULT_OPENAI_COMPAT_MAX_TOKENS = 8_192
+
 internal fun ProviderStore.buildModel(cfg: ProviderConfig, apiKey: String?, endpoint: ModelEndpoint?, setup: ClientSetup): ChatModel {
     val (kind, adapterBase) = adapterFor(cfg, endpoint)
     // 订阅登录用服务商当前的地址(登录时可能换过),配置里存的是添加时的
@@ -270,6 +274,7 @@ internal fun ProviderStore.buildModel(cfg: ProviderConfig, apiKey: String?, endp
             OpenAiCompatModel(
                 baseUrl, apiKey, cfg.model, cfg.capabilities, http, endpoint?.reasoningField, setup.headers,
                 reasoningEffort = setup.reasoningEffort,
+                maxTokens = if (cfg.id == PROBE_ID) null else (setup.maxOutputTokens ?: DEFAULT_OPENAI_COMPAT_MAX_TOKENS),
                 keySupplier = { activeApiKey(cfg.providerId) },
                 onKeyRejected = { key, retryMs, status ->
                     KeyPoolManager.shared.markRejected(cfg.providerId, key, status, retryMs)

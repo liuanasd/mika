@@ -823,6 +823,15 @@ class ConversationStore(
                 outcomeSystemType = field("outcomeSystemType"),
                 deskTasks = (o["deskTasks"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList(),
                 callId = field("callId"),
+                toolCalls = objects(o, "toolCalls").mapNotNull { tc ->
+                    val label = str(tc, "label") ?: return@mapNotNull null
+                    com.wangzan101.mika.core.agent.ToolCallSummary(
+                        label = label,
+                        durationMs = str(tc, "durationMs")?.toLongOrNull() ?: 0L,
+                        failed = str(tc, "failed")?.toBooleanStrictOrNull() ?: false,
+                    )
+                },
+                thinking = field("thinking"),
             )
             turn to (o["files"] as? JsonArray).orEmpty().mapNotNull(::fileOf)
         }
@@ -938,6 +947,14 @@ class ConversationStore(
                 if (it.groups.isNotEmpty()) put("groups", JsonArray(it.groups.map(::JsonPrimitive)))
                 if (it.deskTasks.isNotEmpty()) put("deskTasks", JsonArray(it.deskTasks.map(::JsonPrimitive)))
                 it.callId?.let { c -> put("callId", c) }
+                if (it.toolCalls.isNotEmpty()) put("toolCalls", JsonArray(it.toolCalls.map { tc ->
+                    buildJsonObject {
+                        put("label", tc.label)
+                        if (tc.durationMs > 0L) put("durationMs", tc.durationMs)
+                        if (tc.failed) put("failed", true)
+                    }
+                }))
+                it.thinking?.takeIf(String::isNotBlank)?.let { th -> put("thinking", th.take(4_000)) }
                 it.keptPage?.let { h -> put("keptPage", h) }; it.keptPageClosed?.let { r -> put("keptPageClosed", r) }
                 it.atMs?.let { t -> put("atMs", t) }
                 if (it.audios.isNotEmpty()) put("audios", JsonArray(it.audios.map { a ->

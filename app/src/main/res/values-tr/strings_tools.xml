@@ -31,6 +31,11 @@
     <string name="tool_search_files">Dosyalarda ara</string>
     <string name="tool_edit_file">Dosyayı düzenle</string>
     <string name="tool_list_files">Dosyaları listele</string>
+    <string name="tool_sandbox_exec">Hesaplama sanal alanında çalıştır</string>
+    <string name="tool_sandbox_write_file">Sanal alan dosyasına yaz</string>
+    <string name="tool_sandbox_read_file">Sanal alan dosyasını oku</string>
+    <string name="tool_sandbox_sync_from_phone">Telefon dosyasını sanal alana eşitle</string>
+    <string name="tool_sandbox_pull_to_phone">Sanal alan dosyasını telefona çek</string>
     <string name="tool_job_status">Arka plan komutunu kontrol et</string>
     <string name="tool_job_output">Arka plan çıktısını oku</string>
     <string name="tool_job_stop">Arka plan komutunu durdur</string>

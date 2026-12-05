@@ -31,6 +31,11 @@
     <string name="tool_search_files">搜尋檔案</string>
     <string name="tool_edit_file">修改檔案</string>
     <string name="tool_list_files">列出檔案</string>
+    <string name="tool_sandbox_exec">沙盒執行</string>
+    <string name="tool_sandbox_write_file">寫入沙盒檔案</string>
+    <string name="tool_sandbox_read_file">讀取沙盒檔案</string>
+    <string name="tool_sandbox_sync_from_phone">同步檔案至沙盒</string>
+    <string name="tool_sandbox_pull_to_phone">拉取沙盒檔案至手機</string>
     <string name="tool_job_status">查看背景指令</string>
     <string name="tool_job_output">讀取背景指令輸出</string>
     <string name="tool_job_stop">停止背景指令</string>

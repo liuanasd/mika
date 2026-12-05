@@ -408,16 +408,23 @@ internal class DeskChatOps(
         if (!page.showing(conversationId) || text.isBlank()) return false
         val runId = newRunId()
         val at = vm.clock()
+        val taskView = _ui.value.deskTasks.firstOrNull { it.taskId == taskId }
+        val activities = taskView?.activities.orEmpty()
+        val thinking = taskView?.thinking?.takeIf(String::isNotBlank)
+        val toolCalls = activities.map {
+            com.wangzan101.mika.core.agent.ToolCallSummary(it.mcpConnector ?: it.label, it.durationMs, it.failed)
+        }
         _ui.update {
             if (it.conversationId != conversationId) it
             else it.copy(exchanges = it.exchanges + Exchange("", emptyList(), ExchangeStatus.Done(text, null), live = true, runId = runId,
-                startedAt = at, deskReply = text, deskTasks = listOf(taskId)))
+                startedAt = at, deskReply = text, deskTasks = listOf(taskId), activities = activities, thinking = thinking))
         }
         withContext(NonCancellable) {
             // 文件卡片后补:读子会话要走 IO,不能挡在结果原文前面,也不随停止丢掉
             val files = taskFiles(taskId)
             if (files.isNotEmpty()) update(runId) { it.copy(files = files) }
-            persist(Turn("", text, DeskTurn.REPORT_STATUS, runId = runId, atMs = at, deskTasks = listOf(taskId)), files)
+            persist(Turn("", text, DeskTurn.REPORT_STATUS, runId = runId, atMs = at, deskTasks = listOf(taskId),
+                toolCalls = toolCalls, thinking = thinking), files)
         }
         return true
     }
@@ -433,11 +440,18 @@ internal class DeskChatOps(
         val tasks = mutableListOf<String>()
         val metrics = StreamMetrics(System.nanoTime() / 1_000_000L)
         var failure: String? = null
+        var latestThinking: String? = null
+        val thinkingJob = run {
+            var lastThinkingAt = 0L
+            Unit
+        }
+        update(runId) { it }
         try {
             prepare(brain)
             current = UserWords.saidToDesk(text).ifBlank { null }
+            val ctx = context(runId, reply, tasks, executor(words), metrics)
             withContext(vm.store.meter(conversationId)) {
-                brain.reply(text, context(runId, reply, tasks, executor(words), metrics))
+                brain.reply(text, ctx)
             }
         } catch (e: CancellationException) {
             current = null
@@ -482,7 +496,8 @@ internal class DeskChatOps(
                 status = failure?.let(ExchangeStatus::Failed) ?: ExchangeStatus.Done(spoken, null),
             )
         }
-        persist(Turn(text, spoken, DeskTurn.STATUS, note = failure, runId = runId, atMs = startedAt, deskTasks = tasks))
+        val thinking = _ui.value.exchanges.firstOrNull { it.runId == runId }?.thinking
+        persist(Turn(text, spoken, DeskTurn.STATUS, note = failure, runId = runId, atMs = startedAt, deskTasks = tasks, thinking = thinking))
     }
 
     private fun context(
@@ -493,8 +508,21 @@ internal class DeskChatOps(
         metrics: StreamMetrics? = null,
     ) = object : ReplyContext {
         private var lastEmitMs = 0L
+        private var lastThinkingEmitMs = 0L
         private var dirty = false
         private var flushJob: Job? = null
+
+        override fun thinking(text: String) {
+            val cleaned = text.trim()
+            val nowMs = System.nanoTime() / 1_000_000L
+            if (cleaned.isEmpty()) {
+                lastThinkingEmitMs = nowMs
+                update(runId) { it.copy(thinking = null) }
+            } else if (lastThinkingEmitMs == 0L || nowMs - lastThinkingEmitMs >= 65L) {
+                lastThinkingEmitMs = nowMs
+                update(runId) { it.copy(thinking = cleaned) }
+            }
+        }
 
         private fun flushNow() {
             flushJob?.cancel()

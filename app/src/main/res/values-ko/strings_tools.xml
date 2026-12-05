@@ -31,6 +31,11 @@
     <string name="tool_search_files">파일 검색</string>
     <string name="tool_edit_file">파일 수정</string>
     <string name="tool_list_files">파일 목록 보기</string>
+    <string name="tool_sandbox_exec">컴퓨트 샌드박스에서 실행</string>
+    <string name="tool_sandbox_write_file">샌드박스 파일 쓰기</string>
+    <string name="tool_sandbox_read_file">샌드박스 파일 읽기</string>
+    <string name="tool_sandbox_sync_from_phone">휴대폰 파일을 샌드박스로 동기화</string>
+    <string name="tool_sandbox_pull_to_phone">샌드박스 파일을 휴대폰으로 가져오기</string>
     <string name="tool_job_status">백그라운드 명령 확인</string>
     <string name="tool_job_output">백그라운드 출력 읽기</string>
     <string name="tool_job_stop">백그라운드 명령 중지</string>

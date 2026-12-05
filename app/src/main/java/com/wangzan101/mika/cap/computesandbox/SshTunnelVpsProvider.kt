@@ -26,6 +26,8 @@ class SshTunnelVpsProvider(
 
     override fun isEnabledAndHealthy(): Boolean = store.isEnabledAndVerified()
 
+    override fun preinstalledTools(): List<String> = store.current.lastPreinstalledTools
+
     private suspend fun baseUrl(forceReconnect: Boolean = false): String =
         tunnel.ensureConnected(store.current, forceReconnect = forceReconnect)
 
@@ -50,10 +52,16 @@ class SshTunnelVpsProvider(
     )
 
     override suspend fun writeFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
-        http.writeFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, content)
+        http.writeFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, content, recoverBaseUrl = { baseUrl(true) })
 
     override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult =
-        http.readFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, maxBytes)
+        http.readFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, maxBytes, recoverBaseUrl = { baseUrl(true) })
+
+    override suspend fun writeFileBytes(sessionId: String, path: String, bytes: ByteArray) =
+        http.writeFileBytes({ baseUrl(false) }, store.current.bearerToken, sessionId, path, bytes, recoverBaseUrl = { baseUrl(true) })
+
+    override suspend fun readFileBytes(sessionId: String, path: String, maxBytes: Int) =
+        http.readFileBytes({ baseUrl(false) }, store.current.bearerToken, sessionId, path, maxBytes, recoverBaseUrl = { baseUrl(true) })
 
     override suspend fun reset(sessionId: String): SandboxResetResult =
         http.reset({ baseUrl(false) }, store.current.bearerToken, sessionId)

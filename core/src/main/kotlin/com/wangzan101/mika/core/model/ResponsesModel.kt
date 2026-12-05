@@ -79,14 +79,16 @@ class ResponsesModel(
     override suspend fun completeStreaming(
         system: String, messages: List<Message>, tools: List<ToolSpec>, onText: (String) -> Unit,
     ): ModelReply {
+        val onThinking = kotlin.coroutines.coroutineContext[ModelCallHint]?.onThinking
         var includeReasoning = true
         var fresh = false
         while (true) {
-            val stream = ResponsesStream(onText, ::errorOf)
+            val stream = ResponsesStream(onText, onThinking, ::errorOf)
             val bearer = token.get(fresh)
             val (status, retryAfter, text) = HttpSupport.stream(http, request(bearer, system, messages, tools, includeReasoning), stream::accept)
             if (status in 200..299) {
                 if (text.isNotEmpty()) return stream.fromBody(text).also { reply ->
+                    reply.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }.takeIf(String::isNotEmpty)?.let { t -> onThinking?.invoke(t) }
                     reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.takeIf(String::isNotEmpty)?.let(onText)
                 }
                 return stream.finish()
@@ -238,10 +240,12 @@ class ResponsesModel(
  */
 private class ResponsesStream(
     private val onText: (String) -> Unit,
+    private val onThinking: ((String) -> Unit)?,
     private val errorOf: (String?, String, String?) -> ModelError?,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val visible = StringBuilder()
+    private val thinkingSummary = StringBuilder()
     private val items = mutableListOf<JsonObject>()
     private var final: JsonObject? = null
     private var incomplete = false
@@ -251,6 +255,10 @@ private class ResponsesStream(
         val root = json.jsonObjectOrNull(data)
             ?: throw ModelError.BadResponse("流式响应不是合法 JSON")
         when (root.str("type")) {
+            "response.reasoning_summary_text.delta" -> root.str("delta")?.takeIf { it.isNotEmpty() }?.let {
+                thinkingSummary.append(it)
+                onThinking?.invoke(thinkingSummary.toString())
+            }
             "response.output_text.delta" -> root.str("delta")?.takeIf { it.isNotEmpty() }?.let {
                 visible.append(it)
                 onText(visible.toString())

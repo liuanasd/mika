@@ -50,6 +50,7 @@ class ComputeSandboxManager(
         baseUrlProvider = { store.current.cloudBaseUrl },
         tokenProvider = { store.current.bearerToken },
         enabledAndHealthyCheck = { store.isEnabledAndVerified() },
+        preinstalledToolsProvider = { store.current.lastPreinstalledTools },
     )
 
     val config: StateFlow<ComputeSandboxConfig> = store.state
@@ -104,6 +105,7 @@ class ComputeSandboxManager(
                     isolationMode = h.isolationMode,
                     freeMemMb = h.freeMemMb,
                     discoveredFingerprint = sshProvider.observedFingerprint(),
+                    preinstalledTools = h.preinstalledTools,
                 )
                 tunnel.invalidate()
                 if (normalized.providerKind == SandboxProviderKind.SSH_TUNNEL_VPS) {
@@ -149,6 +151,7 @@ class ComputeSandboxManager(
                         lastIsolationMode = h.isolationMode,
                         lastFreeMemMb = h.freeMemMb,
                         lastCheckedAtMs = System.currentTimeMillis(),
+                        lastPreinstalledTools = h.preinstalledTools.takeIf { t -> t.isNotEmpty() } ?: it.lastPreinstalledTools,
                     )
                 }
             }

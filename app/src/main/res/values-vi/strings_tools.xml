@@ -31,6 +31,11 @@
     <string name="tool_search_files">Tìm kiếm tệp</string>
     <string name="tool_edit_file">Sửa tệp</string>
     <string name="tool_list_files">Liệt kê tệp</string>
+    <string name="tool_sandbox_exec">Chạy trong sandbox tính toán</string>
+    <string name="tool_sandbox_write_file">Ghi tệp vào sandbox</string>
+    <string name="tool_sandbox_read_file">Đọc tệp từ sandbox</string>
+    <string name="tool_sandbox_sync_from_phone">Đồng bộ tệp điện thoại vào sandbox</string>
+    <string name="tool_sandbox_pull_to_phone">Kéo tệp từ sandbox về điện thoại</string>
     <string name="tool_job_status">Kiểm tra lệnh chạy nền</string>
     <string name="tool_job_output">Đọc kết quả chạy nền</string>
     <string name="tool_job_stop">Dừng lệnh chạy nền</string>

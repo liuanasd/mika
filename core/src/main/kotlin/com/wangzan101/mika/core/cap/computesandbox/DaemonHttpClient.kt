@@ -12,6 +12,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -73,6 +74,8 @@ class DaemonHttpClient(
             memLimit = obj.str("mem_limit") ?: "",
             pidsLimit = obj.int("pids_limit") ?: 0,
             activeContainers = obj.int("active_containers") ?: 0,
+            preinstalledTools = obj.strList("preinstalled_tools"),
+            netIsolatedBridge = obj.str("net_isolated_bridge") ?: "",
             error = obj.str("error"),
         )
     }
@@ -185,15 +188,37 @@ class DaemonHttpClient(
         sessionId: String,
         path: String,
         content: String,
+        recoverBaseUrl: (suspend () -> String)? = null,
+    ): SandboxFileWriteResult = writeFileBytes(
+        resolveBaseUrl = resolveBaseUrl,
+        token = token,
+        sessionId = sessionId,
+        path = path,
+        bytes = content.toByteArray(StandardCharsets.UTF_8),
+        recoverBaseUrl = recoverBaseUrl,
+    )
+
+    suspend fun writeFileBytes(
+        resolveBaseUrl: suspend () -> String,
+        token: String,
+        sessionId: String,
+        path: String,
+        bytes: ByteArray,
+        recoverBaseUrl: (suspend () -> String)? = null,
     ): SandboxFileWriteResult = withContext(Dispatchers.IO) {
-        val base = resolveBaseUrl().trimEnd('/')
-        val b64 = Base64.getEncoder().encodeToString(content.toByteArray(StandardCharsets.UTF_8))
-        val body = buildJsonObject {
+        val b64 = Base64.getEncoder().encodeToString(bytes)
+        val payload = buildJsonObject {
             put("session_id", sessionId)
             put("path", path)
             put("content_base64", b64)
         }.toString()
-        val (code, raw) = postJson(base, "/files/upload", token, body)
+        val (code, raw) = executeWithRecovery(resolveBaseUrl, recoverBaseUrl) { base ->
+            Request.Builder()
+                .url("$base/files/upload")
+                .header("Authorization", "Bearer $token")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+        }
         val obj = parseObj(raw)
         if (code !in 200..299 || obj == null) {
             return@withContext SandboxFileWriteResult(ok = false, path = path, error = obj?.str("error") ?: "写入失败 (HTTP $code)")
@@ -201,7 +226,7 @@ class DaemonHttpClient(
         SandboxFileWriteResult(
             ok = obj.bool("ok") ?: true,
             path = obj.str("path") ?: path,
-            size = obj.int("size") ?: content.toByteArray(StandardCharsets.UTF_8).size,
+            size = obj.int("size") ?: bytes.size,
             error = obj.str("error"),
         )
     }
@@ -212,33 +237,75 @@ class DaemonHttpClient(
         sessionId: String,
         path: String,
         maxBytes: Int = 256 * 1024,
-    ): SandboxFileReadResult = withContext(Dispatchers.IO) {
-        val base = resolveBaseUrl().trimEnd('/')
+        recoverBaseUrl: (suspend () -> String)? = null,
+    ): SandboxFileReadResult {
+        val bin = readFileBytes(
+            resolveBaseUrl = resolveBaseUrl,
+            token = token,
+            sessionId = sessionId,
+            path = path,
+            maxBytes = maxBytes.coerceIn(1024, 2 * 1024 * 1024),
+            recoverBaseUrl = recoverBaseUrl,
+        )
+        return SandboxFileReadResult(
+            ok = bin.ok,
+            path = bin.path,
+            content = String(bin.bytes, StandardCharsets.UTF_8),
+            size = bin.size,
+            truncated = bin.truncated,
+            error = bin.error,
+        )
+    }
+
+    suspend fun readFileBytes(
+        resolveBaseUrl: suspend () -> String,
+        token: String,
+        sessionId: String,
+        path: String,
+        maxBytes: Int = 16 * 1024 * 1024,
+        recoverBaseUrl: (suspend () -> String)? = null,
+    ): SandboxBinaryReadResult = withContext(Dispatchers.IO) {
         val qSid = URLEncoder.encode(sessionId, "UTF-8")
         val qPath = URLEncoder.encode(path, "UTF-8")
-        val req = Request.Builder()
-            .url("$base/files/download?session_id=$qSid&path=$qPath")
-            .header("Authorization", "Bearer $token")
-            .get()
-            .build()
-        val (code, raw) = executeCall(req)
+        val (code, raw) = executeWithRecovery(resolveBaseUrl, recoverBaseUrl) { base ->
+            Request.Builder()
+                .url("$base/files/download?session_id=$qSid&path=$qPath")
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+        }
         val obj = parseObj(raw)
         if (code !in 200..299 || obj == null) {
-            return@withContext SandboxFileReadResult(ok = false, path = path, error = obj?.str("error") ?: "读取失败 (HTTP $code)")
+            return@withContext SandboxBinaryReadResult(ok = false, path = path, error = obj?.str("error") ?: "读取失败 (HTTP $code)")
         }
         val b64 = obj.str("content_base64") ?: ""
         val decoded = if (b64.isEmpty()) ByteArray(0) else Base64.getDecoder().decode(b64)
-        val limit = maxBytes.coerceIn(1024, 2 * 1024 * 1024)
+        val limit = maxBytes.coerceIn(1024, 20 * 1024 * 1024)
         val truncated = decoded.size > limit
         val sliced = if (truncated) decoded.copyOf(limit) else decoded
-        SandboxFileReadResult(
+        SandboxBinaryReadResult(
             ok = obj.bool("ok") ?: true,
             path = obj.str("path") ?: path,
-            content = String(sliced, StandardCharsets.UTF_8),
+            bytes = sliced,
             size = obj.int("size") ?: decoded.size,
             truncated = truncated,
             error = obj.str("error"),
         )
+    }
+
+    private suspend fun executeWithRecovery(
+        resolveBaseUrl: suspend () -> String,
+        recoverBaseUrl: (suspend () -> String)?,
+        buildReq: (String) -> Request,
+    ): Pair<Int, String> {
+        val base = resolveBaseUrl().trimEnd('/')
+        return try {
+            executeCall(buildReq(base))
+        } catch (io: IOException) {
+            if (recoverBaseUrl == null) throw io
+            val recovered = recoverBaseUrl().trimEnd('/')
+            executeCall(buildReq(recovered))
+        }
     }
 
     suspend fun reset(
@@ -294,6 +361,8 @@ class DaemonHttpClient(
     )
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+    private fun JsonObject.strList(key: String): List<String> = (this[key] as? JsonArray).orEmpty()
+        .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
     private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
     private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
     private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
@@ -306,6 +375,7 @@ class HttpCloudSandboxProvider(
     private val baseUrlProvider: () -> String,
     private val tokenProvider: () -> String,
     private val enabledAndHealthyCheck: () -> Boolean,
+    private val preinstalledToolsProvider: () -> List<String> = { emptyList() },
     client: OkHttpClient? = null,
 ) : SandboxProvider {
     override val id: String = "http_cloud"
@@ -314,6 +384,8 @@ class HttpCloudSandboxProvider(
 
     override fun isEnabledAndHealthy(): Boolean =
         enabledAndHealthyCheck() && baseUrlProvider().isNotBlank() && tokenProvider().isNotBlank()
+
+    override fun preinstalledTools(): List<String> = preinstalledToolsProvider()
 
     override suspend fun health(): SandboxHealth = http.health({ baseUrlProvider() }, tokenProvider())
 
@@ -330,6 +402,12 @@ class HttpCloudSandboxProvider(
 
     override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult =
         http.readFile({ baseUrlProvider() }, tokenProvider(), sessionId, path, maxBytes)
+
+    override suspend fun writeFileBytes(sessionId: String, path: String, bytes: ByteArray): SandboxFileWriteResult =
+        http.writeFileBytes({ baseUrlProvider() }, tokenProvider(), sessionId, path, bytes)
+
+    override suspend fun readFileBytes(sessionId: String, path: String, maxBytes: Int): SandboxBinaryReadResult =
+        http.readFileBytes({ baseUrlProvider() }, tokenProvider(), sessionId, path, maxBytes)
 
     override suspend fun reset(sessionId: String): SandboxResetResult =
         http.reset({ baseUrlProvider() }, tokenProvider(), sessionId)

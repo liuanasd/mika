@@ -79,10 +79,17 @@ private fun DeskReply(ex: Exchange, key: String, conversationId: String?, reduce
                 style = MikaType.Micro, color = c.ink3, maxLines = 1,
             )
         }
+        if (text.isNotBlank() || !working) {
+            CompletedProcessHeader(
+                activities = ex.activities,
+                thinking = ex.thinking,
+                stateKey = key,
+            )
+        }
         when {
             text.isNotBlank() && working -> MarkdownText(text, AnswerText.copy(color = c.ink), Modifier.answerSurface(joinedAbove), streaming = true)
             text.isNotBlank() -> AnswerArea(key, text, Modifier.answerSurface(joinedAbove)) { MarkdownText(text, AnswerText.copy(color = c.ink)) }
-            working -> Thinking(reduceMotion)
+            working -> Thinking(reduceMotion, ex.thinking, key)
         }
         if (!working && remember(text) { outputRefsParsed(text).hasAttachments }) Box(Modifier.padding(top = 6.dp)) {
             val owner = ex.deskRef ?: conversationId
@@ -119,13 +126,24 @@ private fun DeskReply(ex: Exchange, key: String, conversationId: String?, reduce
     }
 }
 
-/** 还没开口:灰块里三个起伏的点加一句「在想」。 */
+/** 还没开口:灰块里三个起伏的点;有流式思考时实时显示单行滚动预览并可点开看全文。 */
 @Composable
-private fun Thinking(reduceMotion: Boolean) {
+private fun Thinking(reduceMotion: Boolean, thinking: String? = null, stateKey: String? = null) {
     val c = MikaTheme.colors
-    Row(Modifier.answerSurface(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ThinkingDots(reduceMotion)
-        Text(stringResource(R.string.desk_thinking), style = MikaType.Caption, color = c.ink3, maxLines = 1)
+    val clean = thinking?.trim().orEmpty()
+    if (clean.isEmpty()) {
+        Row(Modifier.answerSurface(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ThinkingDots(reduceMotion)
+            Text(stringResource(R.string.desk_thinking), style = MikaType.Caption, color = c.ink3, maxLines = 1)
+        }
+        return
+    }
+    Column(Modifier.answerSurface(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ThinkingDots(reduceMotion)
+            Text(stringResource(R.string.desk_thinking), style = MikaType.Caption, color = c.ink3, maxLines = 1)
+        }
+        ThinkingDisclosure(thinking = clean, live = true, stateKey = stateKey?.let { "$it-live-think" })
     }
 }
 

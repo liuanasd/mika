@@ -32,6 +32,7 @@ data class ComputeSandboxConfig(
     val lastIsolationMode: String? = null,
     val lastFreeMemMb: Long? = null,
     val lastCheckedAtMs: Long = 0L,
+    val lastPreinstalledTools: List<String> = emptyList(),
 ) {
     fun connectionSignature(): String = listOf(
         providerKind.name,
@@ -110,6 +111,7 @@ class ComputeSandboxStore(
         freeMemMb: Long,
         checkedAtMs: Long = System.currentTimeMillis(),
         discoveredFingerprint: String? = null,
+        preinstalledTools: List<String> = candidate.lastPreinstalledTools,
     ): ComputeSandboxConfig = save {
         candidate.copy(
             enabled = true,
@@ -118,6 +120,7 @@ class ComputeSandboxStore(
             lastIsolationMode = isolationMode,
             lastFreeMemMb = freeMemMb,
             lastCheckedAtMs = checkedAtMs,
+            lastPreinstalledTools = preinstalledTools.takeIf { t -> t.isNotEmpty() } ?: candidate.lastPreinstalledTools,
         )
     }
 

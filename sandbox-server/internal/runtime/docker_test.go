@@ -57,3 +57,18 @@ func TestBuildContainerRunArgsHardeningAndPipEnv(t *testing.T) {
 		t.Fatalf("docker fallback mode must not pass --runtime=runsc")
 	}
 }
+
+func TestPreinstalledToolsSummaryIncludesRichToolbox(t *testing.T) {
+	expected := []string{
+		"python3.11", "jq", "sqlite3", "zip", "unzip", "git", "curl", "procps",
+		"poppler-utils", "tesseract-ocr", "tesseract-ocr-chi-sim", "fonts-wqy-zenhei", "fontconfig",
+		"numpy", "pandas", "sympy", "pillow", "matplotlib", "qrcode", "openpyxl",
+		"python-docx", "python-pptx", "pypdf", "pdfplumber", "reportlab",
+		"requests", "httpx", "beautifulsoup4", "lxml", "pyyaml",
+	}
+	for _, tool := range expected {
+		if !slices.Contains(PreinstalledToolsSummary, tool) {
+			t.Fatalf("missing expected tool %q in PreinstalledToolsSummary", tool)
+		}
+	}
+}

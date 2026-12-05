@@ -1,0 +1,1 @@
+Copy a file (such as a user attachment in /workspace/inbox/, a saved screenshot, or a media/document copy) from the phone local workspace into the remote VPS compute sandbox /workspace so sandbox_exec scripts can process it. Use before processing phone-side files remotely.

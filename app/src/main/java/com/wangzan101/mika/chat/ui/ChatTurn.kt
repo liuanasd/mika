@@ -133,10 +133,24 @@ internal fun LazyListScope.exchange(
             }
         }
     }
-    ex.draft?.takeIf(String::isNotBlank)?.let { draft -> item("d$index") { DraftText(draft, ex.waitingForModel) } }
+    ex.draft?.takeIf(String::isNotBlank)?.let { draft ->
+        item("d$index") {
+            Column(Modifier.fillMaxWidth()) {
+                if (ex.activities.isNotEmpty() || !ex.thinking.isNullOrBlank()) {
+                    CompletedProcessHeader(
+                        activities = ex.activities,
+                        thinking = ex.thinking,
+                        stepActions = ex.stepActions,
+                        stateKey = "d$index",
+                    )
+                }
+                DraftText(draft, ex.waitingForModel)
+            }
+        }
+    }
     item("r$index") {
         JumpHighlight(highlightKey == "r$index", reduceMotion) {
-            StatusCard(ex.status, stage, vm, ex.recordedRun, "r$index", conversationId = conversationId, recover = recover)
+            StatusCard(ex.status, stage, vm, ex.recordedRun, "r$index", conversationId = conversationId, recover = recover, ex = ex, openRun = openRun)
         }
     }
     // 这一轮结束后留在后台运行的那一页:还开着是绿色一行(能关),关了是一句原因
@@ -339,6 +353,16 @@ internal fun WorkBlock(
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             if (elapsed != null) Text(ChatCopy.clock(elapsed), style = ClockText, color = c.ink3)
+        }
+        if (ex.activities.isNotEmpty() || !ex.liveTool.isNullOrBlank()) {
+            Box(Modifier.padding(top = 6.dp)) {
+                ToolCapsulesRow(activities = ex.activities, liveTool = ex.liveTool)
+            }
+        }
+        if (!ex.thinking.isNullOrBlank()) {
+            Box(Modifier.padding(top = 6.dp)) {
+                ThinkingDisclosure(thinking = ex.thinking, live = true, stateKey = ex.runId)
+            }
         }
         ex.goals?.let { GoalChecklistRow(it, ex.runId) }
         if (ex.steps.isNotEmpty() || steers.isNotEmpty()) StepLine(ex.steps, ex.stepActions, steers, live = true, paused = paused)

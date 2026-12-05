@@ -8,20 +8,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-wqy-zenhei \
         git \
         jq \
+        poppler-utils \
         procps \
         sqlite3 \
+        tesseract-ocr \
+        tesseract-ocr-chi-sim \
         unzip \
         zip \
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir \
         beautifulsoup4 \
+        httpx \
+        lxml \
         matplotlib \
+        numpy \
         openpyxl \
+        pandas \
+        pdfplumber \
         pillow \
         pypdf \
         python-docx \
+        python-pptx \
+        pyyaml \
+        qrcode \
+        reportlab \
         requests \
+        sympy \
     && groupadd -g 1000 sandbox \
     && useradd -m -u 1000 -g 1000 -d /workspace -s /bin/bash sandbox \
     && mkdir -p /workspace/.pylib \

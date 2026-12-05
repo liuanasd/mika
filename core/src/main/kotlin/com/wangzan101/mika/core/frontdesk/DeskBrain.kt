@@ -5,6 +5,7 @@ import com.wangzan101.mika.core.agent.Turn
 import com.wangzan101.mika.core.model.Author
 import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.Message
+import com.wangzan101.mika.core.model.ModelCallHint
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.StreamingChatModel
@@ -32,6 +33,9 @@ interface ReplyContext {
 
     /** Emits a tool call to the session's owner and waits for its result; null when it never arrives. */
     suspend fun callTool(name: String, arguments: JsonObject): JsonObject?
+
+    /** Streams incremental full-text thinking while the model reasons before/without text output. */
+    fun thinking(text: String) {}
 }
 
 /** The conversational brain: the "think" step of a standard call, and the front desk that talks while tasks run behind it. */
@@ -205,6 +209,7 @@ class LlmBrain(
                     }
                     throw e
                 }
+                reply.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { ctx.thinking(it) }
                 reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.takeIf { it.isNotBlank() }?.let { ctx.say(it) }
                 return reply.parts
             }
@@ -212,6 +217,7 @@ class LlmBrain(
             val reply = try {
                 coroutineScope {
                     val texts = Channel<String>(Channel.CONFLATED)
+                    val thoughts = Channel<String>(Channel.CONFLATED)
                     val speaker = launch {
                         for (full in texts) {
                             // A failover restarts the stream from empty; what was already said stays said.
@@ -223,14 +229,23 @@ class LlmBrain(
                             }
                         }
                     }
+                    val thinker = launch {
+                        for (full in thoughts) {
+                            ctx.thinking(full)
+                        }
+                    }
+                    val streamHint = ModelCallHint(onThinking = { thoughts.trySend(it) })
+                    val streamContext = if (requestContext == EmptyCoroutineContext) streamHint else requestContext + streamHint
                     val result = try {
-                        withContext(requestContext) {
+                        withContext(streamContext) {
                             model.completeStreaming(prompt, messages, tools) { full -> texts.trySend(full) }
                         }
                     } finally {
                         texts.close()
+                        thoughts.close()
                     }
                     speaker.join()
+                    thinker.join()
                     result
                 }
             } catch (e: CancellationException) {
@@ -239,6 +254,7 @@ class LlmBrain(
                 // 仅在首字尚未上屏时自动重试，保证既能抵御跨境偶发断流/超时，又绝不会把同一段话重复说两遍。
                 val wait = if (spoken == 0) retryPolicy.delayFor(e, retries) else null
                 if (wait != null) {
+                    ctx.thinking("")
                     retries++
                     log("desk stream retry #$retries (${model.name}) in ${wait}ms after ${e::class.simpleName}: ${e.message}")
                     sleepMs(wait)

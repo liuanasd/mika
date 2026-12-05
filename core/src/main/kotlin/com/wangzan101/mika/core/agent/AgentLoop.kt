@@ -548,7 +548,7 @@ class AgentLoop(
             tools.manualControl?.awaitAutomatic()
             val controlVersion = tools.manualControl?.version
             val routed = try {
-                routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step))
+                routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step), thinkingFor(step))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -574,7 +574,7 @@ class AgentLoop(
                         "The user is discussing or reviewing this time. Answer this question directly, without reading or operating apps, websites or other outside content.")
                     // 直接回答单独计 latency；首次请求和意图判断仍算在 repliedAtMs 里。
                     asked = now()
-                    val direct = try { caller.askRouted(discussion, emptyList(), step, onText = previewFor(step)) }
+                    val direct = try { caller.askRouted(discussion, emptyList(), step, onText = previewFor(step), onThinking = thinkingFor(step)) }
                     catch (e: CancellationException) { throw e }
                     catch (e: Exception) { return StopRules.modelFailed(e) }
                     reply = direct.first
@@ -597,8 +597,11 @@ class AgentLoop(
             val latencyMs = repliedAtMs - asked - retryWaitMs
             // 随调用写的字是进度说明,界面上的实时那一行先用它
             val narration = text.takeIf { !calls.isEmpty && it.isNotEmpty() }
+            val stepThinking = reply.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }.takeIf(String::isNotBlank)
+                ?: (_state.value as? TaskState.Running)?.thinking
             _state.value = TaskState.Running(step, note, tool, progress = progress.state(step), reason = reason, narration = narration,
-                preview = text.takeIf { streamReplies && calls.isEmpty && it.isNotEmpty() })
+                preview = text.takeIf { streamReplies && calls.isEmpty && it.isNotEmpty() },
+                thinking = stepThinking)
             // 带调用的回复等执行完再记:要看端口是否报告了密码框
             fun recordReply(argsJson: String?) = emit(RunEvent.ModelReply(
                 now(), step, RunEvent.clip(Redactor.text(text)), tool, argsJson,
@@ -648,7 +651,7 @@ class AgentLoop(
             if (keepFinished(history, inbox)) return null
             // 空回复、被输出上限截断的半截话不是回答:提醒一次,再这样就结束
             if (text.isEmpty() || stopReason == StopReason.MaxTokens) {
-                val n = TurnPolicy.afterEmpty(emptyNudged, truncated = text.isNotEmpty())
+                val n = TurnPolicy.afterEmpty(emptyNudged, truncated = text.isNotEmpty() || stopReason == StopReason.MaxTokens)
                     ?: return StopRules.noAnswer(modelName, stopReason, thinkingChars)
                 emptyNudged = true
                 history += ctx.notice(n.source, n.text)

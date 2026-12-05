@@ -295,6 +295,8 @@ fun toolDispatcher(
                 sessionId = workspace,
                 defaultTimeoutSec = computeSandboxTimeoutSec,
                 allowNetwork = computeSandboxAllowNetwork,
+                localSandbox = sandbox,
+                localWorkspace = workspace,
             )
         }
     }) + mcpServers.map(::McpClientProvider)

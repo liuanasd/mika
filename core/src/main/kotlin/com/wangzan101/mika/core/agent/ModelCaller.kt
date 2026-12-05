@@ -6,11 +6,13 @@ import com.wangzan101.mika.core.action.ConfirmDecision
 import com.wangzan101.mika.core.model.Author
 import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.Message
+import com.wangzan101.mika.core.model.ModelCallHint
 import com.wangzan101.mika.core.model.ModelError
 import com.wangzan101.mika.core.model.ModelNeed
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
+import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.StreamingChatModel
 import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.model.Usage
@@ -183,14 +185,15 @@ internal class ModelCaller(
     suspend fun routed(
         history: List<Message>, specs: List<ToolSpec>, track: StepTrack, step: Int, restarted: (Long) -> Unit,
         onText: ((String) -> Unit)? = null,
+        onThinking: ((String) -> Unit)? = null,
     ): Pair<ModelReply, ChatModel> {
-        val r = router?.takeIf { routing } ?: return askRouted(history, specs, step, onText = onText)
+        val r = router?.takeIf { routing } ?: return askRouted(history, specs, step, onText = onText, onThinking = onThinking)
         val picked = r.pick(track.context(step, history.any { m -> m.parts.any { it is Part.Image } }).copy(userSpoke = userSpokeSinceReply(history)))
-        if (!r.isLight(picked)) return askRouted(history, specs, step, onText = onText)
+        if (!r.isLight(picked)) return askRouted(history, specs, step, onText = onText, onThinking = onThinking)
         // 轻量模型的上下文可能更小:它报超长、它那次折叠多少,都不连累主模型(压缩状态按模型分开记)
         val asked = now()
         val light = try {
-            complete(history, specs, picked.asPool(), RetryPolicy.NONE, step, onText)
+            complete(history, specs, picked.asPool(), RetryPolicy.NONE, step, onText, onThinking = onThinking)
         } catch (e: CancellationException) {
             throw e
         } catch (e: ModelError.TaskBudgetExceeded) {
@@ -218,8 +221,9 @@ internal class ModelCaller(
         ))
         emit(RunEvent.State(now(), "light_to_main", first?.name ?: if (light == null) "light_error" else "no_tool"))
         onText?.invoke("")
+        onThinking?.invoke("")
         restarted(now())
-        return askRouted(history, specs, step, onText = onText)
+        return askRouted(history, specs, step, onText = onText, onThinking = onThinking)
     }
 
     /** 最后一条模型回复之后有用户自己的话(插话,见 [Author.User]);开局那句在第一条回复之前,不算。 */
@@ -237,14 +241,18 @@ internal class ModelCaller(
      * 问主模型时走主模型链:[complete] 放弃(重试耗尽或不可重试)且 [Failover] 说换,就换链上下一个再问;
      * 链用完、或 [Failover] 说不换,原样抛出,失败说法和没有备援时一样。问别的模型照旧单发。
      */
-    suspend fun ask(history: List<Message>, specs: List<ToolSpec>, step: Int, using: ChatModel = model, onText: ((String) -> Unit)? = null): ModelReply =
-        askRouted(history, specs, step, using, onText).first
+    suspend fun ask(
+        history: List<Message>, specs: List<ToolSpec>, step: Int, using: ChatModel = model,
+        onText: ((String) -> Unit)? = null, onThinking: ((String) -> Unit)? = null,
+    ): ModelReply =
+        askRouted(history, specs, step, using, onText, onThinking).first
 
     /** 同 [ask],返回实际回答的模型(组里可能是任一个成员)。问主模型时同样走主模型链。 */
     suspend fun askRouted(
-        history: List<Message>, specs: List<ToolSpec>, step: Int, using: ChatModel = model, onText: ((String) -> Unit)? = null,
+        history: List<Message>, specs: List<ToolSpec>, step: Int, using: ChatModel = model,
+        onText: ((String) -> Unit)? = null, onThinking: ((String) -> Unit)? = null,
     ): Pair<ModelReply, ChatModel> {
-        if (using !== model) return complete(viewFor(history, using), specs, using.asPool(), retry, step, onText)
+        if (using !== model) return complete(viewFor(history, using), specs, using.asPool(), retry, step, onText, onThinking = onThinking)
         // 整条链都失败时的说法(MK-1 第 2 批):以主模型最初的错误为主、附每个备援错在哪(见 [terminalError]);
         // 只试过一个模型就原样交出,和没有备援时一致。每步先把错误记进 [trialLog]:切过去之后,
         // 后面的步直接由备援起问,主模型的错不在手边,靠这份记录才拼得回整条链的说法。
@@ -254,6 +262,7 @@ internal class ModelCaller(
                 val result = complete(
                     viewFor(history, current), specs, current.asPool(), retry, step, onText,
                     hasFallback = chainIndex + 1 < chain.size,
+                    onThinking = onThinking,
                 )
                 lastMainUsed = result.second
                 return result
@@ -262,6 +271,7 @@ internal class ModelCaller(
                 if (chainIndex == 0 && headError == null) headError = e
                 val next = Failover.nextIndex(e, chainIndex, chainProviderIds, chain.size) ?: throw terminalError(e)
                 onText?.invoke("")
+                onThinking?.invoke("")
                 emit(RunEvent.State(now(), "model_switch", "${current.name} -> ${chain[next].name} ${RetryPolicy.label(e)}"))
                 chainIndex = next
             }
@@ -313,7 +323,7 @@ internal class ModelCaller(
      */
     private suspend fun complete(
         history: List<Message>, specs: List<ToolSpec>, pool: ModelPool, policy: RetryPolicy, step: Int,
-        onText: ((String) -> Unit)? = null, hasFallback: Boolean = false,
+        onText: ((String) -> Unit)? = null, hasFallback: Boolean = false, onThinking: ((String) -> Unit)? = null,
     ): Pair<ModelReply, ChatModel> {
         lastRetryWaitMs = 0
         // 单模型池不看选择条件:不必为它整份估算历史(长对话下这一步很贵)
@@ -326,7 +336,7 @@ internal class ModelCaller(
             val memberBegan = now()
             try {
                 val reply = attemptMember(
-                    viewFor(history, using), specs, using, policy, step, onText, clock,
+                    viewFor(history, using), specs, using, policy, step, onText, onThinking, clock,
                     maxRetries = if (candidates.size > 1) minOf(policy.maxRetries, 1) else policy.maxRetries,
                     hasNext = index < candidates.lastIndex || hasFallback,
                 )
@@ -339,6 +349,7 @@ internal class ModelCaller(
                 pool.noteResult(member, now() - memberBegan, e)
                 if (!FailoverPolicy.canFailover(e) || index == candidates.lastIndex) throw e
                 onText?.invoke("")
+                onThinking?.invoke("")
                 val next = candidates.getOrNull(index + 1)
                 emit(RunEvent.State(
                     now(), "model_route",
@@ -349,6 +360,7 @@ internal class ModelCaller(
                 pool.noteResult(member, now() - memberBegan, e)
                 if (index == candidates.lastIndex) throw e
                 onText?.invoke("")
+                onThinking?.invoke("")
             }
         }
         throw last ?: ModelError.GroupUnavailable(pool.groupName ?: "")
@@ -357,7 +369,7 @@ internal class ModelCaller(
     /** 对 [using] 的一次完整尝试:压缩、发请求、同成员重试、超长再压。[hasNext]:它放弃之后还有组里下一个成员或链上的备援可换。 */
     private suspend fun attemptMember(
         history: List<Message>, specs: List<ToolSpec>, using: ChatModel, policy: RetryPolicy, step: Int,
-        onText: ((String) -> Unit)?, clock: AttemptClock, maxRetries: Int, hasNext: Boolean,
+        onText: ((String) -> Unit)?, onThinking: ((String) -> Unit)?, clock: AttemptClock, maxRetries: Int, hasNext: Boolean,
     ): ModelReply {
         var retries = 0
         val contextTokens = using.capabilities.contextTokens
@@ -365,6 +377,9 @@ internal class ModelCaller(
         var compaction = compactions[using] ?: CompactionState()
         var overflowRetries = 0
         var overflowRewrote = false
+        var truncationRetried = false
+        var truncationHint: ModelCallHint? = null
+        var truncationPrompt: Message? = null
         while (true) {
             val useCompactPrompt = flags.leanContext
             val effectivePrompt = effectivePromptOf(systemPrompt, useCompactPrompt)
@@ -389,19 +404,40 @@ internal class ModelCaller(
                 val sentAt = now()
                 lastRetryWaitMs = clock.firstAttemptAt?.let { sentAt - it } ?: 0L
                 if (clock.firstAttemptAt == null) clock.firstAttemptAt = sentAt
+                val inheritedHint = currentCoroutineContext()[ModelCallHint]
+                val effectiveHint = when {
+                    truncationHint != null -> truncationHint
+                    inheritedHint?.reasoningEffort != null ->
+                        if (onThinking != null && inheritedHint.onThinking == null) inheritedHint.copy(onThinking = onThinking) else inheritedHint
+                    specs.isNotEmpty() && using.capabilities.reasoning -> ModelCallHint(
+                        reasoningEffort = "low",
+                        autoReasoningEffort = true,
+                        maxTokens = inheritedHint?.maxTokens,
+                        onThinking = onThinking,
+                    )
+                    onThinking != null -> (inheritedHint ?: ModelCallHint()).copy(onThinking = onThinking)
+                    else -> inheritedHint
+                }
+                val callMessages = truncationPrompt?.let { sent.messages + it } ?: sent.messages
                 suspend fun invokeModel(): ModelReply {
                     val prompt = promptTransform?.invoke(effectivePrompt) ?: effectivePrompt
-                    return if (onText == null) using.complete(prompt, sent.messages, effectiveSpecs)
-                    else if (using is StreamingChatModel) using.completeStreaming(prompt, sent.messages, effectiveSpecs, onText)
-                    else using.complete(prompt, sent.messages, effectiveSpecs).also { result ->
+                    return if (onText == null) using.complete(prompt, callMessages, effectiveSpecs)
+                    else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, effectiveSpecs, onText)
+                    else using.complete(prompt, callMessages, effectiveSpecs).also { result ->
+                        result.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }
+                            .takeIf(String::isNotEmpty)?.let { t -> onThinking?.invoke(t) }
                         result.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
                             .takeIf(String::isNotEmpty)?.let(onText)
                     }
                 }
-                suspend fun send(): ModelReply =
-                    if (currentCoroutineContext()[ConversationMeter] != null && roleOf(using) == ROLE_MAIN)
-                        withContext(ConversationMeter.MainRequest(step)) { invokeModel() }
-                    else invokeModel()
+                suspend fun send(): ModelReply {
+                    var extraCtx: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+                    if (currentCoroutineContext()[ConversationMeter] != null && roleOf(using) == ROLE_MAIN) {
+                        extraCtx += ConversationMeter.MainRequest(step)
+                    }
+                    if (effectiveHint != null) extraCtx += effectiveHint
+                    return if (extraCtx === kotlin.coroutines.EmptyCoroutineContext) invokeModel() else withContext(extraCtx) { invokeModel() }
+                }
                 val reply = if (trace == null) send() else {
                     val change = when {
                         overflowRewrote -> "overflow_compaction folded=" + raw.foldedSteps
@@ -409,7 +445,29 @@ internal class ModelCaller(
                         else -> null
                     }
                     overflowRewrote = false
-                    trace.modelCall(step, using, tools::verb, change, sent.messages) { send() }
+                    trace.modelCall(step, using, tools::verb, change, callMessages) { send() }
+                }
+                val truncatedThinkingOnly = reply.stopReason == StopReason.MaxTokens &&
+                    reply.parts.none { it is Part.ToolCall } &&
+                    reply.parts.none { it is Part.Text && it.text.isNotBlank() }
+                if (truncatedThinkingOnly && !truncationRetried) {
+                    truncationRetried = true
+                    onText?.invoke("")
+                    onThinking?.invoke("")
+                    emit(RunEvent.State(now(), "model_retry", "${roleOf(using)} max_tokens_thinking #1"))
+                    truncationHint = ModelCallHint(
+                        reasoningEffort = if (specs.isNotEmpty()) "none" else "low",
+                        autoReasoningEffort = true,
+                        maxTokens = inheritedHint?.maxTokens,
+                        onThinking = onThinking,
+                    )
+                    truncationPrompt = Message(
+                        Role.User,
+                        listOf(Part.Text("Your previous attempt was truncated during thinking without emitting any tool call or text. Stop internal derivation immediately and output the tool call or concise final answer now.")),
+                        Author.Mika,
+                        uncached = true,
+                    )
+                    continue
                 }
                 return reply.also { r ->
                     RateLimitGovernor.reportSuccess(using.name)
@@ -418,6 +476,7 @@ internal class ModelCaller(
                 }
             } catch (e: ModelError.ContextTooLong) {
                 onText?.invoke("")
+                onThinking?.invoke("")
                 val maxOverflow = if (flags.leanContext) CompactionPolicy.MAX_OVERFLOW_RETRIES else 1
                 val (after, again) = CompactionPolicy.overflow(compaction, overflowRetries, maxRetries = maxOverflow) {
                     compressor.overflow(history, contextTokens, overhead, lastSentTotalTokens = currentTokens)
@@ -429,6 +488,7 @@ internal class ModelCaller(
                 if (!again) throw e
             } catch (e: ModelError) {
                 onText?.invoke("")
+                onThinking?.invoke("")
                 if (e is ModelError.RateLimited) {
                     // 429：记进全局冷却窗口，别的任务/子代理也一起等；没有重试额度、或等待超过 [RATE_LIMIT_FAILOVER_WAIT_BUDGET_MS] 而后面还有成员或备援可换时，立刻交出去切换。
                     val wait = RateLimitGovernor.reportRateLimited(using.name, e.retryAfterMs)
