@@ -14,16 +14,26 @@ val gitHash: String = runCatching {
 }.getOrNull()?.takeIf { it.isNotEmpty() } ?: "dev"
 
 // 可选的私有 VPS 更新源基址（仅从 gitignored 的 local.properties / Gradle 属性 / 环境变量注入，绝不写入公开源码）
-val vpsUpdateBaseUrl: String = run {
-    val localProps = Properties().apply {
-        val f = rootProject.file("local.properties")
-        if (f.isFile) f.inputStream().use(::load)
-    }
-    (providers.gradleProperty("mika.vps.update.base").orNull
-        ?: localProps.getProperty("mika.vps.update.base")
-        ?: System.getenv("MIKA_VPS_UPDATE_BASE")
-        ?: "").trim().trimEnd('/')
+val localProps: Properties = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.isFile) f.inputStream().use(::load)
 }
+fun secretProp(gradleKey: String, envKey: String): String =
+    (providers.gradleProperty(gradleKey).orNull
+        ?: localProps.getProperty(gradleKey)
+        ?: System.getenv(envKey)
+        ?: "").trim()
+
+val vpsUpdateBaseUrl: String = secretProp("mika.vps.update.base", "MIKA_VPS_UPDATE_BASE").trimEnd('/')
+val releaseStoreFilePath: String = secretProp("mika.release.storeFile", "MIKA_RELEASE_STORE_FILE")
+val releaseStorePassword: String = secretProp("mika.release.storePassword", "MIKA_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias: String = secretProp("mika.release.keyAlias", "MIKA_RELEASE_KEY_ALIAS")
+val releaseKeyPassword: String = secretProp("mika.release.keyPassword", "MIKA_RELEASE_KEY_PASSWORD")
+val hasReleaseSigning: Boolean = releaseStoreFilePath.isNotEmpty() &&
+    file(releaseStoreFilePath).isFile &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
 
 android {
     namespace = "com.wangzan101.mika"
@@ -33,8 +43,8 @@ android {
         applicationId = "com.wangzan101.mika"
         minSdk = 29
         targetSdk = 35
-        versionCode = 62
-        versionName = "0.4.4"
+        versionCode = 63
+        versionName = "0.4.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         buildConfigField("String", "VPS_UPDATE_BASE_URL", "\"${vpsUpdateBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
@@ -91,7 +101,26 @@ android {
     // 评测任务集(仓库根目录 eval/tasks)打进测试包的 assets,真机评测跑器从那里读题
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("eval/tasks"))
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
+        getByName("release") {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         // 真机验收时并排安装,保留发行版和用户数据;默认构建标识不变。
         if (providers.gradleProperty("devInstall").isPresent) getByName("debug") {
             applicationIdSuffix = ".dev"

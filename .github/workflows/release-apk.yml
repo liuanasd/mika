@@ -3,6 +3,7 @@ name: Build & Publish Mika APK
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -31,29 +32,99 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-provider: basic
-      - name: Assemble Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Configure Release Signing
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.MIKA_RELEASE_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.MIKA_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MIKA_RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MIKA_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_B64" && -n "$STORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/aura-release.jks"
+            echo "keystore_path=${RUNNER_TEMP}/aura-release.jks" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::error::Missing MIKA_RELEASE_* secrets required for tagged release ${GITHUB_REF_NAME}."
+              exit 1
+            fi
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Assemble APK
+        shell: bash
+        env:
+          MIKA_RELEASE_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          MIKA_RELEASE_STORE_PASSWORD: ${{ secrets.MIKA_RELEASE_STORE_PASSWORD }}
+          MIKA_RELEASE_KEY_ALIAS: ${{ secrets.MIKA_RELEASE_KEY_ALIAS }}
+          MIKA_RELEASE_KEY_PASSWORD: ${{ secrets.MIKA_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            ./gradlew :app:assembleRelease --stacktrace
+          else
+            ./gradlew :app:assembleDebug --stacktrace
+          fi
+
       - name: Prepare APK and SHA256
+        id: pkg
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/Mika-latest.apk
-          (cd dist && sha256sum Mika-latest.apk > SHA256SUMS.txt)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            LABEL="${GITHUB_REF_NAME}"
+            IS_TAG="true"
+          else
+            LABEL="latest"
+            IS_TAG="false"
+          fi
+          echo "label=${LABEL}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/Mika-${LABEL}-arm64.apk"
+            cp app/build/outputs/apk/release/app-universal-release.apk "dist/Mika-${LABEL}.apk"
+            (cd dist && sha256sum "Mika-${LABEL}-arm64.apk" "Mika-${LABEL}.apk" > SHA256SUMS.txt)
+          else
+            cp app/build/outputs/apk/debug/app-debug.apk "dist/Mika-${LABEL}.apk"
+            (cd dist && sha256sum "Mika-${LABEL}.apk" > SHA256SUMS.txt)
+          fi
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Mika-APK-${{ github.sha }}
+          name: Mika-APK-${{ steps.pkg.outputs.label }}-${{ github.sha }}
           path: dist/
           retention-days: 30
           compression-level: 0
-      - name: Publish Rolling Release (latest)
+
+      - name: Publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          TAG="${{ steps.pkg.outputs.label }}"
+          SIGNED="${{ steps.signing.outputs.signed }}"
+          if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
+            TITLE="Aura ${TAG}"
+            HEADING="Signed release \`${TAG}\` (\`${GITHUB_SHA::7}\`). Download \`Mika-${TAG}-arm64.apk\` (recommended for modern Android) or \`Mika-${TAG}.apk\` (universal)."
+          else
+            TITLE="Mika Latest Build"
+            if [[ "$SIGNED" == "true" ]]; then
+              HEADING="Auto-built **signed release** APK from \`main\` (\`${GITHUB_SHA::7}\`). Supports direct in-app over-the-air updates."
+            else
+              HEADING="Auto-built APK from \`main\` (\`${GITHUB_SHA::7}\`). Download \`Mika-latest.apk\` directly on Android."
+            fi
+          fi
+
           RELEASE_NOTES=$(cat <<EOF
-          Auto-built APK from \`main\` (\`${GITHUB_SHA::7}\`). Download \`Mika-latest.apk\` directly on Android.
+          ${HEADING}
 
           ### Remote Compute Sandbox (BYO-VPS One-Line Install)
           Run on your Linux VPS (as root) to enable the isolated SSH-forwarded compute sandbox (\`127.0.0.1:18765\`, gVisor / hardened Docker):
@@ -65,11 +136,15 @@ jobs:
           Then scan or paste the printed \`aura-sandbox://v1?...\` pairing string in **Settings › Advanced & Experimental › Compute Sandbox**.
           EOF
           )
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest dist/Mika-latest.apk dist/SHA256SUMS.txt --clobber
-            gh release edit latest --title "Mika Latest Build" --notes "$RELEASE_NOTES"
+
+          ASSETS=(dist/*.apk dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
           else
-            gh release create latest dist/Mika-latest.apk dist/SHA256SUMS.txt \
-              --title "Mika Latest Build" \
-              --notes "$RELEASE_NOTES"
+            if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --latest
+            else
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --prerelease
+            fi
           fi
