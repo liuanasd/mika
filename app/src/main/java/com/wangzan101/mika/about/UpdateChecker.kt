@@ -71,6 +71,8 @@ class UpdateChecker(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     /** 本机支持的 ABI(Build.SUPPORTED_ABIS),用来挑发布里合适的 APK;为空时取全架构包。 */
     private val deviceAbis: List<String> = emptyList(),
+    private val vpsReleaseApi: String? = MikaLinks.VPS_LATEST_RELEASE_API,
+    private val vpsReleasesUrl: String? = MikaLinks.VPS_RELEASES,
 ) {
     private val _state = MutableStateFlow(UpdateState())
     val state: StateFlow<UpdateState> = _state.asStateFlow()
@@ -122,11 +124,15 @@ class UpdateChecker(
                 fetchLatest(mirrorSettings()) { found, official ->
                     foundAny = true
                     if (official) {
-                        officialFound = true
                         val previous = _state.value.latest
-                        val result = if (previous != null && AppVersion.compare(found.version, previous.version) == 0) {
-                            mergeRelease(previous, found, previousOfficial = latestOfficial, candidateOfficial = true)
-                        } else found
+                        val comparison = previous?.let { AppVersion.compare(found.version, it.version) } ?: 1
+                        val result = when {
+                            officialFound && previous != null && comparison < 0 -> previous
+                            previous != null && comparison == 0 ->
+                                mergeRelease(previous, found, previousOfficial = latestOfficial, candidateOfficial = true)
+                            else -> found
+                        }
+                        officialFound = true
                         latestOfficial = true
                         _state.update { it.withLatest(result) }
                     } else if (!officialFound) {
@@ -156,9 +162,9 @@ class UpdateChecker(
     private suspend fun fetchLatest(settings: MirrorSettings, onResult: (ReleaseInfo, Boolean) -> Unit) = coroutineScope {
         data class ProbeTarget(val source: String, val api: String, val releases: String, val official: Boolean)
         val targets = buildList {
-            val vpsApi = MikaLinks.VPS_LATEST_RELEASE_API
-            val vpsRel = MikaLinks.VPS_RELEASES
-            if (vpsApi != null && vpsRel != null && releaseApi == MikaLinks.LATEST_RELEASE_API) {
+            val vpsApi = vpsReleaseApi
+            val vpsRel = vpsReleasesUrl
+            if (vpsApi != null && vpsRel != null && (releaseApi == MikaLinks.LATEST_RELEASE_API || vpsReleaseApi != MikaLinks.VPS_LATEST_RELEASE_API)) {
                 add(ProbeTarget("", vpsApi, vpsRel, official = true))
             }
             add(ProbeTarget("", releaseApi, releasesUrl, official = true))

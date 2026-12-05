@@ -621,4 +621,29 @@ class UpdateCheckerTest {
         assertTrue(UpdateSchedule.due(1_000, 1_000 + UpdateSchedule.MIN_GAP_MS))
         assertTrue("clock moved back", UpdateSchedule.due(10_000, 5_000))
     }
+
+    @Test
+    fun inSameCheckSlowerOlderOfficialDoesNotOverwriteNewerOfficial() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return if (p.contains("/vps/")) {
+                    release("v0.5.0")
+                } else {
+                    release("v0.4.0").setBodyDelay(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+        val c = UpdateChecker(
+            tmp.root.resolve("update-parallel.json"),
+            "0.4.0",
+            releaseApi = server.url("/api").toString(),
+            releasesUrl = server.url("/releases").toString(),
+            vpsReleaseApi = server.url("/vps/latest").toString(),
+            vpsReleasesUrl = server.url("/vps/releases").toString(),
+        )
+        c.check(manual = true)
+        assertEquals("0.5.0", c.state.value.latest?.version)
+        assertEquals("0.5.0", c.state.value.update?.version)
+    }
 }
