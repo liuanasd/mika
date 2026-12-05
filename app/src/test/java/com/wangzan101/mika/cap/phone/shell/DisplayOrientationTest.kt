@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cap.phone.shell
 
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -44,5 +45,70 @@ class DisplayOrientationTest {
     @Test fun realWindowGeometryTakesPrecedenceOverUnconstrainedRequest() {
         assertEquals(1, DisplayOrientation.rotation(720, 1600, 0, 720, 324,
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED))
+    }
+
+    @Test fun nonLetterboxedFullscreenLandscapeGameRotatesViaManifestOrConfig() {
+        // 王者荣耀等全屏横屏游戏：topActivityBoundsLetterboxed=false，Manifest 为 SENSOR_LANDSCAPE
+        assertEquals(
+            1,
+            DisplayOrientation.rotation(
+                bufferWidth = 720,
+                bufferHeight = 1600,
+                current = 0,
+                appWidth = 0,
+                appHeight = 0,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                manifestOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+                configOrientation = Configuration.ORIENTATION_PORTRAIT,
+                letterboxed = false,
+            ),
+        )
+        // 即使 Manifest 也未写，只要任务 Configuration 为横屏且当前在竖屏，也应转横屏
+        assertEquals(
+            1,
+            DisplayOrientation.rotation(
+                bufferWidth = 720,
+                bufferHeight = 1600,
+                current = 0,
+                appWidth = 0,
+                appHeight = 0,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                manifestOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                configOrientation = Configuration.ORIENTATION_LANDSCAPE,
+                letterboxed = false,
+            ),
+        )
+    }
+
+    @Test fun returningToUnspecifiedPortraitAppRestoresNaturalPortraitRotation() {
+        // 从横屏游戏切回普通竖屏 App（UNSPECIFIED + 非 letterbox + Config 竖屏）时，安全归位到 0
+        assertEquals(
+            0,
+            DisplayOrientation.rotation(
+                bufferWidth = 720,
+                bufferHeight = 1600,
+                current = 1,
+                appWidth = 0,
+                appHeight = 0,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                manifestOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                configOrientation = Configuration.ORIENTATION_PORTRAIT,
+                letterboxed = false,
+            ),
+        )
+        // 如果当前仍在横屏任务且 Configuration 仍为 LANDSCAPE，则保持横屏不乱跳
+        assertNull(
+            DisplayOrientation.rotation(
+                bufferWidth = 720,
+                bufferHeight = 1600,
+                current = 1,
+                appWidth = 0,
+                appHeight = 0,
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                manifestOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                configOrientation = Configuration.ORIENTATION_LANDSCAPE,
+                letterboxed = false,
+            ),
+        )
     }
 }

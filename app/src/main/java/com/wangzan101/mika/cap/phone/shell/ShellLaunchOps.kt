@@ -91,7 +91,10 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
         val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
         exec("am", "start", *user, "--display", "$displayId", "-n", component) == 0
     }
-    if (ok) START_OK else START_ERROR
+    if (ok) {
+        orientationWatch?.requestSync()
+        START_OK
+    } else START_ERROR
 }
 
 /**
@@ -284,7 +287,10 @@ internal fun ShellService.launchView(displayId: Int, action: String?, uri: Strin
                 (if (action == null) listOf("-c", Intent.CATEGORY_BROWSABLE) else emptyList()))
         exec("am", "start", "--display", "$displayId", *target.toTypedArray()) == 0
     }
-    if (ok) START_OK else START_ERROR
+    if (ok) {
+        orientationWatch?.requestSync()
+        START_OK
+    } else START_ERROR
 }
 
 /** [ShellService.startShare] 的实现。 */
@@ -302,7 +308,10 @@ internal fun ShellService.launchShare(displayId: Int, packageName: String, text:
         Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
         exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
     }
-    if (ok) START_OK else START_ERROR
+    if (ok) {
+        orientationWatch?.requestSync()
+        START_OK
+    } else START_ERROR
 }
 
 /** [ShellService.startShareFile] 的实现。 */
@@ -321,7 +330,10 @@ internal fun ShellService.launchShareFile(displayId: Int, packageName: String, u
         Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
         exec(*ShareIntent.amArgsFile(displayId, packageName, target, mime, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
     }
-    if (ok) START_OK else START_ERROR
+    if (ok) {
+        orientationWatch?.requestSync()
+        START_OK
+    } else START_ERROR
 }
 
 /** [ShellService.startSystemAction] 的实现。 */

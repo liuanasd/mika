@@ -162,16 +162,27 @@ internal fun ShellService.sendAsciiText(displayId: Int, taskId: Int, packageName
 }
 
 internal fun ShellService.sendTap(displayId: Int, x: Int, y: Int): Boolean {
-    val now = SystemClock.uptimeMillis()
-    val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x.toFloat(), y.toFloat(), 0)
-    val up = MotionEvent.obtain(now, now + TAP_MS, MotionEvent.ACTION_UP, x.toFloat(), y.toFloat(), 0)
+    val px = x.toFloat()
+    val py = y.toFloat()
+    val props = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+    val coords = MotionEvent.PointerCoords().apply { this.x = px; this.y = py; pressure = 1f; size = 1f }
+    val downAt = SystemClock.uptimeMillis()
+    val down = MotionEvent.obtain(downAt, downAt, MotionEvent.ACTION_DOWN, 1, arrayOf(props), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
     return try {
-        down.source = InputDevice.SOURCE_TOUCHSCREEN
-        up.source = InputDevice.SOURCE_TOUCHSCREEN
-        injectPair(down, up, displayId) { exec("input", "-d", "$displayId", "tap", "$x", "$y") == 0 }
+        if (!inject(down, displayId)) {
+            exec("input", "-d", "$displayId", "tap", "$x", "$y") == 0
+        } else {
+            SystemClock.sleep(TAP_MS)
+            val upAt = SystemClock.uptimeMillis()
+            val up = MotionEvent.obtain(downAt, upAt, MotionEvent.ACTION_UP, 1, arrayOf(props), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            try {
+                inject(up, displayId) || inject(up, displayId)
+            } finally {
+                up.recycle()
+            }
+        }
     } finally {
         down.recycle()
-        up.recycle()
     }
 }
 

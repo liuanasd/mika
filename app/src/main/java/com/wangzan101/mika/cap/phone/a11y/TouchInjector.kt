@@ -65,31 +65,84 @@ internal suspend fun AndroidScreen.click(node: AccessibilityNodeInfo): Boolean {
 
 internal suspend fun AndroidScreen.tapAt(x: Int, y: Int): Boolean = touch(currentGesturePacing().near(x, y))
 
-/** 在这一点上点一下:先停一会儿再落指,按住随机的一小会儿。careful App 优先走内置助手注入真实触摸帧(SOURCE_TOUCHSCREEN),不行再退回无障碍手势。 */
+/**
+ * 轻量探测当前顶部应用窗口是否为无控件自绘界面（游戏 SurfaceView / GLSurfaceView / TextureView 等）。
+ * 控制遍历节点上限，避免增加额外感知耗时。
+ */
+internal fun AndroidScreen.isGameOrCanvasScreen(): Boolean = runCatching {
+    val appWindows = ScreenReader.contentWindows(windows())
+        .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+    if (appWindows.isEmpty()) return@runCatching true
+    val classes = ArrayList<String>(16)
+    var count = 0
+    val queue = ArrayDeque<AccessibilityNodeInfo>()
+    appWindows.firstNotNullOfOrNull { it.root }?.let(queue::addLast)
+    while (queue.isNotEmpty() && count < 16) {
+        val node = queue.removeFirst()
+        count++
+        node.className?.toString()?.let(classes::add)
+        for (i in 0 until minOf(node.childCount, 8)) {
+            node.getChild(i)?.let(queue::addLast)
+        }
+    }
+    TouchRoutePolicy.isGameOrCanvasTree(count, classes)
+}.getOrDefault(false)
+
+internal fun AndroidScreen.prefersShellTouch(hasGameOrCanvas: Boolean = isGameOrCanvasScreen()): Boolean =
+    TouchRoutePolicy.shouldPreferShellTouch(
+        displayId = displayId,
+        shellAlive = isShellBinderAlive(),
+        carefulApp = prefersTouchGesture(),
+        screenWidth = screenWidth,
+        screenHeight = screenHeight,
+        hasGameOrCanvasSurface = hasGameOrCanvas,
+    )
+
+/**
+ * 在这一点上点一下:先停一会儿再落指,按住一小会儿。
+ * careful App、横屏（screenWidth > screenHeight）及自绘游戏界面优先走内置助手注入真实触摸帧(SOURCE_TOUCHSCREEN),
+ * 确保与虚拟屏旋转坐标系一致且不被引擎/风控吞点;失败后再热降级回无障碍手势。
+ */
 internal suspend fun AndroidScreen.touch(at: Pair<Int, Int>): Boolean {
-    val (x, y) = at
+    val cx = at.first.coerceIn(0, (screenWidth - 1).coerceAtLeast(0))
+    val cy = at.second.coerceIn(0, (screenHeight - 1).coerceAtLeast(0))
     val gp = currentGesturePacing()
     delay(gp.approach())
-    val press = gp.press()
-    if (prefersTouchGesture() && gp.paced) {
-        if (injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
-        if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
-        return safeInjectTap(x, y)
+    val landscape = screenWidth > screenHeight && screenWidth > 0 && screenHeight > 0
+    val gameOrCanvas = isGameOrCanvasScreen()
+    val press = TouchRoutePolicy.effectivePressMs(gp.press(), landscape, gameOrCanvas)
+    if (prefersShellTouch(gameOrCanvas)) {
+        if (injectStroke(listOf(GesturePacing.Point(cx.toDouble(), cy.toDouble(), 0), GesturePacing.Point(cx.toDouble(), cy.toDouble(), press)))) return true
+        if (safeInjectTap(cx, cy)) return true
+        return a11y.gesture(displayId, Path().apply { moveTo(cx.toFloat(), cy.toFloat()) }, press)
     }
-    if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
-    if (gp.paced && injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
-    return safeInjectTap(x, y)
+    if (a11y.gesture(displayId, Path().apply { moveTo(cx.toFloat(), cy.toFloat()) }, press)) return true
+    if (gp.paced && injectStroke(listOf(GesturePacing.Point(cx.toDouble(), cy.toDouble(), 0), GesturePacing.Point(cx.toDouble(), cy.toDouble(), press)))) return true
+    return safeInjectTap(cx, cy)
 }
 
 /**
- * 一根手指沿 [points] 滑动。有节奏时按 [GesturePacing.stroke] 排好每个点的时刻,由内置助手逐点注入(App 看到先快后慢的真实速度);
- * 助手断开或注不了时瞬间热降级回无障碍手势沿同一条弧线走。不加节奏时和以前一样:无障碍手势按给定时长匀速走折线。
+ * 一根手指沿 [points] 滑动。有节奏或处于横屏/游戏界面时优先由内置助手逐点注入(InputManager TOOL_TYPE_FINGER);
+ * 助手断开或注不了时瞬间热降级回无障碍手势。
  */
 internal suspend fun AndroidScreen.drag(points: List<Pair<Int, Int>>, durationMs: Long, bow: Boolean): Boolean {
+    val clamped = points.map { (px, py) ->
+        px.coerceIn(0, (screenWidth - 1).coerceAtLeast(0)) to py.coerceIn(0, (screenHeight - 1).coerceAtLeast(0))
+    }
     val gp = currentGesturePacing()
-    if (!gp.paced) return a11y.gesture(displayId, pathOf(points), durationMs)
+    val preferShell = prefersShellTouch()
+    if (!gp.paced && !preferShell) return a11y.gesture(displayId, pathOf(clamped), durationMs)
+    if (preferShell && !gp.paced) {
+        val total = durationMs.coerceIn(60L, 9_500L)
+        val n = clamped.size
+        val timed = clamped.mapIndexed { i, p ->
+            GesturePacing.Point(p.first.toDouble(), p.second.toDouble(), if (n <= 1) 0L else total * i / (n - 1))
+        }
+        if (injectStroke(timed)) return true
+        return a11y.gesture(displayId, pathOf(clamped), total)
+    }
     delay(gp.approach())
-    val stroke = gp.stroke(points.map { it.first.toDouble() to it.second.toDouble() }, durationMs, bow, screenWidth to screenHeight)
+    val stroke = gp.stroke(clamped.map { it.first.toDouble() to it.second.toDouble() }, durationMs, bow, screenWidth to screenHeight)
     if (injectStroke(stroke.points)) return true
     return a11y.gesture(displayId, pathOf(stroke.points.map { it.x.roundToInt() to it.y.roundToInt() }), stroke.durationMs)
 }

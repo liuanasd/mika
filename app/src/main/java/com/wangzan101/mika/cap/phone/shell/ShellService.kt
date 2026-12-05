@@ -50,6 +50,7 @@ class ShellService(
     internal val displaySeq = java.util.concurrent.atomic.AtomicInteger(0)
     internal var orientationWatch: DisplayOrientationWatch? = null
     internal val requestedOrientations = ConcurrentHashMap<Int, Int>()
+    internal val manifestOrientations = ConcurrentHashMap<ComponentName, Int>()
     /** 被静音的包 → 静音前的 PLAY_AUDIO 模式("default" 表示原先未设置),落在 [stateDir] 里,进程被杀后下次启动接着恢复。 */
     internal val muted = AudioMuteLedger(File(stateDir, "mika_audio_mute_$allowedUid"))
     internal val callAudio = ShellCallAudio(context)
@@ -176,7 +177,10 @@ class ShellService(
             Triple(removed, w, displays.keys.toList())
         }
         watch?.close()
-        if (watch != null) requestedOrientations.clear()
+        if (watch != null) {
+            requestedOrientations.clear()
+            manifestOrientations.clear()
+        }
         vd?.release()
         // 多虚拟屏释放其中一块时，部分厂商 ROM 会短暂失焦/暂停其余虚拟屏渲染，立即轻触唤醒存续屏避免会话 1 黑屏死档。
         remainingIds.forEach { id -> runCatching { pokeDisplay(id) } }
@@ -640,6 +644,8 @@ class ShellService(
             displays.values.toList().also { displays.clear() } to orientationWatch.also { orientationWatch = null }
         }
         watch?.close()
+        requestedOrientations.clear()
+        manifestOrientations.clear()
         all.forEach { it.release() }
     }
 
@@ -651,7 +657,7 @@ class ShellService(
     companion object {
         internal const val TAG = "MikaShell"
         internal const val MAX_TASKS = 100
-        internal const val TAP_MS = 50L
+        internal const val TAP_MS = 60L
         // injectStroke 一笔的上限:点数、从按下到抬起的毫秒数
         internal const val STROKE_MAX_POINTS = 1_024
         internal const val STROKE_MAX_MS = 10_000L

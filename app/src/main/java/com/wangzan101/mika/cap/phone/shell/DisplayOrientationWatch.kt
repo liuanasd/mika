@@ -71,11 +71,22 @@ internal class DisplayOrientationWatch(
         override fun run() {
             if (closed || !active()) return
             scan.request()
-            handler.postDelayed(this, POLL_MS)
+            handler.postDelayed(this, if (listening) WATCHDOG_POLL_MS else POLL_MS)
         }
     }
 
-    init { if (listening) scan.request() else handler.post(poll) }
+    init {
+        if (listening) {
+            scan.request()
+            handler.postDelayed(poll, WATCHDOG_POLL_MS)
+        } else {
+            handler.post(poll)
+        }
+    }
+
+    fun requestSync() {
+        if (!closed && active()) scan.request()
+    }
 
     fun close() {
         closed = true
@@ -89,6 +100,7 @@ internal class DisplayOrientationWatch(
 
     private companion object {
         const val POLL_MS = 500L
+        const val WATCHDOG_POLL_MS = 1_200L
         const val TASK_LISTENER = "android.app.ITaskStackListener"
 
         fun transactionCode(callback: String): Int? = runCatching {

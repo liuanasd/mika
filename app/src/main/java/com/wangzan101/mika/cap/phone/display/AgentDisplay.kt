@@ -75,6 +75,25 @@ class AgentDisplay(
         processLatest()
     }
 
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(changedId: Int) {
+            if (released || changedId != displayId) return
+            val capturedGeometry = geometry
+            var refreshed = false
+            synchronized(frameLock) {
+                val bmp = fullFrame
+                if (hasFrame && bmp != null && frameGeometry != capturedGeometry) {
+                    frameGeometry = capturedGeometry
+                    _frames.value = uprightDisplayFrame(bmp, capturedGeometry, capturedGeometry.previewWidth(previewLimit), paint)
+                    refreshed = true
+                }
+            }
+            if (refreshed) schedule()
+        }
+    }
+
     init {
         val id = try {
             shell.createDisplay(reader.surface, bufferWidth, bufferHeight, dpi)
@@ -87,6 +106,7 @@ class AgentDisplay(
             throw IllegalStateException("createDisplay failed")
         }
         displayId = id
+        displayManager.registerDisplayListener(displayListener, handler)
         reader.setOnImageAvailableListener({ schedule() }, handler)
         // 建屏期间可能已经有帧排进来;先有正确的屏号,再处理这些帧。
         handler.post { schedule() }
@@ -254,6 +274,7 @@ class AgentDisplay(
         released = true
         currentFps = 0.0
         activeDisplayFps = 0.0
+        runCatching { displayManager.unregisterDisplayListener(displayListener) }
         handler.removeCallbacks(process)
         // 在帧线程上收尾,避免与正在处理的帧并发
         handler.post {

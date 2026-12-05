@@ -76,11 +76,25 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         screen.verified { doubleTapAt(screen.currentGesturePacing().near(x, y)) }
     }
 
-    // 双击只能是一次手势里的两笔:分两次下发,中间的回调延迟可能超过系统认双击的时限
+    // 双击只能是一次手势里的两笔;横屏或自绘游戏界面优先走 Shell 真实手指连续注入,失败再退回无障碍手势
     internal suspend fun doubleTapAt(at: Pair<Int, Int>): Boolean {
         val gp = screen.currentGesturePacing()
+        val cx = at.first.coerceIn(0, (screen.screenWidth - 1).coerceAtLeast(0))
+        val cy = at.second.coerceIn(0, (screen.screenHeight - 1).coerceAtLeast(0))
         delay(gp.approach())
-        return screen.a11y.taps(screen.displayId, at.first.toFloat(), at.second.toFloat(), 2, gp.doublePress(), gp.doubleGap())
+        if (screen.prefersShellTouch()) {
+            val press = maxOf(gp.doublePress(), TouchRoutePolicy.MIN_GAME_DOUBLE_PRESS_MS)
+            val gap = gp.doubleGap().coerceAtLeast(40L)
+            val tap = listOf(
+                com.wangzan101.mika.core.cap.phone.GesturePacing.Point(cx.toDouble(), cy.toDouble(), 0),
+                com.wangzan101.mika.core.cap.phone.GesturePacing.Point(cx.toDouble(), cy.toDouble(), press),
+            )
+            if (screen.injectStroke(tap)) {
+                delay(gap)
+                if (screen.injectStroke(tap)) return true
+            }
+        }
+        return screen.a11y.taps(screen.displayId, cx.toFloat(), cy.toFloat(), 2, gp.doublePress(), gp.doubleGap())
     }
 
     suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = DEFAULT_SWIPE_MS): ActionResult = withContext(Dispatchers.IO) {

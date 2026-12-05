@@ -1,7 +1,9 @@
 package com.wangzan101.mika.cap.phone.shell
 
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -13,6 +15,7 @@ import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.displayFlags
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.IME_POLICY
 
 // 助手服务:虚拟屏创建、亮屏保活、方向同步与窗口模式
+@SuppressLint("PrivateApi")
 internal fun ShellService.createVirtualDisplay(
     surface: Surface,
     width: Int,
@@ -27,10 +30,23 @@ internal fun ShellService.createVirtualDisplay(
     val id = vd.display.displayId
     synchronized(displays) { displays[id] = vd }
     setFullscreenWindowingMode(id)
+    allowOrientationRequests(id)
     ensureOrientationWatch()
     setImePolicy(id)
     if (DisplayAwake.needed(flags, FLAG_OWN_DISPLAY_GROUP, displayGroup(id))) awake.start(id)
     return id
+}
+
+/** 仅允许该虚拟屏响应应用方向请求，绝不触碰主屏。 */
+@SuppressLint("PrivateApi")
+internal fun ShellService.allowOrientationRequests(displayId: Int) {
+    if (displayId <= android.view.Display.DEFAULT_DISPLAY) return
+    val ok = runCatching {
+        val wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null)!!
+        wm.javaClass.getMethod("setIgnoreOrientationRequest", Int::class.java, Boolean::class.java).invoke(wm, displayId, false)
+        true
+    }.getOrDefault(false)
+    if (!ok) runCatching { exec("wm", "set-ignore-orientation-request", "-d", "$displayId", "false") }
 }
 
 internal fun ShellService.pokeDisplay(displayId: Int): Boolean {
@@ -78,8 +94,8 @@ internal fun ShellService.ensureOrientationWatch() {
 }
 
 /**
- * 按各屏最上面任务的应用窗口比例纠正屏方向。锁里只拍一份屏的快照;
- * 查任务、读字段、freezeDisplayRotation 和退回的 `wm` 命令都在锁外,不挡建屏、放屏和启动。
+ * 按各屏最上面任务的应用窗口比例、运行时 requestedOrientation、Manifest screenOrientation 及 Configuration 纠正屏方向。
+ * 移除早先对 topActivityBoundsLetterboxed 的硬依赖，确保王者荣耀等非 letterbox 全屏横屏游戏也能及时转屏。
  */
 @SuppressLint("PrivateApi")
 internal fun ShellService.syncDisplayOrientations() {
@@ -91,24 +107,58 @@ internal fun ShellService.syncDisplayOrientations() {
         val taskId = TASK_INFO.getField("taskId").getInt(task)
         val compat = runCatching { TASK_INFO.getField("appCompatTaskInfo").get(task) }.getOrNull() ?: task
         val cls = compat.javaClass
-        // 安卓 15 起另有明确的 letterbox 标志;14 的宽高只在部分 letterbox 模式下填充。
-        if (runCatching { cls.getField("topActivityBoundsLetterboxed").getBoolean(compat) }.getOrDefault(true).not()) return@runCatching
-        val width = runCatching { cls.getField("topActivityLetterboxWidth").getInt(compat) }.getOrDefault(0)
-        val height = runCatching { cls.getField("topActivityLetterboxHeight").getInt(compat) }.getOrDefault(0)
+        val letterboxed = runCatching { cls.getField("topActivityBoundsLetterboxed").getBoolean(compat) }.getOrDefault(false)
+        val width = if (letterboxed) runCatching { cls.getField("topActivityLetterboxWidth").getInt(compat) }.getOrDefault(0) else 0
+        val height = if (letterboxed) runCatching { cls.getField("topActivityLetterboxHeight").getInt(compat) }.getOrDefault(0) else 0
+        val topActivity = runCatching { TASK_INFO.getField("topActivity").get(task) as? ComponentName }.getOrNull()
+        val manifestOrientation = if (topActivity != null) {
+            manifestOrientations.computeIfAbsent(topActivity) { comp ->
+                runCatching { context.packageManager.getActivityInfo(comp, 0).screenOrientation }
+                    .getOrDefault(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+            }
+        } else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val configOrientation = runCatching {
+            val cfg = TASK_INFO.getField("configuration").get(task) ?: return@runCatching Configuration.ORIENTATION_UNDEFINED
+            cfg.javaClass.getField("orientation").getInt(cfg)
+        }.getOrDefault(Configuration.ORIENTATION_UNDEFINED)
+        val reqOrientation = requestedOrientations[taskId] ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         val display = vd.display
         val mode = display.mode
         val rotation = DisplayOrientation.rotation(
-            mode.physicalWidth, mode.physicalHeight, display.rotation, width, height,
-            requestedOrientations[taskId] ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+            bufferWidth = mode.physicalWidth,
+            bufferHeight = mode.physicalHeight,
+            current = display.rotation,
+            appWidth = width,
+            appHeight = height,
+            requestedOrientation = reqOrientation,
+            manifestOrientation = manifestOrientation,
+            configOrientation = configOrientation,
+            letterboxed = letterboxed,
         ) ?: return@runCatching
         // 快照之后这块屏可能已经放掉了
         if (!ownDisplay(id)) return@runCatching
+        val prevRotation = display.rotation
         val ok = runCatching {
             val wm = Class.forName("android.view.WindowManagerGlobal").getMethod("getWindowManagerService").invoke(null)!!
-            val method = wm.javaClass.methods.first { it.name == "freezeDisplayRotation" }
-            if (method.parameterTypes.size == 3) method.invoke(wm, id, rotation, "mika") else method.invoke(wm, id, rotation)
-        }.isSuccess
-        if (!ok) exec("wm", "user-rotation", "-d", "$id", "lock", "$rotation")
+            val methods = wm.javaClass.methods.filter { it.name == "freezeDisplayRotation" }
+            val m2 = methods.firstOrNull { it.parameterTypes.size == 2 }
+            val m3 = methods.firstOrNull { it.parameterTypes.size == 3 }
+            when {
+                m3 != null -> m3.invoke(wm, id, rotation, "mika")
+                m2 != null -> m2.invoke(wm, id, rotation)
+                else -> error("no freezeDisplayRotation overload")
+            }
+            true
+        }.getOrDefault(false)
+        val finalOk = ok || exec("wm", "user-rotation", "-d", "$id", "lock", "$rotation") == 0
+        if (finalOk) {
+            Log.i(
+                TAG,
+                "syncDisplayOrientation display=$id top=${topActivity?.flattenToShortString()} " +
+                    "rot=$prevRotation->$rotation req=$reqOrientation manifest=$manifestOrientation " +
+                    "cfg=$configOrientation letterboxed=$letterboxed(${width}x$height)",
+            )
+        }
     }.onFailure { Log.w(TAG, "orientation sync failed on display $id", it) }
 }
 
