@@ -218,6 +218,10 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
 
     /** 人格:命名的自定义提示词层,存在 settings 目录;不加密,不含密钥。 */
     val personas by lazy { com.wangzan101.mika.settings.PersonaStore(java.io.File(filesDir, "settings")) }
+    /** 用户自定义提示词（预设模板 / 自由编辑，仅覆盖自定义层，不覆盖核心锁定安全协议）。 */
+    val customPrompt by lazy { com.wangzan101.mika.settings.CustomPromptStore(java.io.File(filesDir, "settings/custom_prompt.json")) }
+    /** 内置 AI 行为标准文档（`docs/BEHAVIOR.md`），经 SensitiveFilter 防护并按稳定前缀注入。 */
+    val behaviorDoc by lazy { com.wangzan101.mika.settings.BehaviorDocStore(java.io.File(filesDir, "docs/BEHAVIOR.md")) }
     override val tabBudget get() = resources.tabBudget
 
     /** 任务结束后留在后台接着运行的那一页;关掉时在来源对话那一轮记下原因(对话页那一轮下面显示「后台网页已关闭」)。 */
@@ -394,7 +398,9 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
             schedulesOf = { id -> TriggerRuntime.list(app).filter { it.threadId == id }.map { it.id } },
             deleteWorkspace = { id ->
                 // 工作区里有附件、用户发来的屏幕、任务写的文件;沙箱里的命令碰得到这里,和命令、导入、重置互斥着删
-                SandboxDirs(app).deleteWorkspace(WorkspaceKey.Conversation(id))
+                val key = WorkspaceKey.Conversation(id)
+                SandboxDirs(app).deleteWorkspace(key)
+                runCatching { computeSandbox.activeProviderOrNull()?.reset(key.wire) }
             },
             isSharedWorkspace = { id -> workspaceResolver.isShared(id) },
             onDeleted = { id -> com.wangzan101.mika.task.DeviceImportStore.get(app).removeConversation(id) },
@@ -471,6 +477,11 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
 
     /** 浮在别的 App 上的悬浮胶囊。 */
     val capsule: CapsuleController by lazy { CapsuleController(this, taskState, foreground, resources.takeoverQueue) }
+
+    /** 物理主屏直控/后台任务期间的顶部灵动岛式状态横幅与屏幕边缘流光。 */
+    internal val globalStatusOverlay: com.wangzan101.mika.capsule.GlobalStatusOverlayController by lazy {
+        com.wangzan101.mika.capsule.GlobalStatusOverlayController(this)
+    }
 
     /** Mika 自己的朗读播放器:全进程一个,聊天里的「朗读」和设置页的测试共用。 */
     val voicePlayer by lazy { com.wangzan101.mika.voice.VoicePlayer(this) }
@@ -566,6 +577,8 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
             taskState.takeoverStage,
             object : TaskActions {
                 override fun start(goal: String, conversationId: String) = TaskService.start(app, goal, conversationId)
+                override fun start(goal: String, conversationId: String, mode: com.wangzan101.mika.core.run.ExecutionMode) =
+                    TaskService.start(app, goal, conversationId, executionMode = mode)
                 override fun steer(conversationId: String, messageId: String, text: String) = TaskService.start(app, text, conversationId, messageId)
                 override fun enqueueFollowUp(conversationId: String, messageId: String, text: String, startIfIdle: Boolean) =
                     TaskService.enqueueFollowUp(app, conversationId, messageId, text, startIfIdle = startIfIdle)
@@ -679,6 +692,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
                 projectDeleter.delete(pid)
             },
             workspaceResolver = workspaceResolver,
+            computeSandboxEnabled = { computeSandbox.config.value.let { it.enabled && it.verified } },
             // 聊天走前台:和通话共用这条会话的前台与账本;没配思考模型时为 null,发出去会引导去设置
             desk = com.wangzan101.mika.chat.ui.DeskChatDeps(
                 desk = { id -> desks.desk(id) },
@@ -737,6 +751,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // 上次进程在复制或绑定分享草稿途中退出时留下的临时文件;目录至多保留一份有效草稿。
         runCatching { sharedDrafts.cleanup() }
         scope.launch(Dispatchers.IO) {
+            runCatching { memory.warmPortraitAsync() }
             runCatching { updateMirrors.ensureLoaded() }
             runCatching { com.wangzan101.mika.task.AndroidDeviceFiles.cleanupStaging(SandboxDirs(this@MikaApp)) }
                 .onFailure { Log.w("MikaImport", "Could not clean device import staging", it) }
@@ -772,6 +787,10 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // 内置浏览器:设了代理才给 WebView 设上(读设置要解密,放到后台;没设代理不为此加载 WebView)
         scope.launch(Dispatchers.IO) { runCatching { com.wangzan101.mika.cap.web.WebProxy.apply(this@MikaApp) } }
         capsule.start()
+        globalStatusOverlay.start()
+        scope.launch(Dispatchers.Main.immediate) {
+            foreground.visible.collect { visible -> globalStatusOverlay.setAuraForeground(visible) }
+        }
         // 内置助手的真实现,并开始看着助手(Mika 进程起来后,还活着的助手会自己交接 Binder)
         phone.shellManager.start()
         // 连接一可用就补上默认打开的几项能力

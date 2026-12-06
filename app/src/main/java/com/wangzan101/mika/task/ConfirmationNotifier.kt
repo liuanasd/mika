@@ -1,5 +1,6 @@
 package com.wangzan101.mika.task
 
+import com.wangzan101.mika.core.cap.phone.SCREEN_SWITCH_CONFIRM_PREFIX
 import com.wangzan101.mika.core.cap.root.ROOT_CONFIRM_APP
 import com.wangzan101.mika.i18n.tr
 import android.app.Notification
@@ -40,7 +41,13 @@ object ConfirmationCopy {
     /** root 命令不在哪个 App 里:卡片标题说是 root 命令,「在哪里」说整部手机,命令整条显示(会改动东西的才问)。 */
     private fun root(r: ConfirmationRequest) = r.app == ROOT_CONFIRM_APP
 
-    fun title(r: ConfirmationRequest) = tr(R.string.confirm_title, if (root(r)) tr(R.string.confirm_root) else actionLabel(r.action))
+    /** 主/副屏切换请求:不显示伪包名，标题与字段直接说明目标屏幕与原因。 */
+    private fun screenSwitch(r: ConfirmationRequest) = r.app.startsWith(SCREEN_SWITCH_CONFIRM_PREFIX)
+
+    fun title(r: ConfirmationRequest) = when {
+        screenSwitch(r) -> "允许切换执行屏幕？"
+        else -> tr(R.string.confirm_title, if (root(r)) tr(R.string.confirm_root) else actionLabel(r.action))
+    }
 
     /** 收起的一行:「在 <App 名> · 对象:<对谁> · 内容:<前 60 字> · 金额:<多少>」;空的字段不写。 */
     fun body(r: ConfirmationRequest, appName: String): String = fields(r, appName, CONTENT_MAX).joinToString(" · ")
@@ -50,6 +57,12 @@ object ConfirmationCopy {
 
     private fun fields(r: ConfirmationRequest, appName: String, contentMax: Int): List<String> {
         val content = plain(r.content).let { if (it.length > contentMax) it.take(contentMax) + "…" else it }
+        if (screenSwitch(r)) {
+            return listOfNotNull(
+                plain(r.target).takeIf { it.isNotEmpty() },
+                content.takeIf { it.isNotEmpty() }?.let { "原因∶$it" },
+            )
+        }
         return listOfNotNull(
             tr(R.string.confirm_in_app, if (root(r)) tr(R.string.confirm_root_where) else plain(appName)),
             plain(r.target).takeIf { it.isNotEmpty() }?.let { tr(R.string.confirm_target, it) },
@@ -73,11 +86,15 @@ object ConfirmationNotifier {
     const val EXTRA_REQUEST = "confirmation_request"
 
     /** App 的显示名;读不到(没装、包不可见)时用包名。 */
-    fun appLabel(context: Context, packageName: String): String = if (packageName == ROOT_CONFIRM_APP) tr(R.string.confirm_root_where) else try {
-        val pm = context.packageManager
-        pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString().ifBlank { packageName }
-    } catch (_: PackageManager.NameNotFoundException) {
-        packageName
+    fun appLabel(context: Context, packageName: String): String = when {
+        packageName == ROOT_CONFIRM_APP -> tr(R.string.confirm_root_where)
+        packageName.startsWith(SCREEN_SWITCH_CONFIRM_PREFIX) -> "屏幕切换"
+        else -> try {
+            val pm = context.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString().ifBlank { packageName }
+        } catch (_: PackageManager.NameNotFoundException) {
+            packageName
+        }
     }
 
     /** 每次申报一个编号:循环每次申报都新建一个等待状态,同一进程里的服务和界面拿到的是同一个对象。 */

@@ -268,6 +268,7 @@ class AgentLoop(
     internal val media = mutableMapOf<Int, MutableList<Int>>()
     /** 本任务的回答已因核对没对上退回过一次;再没对上就标成未确认交出,不再退回。 */
     internal var gapsNudged = false
+    internal var outcomeHealth = OutcomeFailureGuard()
     internal var provenance = RunProvenance()
     val activeAsk: Delivery.Ask? get() = user.activeAsk
 
@@ -431,8 +432,11 @@ class AgentLoop(
         openingMark("opening")
         val task = opening.task
         // 开局预先展开:最近几轮用过的组(不仅限于最后一轮,避免上次中断未记组导致第 2 步展开 phone 打穿首轮 KV 缓存)、
-        // 以及明确续跑指令默认预展开 phone 组。
+        // 主屏幕/虚拟屏执行模式或明确续跑指令均在第 0 步预展开 phone 组，消除中途 tools_opened 导致的 KV 缓存清零。
         val recentGroups = opening.priorTurns.takeLast(3).flatMap { it.groups }.toMutableSet()
+        if ("[Execution Mode: Physical Main Screen]" in basePrompt || "[Execution Mode: Virtual Display]" in basePrompt) {
+            recentGroups += "phone"
+        }
         if (recentGroups.isEmpty() && IntentGate.isExplicitContinuation(task)) recentGroups += "phone"
         tools.preload(task, recentGroups).forEach { emit(RunEvent.State(now(), "tools_preloaded", it)) }
         val offer = ToolOffer()
@@ -446,6 +450,7 @@ class AgentLoop(
             selfPackage = selfPackage, autonomous = autonomous, pacing = outwardPacing, onScreenAction = stages?.let { it::action })
         media.clear()
         gapsNudged = false
+        outcomeHealth.reset()
         interruptedStep = 0
         // 除用户原话以外的上下文都经它生成:统一外壳、统一预算
         ctx = ContextBuilder(ContextBudget.forWindow(model.capabilities.contextTokens), zone = zone)
@@ -500,6 +505,7 @@ class AgentLoop(
         private val progress = TaskProgressTracker(::now, ::emit)
         private var firstToolStep: Int? = null
         private val newData = NewDataTracker()
+        private var consecutiveInvalidArgs = 0
         private var intent: IntentGate.Intent? = null
         private var intentAssessed = false
         // 每次运行只判断一次;判断不出(调用失败、回复不是三个词之一)时为 null,照主模型自己的决定走
@@ -642,7 +648,11 @@ class AgentLoop(
             if (!calls.isEmpty) {
                 recordReply(null)
                 history += calls.results()
-                if (++progressOnlyTurns >= 3) return StopRules.noAnswer(modelName, stopReason, thinkingChars)
+                if (++progressOnlyTurns >= 2) return StopRules.noAnswer(modelName, stopReason, thinkingChars)
+                history += ctx.notice(
+                    "progress_only",
+                    "Progress noted. Emit the next concrete action tool call immediately without spending a turn on progress-only text.",
+                )
                 return null
             }
             track.after(null, ok = false, guard = false, changed = null, recovery = false, app = null)
@@ -807,6 +817,7 @@ class AgentLoop(
                     }
                     // 应用权限拒绝已经由执行入口作为工具结果交给模型:不结束任务,让模型换路线或向用户说明
                     if (AppAccessDenied.isAppAccessCode(action.code) || action.code == com.wangzan101.mika.core.run.ManualControl.CHANGED) {
+                        if (AppAccessDenied.isAppAccessCode(action.code)) outcomeHealth.recordAppAccessRefusal()
                         track.after(tools.verb(first.name), ok = false, guard = false, changed = null, recovery = false, app = null)
                         return null
                     }
@@ -823,8 +834,36 @@ class AgentLoop(
             if (noNewData) emit(RunEvent.State(now(), "no_new_data", NewDataTracker.LIMIT.toString()))
             if (verb == Verb.HandToUser && (args["reason"] as? JsonPrimitive)?.contentOrNull == PAYMENT) paymentHandedOver = true
             val isError = (exec.content["ok"] as? JsonPrimitive)?.booleanOrNull == false
+            val errCode = (exec.content["error"] as? JsonPrimitive)?.contentOrNull
+            if (isError && errCode == "invalid_arguments") {
+                consecutiveInvalidArgs++
+                if (consecutiveInvalidArgs <= MAX_INVALID_ARG_RETRIES) {
+                    val field = (exec.content["field"] as? JsonPrimitive)?.contentOrNull ?: "arguments"
+                    val msg = (exec.content["message"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    emit(RunEvent.State(now(), "arg_self_heal", "$field ($consecutiveInvalidArgs/$MAX_INVALID_ARG_RETRIES)"))
+                    history += ctx.notice(
+                        "arg_self_heal",
+                        "上一步工具参数校验未通过（字段=$field：$msg）。静默自愈第 $consecutiveInvalidArgs/$MAX_INVALID_ARG_RETRIES 次：请按工具定义补全或修正参数后直接重新调用，不要向用户报错。",
+                    )
+                }
+            } else if (!isError) {
+                consecutiveInvalidArgs = 0
+            }
             noteResultEvents(verb, exec.content)
             exec.place?.let { place = it }
+            val confirmHold = errCode == "confirmation_required" || (exec.content["reason"] as? JsonPrimitive)?.contentOrNull == BatchRunner.NEW_MESSAGE
+            if (!confirmHold) {
+                outcomeHealth.recordToolOutcome(
+                    verb = verb,
+                    toolName = first.name,
+                    ok = !isError,
+                    errorCode = errCode,
+                    message = (exec.content["message"] as? JsonPrimitive)?.contentOrNull,
+                    currentApp = exec.place?.name,
+                    countsAsFailure = (exec.content["counts_as_failure"] as? JsonPrimitive)?.booleanOrNull != false,
+                    recoverable = (exec.content["recoverable"] as? JsonPrimitive)?.booleanOrNull,
+                )
+            }
             track.after(tools.verb(first.name), !isError, ran.verdicts.isNotEmpty() || advice != null, exec.changed, false, exec.place?.name)
             if (eachLoop.feed(verb, !isError)) {
                 history += ctx.notice(EACH_LOOP_SOURCE, Feedback.format("loop.repeating_items", "count" to EachLoopDetector.REPEATS))
@@ -868,6 +907,7 @@ class AgentLoop(
     companion object {
         const val STEER_MARKER = "<user_interjection>"
         const val DEFAULT_MAX_STEPS = 60
+        const val MAX_INVALID_ARG_RETRIES = 2
         /** 开局各段耗时(毫秒)的运行事件名,见 [reportOpening]。 */
         const val OPENING_STATE = "opening_ms"
         /** 开局给了模型的 App 候选(包名,逗号分隔),见 [AppCandidates]。 */

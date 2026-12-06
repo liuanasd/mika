@@ -367,9 +367,9 @@ SOFTWARE.
 ## ONNX Runtime
 
 - Project: https://github.com/microsoft/onnxruntime
-- Version: 由 sherpa-onnx 2.0.3 官方构建静态链接进 `libsherpa-onnx-jni.so`
+- Artifact: `com.microsoft.onnxruntime:onnxruntime-android:1.20.0`（及由 `sherpa-onnx 2.0.3` 静态链接进 `libsherpa-onnx-jni.so` 的版本）
 - License: MIT;Copyright (c) Microsoft Corporation
-- Usage: sherpa-onnx 的推理引擎,随 sherpa-onnx 一起发布,未修改。
+- Usage: 本机端侧轻量图标框检测（`IconBoxDetector` 可选加载 `icon_detect.onnx`）与离线语音识别推理引擎，未修改。
 
 ```
 MIT License
@@ -577,3 +577,18 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+
+## Haze
+
+- Project: https://github.com/chrisbanes/haze
+- License: Apache-2.0
+- Usage: `dev.chrisbanes.haze:haze`（版本 1.5.2），为顶部全局状态栏、悬浮胶囊与快捷模式面板提供 Jetpack Compose 实时毛玻璃质感与降级渲染支持。
+- Copyright: Copyright 2023 Chris Banes（Apache License, Version 2.0）
+
+## AndroidX Media3 (ExoPlayer)
+
+- Project: https://github.com/androidx/media
+- License: Apache-2.0
+- Usage: `androidx.media3:media3-exoplayer` 与 `androidx.media3:media3-ui`（版本 1.5.1），用于聊天面板内的嵌入式视频播放、进度拖拽与全屏播放控制。
+- Copyright: Copyright 2023 The Android Open Source Project（Apache License, Version 2.0）

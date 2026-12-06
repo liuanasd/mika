@@ -131,8 +131,14 @@ fun userReason(e: ModelError): String = when (e) {
     }
     is ModelError.Server -> {
         val detail = safeServerDetail(e.detail)
-        if (detail != null) "模型服务出错(HTTP ${e.status}: $detail),请稍后再试。"
-        else "模型服务出错(HTTP ${e.status}),请稍后再试。"
+        when (e.status) {
+            499 -> if (detail != null) "模型请求连接被提前断开(HTTP 499: $detail)，常见于代理超时、网络波动或响应过慢，请点击重试。"
+                else "模型请求连接被提前断开(HTTP 499)，常见于代理超时、网络波动或响应过慢，请点击重试。"
+            408, 504 -> if (detail != null) "模型请求超时(HTTP ${e.status}: $detail)，请检查网络后点击重试。"
+                else "模型请求超时(HTTP ${e.status})，请检查网络后点击重试。"
+            else -> if (detail != null) "模型服务出错(HTTP ${e.status}: $detail),请稍后再试。"
+                else "模型服务出错(HTTP ${e.status}),请稍后再试。"
+        }
     }
     is ModelError.StreamCut ->
         "模型的回复还没传完,连接就在上游被断开了,重试后仍然如此。常见原因是网络不稳,或中转服务、网关的空闲超时太短(模型长时间思考时容易碰上)。请稍后再试。"

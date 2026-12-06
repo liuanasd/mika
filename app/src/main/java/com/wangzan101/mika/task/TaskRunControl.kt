@@ -59,10 +59,10 @@ internal class TaskRunControl(
 
     fun resume() {
         val g = gate() ?: return
-        val wasOnPage = g.userOnPagePending
+        val wasPaused = g.userOnPagePending || g.movedAwayPending || state._state.value is TaskState.Held
         g.resume()
-        // 用户在页面上操作的那种暂停:循环可能还没走到关卡(还在想),按它此刻的状态重新显示,不再写着暂停
-        if (wasOnPage) loop()?.state?.value?.takeIf { it is TaskState.Running }?.let(publish)
+        // 用户在页面上操作或任务被挪走暂停:循环可能还没走到关卡(还在想),按它此刻的状态重新显示,不再写着暂停
+        if (wasPaused) loop()?.state?.value?.takeIf { it is TaskState.Running }?.let(publish)
     }
 
     fun takeOver(waitKey: Int?) { takeover()?.let { t -> scope.launch { t.handOver(waitKey) } } }

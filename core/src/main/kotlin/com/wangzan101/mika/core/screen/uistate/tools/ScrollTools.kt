@@ -15,6 +15,7 @@ import com.wangzan101.mika.core.tool.argStr
 import com.wangzan101.mika.core.tool.int
 import com.wangzan101.mika.core.tool.str
 import com.wangzan101.mika.core.screen.uistate.toPx
+import com.wangzan101.mika.core.screen.uistate.validScreenOrFail
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.max
@@ -96,6 +97,7 @@ internal class Swipe(f: ScreenFamily) : ScreenTool(f, "swipe") {
 }
 
 private suspend fun swipeNormalized(ctx: ToolContext, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = DEFAULT_SWIPE_MS): ToolExecution {
-    val s = ctx.lastOrSnapshot()
-    return ctx.action(ctx.screen.swipe(toPx(x1, s.width), toPx(y1, s.height), toPx(x2, s.width), toPx(y2, s.height), durationMs))
+    val (s, screenErr) = ctx.validScreenOrFail()
+    if (screenErr != null) return screenErr
+    return ctx.action(ctx.screen.swipe(toPx(x1, s!!.width), toPx(y1, s.height), toPx(x2, s.width), toPx(y2, s.height), durationMs))
 }

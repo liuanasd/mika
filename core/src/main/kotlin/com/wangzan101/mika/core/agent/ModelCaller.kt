@@ -133,12 +133,16 @@ internal class ModelCaller(
     /** 每个模型最近一次请求的固定开销估算;回复进历史时和用量一起记进锚点。 */
     private val lastOverhead = java.util.IdentityHashMap<ChatModel, Int>()
 
+    /** 本任务中曾触发思考耗尽截断的成员：同任务后续常规轮直接以 reasoningEffort="none" 发送，避免连续撞 max_tokens_thinking。 */
+    private val thinkingDisabledModels = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ChatModel, Boolean>())
+
     fun reset(prompt: String) {
         systemPrompt = prompt
         cachedRawPrompt = null
         cachedCompactPrompt = null
         cachedRawSpecs = null
         cachedCompactSpecs = null
+        thinkingDisabledModels.clear()
         compactions.clear()
         taskRetryWaitMs = 0
         chainIndex = 0
@@ -405,17 +409,32 @@ internal class ModelCaller(
                 lastRetryWaitMs = clock.firstAttemptAt?.let { sentAt - it } ?: 0L
                 if (clock.firstAttemptAt == null) clock.firstAttemptAt = sentAt
                 val inheritedHint = currentCoroutineContext()[ModelCallHint]
+                val boundedMaxTokens = inheritedHint?.maxTokens ?: if (flags.leanContext && specs.isNotEmpty() && step >= 2) {
+                    ROUTINE_TOOL_MAX_TOKENS
+                } else {
+                    null
+                }
                 val effectiveHint = when {
                     truncationHint != null -> truncationHint
                     inheritedHint?.reasoningEffort != null ->
-                        if (onThinking != null && inheritedHint.onThinking == null) inheritedHint.copy(onThinking = onThinking) else inheritedHint
+                        (if (boundedMaxTokens != null && inheritedHint.maxTokens == null) inheritedHint.copy(maxTokens = boundedMaxTokens) else inheritedHint)
+                            .let { h -> if (onThinking != null && h.onThinking == null) h.copy(onThinking = onThinking) else h }
+                    specs.isNotEmpty() && using in thinkingDisabledModels -> ModelCallHint(
+                        reasoningEffort = "none",
+                        autoReasoningEffort = true,
+                        maxTokens = boundedMaxTokens,
+                        onThinking = onThinking,
+                    )
                     specs.isNotEmpty() && using.capabilities.reasoning -> ModelCallHint(
                         reasoningEffort = "low",
                         autoReasoningEffort = true,
-                        maxTokens = inheritedHint?.maxTokens,
+                        maxTokens = boundedMaxTokens,
                         onThinking = onThinking,
                     )
-                    onThinking != null -> (inheritedHint ?: ModelCallHint()).copy(onThinking = onThinking)
+                    boundedMaxTokens != null || onThinking != null -> (inheritedHint ?: ModelCallHint()).copy(
+                        maxTokens = boundedMaxTokens,
+                        onThinking = onThinking ?: inheritedHint?.onThinking,
+                    )
                     else -> inheritedHint
                 }
                 val callMessages = truncationPrompt?.let { sent.messages + it } ?: sent.messages
@@ -452,6 +471,7 @@ internal class ModelCaller(
                     reply.parts.none { it is Part.Text && it.text.isNotBlank() }
                 if (truncatedThinkingOnly && !truncationRetried) {
                     truncationRetried = true
+                    thinkingDisabledModels += using
                     onText?.invoke("")
                     onThinking?.invoke("")
                     emit(RunEvent.State(now(), "model_retry", "${roleOf(using)} max_tokens_thinking #1"))
@@ -533,6 +553,8 @@ internal class ModelCaller(
         private const val RATE_LIMIT_FAILOVER_WAIT_BUDGET_MS = 5_000L
         /** 上下文窗口 ≤ 32K 的模型自动启用紧凑提示词、工具 Schema 瘦身与滚动压缩，避免起步即耗尽大半窗口。 */
         const val AUTO_LEAN_CONTEXT_TOKENS = 32_768
+        /** 常规动作轮次输出上限（含思考），避免简单点击思考输出过多 tokens 拖慢或误触截断重试。 */
+        const val ROUTINE_TOOL_MAX_TOKENS = 3_072
     }
 }
 

@@ -348,4 +348,6 @@
     <string name="chat_example_share">Поделись ссылкой на проект Mika https://github.com/wangzan101/mika с другом и расскажи, что он умеет управлять телефоном.</string>
     <string name="chat_video">Видео</string>
     <string name="chat_video_play">Воспроизвести</string>
+    <string name="portrait_memory_title">Профиль ИИ и память</string>
+    <string name="custom_prompt_title">Свой промпт</string>
 </resources>

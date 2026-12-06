@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.core.personal.PersonalTask
 import com.wangzan101.mika.core.personal.PersonalSystemException
@@ -85,6 +86,8 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import com.wangzan101.mika.chat.ui.Composer
 import com.wangzan101.mika.chat.ui.ComposerMode
+import com.wangzan101.mika.chat.ui.SlashMode
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.chat.ui.UserBubble
 import com.wangzan101.mika.chat.ui.copyMessage
 import com.wangzan101.mika.chat.ui.draft
@@ -131,11 +134,19 @@ fun PersonalAgentScreen(
 ) {
     val state by runtime.state.collectAsState()
     val actionError by runtime.error.collectAsState()
+    val context = LocalContext.current
     val c = MikaTheme.colors
     val reduceMotion = MikaTheme.reduceMotion
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     var draft by rememberSaveable { mutableStateOf("") }
+    var executionMode by rememberSaveable { mutableStateOf(ExecutionMode.VirtualDisplay) }
+    var explicitExecutionMode by rememberSaveable { mutableStateOf(false) }
+    val mikaApp = context.applicationContext as? MikaApp
+    val computeSandboxEnabled = if (mikaApp != null) {
+        val cfg by mikaApp.computeSandbox.config.collectAsState()
+        cfg.enabled && cfg.verified
+    } else false
     var voiceHolding by remember { mutableStateOf(false) }
     var profile by rememberSaveable { mutableStateOf(false) }
     var selectedTask by rememberSaveable { mutableStateOf<String?>(null) }
@@ -160,18 +171,32 @@ fun PersonalAgentScreen(
     val phonePreview = remember(runtime, activeIds) { runtime.phonePreview(activeIds) }
     val zone = remember { ZoneId.systemDefault() }
     val dayFormat = personalDayFormat()
-    val context = LocalContext.current
     val sendFailed = stringResource(R.string.personal_send_failed)
     fun send() {
-        val text = draft.trim()
-        if (text.isEmpty()) return
+        val raw = draft.trim()
+        if (raw.isEmpty()) return
+        val parsed = SlashMode.parseLeadingCommand(raw, computeSandboxEnabled)
+        if (parsed != null && parsed.strippedText.isEmpty()) {
+            executionMode = parsed.mode
+            explicitExecutionMode = true
+            runtime.setExecutionMode(parsed.mode)
+            draft = ""
+            return
+        }
+        val effectiveText = parsed?.strippedText ?: raw
+        val effectiveMode = parsed?.mode ?: executionMode
+        if (parsed != null) {
+            executionMode = parsed.mode
+            explicitExecutionMode = true
+            runtime.setExecutionMode(parsed.mode)
+        }
         draft = ""
         keyboard?.hide()
         followLatest = true
         scope.launch {
-            runCatching { runtime.send(text) }
+            runCatching { runtime.send(effectiveText, effectiveMode) }
                 .onFailure {
-                    draft = text
+                    draft = raw
                     sendError = personalSystemText(context, (it as? PersonalSystemException)?.systemType, it.message ?: sendFailed)
                 }
         }
@@ -261,6 +286,26 @@ fun PersonalAgentScreen(
             onOpenVoicePacks = onOpenVoicePacks,
             onVoiceHolding = { voiceHolding = it },
             sendFromIme = true,
+            executionMode = executionMode,
+            explicitExecutionMode = explicitExecutionMode,
+            computeSandboxEnabled = computeSandboxEnabled,
+            onSelectExecutionMode = { mode ->
+                executionMode = mode
+                explicitExecutionMode = true
+                runtime.setExecutionMode(mode)
+                if (SlashMode.shouldShowMenu(draft)) draft = ""
+            },
+            onCycleExecutionMode = {
+                val next = SlashMode.nextMode(executionMode, computeSandboxEnabled)
+                executionMode = next
+                explicitExecutionMode = true
+                runtime.setExecutionMode(next)
+            },
+            onClearExecutionMode = {
+                executionMode = ExecutionMode.VirtualDisplay
+                explicitExecutionMode = false
+                runtime.setExecutionMode(ExecutionMode.VirtualDisplay)
+            },
         )
     }
     if (profile) {
@@ -324,6 +369,7 @@ internal fun PersonalProfileDialog(
     onDismiss: () -> Unit,
     onTask: (PersonalTask) -> Unit,
 ) {
+    val context = LocalContext.current
     val c = MikaTheme.colors
     var tab by rememberSaveable { mutableStateOf(PersonalProfileTab.Tasks) }
     val dismiss by rememberUpdatedState(onDismiss)
@@ -426,6 +472,7 @@ internal fun PersonalProfileDialog(
 
 @Composable
 internal fun PersonalProfileTabs(selected: PersonalProfileTab, showIcons: Boolean, onSelect: (PersonalProfileTab) -> Unit) {
+    val context = LocalContext.current
     val c = MikaTheme.colors
     val labels = PersonalProfileTab.entries.map { stringResource(it.label) }
     val measurer = rememberTextMeasurer()
@@ -650,6 +697,7 @@ private fun PersonalTaskSheet(
 
 @Composable
 private fun PersonalTaskSection(label: String, body: String) {
+    val context = LocalContext.current
     val c = MikaTheme.colors
     Column(Modifier.fillMaxWidth().background(c.fill, MikaShapes.Card).padding(MikaSpace.S16),
         verticalArrangement = Arrangement.spacedBy(MikaSpace.S8)) {

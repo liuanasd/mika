@@ -335,4 +335,6 @@
     <string name="chat_example_share">Comparte el enlace del proyecto Mika https://github.com/wangzan101/mika con un amigo y cuéntale que puede manejar el teléfono por él.</string>
     <string name="chat_video">Vídeo</string>
     <string name="chat_video_play">Reproducir</string>
+    <string name="portrait_memory_title">Perfil de IA y memoria</string>
+    <string name="custom_prompt_title">Prompt personalizado</string>
 </resources>

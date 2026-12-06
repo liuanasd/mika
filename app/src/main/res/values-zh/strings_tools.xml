@@ -97,4 +97,24 @@
     <string name="tool_sms_send">发送短信</string>
     <string name="tool_take_user_app">接手你屏幕上的 App</string>
     <string name="tool_present_to_user">把 App 放回你的屏幕</string>
+    <string name="tool_switch_screen">切换主/副屏</string>
+    <string name="tool_describe">视觉描述屏幕</string>
+    <string name="tool_find_visually">视觉定位控件</string>
+    <string name="tool_do_each">逐项处理</string>
+    <string name="tool_do_steps">批量执行步骤</string>
+    <string name="tool_phone_open_link">打开系统链接</string>
+    <string name="tool_web_interact">交互操作网页</string>
+    <string name="tool_web_script">执行网页脚本</string>
+    <string name="tool_profile_edit">修改用户画像</string>
+    <string name="tool_schedule_task">管理定时任务</string>
+    <string name="tool_spawn_agent">启动子任务</string>
+    <string name="tool_task_memory_search">查找任务记录</string>
+    <string name="tool_task_memory_timeline">查看任务时间线</string>
+    <string name="tool_task_memory_step">查看任务步骤</string>
+    <string name="tool_view_past_screens">回看历史截图</string>
+    <string name="tool_conversation_search">搜索历史对话</string>
+    <string name="tool_conversation_read">读取历史对话</string>
+    <string name="tool_notices_read">读取通知记录</string>
+    <string name="tool_list_device_directory_hints">查看目录说明</string>
+    <string name="tool_update_device_directory_description">更新目录说明</string>
 </resources>

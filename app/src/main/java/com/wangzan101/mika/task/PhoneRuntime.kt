@@ -194,7 +194,7 @@ internal class PhoneRuntime(
         val side = sideScope() ?: return
         side.launch(Dispatchers.IO) {
             p.screen.foregroundApps().collect { t ->
-                if (handoverRef()?.handedOver == true) return@collect
+                if (p.screen.mainScreenMode || handoverRef()?.handedOver == true) return@collect
                 // 用户在主屏上点通知、图标打开的 App 落到了 Mika 屏上(焦点在这块屏时系统往这儿开):挪回用户主屏,任务不被顶掉
                 if (p.screen.openedByUser(t) && p.screen.sendToMain(t)) {
                     Log.i(TAG, "user-opened ${t.packageName} moved off Mika's display")
@@ -213,11 +213,11 @@ internal class PhoneRuntime(
         side.launch(Dispatchers.IO) {
             p.screen.target.filterNotNull().collectLatest { t ->
                 state._appShown.value = true
-                if (handoverRef()?.handedOver != true) p.audio.opened(t.packageName, copyUser(t.userId))
+                if (!p.screen.mainScreenMode && handoverRef()?.handedOver != true) p.audio.opened(t.packageName, copyUser(t.userId))
                 val displayId = p.display.current?.displayId
-                if (t.taskId >= 0 && displayId != null) {
+                if (!p.screen.mainScreenMode && t.taskId >= 0 && displayId != null) {
                     states.taskMovedAway(displayId, t.taskId).collect {
-                        if (handoverRef()?.handedOver == true) return@collect
+                        if (p.screen.mainScreenMode || handoverRef()?.handedOver == true) return@collect
                         gate()?.onTaskMovedAway()
                         publish(state._state.value)
                     }

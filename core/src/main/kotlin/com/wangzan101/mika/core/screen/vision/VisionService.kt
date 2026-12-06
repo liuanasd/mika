@@ -23,6 +23,7 @@ class VisionService(
     private val onModelSwitch: ((from: ChatModel, to: ChatModel, error: ModelError) -> Unit)? = null,
     /** 单次视觉模型请求硬超时，避免单个视觉调用卡死整个任务数分钟。 */
     private val callTimeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     /** 构造完整视觉瀑布流链表 */
     constructor(
@@ -31,6 +32,21 @@ class VisionService(
         onModelSwitch: ((from: ChatModel, to: ChatModel, error: ModelError) -> Unit)? = null,
         callTimeoutMs: Long = DEFAULT_CALL_TIMEOUT_MS,
     ) : this(models.first(), ops, models.drop(1), onModelSwitch, callTimeoutMs)
+
+    /** 连续视觉调用失败达到 [CIRCUIT_BREAKER_THRESHOLD] 次后熔断状态（含 3 分钟进程级冷却）。 */
+    private val consecutiveFailures = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private fun isProcessCircuitOpen(): Boolean {
+        val opened = processCircuitOpenedAtMs
+        return opened > 0L && (clock() - opened) in 0L until PROCESS_COOLDOWN_MS
+    }
+
+    val circuitOpen: Boolean get() = consecutiveFailures.get() >= CIRCUIT_BREAKER_THRESHOLD || isProcessCircuitOpen()
+
+    fun resetCircuit() {
+        consecutiveFailures.set(0)
+        processCircuitOpenedAtMs = 0L
+    }
 
     /** 视觉模型链：主模型 + 所有备援模型 */
     val chain: List<ChatModel> = listOf(model) + fallbacks
@@ -49,6 +65,9 @@ class VisionService(
 
     /** 可信度随本次回答返回,并发或后续复看不能改变坐标所属模型的属性。 */
     suspend fun askWithGrounding(system: String, text: String, images: List<ByteArray>): Answer {
+        if (circuitOpen) {
+            throw ModelError.BadResponse("vision_circuit_open: 远端视觉连续失败已熔断，请直接使用最新截图/OCR/SoM 坐标操作")
+        }
         val parts = listOf(Part.Text(text)) + images.map { ModelImage.part(it, ops) }
         val messages = listOf(Message(Role.User, parts, Author.Mika))
         var lastError: ModelError? = null
@@ -63,6 +82,8 @@ class VisionService(
                 }
                 val answer = reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
                 if (answer.isBlank()) throw ModelError.BadResponse("视觉模型没有给出回答")
+                consecutiveFailures.set(0)
+                processCircuitOpenedAtMs = 0L
                 return Answer(answer, candidate.capabilities.groundingVerified)
             } catch (e: TimeoutCancellationException) {
                 val err = ModelError.Network(java.net.SocketTimeoutException("视觉模型超时(${(callTimeoutMs / 1000L).coerceAtLeast(1L)}s)"))
@@ -81,10 +102,21 @@ class VisionService(
                 }
             }
         }
+        if (consecutiveFailures.incrementAndGet() >= CIRCUIT_BREAKER_THRESHOLD) {
+            processCircuitOpenedAtMs = clock()
+        }
         throw lastError ?: ModelError.BadResponse("视觉模型没有给出回答")
     }
 
     companion object {
-        const val DEFAULT_CALL_TIMEOUT_MS = 25_000L
+        const val DEFAULT_CALL_TIMEOUT_MS = 8_000L
+        const val CIRCUIT_BREAKER_THRESHOLD = 2
+        const val PROCESS_COOLDOWN_MS = 180_000L
+
+        @Volatile private var processCircuitOpenedAtMs: Long = 0L
+
+        fun resetProcessCircuit() {
+            processCircuitOpenedAtMs = 0L
+        }
     }
 }

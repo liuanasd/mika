@@ -26,6 +26,15 @@ data class MemorySwitches(
      * 来源另标成 Mika 归纳的。默认关:只记用户亲口说的,别的不收。
      */
     val inferMemories: Boolean = false,
+    /** 端侧用户肖像记忆总开关。 */
+    val portraitEnabled: Boolean = true,
+    /** 端侧用户肖像会话结束自动异步提炼开关。 */
+    val portraitAutoLearn: Boolean = true,
+    /** 记忆提供方扩展模式：`local`（端侧加密引擎）或 `mem0_rest`（Mem0 REST API）。 */
+    val memoryProviderKind: String = "local",
+    /** Mem0 REST 服务地址（仅在选择 mem0_rest 时生效；API Key 另存 Keystore 加密文件）。 */
+    val mem0Endpoint: String = "",
+    val mem0UserId: String = "default",
 ) {
     val taskMemoryEnabled: Boolean get() = useMemory && rememberTasks
 }
@@ -44,6 +53,10 @@ class MemorySettings(private val file: File) {
         file.writeText(buildJsonObject {
             put("useMemory", next.useMemory); put("autoRemember", next.autoRemember); put("learnSkills", next.learnSkills)
             put("rememberTasks", next.rememberTasks); put("inferMemories", next.inferMemories)
+            put("portraitEnabled", next.portraitEnabled); put("portraitAutoLearn", next.portraitAutoLearn)
+            put("memoryProviderKind", next.memoryProviderKind)
+            put("mem0Endpoint", next.mem0Endpoint)
+            put("mem0UserId", next.mem0UserId)
             put(LEARN_DEFAULT_APPLIED, true)
         }.toString())
         _switches.value = next
@@ -52,11 +65,21 @@ class MemorySettings(private val file: File) {
     private fun read(): MemorySwitches {
         val o = runCatching { Json.parseToJsonElement(file.readText()) as? JsonObject }.getOrNull() ?: return MemorySwitches()
         fun b(k: String, d: Boolean) = (o[k] as? JsonPrimitive)?.booleanOrNull ?: d
+        fun s(k: String, d: String) = (o[k] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: d
         val def = MemorySwitches()
         val upgraded = b(LEARN_DEFAULT_APPLIED, false)
-        return MemorySwitches(b("useMemory", def.useMemory), b("autoRemember", def.autoRemember),
-            if (upgraded) b("learnSkills", def.learnSkills) else def.learnSkills,
-            b("rememberTasks", def.rememberTasks), b("inferMemories", def.inferMemories))
+        return MemorySwitches(
+            useMemory = b("useMemory", def.useMemory),
+            autoRemember = b("autoRemember", def.autoRemember),
+            learnSkills = if (upgraded) b("learnSkills", def.learnSkills) else def.learnSkills,
+            rememberTasks = b("rememberTasks", def.rememberTasks),
+            inferMemories = b("inferMemories", def.inferMemories),
+            portraitEnabled = b("portraitEnabled", def.portraitEnabled),
+            portraitAutoLearn = b("portraitAutoLearn", def.portraitAutoLearn),
+            memoryProviderKind = s("memoryProviderKind", def.memoryProviderKind),
+            mem0Endpoint = s("mem0Endpoint", def.mem0Endpoint),
+            mem0UserId = s("mem0UserId", def.mem0UserId),
+        )
     }
 
     private companion object {

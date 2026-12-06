@@ -19,8 +19,14 @@ enum class ActionRisk { Read, Change, External, Irreversible, Unknown;
  * [payment] 为 true 时这一步要花钱(付款、下单,或屏上有应付金额时的对外动作):询问时先问用户。
  * [ask] 不为空时是不在屏上、改了收不回的一步(工具按这次的参数声明,如会改动东西的 root 命令),询问时也先问用户,
  * 给用户看的就是它;同意只放行一字不差的这一步。
+ * [alwaysAsk] 为 true 时即使开启自主执行模式也必须先征得用户同意(如切换物理主屏/后台虚拟副屏)。
  */
-data class Risk(val level: ActionRisk, val payment: Boolean = false, val ask: ConfirmationRequest? = null)
+data class Risk(
+    val level: ActionRisk,
+    val payment: Boolean = false,
+    val ask: ConfirmationRequest? = null,
+    val alwaysAsk: Boolean = false,
+)
 
 /** 用户在确认卡片上的选择:同意这一次,或不同意。 */
 enum class ConfirmChoice { Once, Deny;

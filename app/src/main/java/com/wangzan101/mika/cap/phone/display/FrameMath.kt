@@ -15,6 +15,8 @@ object FrameMath {
     private const val PAGE_SHARE = 0.25
     private const val BLACK_SAMPLES = 24
     private const val BLACK_LEVEL = 8
+    private const val WHITE_LEVEL = 247
+    private const val MONOCHROME_RANGE_MAX = 4
 
     /** 把画面切成 [GRID_W]×[GRID_H] 格,每格取 4×4 个点的平均亮度。 */
     fun lumaGrid(width: Int, height: Int, pixel: (Int, Int) -> Int): IntArray {
@@ -54,6 +56,44 @@ object FrameMath {
             if ((p shr 16 and 0xff) <= BLACK_LEVEL && (p shr 8 and 0xff) <= BLACK_LEVEL && (p and 0xff) <= BLACK_LEVEL) dark++
         }
         return dark * 1000 >= total * 995
+    }
+
+    /** 均匀取样的点里至少 99.5% 每个通道都 ≥ [WHITE_LEVEL] 才算纯白屏。 */
+    fun isWhite(width: Int, height: Int, pixel: (Int, Int) -> Int): Boolean {
+        if (width <= 1 || height <= 1) return false
+        var bright = 0
+        val total = BLACK_SAMPLES * BLACK_SAMPLES
+        for (gy in 0 until BLACK_SAMPLES) for (gx in 0 until BLACK_SAMPLES) {
+            val p = pixel(gx * (width - 1) / (BLACK_SAMPLES - 1), gy * (height - 1) / (BLACK_SAMPLES - 1))
+            if ((p shr 16 and 0xff) >= WHITE_LEVEL && (p shr 8 and 0xff) >= WHITE_LEVEL && (p and 0xff) >= WHITE_LEVEL) bright++
+        }
+        return bright * 1000 >= total * 995
+    }
+
+    /**
+     * 虚拟副屏无效白屏/黑屏检测：全黑、全白或整帧亮度极差 ≤ [MONOCHROME_RANGE_MAX] 且落在极暗/极亮单色区间。
+     * 注意避免把真实浅灰/深灰带字页面误判为白屏：只要存在任何文字/控件反差，亮度极差都会远大于 4。
+     */
+    fun isBlankFrame(width: Int, height: Int, pixel: (Int, Int) -> Int): Boolean {
+        if (width <= 1 || height <= 1) return false
+        var minY = 255
+        var maxY = 0
+        var dark = 0
+        var bright = 0
+        val total = BLACK_SAMPLES * BLACK_SAMPLES
+        for (gy in 0 until BLACK_SAMPLES) for (gx in 0 until BLACK_SAMPLES) {
+            val p = pixel(gx * (width - 1) / (BLACK_SAMPLES - 1), gy * (height - 1) / (BLACK_SAMPLES - 1))
+            val r = p shr 16 and 0xff
+            val g = p shr 8 and 0xff
+            val b = p and 0xff
+            val y = (r * 3 + g * 6 + b) / 10
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+            if (r <= BLACK_LEVEL && g <= BLACK_LEVEL && b <= BLACK_LEVEL) dark++
+            if (r >= WHITE_LEVEL && g >= WHITE_LEVEL && b >= WHITE_LEVEL) bright++
+        }
+        if (dark * 1000 >= total * 995 || bright * 1000 >= total * 995) return true
+        return (maxY - minY <= MONOCHROME_RANGE_MAX) && (minY >= 244 || maxY <= 12)
     }
 
     /**

@@ -98,6 +98,18 @@ class AndroidScreen(
     internal val shareImageFile: (suspend (path: String) -> ShareableFile?)? = null,
     /** 把工作区里的视频变成可分享的 content URI;为空时这个屏不支持视频分享。 */
     internal val shareVideoFile: (suspend (path: String) -> ShareableFile?)? = null,
+    /** 主屏幕直控模式: 直接操控物理主屏(Display.DEFAULT_DISPLAY),而非后台虚拟屏。 */
+    @Volatile internal var mainScreenMode: Boolean = false,
+    /** 主屏幕直控模式启动前将 Aura 自身退到后台并确认主屏就绪。 */
+    internal val moveAuraToBackground: (suspend () -> Unit)? = null,
+    /** 虚拟副屏持续白屏/黑屏且重试无效时回调(弹出顶部切换主屏提示)。 */
+    internal val onVirtualDisplayBlank: ((packageName: String) -> Unit)? = null,
+    /** 虚拟副屏成功渲染非空白内容时回调（清除过期的白屏提示）。 */
+    internal val onVirtualDisplayRendered: (() -> Unit)? = null,
+    /** 主屏幕实时物理宽高读取回调(支持智能分辨率/旋转同步)。 */
+    internal val mainScreenMetricsProvider: (() -> Pair<Int, Int>)? = null,
+    /** 执行屏幕切换（主屏 ↔ 后台虚拟副屏）后同步通知运行宿主与顶部灵动岛。 */
+    internal val onScreenModeChanged: (Boolean) -> Unit = {},
     /** 并行任务时:按占用登记,本任务此刻能不能占这个包([user] 那份;null 为本来那份)。只查不占。 */
     internal val appFree: (packageName: String, user: Int?) -> Boolean = { _, _ -> true },
     /**
@@ -107,12 +119,12 @@ class AndroidScreen(
     internal val awaitApp: suspend (packageName: String, user: Int?, timeoutMs: Long, free: suspend () -> Boolean) -> AppWait =
         { _, _, _, _ -> AppWait.Unsupported },
 ) : ScreenPort {
-    /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
-    internal val displayId get() = display.current?.displayId ?: -1
-    /** 屏已经建好(不等于打开过 App)。 */
-    internal val hasDisplay get() = display.current != null
-    internal val screenWidth get() = display.current?.width ?: display.width
-    internal val screenHeight get() = display.current?.height ?: display.height
+    /** 屏还没建时为 -1;主屏模式下为 [Display.DEFAULT_DISPLAY]。 */
+    internal val displayId get() = if (mainScreenMode) Display.DEFAULT_DISPLAY else (display.current?.displayId ?: -1)
+    /** 屏已经建好(主屏模式下要求当前物理宽高有效)。 */
+    internal val hasDisplay get() = if (mainScreenMode) (screenWidth > 0 && screenHeight > 0) else (display.current != null)
+    internal val screenWidth get() = if (mainScreenMode) (mainScreenMetricsProvider?.invoke()?.first ?: OverlayExclusion.mainDisplaySize(a11y).first) else (display.current?.width ?: display.width)
+    internal val screenHeight get() = if (mainScreenMode) (mainScreenMetricsProvider?.invoke()?.second ?: OverlayExclusion.mainDisplaySize(a11y).second) else (display.current?.height ?: display.height)
     internal val ids = NodeIds()
 
     /** 最近一次 launch_app 成功打开的包,用于判断是否被切走。 */
@@ -166,6 +178,7 @@ class AndroidScreen(
 
     /** 读屏 / 截图 / 事件的子对象,见 [ScreenCapture]。 */
     internal val capture = ScreenCapture(this)
+    private val iconDetector by lazy { com.wangzan101.mika.cap.phone.vision.IconBoxDetector(a11y.applicationContext) }
 
     internal fun windows() = capture.windows()
     internal fun read() = capture.read()
@@ -185,6 +198,16 @@ class AndroidScreen(
     internal suspend fun awaitFrameAfter(startedAt: Long) = capture.awaitFrameAfter(startedAt)
     override suspend fun readVisibleText(): List<VisibleTextLine>? = StepTimer.measure(StepTimer.Part.Ocr) { capture.readVisibleText() }
     override suspend fun frameGrid(): FrameGrid? = capture.frameGrid()
+    override suspend fun detectIconBoxes(png: ByteArray?): List<com.wangzan101.mika.core.screen.vision.IconBox> {
+        val bytes = png ?: screenshotPng() ?: return emptyList()
+        return iconDetector.detect(bytes)
+    }
+    override suspend fun annotateSomImage(
+        png: ByteArray,
+        boxes: List<com.wangzan101.mika.core.screen.vision.SomBox>,
+    ): ByteArray = withContext(Dispatchers.Default) {
+        com.wangzan101.mika.cap.phone.vision.SomBitmapRenderer.annotateBytes(png, boxes)
+    }
     private val splash = SplashScan(this)
     override suspend fun skipScan(thorough: Boolean, ids: List<String>): com.wangzan101.mika.core.screen.uistate.SkipScan? = splash.scan(thorough, ids)
     override val splashMemory: com.wangzan101.mika.core.screen.uistate.SplashMemory get() = SplashButtons.of(a11y)
@@ -262,6 +285,85 @@ class AndroidScreen(
     private val handoff = UserAppHandoff(this)
     override suspend fun takeUserApp(expectedPackage: String?): ActionResult = handoff.adopt(expectedPackage)
     override suspend fun presentToUser(): ActionResult = handoff.present()
+
+    override val screenMode: String get() = if (mainScreenMode) "main" else "virtual"
+
+    override suspend fun switchScreen(toMainScreen: Boolean, carryCurrentApp: Boolean): ActionResult = withContext(Dispatchers.IO) {
+        if (mainScreenMode == toMainScreen) {
+            return@withContext ActionResult.Ok(
+                changed = false,
+                hint = "Already running on ${if (toMainScreen) "physical main screen" else "background virtual display"}.",
+            )
+        }
+        val activePkg = activePackage()?.takeIf { it != a11y.packageName && it != "com.android.systemui" }
+        val prevTaskId = _target.value?.taskId ?: -1
+        capture.invalidateMainFrameCache()
+        if (toMainScreen) {
+            mainScreenMode = true
+            // 先清空虚拟屏目标监听，避免把主动切到主屏的 moveTask 误判成用户切走任务
+            _target.value = null
+            onScreenModeChanged(true)
+            moveAuraToBackground?.invoke()
+            var carried = false
+            if (carryCurrentApp && activePkg != null) {
+                val moved = prevTaskId >= 0 && runCatching { shell.moveTask(prevTaskId, Display.DEFAULT_DISPLAY) }.getOrDefault(false)
+                if (moved) {
+                    carried = true
+                    delay(350L)
+                    waitStable(SETTLE_CAP_MS)
+                    val topTid = runCatching { shell.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(prevTaskId)
+                    targetPackage = activePkg
+                    _target.value = TargetApp(activePkg, topTid, userOf(topTid))
+                } else {
+                    val launched = opening.openApp(activePkg, cold = false)
+                    carried = launched is ActionResult.Ok
+                }
+            }
+            val appNote = when {
+                !carryCurrentApp || activePkg == null -> ""
+                carried -> " Active app $activePkg is now on the physical main screen."
+                else -> " Attempted to bring $activePkg to the physical main screen; call phone_launch_app if it is not foregrounded."
+            }
+            return@withContext ActionResult.Ok(
+                changed = true,
+                hint = "Switched to physical main screen (Display 0).$appNote Previous snapshot refs and coordinates are invalid; observe again before acting.",
+            )
+        }
+        val vd = try {
+            display.get()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return@withContext ActionResult.Failed("virtual_display_unavailable", e.message ?: "Could not acquire background virtual display.")
+        }
+        val mainTopTid = runCatching { shell.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+        val mainTopPkg = if (mainTopTid >= 0) runCatching { shell.packageOfTask(mainTopTid) }.getOrNull() else null
+        mainScreenMode = false
+        onScreenModeChanged(false)
+        var carried = false
+        if (carryCurrentApp && activePkg != null) {
+            val tidToMove = if (mainTopPkg == activePkg && mainTopTid >= 0) mainTopTid else prevTaskId
+            val moved = tidToMove >= 0 && runCatching { shell.moveTask(tidToMove, vd.displayId) }.getOrDefault(false)
+            if (moved) {
+                carried = true
+                targetPackage = activePkg
+                _target.value = TargetApp(activePkg, tidToMove, userOf(tidToMove))
+                awaitContent()
+            } else {
+                val launched = opening.openApp(activePkg, cold = false)
+                carried = launched is ActionResult.Ok
+            }
+        }
+        val appNote = when {
+            !carryCurrentApp || activePkg == null -> ""
+            carried -> " Active app $activePkg moved to virtual display ${vd.displayId}."
+            else -> " Could not move $activePkg automatically; call phone_launch_app if needed."
+        }
+        ActionResult.Ok(
+            changed = true,
+            hint = "Switched to background virtual display (display ${vd.displayId}); the user's physical main screen is free.$appNote Previous snapshot refs and coordinates are invalid; observe again before acting.",
+        )
+    }
     override suspend fun openAppCopy(packageName: String, userId: Int, cold: Boolean): ActionResult = opening.openAppCopy(packageName, userId, cold)
     override suspend fun awaitAppFree(packageName: String, userId: Int?, timeoutMs: Long): AppWait = opening.awaitAppFree(packageName, userId, timeoutMs)
     override suspend fun shareText(packageName: String, text: String): ActionResult = opening.shareText(packageName, text)
@@ -403,59 +505,115 @@ class AndroidScreen(
         },
     )
 
+    internal fun isBlankFrame(): Boolean? = if (mainScreenMode) null else display.current?.isBlankFrame()
+
+    internal fun hasMeaningfulContent(): Boolean = runCatching {
+        read().entries.count { it.element.meaningful } >= 2
+    }.getOrDefault(false)
+
     internal suspend fun verified(
         relocatedTo: String? = null,
         fallback: (suspend (EventClock) -> Boolean)? = null,
+        secondaryRetry: (suspend (EventClock) -> Boolean)? = null,
         retryWhenUnchanged: Boolean = true,
         action: suspend () -> Boolean,
     ): ActionResult {
-        spill.lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", spill.hintLateSpill(it.opened)) }
-        // 动作前校验虚拟屏存活且目标 App 在栈顶；焦点丢失时自动拉起目标 Activity 自愈
-        val preCheck = focusGuard.ensureReadyBeforeAction(displayId, targetPackage, handedOver())
-        if (preCheck == ScreenFocusGuard.CheckOutcome.DISPLAY_DEAD) {
-            return ActionResult.Failed("display_dead")
+        if (!mainScreenMode) {
+            spill.lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", spill.hintLateSpill(it.opened)) }
+            // 动作前校验虚拟屏存活且目标 App 在栈顶；焦点丢失时自动拉起目标 Activity 自愈
+            val preCheck = focusGuard.ensureReadyBeforeAction(displayId, targetPackage, handedOver())
+            if (preCheck == ScreenFocusGuard.CheckOutcome.DISPLAY_DEAD) {
+                display.invalidate()
+                return ActionResult.Failed("display_dead")
+            }
         }
         val beforeTree = treeHash()
         val beforeFrame = frameSignature()
+        val beforeInitialPkg = foregroundTaskPackage() ?: ScreenReader.topPackage(windows())
+        val mainSurfaceWithoutFrame = mainScreenMode && beforeFrame == null && !hasMeaningfulContent()
         // 只有可能补点的动作才需要在动作前记住前台包名和输入法边界,其余动作不白读两次窗口
-        val backup = fallback?.takeIf { retryWhenUnchanged }
+        val backup = fallback?.takeIf { retryWhenUnchanged && !mainSurfaceWithoutFrame }
         val beforePkg = backup?.let { ScreenReader.topPackage(windows()) }
         val beforeIme = if (backup != null) textInput.imeBounds() else null
-        val w = spill.armSpillWatch()
+        val w = if (mainScreenMode) null else spill.armSpillWatch()
         var changed = withEventClock { clock ->
             clock.mark()
             if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
-                val retry: (suspend () -> Boolean)? = if (backup != null) {
-                    {
-                        if (!handedOver() && ScreenReader.topPackage(windows()) == beforePkg && textInput.imeBounds() == beforeIme) {
-                            backup(clock)
-                        } else false
-                    }
+                capture.invalidateMainFrameCache()
+                if (mainSurfaceWithoutFrame) {
+                    awaitChange(clock, beforeTree, null, fallback = null, capMs = MAIN_SURFACE_SETTLE_MS, pollMs = 40L)
+                    true
+                } else {
+                    val retry: (suspend () -> Boolean)? = if (backup != null) {
+                        {
+                            if (!handedOver() && ScreenReader.topPackage(windows()) == beforePkg && textInput.imeBounds() == beforeIme) {
+                                backup(clock)
+                            } else false
+                        }
+                    } else null
+                    awaitChange(clock, beforeTree, beforeFrame, retry)
+                }
+            } else if (fallback != null && !mainSurfaceWithoutFrame) {
+                if (fallback(clock)) {
+                    capture.invalidateMainFrameCache()
+                    awaitChange(clock, beforeTree, beforeFrame)
                 } else null
-                awaitChange(clock, beforeTree, beforeFrame, retry)
-            } else if (fallback != null) {
-                if (fallback(clock)) awaitChange(clock, beforeTree, beforeFrame) else null
             } else {
                 null
             }
         } ?: return ActionResult.Failed("action_failed")
-        // 连续 2 帧图像哈希完全一致且无变化时自动重新拉起目标 Activity 并重试一次动作
-        val afterFrameHash = ScreenFocusGuard.hashLumaGrid(frameSignature())
-        if (!changed && retryWhenUnchanged && focusGuard.onPostActionFrame(displayId, targetPackage, afterFrameHash, changed = false, handedOver = handedOver())) {
-            val retried = withEventClock { clock ->
-                clock.mark()
-                if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
-                    awaitChange(clock, beforeTree, frameSignature(), null)
-                } else false
+        // Layer-3 点击后验防落空: 界面无变化时等 350ms 动画落地并做一次微调/重定位重试
+        if (!changed && !mainSurfaceWithoutFrame && retryWhenUnchanged && secondaryRetry != null) {
+            delay(POST_TAP_SETTLE_MS)
+            val lateChanged = treeHash() != beforeTree || FrameMath.differs(beforeFrame, frameSignature())
+            if (lateChanged) {
+                changed = true
+            } else {
+                val nudged = withEventClock { clock ->
+                    clock.mark()
+                    if (secondaryRetry(clock)) awaitChange(clock, beforeTree, beforeFrame) else false
+                }
+                if (nudged) changed = true
             }
-            if (retried) changed = true
-        } else if (changed) {
-            focusGuard.onPostActionFrame(displayId, targetPackage, afterFrameHash, changed = true, handedOver = handedOver())
+        }
+        // 连续 2 帧图像哈希完全一致且无变化时自动重新拉起目标 Activity 并重试一次动作
+        if (!mainScreenMode) {
+            val afterFrameHash = ScreenFocusGuard.hashLumaGrid(frameSignature())
+            if (!changed && retryWhenUnchanged && focusGuard.onPostActionFrame(displayId, targetPackage, afterFrameHash, changed = false, handedOver = handedOver())) {
+                val retried = withEventClock { clock ->
+                    clock.mark()
+                    if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
+                        awaitChange(clock, beforeTree, frameSignature(), null)
+                    } else false
+                }
+                if (retried) changed = true
+            } else if (changed) {
+                focusGuard.onPostActionFrame(displayId, targetPackage, afterFrameHash, changed = true, handedOver = handedOver())
+            }
+        }
+        if (!changed && !mainSurfaceWithoutFrame && retryWhenUnchanged && secondaryRetry == null) {
+            delay(POST_TAP_SETTLE_MS)
+            val latePkg = foregroundTaskPackage() ?: ScreenReader.topPackage(windows())
+            if (treeHash() != beforeTree || FrameMath.differs(beforeFrame, frameSignature()) ||
+                (beforeInitialPkg != null && latePkg != null && latePkg != beforeInitialPkg)
+            ) {
+                changed = true
+            }
+        }
+        val afterPkg = foregroundTaskPackage() ?: ScreenReader.topPackage(windows())
+        if (beforeInitialPkg != null && afterPkg != null && afterPkg != beforeInitialPkg) {
+            changed = true
         }
         // 从挪回来的任务里又打开了一个的,一并算进来
-        val profile = spill.adoptFromAdopted(w)
-        val spilled = spill.takeSpill(w)
-        return ok(changed = changed || spilled?.opened?.pulledBack == true, relocatedTo = relocatedTo, spill = spilled, inProfile = profile)
+        val profile = if (w != null) spill.adoptFromAdopted(w) else null
+        val spilled = if (w != null) spill.takeSpill(w) else null
+        return ok(
+            changed = changed || spilled?.opened?.pulledBack == true,
+            relocatedTo = relocatedTo,
+            spill = spilled,
+            inProfile = profile,
+            beforePackage = beforeInitialPkg,
+        )
     }
 
     // ---------- 开到用户主屏上的 ----------
@@ -495,6 +653,8 @@ class AndroidScreen(
         beforeTree: Long,
         beforeFrame: IntArray?,
         fallback: (suspend () -> Boolean)? = null,
+        pollMs: Long = ChangeWait.FAST_POLL_MS,
+        capMs: Long = ChangeWait.FAST_CAP_MS,
     ): Boolean = StepTimer.settle {
         ChangeWait.awaitStableChange(
             now = SystemClock::uptimeMillis,
@@ -504,8 +664,8 @@ class AndroidScreen(
             treeChanged = { treeHash() != beforeTree },
             beforeFrame = beforeFrame,
             fallback = fallback,
-            pollMs = ChangeWait.FAST_POLL_MS,
-            capMs = ChangeWait.FAST_CAP_MS,
+            pollMs = pollMs,
+            capMs = capMs,
         )
     }
 
@@ -552,13 +712,25 @@ class AndroidScreen(
     internal suspend fun ok(
         changed: Boolean? = null, relocatedTo: String? = null, verification: Verification? = null,
         hint: String? = null, secret: Boolean = false, spill: ScreenSpill.Spill? = null, inProfile: String? = null,
+        beforePackage: String? = null,
     ): ActionResult.Ok {
         val adopted = adoptTargetTask()
         val shown = shownCopy()
         val profile = adopted ?: inProfile ?: shown?.first
         val sw = switchedTo()
+        val unexpectedPkg = if (sw == null && targetPackage == null && beforePackage != null) {
+            val nowPkg = foregroundTaskPackage() ?: ScreenReader.topPackage(windows())
+            val expectedParts = chooserPackage?.let { systemPickers + it } ?: systemPickers
+            nowPkg?.takeIf {
+                it != beforePackage &&
+                    !LaunchVerification.isLauncherOrSelf(beforePackage, a11y.packageName) &&
+                    it != a11y.packageName &&
+                    it != settingsPackage &&
+                    it !in expectedParts
+            }
+        } else null
         return ActionResult.Ok(
-            changed = changed, appSwitched = sw?.packageName, switchedByTarget = sw?.byTarget == true,
+            changed = changed, appSwitched = sw?.packageName ?: unexpectedPkg, switchedByTarget = sw?.byTarget == true,
             relocated = relocatedTo != null, relocatedTo = relocatedTo, verification = verification, hint = hint, secret = secret,
             chooser = spill?.chooser, opened = spill?.opened, inProfile = profile,
             profileUser = shown?.second, requestedUser = requestedUser.takeIf { shown != null },
@@ -707,6 +879,8 @@ class AndroidScreen(
         const val SECOND_LOOK_QUIET_MS = 180L
         const val SECOND_LOOK_CAP_MS = 550L
         const val SETTLE_CAP_MS = 1_400L
+        const val POST_TAP_SETTLE_MS = 350L
+        const val MAIN_SURFACE_SETTLE_MS = 220L
         const val READBACK_QUIET_MS = 120L
         const val READBACK_CAP_MS = 550L
         const val LAUNCH_WAIT_MS = 5_000L

@@ -4,6 +4,7 @@ import com.wangzan101.mika.chat.CurrentChat
 import com.wangzan101.mika.cap.sandbox.ImportResult
 import com.wangzan101.mika.cap.sandbox.AttachmentFailure
 import com.wangzan101.mika.core.agent.QuoteMessage
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.settings.Prerequisites
 import com.wangzan101.mika.settings.Problem
 import com.wangzan101.mika.task.SteerNote
@@ -87,12 +88,24 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
     }
 
     private fun route(words: String, ui: ChatUi, check: Prerequisites.Check): Routed {
-        val goal = QuoteMessage.compose(ui.quote, words)
+        val parsedCmd = SlashMode.parseLeadingCommand(words, vm.computeSandboxEnabled())
+        if (parsedCmd != null && parsedCmd.strippedText.isEmpty()) {
+            vm.selectExecutionMode(parsedCmd.mode, clearSlashInput = false)
+            _ui.update { it.copy(input = "") }
+            return Routed.NotSent
+        }
+        val effectiveWords = parsedCmd?.strippedText ?: words
+        val effectiveMode = parsedCmd?.mode ?: ui.executionMode
+        val forceMode = parsedCmd != null || ui.explicitExecutionMode || effectiveMode != ExecutionMode.VirtualDisplay
+        if (parsedCmd != null) {
+            _ui.update { it.copy(executionMode = parsedCmd.mode, explicitExecutionMode = true) }
+        }
+        val goal = QuoteMessage.compose(ui.quote, effectiveWords)
         val desk = vm.deskFor(ui.conversationId)
         // 通话里在等主人回话:这句就是回话,交给通话(它会记进这个对话);带着附件也先交给通话,附件留在输入框
-        if (words.isNotEmpty() && ui.conversationId?.let { vm.ownerAnswer(it, goal) } == true) return Routed.Sent
+        if (effectiveWords.isNotEmpty() && ui.conversationId?.let { vm.ownerAnswer(it, goal) } == true) return Routed.Sent
         // 任务在等回答:这句就是回答
-        if (words.isNotEmpty() && ui.composer == ComposerMode.Answer) {
+        if (effectiveWords.isNotEmpty() && ui.composer == ComposerMode.Answer) {
             act { actions.answerIn(it, goal) }
             return Routed.Sent
         }
@@ -101,18 +114,18 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
         // 带附件:先复制进这条会话的工作区,再派成前台跟着的一件新任务(文件随它复制进子会话),有没有任务在跑都一样;
         // 不走前台时照旧随新任务直接开,任务在跑时不发
         if (ui.attachments.isNotEmpty()) {
-            if (desk == null && ui.composer != ComposerMode.Idle) return Routed.NotSent
-            return if (sendWithAttachments(goal, ui.attachments, check)) Routed.Importing else Routed.NotSent
+            if ((forceMode || desk == null) && ui.composer != ComposerMode.Idle) return Routed.NotSent
+            return if (sendWithAttachments(goal, ui.attachments, check, forceMode = forceMode, mode = effectiveMode)) Routed.Importing else Routed.NotSent
         }
         // 只有引用、没写话时不发
-        if (words.isEmpty()) return Routed.NotSent
+        if (effectiveWords.isEmpty()) return Routed.NotSent
         if (!check.canStartTask) {
             _ui.update { it.copy(blocked = check.blockers) }
             return Routed.NotSent
         }
         val id = ui.conversationId ?: store.activeOrLatestId(respectFresh = true) ?: store.newConversation()
         if (ui.conversationId == null) vm.bindPendingMainModel(id)
-        if (desk != null) {
+        if (!forceMode && desk != null) {
             claim(id)
             val accepted = desk.line(id).send(goal)
             if (!accepted && ui.conversationId == null) {
@@ -124,7 +137,7 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
         // 不走前台:任务在跑时这句插给它(不另开),空着时照旧开新任务
         if (ui.composer == ComposerMode.Busy) return if (steer(id, goal)) Routed.Sent else Routed.NotSent
         if (ui.composer != ComposerMode.Idle) return Routed.NotSent
-        begin(goal, id)
+        begin(goal, id, mode = effectiveMode)
         return Routed.Sent
     }
 
@@ -178,7 +191,13 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
      * 有附件没收下时保留草稿并列出失败项,由用户重试或移除后再发送。
      * 复制期间换了对话或开始了别的任务就不发了(复制进去的文件留在原对话的工作区里)。
      */
-    private fun sendWithAttachments(text: String, items: List<PendingAttachment>, check: Prerequisites.Check): Boolean {
+    private fun sendWithAttachments(
+        text: String,
+        items: List<PendingAttachment>,
+        check: Prerequisites.Check,
+        forceMode: Boolean = false,
+        mode: ExecutionMode = _ui.value.executionMode,
+    ): Boolean {
         if (!check.canStartTask) {
             _ui.update { it.copy(blocked = check.blockers) }
             return false
@@ -191,7 +210,7 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
         val importedUris = items.map { it.uri }.distinct()
         importedUris.forEach { uri -> libraryImports[uri] = (libraryImports[uri] ?: 0) + 1 }
         _ui.update { it.copy(importing = true, rejectedAttachments = emptyList(), overLimit = 0) }
-        val desk = vm.deskFor(id)
+        val desk = if (forceMode) null else vm.deskFor(id)
         val preparing = scope.launch(start = if (desk != null) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT) {
             val r = try {
                 val workspaceItems = items.filter { it.workspacePath != null }
@@ -248,7 +267,7 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
                 claim(id)
                 desk.line(id).sendFiles(text, goal, r.added, deskTitle(text, items))
             } else if (accepted) {
-                begin(goal, id, clearDraftAttachments = !keepNewerAttachments)
+                begin(goal, id, clearDraftAttachments = !keepNewerAttachments, mode = mode)
             }
             if (accepted) {
                 vm.flushPendingMainModel(id)
@@ -272,7 +291,7 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
         QuoteMessage.words(text).trim().ifBlank { items.joinToString("、") { it.name } }
 
     /** 在对话 [id] 里开始新任务 [goal]:界面上加一问一答,交给服务。 */
-    private fun begin(goal: String, id: String, clearDraftAttachments: Boolean = true) {
+    private fun begin(goal: String, id: String, clearDraftAttachments: Boolean = true, mode: ExecutionMode = _ui.value.executionMode) {
         lingerJob?.cancel()
         // 真正开始任务后,草稿附件已在工作区,可以清掉私有暂存副本。
         if (clearDraftAttachments) vm.drafting.discardSharedDraft()
@@ -297,7 +316,7 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
             )
         }
         // 服务忙着(别的对话的任务在跑)也直接交给它
-        actions.start(goal, id)
+        actions.start(goal, id, mode)
     }
 
     /** 当前没有任务在跑时,把排队的第一件开始(排队条上的「现在开始」)。 */

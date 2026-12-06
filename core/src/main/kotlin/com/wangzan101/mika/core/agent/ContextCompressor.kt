@@ -127,12 +127,15 @@ class ContextCompressor(
         val compact = (last != null && view == null) || (aggressive && view?.aggressive != true) || size > trigger
         val roundOver = foldEvery != null && toolRounds(sent) > keepRecent + foldEvery
         if (!compact && !roundOver) {
-            // 仅截图数量超过滑动窗口时，只把最早的旧截图换成文本占位，绝不借此折叠最近对话与工作记忆；
-            // 常规步保持前缀稳定以吃满服务商 Prompt Cache。
+            // 仅截图数量超过滑动窗口时，只把最早的旧截图换成文本占位并持久化到 View，
+            // 确保此后连续步保持只追加，绝不逐轮改写前缀打穿 Prompt Cache。
             val trimmed = when {
                 imagesOver -> HistoryPruner.limitImages(sent, effectiveMaxImages)
                 maxImages < Int.MAX_VALUE && sentImages > maxImages -> HistoryPruner.limitImages(sent, maxImages)
                 else -> sent
+            }
+            if (trimmed !== sent) {
+                views[contextTokens] = View(history.toList(), trimmed, view?.folded ?: 0, view?.aggressive ?: false)
             }
             return Compressed(trimmed, view?.folded ?: 0)
         }
@@ -414,13 +417,13 @@ class ContextCompressor(
         /** 历史截图滑动窗口默认值: 压缩边界只保留最新 1 帧(最多 2 帧), 更早截图换极简文本占位。 */
         const val DEFAULT_SLIDING_WINDOW_IMAGES = 1
         const val MAX_SLIDING_WINDOW_IMAGES = 2
-        /** 非压缩步允许累积的额外截图缓冲(锯齿压缩: 最多 2 帧, 触发后压回 1 帧): 避免每步改写前缀破坏 KV Prompt Cache。 */
+        /** 非压缩步允许累积的额外截图缓冲(锯齿压缩: 最多 2 帧, 触发后压回 1 帧): 配合 View 持久化保住中间步 KV Prompt Cache。 */
         const val IMAGE_CACHE_SLACK = 1
-        /** leanContext 模式下的紧凑上下文参数: 保留最近 6 步原样、每 10 轮折叠一次，兼顾首字延迟与跨页面记忆连贯性。 */
+        /** leanContext 模式下的紧凑上下文参数: fixedOverhead>0 时触发线按 overhead+20K 起算，兼顾低延迟与长任务 KV 缓存稳定性。 */
         const val LEAN_TRIGGER_TOKENS = 14_000
-        const val LEAN_HISTORY_BUDGET = 8_500
+        const val LEAN_HISTORY_BUDGET = 20_000
         const val LEAN_KEEP_RECENT = 6
-        const val LEAN_FOLD_EVERY = 10
+        const val LEAN_FOLD_EVERY = 20
         const val LEAN_SCREEN_PRUNE_WINDOW = 1
         /**
          * 还没有真实用量可校准时估算乘的比值。粗估对英文、JSON 常偏少(分词器切得更碎),宁可早一点压,不要先超长再狠压。

@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,10 +51,40 @@ private val ThinkingBoxShape = RoundedCornerShape(10.dp)
 private val ToolPillText = MikaType.Micro.copy(fontSize = 11.5.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
 private val ThinkingPreviewText = MikaType.Caption.copy(fontSize = 12.sp, lineHeight = 17.sp)
 
+internal const val TOOL_CAPSULES_FOLD_THRESHOLD = 4
+
+internal data class ToolPillWindow(
+    val activities: List<RunEvent.Activity>,
+    val showRunning: Boolean,
+    val collapsedCount: Int,
+) {
+    val totalCount: Int get() = activities.size + collapsedCount + if (showRunning) 1 else 0
+}
+
 internal object ToolPillFormat {
     private val labels by lazy { ToolLabels(knownTools()) }
 
     fun displayName(rawName: String): String = labels.label(rawName)
+
+    fun visiblePills(
+        activities: List<RunEvent.Activity>,
+        liveTool: String?,
+        expanded: Boolean,
+        threshold: Int = TOOL_CAPSULES_FOLD_THRESHOLD,
+    ): ToolPillWindow {
+        val showRunning = !liveTool.isNullOrBlank()
+        val total = activities.size + if (showRunning) 1 else 0
+        if (expanded || total <= threshold) {
+            return ToolPillWindow(activities = activities, showRunning = showRunning, collapsedCount = 0)
+        }
+        val keepCompleted = if (showRunning) 2 else 3
+        val visible = activities.takeLast(keepCompleted)
+        return ToolPillWindow(
+            activities = visible,
+            showRunning = showRunning,
+            collapsedCount = (activities.size - visible.size).coerceAtLeast(0),
+        )
+    }
 
     fun durationLabel(ms: Long): String? = when {
         ms <= 0L -> null
@@ -81,6 +113,7 @@ internal object ToolPillFormat {
 /**
  * Gemini-style compact tool capsules: shows completed tools (`✓ 沙盒执行 · 1.8s`) and active running tool
  * (`正在运行：沙盒执行`) without requiring the user to expand process logs.
+ * Collapses calls above 4 into the most recent 3 items (or active + recent 2 while running) with a `+N 步` toggle pill.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -88,11 +121,17 @@ internal fun ToolCapsulesRow(
     activities: List<RunEvent.Activity>,
     liveTool: String? = null,
     scrollableSingleRow: Boolean = false,
+    stateKey: String? = null,
     onClick: (() -> Unit)? = null,
 ) {
-    val showRunning = !liveTool.isNullOrBlank()
-    if (activities.isEmpty() && !showRunning) return
+    val hasRunning = !liveTool.isNullOrBlank()
+    if (activities.isEmpty() && !hasRunning) return
     val c = MikaTheme.colors
+    var expanded by rememberSaveable(stateKey) { mutableStateOf(false) }
+    val window = remember(activities, liveTool, expanded) {
+        ToolPillFormat.visiblePills(activities, liveTool, expanded)
+    }
+    val showCollapseToggle = expanded && (activities.size + if (hasRunning) 1 else 0) > TOOL_CAPSULES_FOLD_THRESHOLD
 
     @Composable
     fun CompletedPill(a: RunEvent.Activity) {
@@ -135,6 +174,40 @@ internal fun ToolCapsulesRow(
         }
     }
 
+    @Composable
+    fun MorePill(collapsedCount: Int) {
+        Text(
+            "+$collapsedCount 步",
+            Modifier
+                .background(c.accentSoft.copy(alpha = 0.65f), PillShape)
+                .border(0.5.dp, c.accent.copy(alpha = 0.25f), PillShape)
+                .clip(PillShape)
+                .clickable(role = Role.Button) { expanded = true }
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+                .testTag("tool-capsules-expand"),
+            style = ToolPillText,
+            color = c.accent,
+            maxLines = 1,
+        )
+    }
+
+    @Composable
+    fun CollapsePill() {
+        Text(
+            "收起",
+            Modifier
+                .background(c.neutralSoft, PillShape)
+                .border(0.5.dp, c.hair, PillShape)
+                .clip(PillShape)
+                .clickable(role = Role.Button) { expanded = false }
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+                .testTag("tool-capsules-collapse"),
+            style = ToolPillText,
+            color = c.ink3,
+            maxLines = 1,
+        )
+    }
+
     if (scrollableSingleRow) {
         Row(
             Modifier
@@ -144,8 +217,10 @@ internal fun ToolCapsulesRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            activities.forEach { CompletedPill(it) }
-            if (showRunning) RunningPill(liveTool!!)
+            if (window.collapsedCount > 0) MorePill(window.collapsedCount)
+            window.activities.forEach { CompletedPill(it) }
+            if (window.showRunning) RunningPill(liveTool!!)
+            if (showCollapseToggle) CollapsePill()
         }
     } else {
         FlowRow(
@@ -153,8 +228,10 @@ internal fun ToolCapsulesRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            activities.forEach { CompletedPill(it) }
-            if (showRunning) RunningPill(liveTool!!)
+            if (window.collapsedCount > 0) MorePill(window.collapsedCount)
+            window.activities.forEach { CompletedPill(it) }
+            if (window.showRunning) RunningPill(liveTool!!)
+            if (showCollapseToggle) CollapsePill()
         }
     }
 }
@@ -168,6 +245,7 @@ internal fun ThinkingDisclosure(
     thinking: String?,
     live: Boolean,
     stateKey: String? = null,
+    reduceMotion: Boolean = false,
 ) {
     val clean = thinking?.trim().orEmpty()
     if (clean.isEmpty()) return
@@ -175,30 +253,42 @@ internal fun ThinkingDisclosure(
     var expanded by rememberSaveable(stateKey) { mutableStateOf(false) }
     val preview = remember(clean) { ToolPillFormat.latestLine(clean).orEmpty() }
     Column(Modifier.fillMaxWidth().testTag("thinking-disclosure")) {
-        Row(
+        Box(
             Modifier
                 .clip(PillShape)
-                .background(c.neutralSoft.copy(alpha = 0.7f), PillShape)
+                .background(c.neutralSoft.copy(alpha = if (live) 0.78f else 0.70f), PillShape)
                 .clickable(role = Role.Button) { expanded = !expanded }
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .height(IntrinsicSize.Min),
         ) {
-            val header = if (live) "正在思考：$preview" else "思考过程 · ${clean.length} 字"
-            Text(
-                header,
-                Modifier.weight(1f, fill = false),
-                style = ThinkingPreviewText,
-                color = if (live) c.ink2 else c.ink3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            DirectionalIcon(
-                MikaIcons.Chevron,
-                null,
-                Modifier.size(11.dp).rotate(if (expanded) 90f else 0f),
-                tint = c.ink3,
-            )
+            if (live) {
+                ThinkingParticlesShimmer(
+                    active = true,
+                    darkTheme = c.isDark,
+                    modifier = Modifier.matchParentSize(),
+                    reduceMotion = reduceMotion,
+                )
+            }
+            Row(
+                Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val header = if (live) "正在思考：$preview" else "思考过程 · ${clean.length} 字"
+                Text(
+                    header,
+                    Modifier.weight(1f, fill = false),
+                    style = ThinkingPreviewText,
+                    color = if (live) c.ink2 else c.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                DirectionalIcon(
+                    MikaIcons.Chevron,
+                    null,
+                    Modifier.size(11.dp).rotate(if (expanded) 90f else 0f),
+                    tint = c.ink3,
+                )
+            }
         }
         if (expanded) {
             Box(
@@ -240,6 +330,7 @@ internal fun CompletedProcessHeader(
             ToolCapsulesRow(
                 activities = activities,
                 liveTool = null,
+                stateKey = stateKey?.let { "$it-pills" },
                 onClick = if (stepActions.isNotEmpty() || openRun != null) ({ detailsOpen = !detailsOpen }) else null,
             )
         }

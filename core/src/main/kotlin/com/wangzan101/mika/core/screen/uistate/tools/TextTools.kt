@@ -33,6 +33,7 @@ import com.wangzan101.mika.core.screen.uistate.action
 import com.wangzan101.mika.core.screen.uistate.lastOrSnapshot
 import com.wangzan101.mika.core.screen.uistate.locatedInfo
 import com.wangzan101.mika.core.screen.uistate.toPx
+import com.wangzan101.mika.core.screen.uistate.validScreenOrFail
 import com.wangzan101.mika.core.screen.uistate.lastSnapshot
 import com.wangzan101.mika.core.screen.uistate.screen
 import com.wangzan101.mika.core.screen.uistate.withPortRef
@@ -66,8 +67,9 @@ private suspend fun aim(a: Args, ctx: ToolContext): Pair<FieldAim?, ToolExecutio
         return FieldAim.Point(p.first, p.second, ref.first) to null
     }
     if (x != null && y != null) {
-        val s = ctx.lastOrSnapshot()
-        return FieldAim.Point(toPx(x, s.width), toPx(y, s.height), null) to null
+        val (s, screenErr) = ctx.validScreenOrFail()
+        if (screenErr != null) return null to screenErr
+        return FieldAim.Point(toPx(x, s!!.width), toPx(y, s.height), null) to null
     }
     return FieldAim.Ref(ref) to null
 }

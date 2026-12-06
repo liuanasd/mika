@@ -15,6 +15,7 @@ import com.wangzan101.mika.core.tool.int
 import com.wangzan101.mika.core.tool.str
 import com.wangzan101.mika.core.screen.uistate.UiTreeNode
 import com.wangzan101.mika.core.screen.uistate.toPx
+import com.wangzan101.mika.core.screen.uistate.validScreenOrFail
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -291,16 +292,17 @@ internal object PhoneGesture : PhoneTool {
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val paths = a.o["paths"] as? JsonArray ?: throw ArgError("paths", "required")
         if (paths.size !in 1..2) throw ArgError("paths", "must contain 1 or 2 paths")
-        val screen = ctx.lastOrSnapshot()
+        val (screen, screenErr) = ctx.validScreenOrFail()
+        if (screenErr != null) return screenErr
         val pixels = paths.mapIndexed { p, raw ->
             val points = raw as? JsonArray ?: throw ArgError("paths[$p]", "must be an array")
             if (points.size !in 2..32) throw ArgError("paths[$p]", "must contain 2-32 points")
             points.mapIndexed { i, item ->
                 val pair = item as? JsonArray ?: throw ArgError("paths[$p][$i]", "must be [x,y]")
-                val x = (pair.getOrNull(0) as? JsonPrimitive)?.intOrNull
-                val y = (pair.getOrNull(1) as? JsonPrimitive)?.intOrNull
-                if (pair.size != 2 || x !in 0..999 || y !in 0..999) throw ArgError("paths[$p][$i]", "coordinates must be 0-999")
-                toPx(x!!, screen.width) to toPx(y!!, screen.height)
+                val x = (pair.getOrNull(0) as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { kotlin.math.round(it).toInt().coerceIn(0, 999) }
+                val y = (pair.getOrNull(1) as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { kotlin.math.round(it).toInt().coerceIn(0, 999) }
+                if (pair.size != 2 || x == null || y == null) throw ArgError("paths[$p][$i]", "coordinates must be finite numbers 0-999")
+                toPx(x, screen!!.width) to toPx(y, screen.height)
             }
         }
         return ctx.action(ctx.screen.gesture(pixels, (a.int("durationMs", 50, 5000) ?: 500).toLong()))

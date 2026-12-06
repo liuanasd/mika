@@ -62,6 +62,10 @@ class ConfirmDecision(
     /** 判定放在锁屏等待之后:按此刻重新读的一屏判。 */
     suspend fun judge(tool: String, args: JsonObject, origin: Origin): Decision {
         outwardSite = null
+        val alwaysDeclared = tools.approvalRisk(tool, args)?.takeIf { it.alwaysAsk }
+        if (alwaysDeclared != null) {
+            return approve(tool, args, origin, null, alwaysDeclared, null, null, null) ?: Decision.Clear
+        }
         if (autonomous || approvals.autonomous()) {
             val target = tools.gateTarget(tool)
             if (IrreversibleDetector.needsCheck(target, args)) {
@@ -101,12 +105,24 @@ class ConfirmDecision(
     private fun outward(hit: Irreversible?, screen: ScreenSnapshot?): String? =
         if (hit?.action == IrrevAction.send || hit?.action == IrrevAction.submit) OutwardPacing.siteOf(screen?.packageName, screen?.web != null) else null
 
-    /** 写操作作用在 Mika 自己身上:屏上是 Mika,或要打开 Mika(含它的应用详情页)。 */
+    /**
+     * 写操作作用在 Mika 自己身上:屏上是 Mika,或要打开 Mika(含它的应用详情页)。
+     * 物理主屏误回到 Mika 前台时，放行目标非 Mika 本身的 [Verb.LaunchApp] 与 `HOME` 键，让模型能直接切离 Mika，避免 9 步死循环。
+     */
     private fun ownApp(tool: String, args: JsonObject, screen: ScreenSnapshot?): Boolean {
         val self = selfPackage ?: return false
         if (!tools.writesScreen(tool)) return false
-        if (screen?.packageName == self) return true
-        return listOf("package", "uri").any { k -> (args[k] as? JsonPrimitive)?.contentOrNull?.let { self in it } == true }
+        val targetsSelf = listOf("package", "uri").any { k -> (args[k] as? JsonPrimitive)?.contentOrNull?.let { self in it } == true }
+        if (targetsSelf) return true
+        if (screen?.packageName == self) {
+            val verb = tools.verb(tool)
+            if (verb == Verb.LaunchApp || verb == Verb.SwitchScreen) return false
+            if (verb == Verb.PressKey && (args["key"] as? JsonPrimitive)?.contentOrNull?.equals("HOME", ignoreCase = true) == true) {
+                return false
+            }
+            return true
+        }
+        return false
     }
 
     /** 按来源判;要花钱时核对用户的一次性同意。放行为 null。 */

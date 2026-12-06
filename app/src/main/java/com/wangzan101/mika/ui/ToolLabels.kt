@@ -25,6 +25,7 @@ class ToolLabels(private val tools: ToolIndex, private val legacy: LegacyNames =
             "打开 App" to R.string.tool_open_app,
             "接手你屏幕上的 App" to R.string.tool_take_user_app,
             "把 App 放回你的屏幕" to R.string.tool_present_to_user,
+            "切换主/副屏" to R.string.tool_switch_screen,
             "分享文字到 App" to R.string.tool_share_text,
             "分享音频到 App" to R.string.tool_share_audio,
             "分享图片到 App" to R.string.tool_share_image,
@@ -139,7 +140,113 @@ class ToolLabels(private val tools: ToolIndex, private val legacy: LegacyNames =
             "点击" to R.string.tool_tap,
             "输入文字" to R.string.tool_type,
             "清空输入框" to R.string.tool_clear,
+            "phone_describe" to R.string.tool_describe,
+            "web_describe" to R.string.tool_describe,
+            "视觉描述屏幕" to R.string.tool_describe,
+            "phone_find_visually" to R.string.tool_find_visually,
+            "web_find_visually" to R.string.tool_find_visually,
+            "视觉定位控件" to R.string.tool_find_visually,
+            "do_each" to R.string.tool_do_each,
+            "do_steps" to R.string.tool_do_steps,
+            "phone_open_link" to R.string.tool_phone_open_link,
+            "web_interact" to R.string.tool_web_interact,
+            "web_script" to R.string.tool_web_script,
+            "profile_edit" to R.string.tool_profile_edit,
+            "schedule_task" to R.string.tool_schedule_task,
+            "spawn_agent" to R.string.tool_spawn_agent,
+            "task_memory_search" to R.string.tool_task_memory_search,
+            "task_memory_timeline" to R.string.tool_task_memory_timeline,
+            "task_memory_step" to R.string.tool_task_memory_step,
+            "view_past_screens" to R.string.tool_view_past_screens,
+            "conversation_search" to R.string.tool_conversation_search,
+            "conversation_read" to R.string.tool_conversation_read,
+            "notices_read" to R.string.tool_notices_read,
+            "list_device_directory_hints" to R.string.tool_list_device_directory_hints,
+            "update_device_directory_description" to R.string.tool_update_device_directory_description,
             "wechat_send_owner" to R.string.tool_wechat_owner,
         )
+
+        /** 原始英文工具名 → 中文标签/字符串资源（供顶部胶囊等未经过 ToolDef.label 的实时状态翻译）。 */
+        val RAW_TOOL_FALLBACKS: Map<String, Pair<Int, String>> = mapOf(
+            "phone_tap" to (R.string.tool_tap to "点击"),
+            "web_tap" to (R.string.tool_tap to "点击"),
+            "tap" to (R.string.tool_tap to "点击"),
+            "phone_double_tap" to (R.string.tool_tap to "点击"),
+            "phone_screenshot" to (R.string.tool_screenshot to "截图"),
+            "web_screenshot" to (R.string.tool_screenshot to "截图"),
+            "screenshot" to (R.string.tool_screenshot to "截图"),
+            "phone_observe" to (R.string.tool_observe to "看屏幕"),
+            "web_observe" to (R.string.tool_observe to "看屏幕"),
+            "observe" to (R.string.tool_observe to "看屏幕"),
+            "phone_list_elements" to (R.string.tool_list_elements to "读取界面元素"),
+            "list_elements" to (R.string.tool_list_elements to "读取界面元素"),
+            "phone_launch_app" to (R.string.tool_open_app to "打开 App"),
+            "phone_open_app" to (R.string.tool_open_app to "打开 App"),
+            "open_app" to (R.string.tool_open_app to "打开 App"),
+            "phone_swipe" to (R.string.tool_swipe to "滑动"),
+            "swipe" to (R.string.tool_swipe to "滑动"),
+            "phone_scroll" to (R.string.tool_scroll to "滚动"),
+            "web_scroll" to (R.string.tool_scroll to "滚动"),
+            "scroll" to (R.string.tool_scroll to "滚动"),
+            "phone_scroll_find" to (R.string.tool_scroll_find to "滚动查找"),
+            "phone_type" to (R.string.tool_type to "输入文字"),
+            "web_type" to (R.string.tool_type to "输入文字"),
+            "type" to (R.string.tool_type to "输入文字"),
+            "phone_clear" to (R.string.tool_clear to "清空输入框"),
+            "phone_back" to (R.string.tool_back to "返回"),
+            "web_back" to (R.string.tool_back to "返回"),
+            "back" to (R.string.tool_back to "返回"),
+            "phone_press_key" to (R.string.tool_press_key to "按键"),
+            "phone_wait" to (R.string.tool_wait to "等待"),
+            "wait" to (R.string.tool_wait to "等待"),
+            "phone_wait_condition" to (R.string.tool_wait_condition to "等待界面条件"),
+            "phone_wait_event" to (R.string.tool_wait_event to "等待界面事件"),
+            "phone_diagnose" to (R.string.tool_diagnose to "检查屏幕"),
+            "phone_describe" to (R.string.tool_describe to "视觉描述屏幕"),
+            "web_describe" to (R.string.tool_describe to "视觉描述屏幕"),
+            "phone_find_visually" to (R.string.tool_find_visually to "视觉定位控件"),
+            "web_find_visually" to (R.string.tool_find_visually to "视觉定位控件"),
+            "phone_find_element" to (R.string.tool_find_element to "查找界面控件"),
+            "phone_extract" to (R.string.tool_extract to "提取界面数据"),
+            "phone_check_dialog" to (R.string.tool_check_dialog to "检查弹窗"),
+            "phone_gesture" to (R.string.tool_gesture to "多点手势"),
+            "phone_set_wheel" to (R.string.tool_set_wheel to "拨滚轮"),
+            "phone_system_command" to (R.string.tool_shell to "系统命令"),
+            "phone_list_apps" to (R.string.tool_list_apps to "查看已装的 App"),
+            "phone_open_link" to (R.string.tool_phone_open_link to "打开链接"),
+            "phone_run" to (R.string.tool_phone_run to "连续操作手机"),
+            "sandbox_exec" to (R.string.tool_sandbox_exec to "沙盒执行"),
+            "sandbox_read_file" to (R.string.tool_sandbox_read_file to "读取沙盒文件"),
+            "sandbox_write_file" to (R.string.tool_sandbox_write_file to "写入沙盒文件"),
+            "sandbox_sync_from_phone" to (R.string.tool_sandbox_sync_from_phone to "同步文件到沙盒"),
+            "sandbox_pull_to_phone" to (R.string.tool_sandbox_pull_to_phone to "拉取沙盒文件到手机"),
+            "take_user_app" to (R.string.tool_take_user_app to "接手你屏幕上的 App"),
+            "present_to_user" to (R.string.tool_present_to_user to "把 App 放回你的屏幕"),
+            "hand_to_user" to (R.string.tool_takeover to "请你接手"),
+            "ask_user" to (R.string.tool_ask_user to "问你一个问题"),
+            "history_read" to (R.string.tool_conversation_read to "查看对话记录"),
+            "conversation_read" to (R.string.tool_conversation_read to "查看对话记录"),
+            "conversation_search" to (R.string.tool_conversation_search to "搜索历史对话"),
+            "skill_read" to (R.string.tool_read_skill to "查看技能"),
+            "skill_find" to (R.string.tool_find_skill to "查找技能"),
+            "knowledge_read" to (R.string.tool_read_knowledge to "查看 App/网站知识"),
+            "knowledge_find" to (R.string.tool_find_knowledge to "查找 App/网站知识"),
+        )
+
+        private val RAW_TOOL_TOKEN_RE = Regex("""(?<![A-Za-z0-9_])([a-z][a-z0-9]*(?:_[a-z0-9]+)+|tap|observe|screenshot|scroll|swipe|type|back|wait)(?![A-Za-z0-9_])""")
+
+        /** 将步骤提示中的原始英文工具名（如 `phone_tap`、`phone_screenshot`）映射为本地化中文名称。 */
+        fun localizeStepLabel(raw: String, useResources: Boolean = true): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return raw
+            fun lookup(token: String): String? {
+                val pair = RAW_TOOL_FALLBACKS[token] ?: return null
+                return if (useResources) runCatching { tr(pair.first) }.getOrNull() ?: pair.second else pair.second
+            }
+            lookup(trimmed)?.let { return it }
+            return RAW_TOOL_TOKEN_RE.replace(trimmed) { match ->
+                lookup(match.value) ?: match.value
+            }
+        }
     }
 }

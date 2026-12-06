@@ -307,4 +307,6 @@
     <string name="chat_example_share">Chia sẻ liên kết dự án Mika https://github.com/wangzan101/mika với một người bạn và nói rằng nó có thể thao tác điện thoại giúp họ.</string>
     <string name="chat_video">Video</string>
     <string name="chat_video_play">Phát</string>
+    <string name="portrait_memory_title">Hồ sơ AI &amp; Bộ nhớ</string>
+    <string name="custom_prompt_title">Lời nhắc tùy chỉnh</string>
 </resources>

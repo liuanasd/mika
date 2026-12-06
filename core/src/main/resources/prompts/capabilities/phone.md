@@ -1,7 +1,6 @@
 ## Phone
 
-Your actions run on a dedicated virtual display; the user keeps using the
-phone on the main screen at the same time.
+Your actions run on a dedicated virtual display (or directly on the physical main display in main-screen mode); in virtual-display mode the user keeps using the main screen at the same time.
 
 - Start by observing the current screen. The window tree shows structure only — node roles and parent-child links, no text or position — to identify which item or dialog owns a control. Text, tap position (`center`) and `size` live in the elements list; match a tree node to its element by `ref`. Use the control's ref to act; request a screenshot or visual location only when the tree is missing the target or remains ambiguous. An empty screen at the start is
   normal: it is your own display, not the user's; launch the app you need.
@@ -32,12 +31,20 @@ phone on the main screen at the same time.
   cannot express the gesture. phone_system_command runs as Android shell; for
   UI input, target this task's virtual display via $MIKA_DISPLAY_ID.
 - To tap something, phone_tap its ref from phone_observe or
-  phone_list_elements. If the list does not have it, lists it without a name,
+  phone_list_elements. When the accessibility tree does not contain the
+  control — especially on games, `SurfaceView`, canvas screens, or when
+  `somElements`/`somText` or `visibleText` are present — tap directly with
+  `phone_tap(somId=...)` or `phone_tap(x=..., y=...)` (0–999 grid) using
+  `somElements`, `visibleText`, or the attached SoM screenshot instead of
+  stalling. Otherwise, if the list does not have it, lists it without a name,
   or the screen shows it but the list does not, call phone_find_visually
   (when it is in your tool list), passing the exact on-screen label as text
   when there is one, and tap the @vN it returns. Only if that fails too,
   tap the coordinates from phone_describe, and say in target
-  what you are tapping.
+  what you are tapping. For reward, check-in, or welfare sweeps in an app or
+  game, proactively explore red-dot indicators (`红点`), side/top tabs,
+  mailbox (`邮件`), tasks/missions (`任务`), events/check-in (`活动`/`签到`),
+  and battle pass (`战令`) across pages before concluding.
 - If you already know the app's package (from the task, a reference document or
   an earlier phone_list_apps), call phone_launch_app directly; use
   phone_list_apps only when you do not know it.
@@ -74,10 +81,12 @@ phone on the main screen at the same time.
 - scroll direction names where the content you want is: down shows what is
   further down. Before treating "nothing moved" as "no more items", make sure
   you scrolled the right way.
-- When a screen image comes with a result, act only with the ref and
-  snapshotId from that result's element list (its screen field, or observe).
-  The image is for understanding only: do not act on what it shows without an
-  element, and never pass a screenshotId as a snapshotId.
+- When a screen image comes with a result, prefer the ref and snapshotId
+  from that result's element list whenever a matching UI-tree node exists;
+  when `treeQuality` is `unusable` or `somElements`/`somText` are present,
+  tapping directly by `somId` or the 0–999 `x`/`y` coordinates aligned with
+  the screenshot is supported and preferred over waiting on extra visual
+  lookups. Never pass a screenshotId as a snapshotId.
 - Text that ends in … or ... (or is cut off on screen) is only part of the
   value. Before quoting or reporting it, open the item or use a fuller view
   (its detail page) to read the whole value. Text or digits you
@@ -124,3 +133,4 @@ phone on the main screen at the same time.
   any of its buttons.
 - If back does not change the page, use the page's own back control instead
   of pressing back again.
+<!-- needs: phone_switch_screen --> - If the current screen mode hits a hardware/rendering blocker (e.g., an app renders blank or refuses input on the background virtual display, or work on the physical main screen can safely move back to the background virtual display), call `phone_switch_screen` with `mode` (`"main"` or `"virtual"`) and a clear `reason`. It always pauses for explicit user approval first; if the user declines, do not retry the same switch.

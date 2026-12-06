@@ -84,4 +84,25 @@ class AntiRepeatAndCompactionTest {
             assertTrue(g.beforeAction("phone_scroll", scrollArgs).isEmpty())
         }
     }
+
+    @Test fun imageTrimPersistsPrefixSoSubsequentStepsStayAppendOnly() {
+        val compressor = ContextCompressor(
+            tools = TOOLS,
+            keepRecent = ContextCompressor.LEAN_KEEP_RECENT,
+            structured = true,
+            foldEvery = ContextCompressor.LEAN_FOLD_EVERY,
+            slidingWindowImages = 1,
+        )
+        val history = mutableListOf(Message(Role.User, listOf(Part.Text("持续测试前缀稳定性")), Author.User))
+        for (i in 1..3) history += toolRoundWithImage(i) // 3 images > 1 + IMAGE_CACHE_SLACK(1) -> trims and persists view
+        val afterTrim = compressor.compress(history, contextTokens = 128_000)
+        assertEquals(1, afterTrim.messages.sumOf { m -> m.parts.count { it is Part.Image } })
+        assertFalse(afterTrim.rewritten)
+
+        // Append step 4 -> prefix up to afterTrim.messages.size must stay 100% identical (append-only KV cache safe)
+        history += toolRoundWithImage(4)
+        val nextStep = compressor.compress(history, contextTokens = 128_000)
+        assertTrue(nextStep.messages.size > afterTrim.messages.size)
+        assertEquals(afterTrim.messages, nextStep.messages.subList(0, afterTrim.messages.size))
+    }
 }

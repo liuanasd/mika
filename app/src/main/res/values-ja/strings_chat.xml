@@ -309,4 +309,6 @@
     <string name="chat_example_share">Mika のプロジェクトリンク https://github.com/wangzan101/mika を友だちにシェアして、スマホを代わりに操作してくれると伝えて</string>
     <string name="chat_video">動画</string>
     <string name="chat_video_play">再生</string>
+    <string name="portrait_memory_title">AI ポートレートと記憶</string>
+    <string name="custom_prompt_title">カスタムプロンプト</string>
 </resources>

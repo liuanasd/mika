@@ -36,6 +36,17 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 internal class ScreenCapture(private val screen: AndroidScreen) {
     @Volatile private var lastSelfHealAtMs = 0L
+    private val mainFrameLock = Any()
+    private var cachedMainBitmap: android.graphics.Bitmap? = null
+    private var cachedMainCapturedAtMs = 0L
+
+    internal fun invalidateMainFrameCache() {
+        synchronized(mainFrameLock) {
+            cachedMainBitmap?.let { if (!it.isRecycled) it.recycle() }
+            cachedMainBitmap = null
+            cachedMainCapturedAtMs = 0L
+        }
+    }
 
     internal fun windows() = screen.a11y.windowsOn(screen.displayId)
     /**
@@ -49,7 +60,12 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         packages.ifEmpty { listOfNotNull(foregroundTaskPackage()) }
     }
 
-    internal fun read() = ScreenReader.read(windows(), screen.screenWidth, screen.screenHeight)
+    internal fun read() = ScreenReader.read(
+        windows(),
+        screen.screenWidth,
+        screen.screenHeight,
+        excludeRect = if (screen.mainScreenMode) OverlayExclusion.currentRect() else null,
+    )
     internal fun treeHash() = ScreenReader.hash(windows())
 
     /** 显式使用系统命令或事件工具时按需建屏;普通任务等到第一次打开 App 才建。 */
@@ -132,6 +148,21 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     companion object {
         private const val SELF_HEAL_COOLDOWN_MS = 2_000L
         private const val SELF_HEAL_SETTLE_MS = 300L
+        private const val MAIN_FRAME_CACHE_MS = 1_200L
+        private const val MAIN_BITMAP_MAX_EDGE = 1_280
+
+        internal fun downscaleMainBitmapIfNeeded(
+            raw: android.graphics.Bitmap,
+            maxEdge: Int = MAIN_BITMAP_MAX_EDGE,
+        ): android.graphics.Bitmap {
+            val (tw, th) = com.wangzan101.mika.cap.phone.display.FrameMath.computeScaledSize(
+                raw.width, raw.height, maxShortEdge = maxEdge, maxLongEdge = maxEdge,
+            )
+            if (tw >= raw.width && th >= raw.height) return raw
+            return runCatching {
+                android.graphics.Bitmap.createScaledBitmap(raw, tw, th, true).also { raw.recycle() }
+            }.getOrDefault(raw)
+        }
     }
 
     /**
@@ -161,9 +192,78 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     }.distinctUntilChanged { a, b -> a.packageName == b.packageName && a.userId == b.userId }
 
     suspend fun screenshotPng(): ByteArray? = withContext(Dispatchers.IO) {
-        // 黑图没有可用画面信息,也不能凭它区分安全窗口和合成失败;不要交给模型或 OCR。
-        if (!frameServable() || screen.frameBlack() == true) return@withContext null
+        if (screen.mainScreenMode) {
+            return@withContext captureMainJpeg()
+        }
+        // 黑/白单色无效帧不交给模型或 OCR
+        if (!frameServable() || screen.frameBlack() == true || screen.isBlankFrame() == true) return@withContext null
         screen.display.current?.latestFrameJpeg()
+    }
+
+    private suspend fun captureMainBitmap(): android.graphics.Bitmap? {
+        val now = SystemClock.uptimeMillis()
+        synchronized(mainFrameLock) {
+            val cached = cachedMainBitmap
+            if (cached != null && !cached.isRecycled && now - cachedMainCapturedAtMs <= MAIN_FRAME_CACHE_MS) {
+                val cfg = cached.config ?: android.graphics.Bitmap.Config.ARGB_8888
+                return cached.copy(cfg, false)
+            }
+        }
+        val a11yBmp = when (val shot = screen.a11y.takeMainScreenshot()) {
+            is ScreenAccessibility.MainShot.Ok -> {
+                val bmp = shot.bitmap
+                if (com.wangzan101.mika.cap.phone.display.FrameMath.isBlankFrame(bmp.width, bmp.height, bmp::getPixel)) {
+                    android.util.Log.w(AndroidScreen.TAG, "takeMainScreenshot returned blank ${bmp.width}x${bmp.height}, falling back to shell screencap")
+                    bmp.recycle()
+                    null
+                } else {
+                    android.util.Log.i(AndroidScreen.TAG, "captureMainBitmap via a11y: ${bmp.width}x${bmp.height}")
+                    bmp
+                }
+            }
+            else -> {
+                android.util.Log.w(AndroidScreen.TAG, "takeMainScreenshot failed ($shot), falling back to shell screencap")
+                null
+            }
+        }
+        val rawFresh = a11yBmp ?: run {
+            val bytes = runCatching { screen.shell.captureMainScreen() }.getOrNull() ?: return null
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also { bmp ->
+                android.util.Log.i(AndroidScreen.TAG, "captureMainBitmap via shell screencap: ${bmp.width}x${bmp.height}")
+            }
+        } ?: return null
+        val fresh = downscaleMainBitmapIfNeeded(rawFresh)
+        val doneAt = SystemClock.uptimeMillis()
+        synchronized(mainFrameLock) {
+            val cfg = fresh.config ?: android.graphics.Bitmap.Config.ARGB_8888
+            val cachedCopy = runCatching { fresh.copy(cfg, false) }.getOrNull()
+            if (cachedCopy != null) {
+                cachedMainBitmap?.let { if (!it.isRecycled) it.recycle() }
+                cachedMainBitmap = cachedCopy
+                cachedMainCapturedAtMs = doneAt
+            }
+        }
+        return fresh
+    }
+
+    private suspend fun captureMainJpeg(): ByteArray? {
+        val bmp = captureMainBitmap() ?: return null
+        var scaled: android.graphics.Bitmap? = null
+        return try {
+            if (com.wangzan101.mika.cap.phone.display.FrameMath.isBlankFrame(bmp.width, bmp.height, bmp::getPixel)) {
+                return null
+            }
+            val (tw, th) = com.wangzan101.mika.cap.phone.display.FrameMath.computeScaledSize(bmp.width, bmp.height, 540, 960)
+            val target = if (tw < bmp.width || th < bmp.height) {
+                android.graphics.Bitmap.createScaledBitmap(bmp, tw, th, true).also { scaled = it }
+            } else bmp
+            java.io.ByteArrayOutputStream().also {
+                target.compress(android.graphics.Bitmap.CompressFormat.JPEG, 60, it)
+            }.toByteArray()
+        } finally {
+            scaled?.recycle()
+            bmp.recycle()
+        }
     }
     /** 此刻能不能把 Agent 屏的最新帧交给模型:启动后还没收到新帧时不给,直到新帧到达才解除。 */
     internal fun frameServable(): Boolean = when (FrameFreshness.serve({ screen.display.current?.lastFrameAt() }, screen.frameGuardSince)) {
@@ -191,7 +291,33 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
      * (规则见 [StillFrameRead])。局部在动(动图头像、光标)不影响字的位置,照用,不再整个丢掉。
      */
     suspend fun readVisibleText(): List<VisibleTextLine>? = withContext(Dispatchers.IO) {
-        if (!screen.hasDisplay || !frameServable() || screen.frameBlack() == true) return@withContext null
+        if (!screen.hasDisplay) return@withContext null
+        if (screen.mainScreenMode) {
+            val bmp = captureMainBitmap() ?: return@withContext null
+            return@withContext try {
+                val bmpW = bmp.width
+                val bmpH = bmp.height
+                if (com.wangzan101.mika.cap.phone.display.FrameMath.isBlankFrame(bmpW, bmpH, bmp::getPixel)) {
+                    bmp.recycle()
+                    null
+                } else {
+                    val (dispW, dispH) = OverlayExclusion.mainDisplaySize(screen.a11y)
+                    val rotDeg = DisplayRotationMath.ocrRotationDegrees(
+                        bmpW, bmpH, dispW, dispH, OverlayExclusion.mainDisplayRotation(screen.a11y),
+                    )
+                    val raw = PhoneOcr.read(bmp, rotDeg)
+                    val (logicalW, logicalH) = DisplayRotationMath.logicalSizeForRotation(bmpW, bmpH, rotDeg)
+                    val (physW, physH) = if ((dispW > dispH) == (logicalW > logicalH)) dispW to dispH else dispH to dispW
+                    val r = OverlayExclusion.currentRect()
+                    val excludeBounds = if (r.isEmpty) null else RectBounds(r.left, r.top, r.right, r.bottom)
+                    OverlayExclusion.filterOutExcludedOcrLines(raw, physW, physH, excludeBounds)
+                }
+            } catch (t: Throwable) {
+                bmp.recycle()
+                throw t
+            }
+        }
+        if (!frameServable() || screen.frameBlack() == true || screen.isBlankFrame() == true) return@withContext null
         StillFrameRead.read(SystemClock::uptimeMillis, { delay(it) }, screen::frameSignature) {
             screen.display.current?.latestFrameBitmap()?.let { PhoneOcr.read(it) }
         }

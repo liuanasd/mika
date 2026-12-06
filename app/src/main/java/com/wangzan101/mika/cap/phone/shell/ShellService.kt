@@ -649,6 +649,33 @@ class ShellService(
         all.forEach { it.release() }
     }
 
+    override fun hasDisplay(displayId: Int): Boolean = synchronized(displays) {
+        val vd = displays[displayId] ?: return@synchronized false
+        vd.display != null && vd.surface?.isValid == true
+    }
+
+    override fun startAppOnMain(packageName: String, cold: Boolean): Int =
+        launchOnMainDisplay(packageName, cold)
+
+    override fun captureMainScreen(): ByteArray? = try {
+        val p = ProcessBuilder("screencap", "-d", "${Display.DEFAULT_DISPLAY}", "-p").start()
+        val collector = com.wangzan101.mika.cap.OutputCollector(12 * 1024 * 1024)
+        val reader = Thread { runCatching { p.inputStream.use(collector::drain) } }.apply { isDaemon = true; start() }
+        val ok = p.waitFor(5, TimeUnit.SECONDS)
+        if (!ok) p.destroyForcibly()
+        reader.join(READER_JOIN_MS)
+        if (ok && p.exitValue() == 0) collector.snapshot().first.takeIf { it.isNotEmpty() } else null
+    } catch (t: Throwable) {
+        Log.w(TAG, "captureMainScreen failed", t)
+        null
+    }
+
+    override fun injectMainStroke(xs: IntArray, ys: IntArray, times: LongArray): Boolean =
+        sendStrokeUnchecked(Display.DEFAULT_DISPLAY, xs, ys, times)
+
+    override fun injectMainKey(keyCode: Int): Boolean =
+        sendKey(Display.DEFAULT_DISPLAY, keyCode)
+
     override fun destroy() {
         releaseAll()
         exitProcess(0)

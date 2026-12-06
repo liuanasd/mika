@@ -97,4 +97,24 @@
     <string name="tool_sms_send">Kirim SMS</string>
     <string name="tool_take_user_app">Ambil alih aplikasi di layarmu</string>
     <string name="tool_present_to_user">Kembalikan aplikasi ke layarmu</string>
+    <string name="tool_switch_screen">Ganti layar utama/virtual</string>
+    <string name="tool_describe">Jelaskan layar secara visual</string>
+    <string name="tool_find_visually">Cari elemen secara visual</string>
+    <string name="tool_do_each">Proses tiap item</string>
+    <string name="tool_do_steps">Jalankan langkah sekaligus</string>
+    <string name="tool_phone_open_link">Buka tautan sistem</string>
+    <string name="tool_web_interact">Berinteraksi dengan halaman web</string>
+    <string name="tool_web_script">Jalankan skrip web</string>
+    <string name="tool_profile_edit">Perbarui profil pengguna</string>
+    <string name="tool_schedule_task">Kelola tugas terjadwal</string>
+    <string name="tool_spawn_agent">Mulai subtugas</string>
+    <string name="tool_task_memory_search">Cari riwayat tugas</string>
+    <string name="tool_task_memory_timeline">Lihat linimasa tugas</string>
+    <string name="tool_task_memory_step">Lihat langkah tugas</string>
+    <string name="tool_view_past_screens">Lihat tangkapan layar sebelumnya</string>
+    <string name="tool_conversation_search">Cari percakapan sebelumnya</string>
+    <string name="tool_conversation_read">Baca percakapan sebelumnya</string>
+    <string name="tool_notices_read">Baca catatan notifikasi</string>
+    <string name="tool_list_device_directory_hints">Lihat catatan direktori</string>
+    <string name="tool_update_device_directory_description">Perbarui catatan direktori</string>
 </resources>

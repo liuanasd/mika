@@ -36,6 +36,59 @@ internal fun AndroidScreen.resolve(ref: String, snapshotId: String): Pair<Access
     }
 }
 
+internal sealed interface ResolvedTapTarget {
+    data class Node(val node: AccessibilityNodeInfo, val relocatedTo: String?) : ResolvedTapTarget
+    data class FallbackPoint(val pxX: Int, val pxY: Int, val label: String) : ResolvedTapTarget
+}
+
+internal fun AndroidScreen.resolveTapTarget(ref: String, snapshotId: String): ResolvedTapTarget? {
+    resolve(ref, snapshotId)?.let { (node, relocated) ->
+        return ResolvedTapTarget.Node(node, relocated)
+    }
+    val l = ids.lookup(ref, snapshotId)
+    val (entry, snapshot) = when (l) {
+        is NodeIds.Lookup.Current -> l.entry to l.snapshot
+        is NodeIds.Lookup.Old -> l.entry to l.snapshot
+        is NodeIds.Lookup.Unknown -> return null
+    }
+    val now = read()
+    val origPkg = snapshot.entries.firstOrNull()?.node?.packageName?.toString()
+    if (origPkg != null && now.topPackage != null && origPkg != now.topPackage) return null
+    val w = screenWidth.coerceAtLeast(1)
+    val h = screenHeight.coerceAtLeast(1)
+    val softCand = com.wangzan101.mika.core.screen.uistate.UiTreeNoiseFilter.findSoftCandidate(
+        target = entry.element,
+        candidates = now.entries.map { it.element },
+        width = w,
+        height = h,
+    )
+    if (softCand != null) {
+        now.entries.firstOrNull { it.element.ref == softCand.ref }?.let {
+            return ResolvedTapTarget.Node(it.node, it.element.name.ifBlank { entry.element.name })
+        }
+    }
+    val oldSnap = com.wangzan101.mika.core.screen.uistate.ScreenSnapshot(
+        snapshotId = snapshot.id,
+        packageName = origPkg,
+        elements = snapshot.entries.map { it.element },
+        width = w,
+        height = h,
+    )
+    val nowSnap = com.wangzan101.mika.core.screen.uistate.ScreenSnapshot(
+        snapshotId = "now",
+        packageName = now.topPackage,
+        elements = now.entries.map { it.element },
+        width = w,
+        height = h,
+    )
+    if (com.wangzan101.mika.core.screen.uistate.UiTreeNoiseFilter.isPageSteady(oldSnap, nowSnap) &&
+        entry.locator.centerX in 0..w && entry.locator.centerY in 0..h
+    ) {
+        return ResolvedTapTarget.FallbackPoint(entry.locator.centerX, entry.locator.centerY, entry.element.name)
+    }
+    return null
+}
+
 /** 节点还在,且类型、名字、资源 ID、位置都和快照时一样(列表复用后同一个节点可能换了内容)。 */
 internal fun AndroidScreen.unchanged(entry: NodeEntry): Boolean {
     val n = entry.node

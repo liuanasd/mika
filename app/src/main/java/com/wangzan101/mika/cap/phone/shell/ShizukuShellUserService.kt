@@ -216,6 +216,19 @@ class ShizukuShellUserService : IMikaShell.Stub {
     override fun resizeDisplay(displayId: Int, surface: Surface, width: Int, height: Int, dpi: Int): Boolean =
         delegate.resizeDisplay(displayId, surface, width, height, dpi)
 
+    override fun hasDisplay(displayId: Int): Boolean = delegate.hasDisplay(displayId)
+
+    override fun startAppOnMain(packageName: String, cold: Boolean): Int =
+        delegate.startAppOnMain(packageName, cold)
+
+    override fun captureMainScreen(): ByteArray? = delegate.captureMainScreen()
+
+    override fun injectMainStroke(xs: IntArray, ys: IntArray, times: LongArray): Boolean =
+        delegate.injectMainStroke(xs, ys, times)
+
+    override fun injectMainKey(keyCode: Int): Boolean =
+        delegate.injectMainKey(keyCode)
+
     override fun destroy() {
         runCatching { delegate.releaseAll() }
         exitProcess(0)

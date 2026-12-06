@@ -374,4 +374,6 @@
     <string name="chat_example_share">شارك رابط مشروع Mika https://github.com/wangzan101/mika مع صديق، وأخبره أنه يستطيع تشغيل الهاتف نيابةً عنه.</string>
     <string name="chat_video">فيديو</string>
     <string name="chat_video_play">تشغيل</string>
+    <string name="portrait_memory_title">ملف AI والذاكرة</string>
+    <string name="custom_prompt_title">الموجه المخصص</string>
 </resources>

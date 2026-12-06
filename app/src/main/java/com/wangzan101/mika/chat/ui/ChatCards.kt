@@ -48,6 +48,7 @@ import com.wangzan101.mika.ui.components.ButtonKind
 import com.wangzan101.mika.ui.components.ButtonSize
 import com.wangzan101.mika.ui.components.MikaButton
 import com.wangzan101.mika.ui.components.MikaCard
+import com.wangzan101.mika.ui.components.ResultFaceBadge
 import com.wangzan101.mika.ui.components.cardSurface
 import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaShapes
@@ -161,6 +162,22 @@ internal fun StatusCard(
                 stateKey = key,
                 openRun = runId?.let { id -> openRun?.let { fn -> { fn(id) } } },
             )
+            if (ex != null && (runId != null || ex.activities.isNotEmpty())) {
+                Row(
+                    Modifier.padding(start = 2.dp, bottom = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ResultFaceBadge(
+                        success = true,
+                        size = 17.dp,
+                        tint = MikaTheme.colors.ok,
+                        fillColor = MikaTheme.colors.okSoft,
+                        animKey = "$key-done",
+                    )
+                    Text("已完成", style = MikaType.Caption, fontWeight = FontWeight.SemiBold, color = MikaTheme.colors.ok)
+                }
+            }
             AnswerArea(key, status.answer, Modifier.answerSurface()) {
                 Column {
                     status.unverifiedLine?.let { line ->
@@ -188,11 +205,17 @@ internal fun StatusCard(
                 openRun = runId?.let { id -> openRun?.let { fn -> { fn(id) } } },
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.size(8.dp).background(MikaTheme.colors.bad, CircleShape))
+                ResultFaceBadge(
+                    success = false,
+                    size = 18.dp,
+                    tint = MikaTheme.colors.bad,
+                    fillColor = MikaTheme.colors.badSoft,
+                    animKey = "$key-fail",
+                )
                 Text(stringResource(R.string.chat_not_done), style = MikaType.BodyStrong, color = MikaTheme.colors.ink)
             }
             MarkdownText(status.reason, AnswerText.copy(color = MikaTheme.colors.ink), Modifier.padding(top = 6.dp).answerSurface())
-            RecoveryActions(runId, recover)
+            RecoveryActions(runId, recover, ex?.goal)
         }
         // 停止后补上的交代当作这一轮的回答,排在「已停止」下面;还在写时一行小字
         is ExchangeStatus.Cancelled -> Column(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
@@ -260,41 +283,60 @@ internal fun GeneratedAudioCards(audios: List<com.wangzan101.mika.core.agent.Gen
     }
 }
 
-/** 这一轮生成的视频:首帧封面、时长、点开用系统播放器。 */
+/** 这一轮生成的视频:优先内嵌播放器播放（支持封面/时长/进度/静音/全屏/相册保存/分享），无对话编号时回退系统播放器。 */
 @Composable
-internal fun GeneratedVideoCards(videos: List<com.wangzan101.mika.core.agent.GeneratedVideo>, vm: ChatViewModel) {
+internal fun GeneratedVideoCards(
+    videos: List<com.wangzan101.mika.core.agent.GeneratedVideo>,
+    vm: ChatViewModel,
+    conversationId: String? = null,
+) {
     val c = MikaTheme.colors
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         videos.forEach { v ->
-            val poster by produceState<android.graphics.Bitmap?>(null, v.path) { value = vm.loadVideoPoster(v.path) }
-            Row(
-                Modifier.fillMaxWidth().cardSurface(c, MikaShapes.Card).clip(MikaShapes.Card)
-                    .clickable(role = Role.Button) { vm.playVideo(v.path) }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Box(
-                    Modifier.size(64.dp, 40.dp).background(c.neutralSoft, FileTileShape).clip(FileTileShape),
-                    contentAlignment = Alignment.Center,
+            if (conversationId != null) {
+                InlineVideoCard(
+                    source = InlineVideoSource.Workspace(
+                        conversationId = conversationId,
+                        path = v.path,
+                        displayName = v.path.substringAfterLast('/'),
+                        durationHintMs = v.durationMs,
+                        widthHint = v.width,
+                        heightHint = v.height,
+                        titleHint = v.prompt?.lineSequence()?.firstOrNull()?.take(80),
+                    ),
+                    maxWidth = 320.dp,
+                )
+            } else {
+                val poster by produceState<android.graphics.Bitmap?>(null, v.path) { value = vm.loadVideoPoster(v.path) }
+                Row(
+                    Modifier.fillMaxWidth().cardSurface(c, MikaShapes.Card).clip(MikaShapes.Card)
+                        .clickable(role = Role.Button) { vm.playVideo(v.path) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    val frame = poster
-                    if (frame != null) Image(frame.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                    else Icon(MikaIcons.Camera, null, Modifier.size(20.dp), tint = c.ink)
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        v.prompt?.lineSequence()?.firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
-                            ?: stringResource(R.string.chat_video),
-                        style = FileName, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        listOfNotNull(
-                            v.durationMs?.let { secondsLabel(it) },
-                            v.width.takeIf { it > 0 }?.let { w -> "$w×${v.height}" },
-                            stringResource(R.string.chat_video_play),
-                        ).joinToString(" · "),
-                        style = FileMeta, color = c.ink3, maxLines = 1,
-                    )
+                    Box(
+                        Modifier.size(64.dp, 40.dp).background(c.neutralSoft, FileTileShape).clip(FileTileShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val frame = poster
+                        if (frame != null) Image(frame.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        else Icon(MikaIcons.Camera, null, Modifier.size(20.dp), tint = c.ink)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            v.prompt?.lineSequence()?.firstOrNull()?.take(80)?.takeIf { it.isNotBlank() }
+                                ?: stringResource(R.string.chat_video),
+                            style = FileName, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            listOfNotNull(
+                                v.durationMs?.let { secondsLabel(it) },
+                                v.width.takeIf { it > 0 }?.let { w -> "$w×${v.height}" },
+                                stringResource(R.string.chat_video_play),
+                            ).joinToString(" · "),
+                            style = FileMeta, color = c.ink3, maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -308,14 +350,16 @@ private fun secondsLabel(ms: Long): String {
 
 /** 终态后旧现场已经释放:两个按钮都开新运行,区别只是是否沿用摘要里的已确认进度。 */
 @Composable
-private fun RecoveryActions(runId: String?, recover: (Boolean) -> Unit) {
-    if (runId == null) return
+private fun RecoveryActions(runId: String?, recover: (Boolean) -> Unit, goal: String? = null) {
+    if (runId == null && goal.isNullOrBlank()) return
     Row(
         Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(top = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         CardButton(stringResource(R.string.chat_restart_task), onClick = { recover(false) })
-        CardButton(stringResource(R.string.chat_resume_checkpoint), primary = true, onClick = { recover(true) })
+        if (runId != null) {
+            CardButton(stringResource(R.string.chat_resume_checkpoint), primary = true, onClick = { recover(true) })
+        }
     }
 }
 
@@ -373,24 +417,35 @@ internal fun FileCards(files: List<SharedFile>) {
     val c = MikaTheme.colors
     Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (f in files) {
-            Row(
-                Modifier.fillMaxWidth().cardSurface(c, MikaShapes.Card).clip(MikaShapes.Card)
-                    .clickable(onClickLabel = stringResource(R.string.chat_open), role = Role.Button) { openShared(context, f) }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.size(36.dp).background(c.neutralSoft, FileTileShape), contentAlignment = Alignment.Center) {
-                    Icon(MikaIcons.Doc, null, Modifier.size(20.dp), tint = c.ink)
+            if (AttachmentMessage.isVideo(f.name) && f.uri.isNotBlank()) {
+                InlineVideoCard(
+                    source = InlineVideoSource.Content(
+                        uri = Uri.parse(f.uri),
+                        displayName = f.name,
+                        sizeHint = ChatViewModel.sizeLabel(f.size),
+                    ),
+                    maxWidth = 320.dp,
+                )
+            } else {
+                Row(
+                    Modifier.fillMaxWidth().cardSurface(c, MikaShapes.Card).clip(MikaShapes.Card)
+                        .clickable(onClickLabel = stringResource(R.string.chat_open), role = Role.Button) { openShared(context, f) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(36.dp).background(c.neutralSoft, FileTileShape), contentAlignment = Alignment.Center) {
+                        Icon(MikaIcons.Doc, null, Modifier.size(20.dp), tint = c.ink)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(f.name, style = FileName, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${ChatViewModel.sizeLabel(f.size)} · ${f.savedAs.substringBeforeLast('/')}",
+                            style = FileMeta, color = c.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    DirectionalIcon(MikaIcons.Chevron, null, Modifier.size(MikaSize.SmallIcon), tint = c.ink3)
                 }
-                Column(Modifier.weight(1f)) {
-                    Text(f.name, style = FileName, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        "${ChatViewModel.sizeLabel(f.size)} · ${f.savedAs.substringBeforeLast('/')}",
-                        style = FileMeta, color = c.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                DirectionalIcon(MikaIcons.Chevron, null, Modifier.size(MikaSize.SmallIcon), tint = c.ink3)
             }
         }
     }

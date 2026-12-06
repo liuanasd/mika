@@ -214,6 +214,7 @@ class TaskRun(
     internal var workflowAttemptId: String? = null
     /** 前台派活时附的补充说明;进任务上下文时是 Mika 的说明,不是用户原话。没有为 null。 */
     internal var brief: String? = null
+    @Volatile internal var executionMode: com.wangzan101.mika.core.run.ExecutionMode = com.wangzan101.mika.core.run.ExecutionMode.VirtualDisplay
     internal var channelPeer: ChannelPeer? = null
     internal var channelMessageId: String? = null
     /** 主循环已经给出结局的时间；与结果实际发出之间的耗时用于定位渠道回传延迟。 */
@@ -276,6 +277,7 @@ class TaskRun(
         kit = { kit }, env = env, memoryRuntime = memoryRuntime, snapshot = { modelSnapshot },
         routeStore = routeStore,
         workflowAttemptId = { workflowAttemptId }, noticeTainted = { noticeTainted }, provenance = { provenance },
+        injectedMistakeIds = { injectedMistakeIds },
     )
     /** 手机侧运行时(浮层声音、静音、目标监视、浏览器页触摸暂停)。 */
     internal val phoneRuntime = PhoneRuntime(
@@ -355,11 +357,26 @@ class TaskRun(
     }
 
     fun resume() {
-        if (manualControl.state.value == com.wangzan101.mika.core.run.ManualControl.State.Manual) {
+        manualControl.resumeAfterSteer()
+        if (manualControl.state.value in setOf(
+                com.wangzan101.mika.core.run.ManualControl.State.Requesting,
+                com.wangzan101.mika.core.run.ManualControl.State.Manual,
+            )
+        ) {
             scope.launch { continueAfterScreenControl() }
-            return
         }
         runControl.resume()
+    }
+
+    /** 用户明确点击「切到主屏继续」时，尽量原地把正在跑的任务切到物理主屏继续执行，避免打断当前会话进度。 */
+    internal fun switchToMainScreenByUser(): Boolean {
+        val screen = phone?.screen ?: return false
+        if (job?.isActive != true) return false
+        scope.launch {
+            runCatching { screen.switchScreen(toMainScreen = true, carryCurrentApp = true) }
+            resume()
+        }
+        return true
     }
     private fun takeoverAction(action: suspend (Takeover) -> Boolean) {
         val current = takeover ?: return
@@ -389,7 +406,13 @@ class TaskRun(
     fun cancelAsk(askId: String): Boolean = runControl.cancelAsk(askId)
 
     /** 同一对话在任务进行中的新原话，交给下一次模型步；准备阶段也会先排在 Inbox。 */
-    fun steer(text: String, messageId: String = UUID.randomUUID().toString()) = steerCoordinator.steer(text, messageId)
+    fun steer(text: String, messageId: String = UUID.randomUUID().toString()) {
+        steerCoordinator.steer(text, messageId)
+        val k = kit
+        if (!noticeTainted && k != null && !k.agent.carriedObserved) {
+            memoryRuntime.onExplicitUtteranceObserved(conversationId, text, k.light ?: k.model)
+        }
+    }
 
     /** 远程追加只归当前任务;与状态发布互斥,收件箱再原子核对是否已经结束/取消。 */
     fun steerRemote(text: String): String? = steerCoordinator.steerRemote(text)
@@ -688,6 +711,7 @@ class TaskRun(
         phone = null
         // 屏释放后、对外报结束前清掉:界面看到任务结束时已经没有屏了
         runState._displayId.value = -1
+        service.taskState.setMainScreenActive(false)
         // 屏放了座位一起放(onEnded 里还会再放一次,重复放无害):不然两个用手机的任务同时收尾,
         // 各自回锁时都看见对方还占着座位而都等,手机就一直不回锁
         service.center.seats.release(key)
@@ -740,7 +764,8 @@ class TaskRun(
             val web = assembleWeb(a, ph)
             if (conditionCheck && web == null) return TaskState.Failed(tr(R.string.fail_no_web), FailKind.Environment)
             lendPage(a, m, ph, web)
-            val pr = assemblePrompt(a, priorTurns)
+            val pr = assemblePrompt(a, priorTurns, mem.portraitText, mem.mistakePromptText)
+            injectedMistakeIds = mem.mistakeIds
             val t = assembleTools(a, m, ph, mem, rec, pr, web)
             val agent = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)
             assembleTakeover(a, agent, ph, t)
@@ -754,6 +779,7 @@ class TaskRun(
 
     @Volatile internal var handoverRef: Takeover? = null
     @Volatile private var sideScope: CoroutineScope? = null
+    @Volatile private var injectedMistakeIds: List<String> = emptyList()
 
     /** 任务收尾后判结局、学东西要用的;[execute] 里填上。 */
     @Volatile internal var kit: LearnKit? = null

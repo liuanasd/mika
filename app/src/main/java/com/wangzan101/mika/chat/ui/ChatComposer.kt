@@ -3,9 +3,21 @@ package com.wangzan101.mika.chat.ui
 import com.wangzan101.mika.cap.sandbox.AttachmentFailure
 import com.wangzan101.mika.cap.sandbox.AttachmentFailureReason
 import com.wangzan101.mika.core.agent.QuoteMessage
+import com.wangzan101.mika.core.run.ExecutionMode
+import com.wangzan101.mika.ui.components.LocalMikaHazeState
 import com.wangzan101.mika.ui.components.keepsKeyboard
+import com.wangzan101.mika.ui.components.mikaFrostedGlass
 import com.wangzan101.mika.ui.components.pageBackground
+import com.wangzan101.mika.ui.theme.MikaShapes
+import dev.chrisbanes.haze.HazeState
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -50,9 +62,11 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.ui.components.GlassBackdrop
@@ -142,6 +156,13 @@ internal fun Composer(
     onTaskDetail: (String) -> Unit = {},
     /** 进度条里等手机座位的那一行:跳到占着手机的对话。 */
     onTaskJump: (String) -> Unit = {},
+    executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
+    explicitExecutionMode: Boolean = false,
+    computeSandboxEnabled: Boolean = false,
+    onSelectExecutionMode: (ExecutionMode) -> Unit = {},
+    onCycleExecutionMode: () -> Unit = {},
+    onClearExecutionMode: () -> Unit = {},
+    hazeState: HazeState? = LocalMikaHazeState.current,
 ) {
     val c = MikaTheme.colors
     var fieldFocused by remember { mutableStateOf(false) }
@@ -227,6 +248,34 @@ internal fun Composer(
                 val title = if (busy && !steerTarget.isNullOrBlank()) stringResource(R.string.voice_steer_to, steerTarget)
                 else stringResource(R.string.voice_listening)
                 VoiceFloat(vh, vState, title, backdrop, reduceMotion)
+            }
+            val slashMenuVisible = SlashMode.shouldShowMenu(text) && !busy && !working
+            AnimatedVisibility(
+                visible = slashMenuVisible,
+                enter = slideInVertically(
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+                ) { it / 2 } + fadeIn(),
+                exit = slideOutVertically { it / 3 } + fadeOut(),
+            ) {
+                SlashModeMenu(
+                    items = SlashMode.availableItems(computeSandboxEnabled, text),
+                    hazeState = hazeState,
+                    onPick = { item ->
+                        fieldValue = TextFieldValue("")
+                        onText("")
+                        onSelectExecutionMode(item.mode)
+                        field.requestFocus()
+                    },
+                )
+            }
+            val showModeCapsule = explicitExecutionMode || executionMode != ExecutionMode.VirtualDisplay
+            AnimatedVisibility(visible = showModeCapsule) {
+                ExecutionModeChip(
+                    mode = executionMode,
+                    onCycle = onCycleExecutionMode,
+                    onClear = onClearExecutionMode,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
             }
             Box(Modifier.fillMaxWidth()) {
             // 实底卡片:半透明玻璃在两行身后衬的底不一致会显出两个色,输入栏不走高斯模糊
@@ -317,6 +366,94 @@ internal fun Composer(
             if (vh != null) VoiceBarCover(vh, vState, reduceMotion, Modifier.matchParentSize())
             }
             if (vh != null) VoiceSheetHost(vh, onPickSpeech, onOpenVoicePacks)
+        }
+    }
+}
+
+@Composable
+private fun SlashModeMenu(
+    items: List<SlashModeItem>,
+    hazeState: HazeState?,
+    onPick: (SlashModeItem) -> Unit,
+) {
+    val c = MikaTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .keepsKeyboard()
+            .padding(bottom = 8.dp)
+            .testTag("slash-mode-menu")
+            .mikaFrostedGlass(state = hazeState, shape = MikaShapes.Card)
+            .padding(vertical = 6.dp, horizontal = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        items.forEach { item ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(MikaShapes.Chip)
+                    .clickable(onClickLabel = "${item.command} ${item.title}") { onPick(item) }
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(MikaShapes.Pill)
+                        .background(c.accentSoft)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(item.command, style = MikaType.Caption, fontWeight = FontWeight.SemiBold, color = c.accent)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(item.title, style = MikaType.BodyStrong, color = c.ink, maxLines = 1)
+                    Text(item.subtitle, style = MikaType.Caption, color = c.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExecutionModeChip(
+    mode: ExecutionMode,
+    onCycle: () -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = MikaTheme.colors
+    val accent = when (mode) {
+        ExecutionMode.MainScreen -> c.accent
+        ExecutionMode.ComputeSandbox -> c.ok
+        ExecutionMode.VirtualDisplay -> c.ink2
+    }
+    Row(
+        modifier = modifier
+            .keepsKeyboard()
+            .testTag("execution-mode-chip")
+            .clip(MikaShapes.Pill)
+            .background(accent.copy(alpha = 0.12f))
+            .clickable(onClick = onCycle)
+            .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(Modifier.size(7.dp).background(accent, CircleShape))
+        Text(
+            "${SlashMode.shortCommand(mode)} · ${SlashMode.badgeLabel(mode)} · 点击切换",
+            style = MikaType.Caption,
+            fontWeight = FontWeight.SemiBold,
+            color = accent,
+            maxLines = 1,
+        )
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onClear),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(MikaIcons.Close, "取消模式", Modifier.size(12.dp), tint = accent)
         }
     }
 }

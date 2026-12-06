@@ -25,6 +25,7 @@ import com.wangzan101.mika.core.agent.QuoteMessage
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.learn.memory.MemoryItem
 import com.wangzan101.mika.core.learn.memory.MemoryNote
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.learn.skills.SkillNote
 import com.wangzan101.mika.memory.RunNotes
@@ -182,6 +183,8 @@ class ChatViewModel(
     internal val workspaceResolver: WorkspaceResolver? = null,
     /** 对话主模型的只读目录;未注入时(旧测试/预览)不显示模型入口。 */
     internal val mainModels: MainModelCatalog? = null,
+    /** 是否已启用并通过自检计算沙盒（决定 `/` 快捷菜单是否显示 `/沙盒`）。 */
+    internal val computeSandboxEnabled: () -> Boolean = { false },
     /** 聊天走前台:打的字交给这条会话的前台,派出的任务挂成卡片;没给时(只在测试里)照旧直接开任务。 */
     desk: DeskChatDeps? = null,
 ) {
@@ -509,6 +512,29 @@ class ChatViewModel(
     // ChatSendOps
     fun quote(from: QuoteMessage.From, text: String) = sending.quote(from, text)
     fun clearQuote() = sending.clearQuote()
+    fun selectExecutionMode(mode: ExecutionMode, clearSlashInput: Boolean = true) {
+        _ui.update { current ->
+            val cleaned = if (clearSlashInput && SlashMode.shouldShowMenu(current.input)) "" else current.input
+            current.copy(input = cleaned, executionMode = mode, explicitExecutionMode = true)
+        }
+    }
+    fun cycleExecutionMode() {
+        val sandboxOn = computeSandboxEnabled()
+        _ui.update { current ->
+            current.copy(
+                executionMode = SlashMode.nextMode(current.executionMode, sandboxOn),
+                explicitExecutionMode = true,
+            )
+        }
+    }
+    fun clearExecutionMode() {
+        _ui.update { it.copy(executionMode = ExecutionMode.VirtualDisplay, explicitExecutionMode = false) }
+    }
+    fun startInMode(goal: String, mode: ExecutionMode, conversationId: String? = null) {
+        val targetId = conversationId ?: _ui.value.conversationId ?: store.activeOrLatestId(respectFresh = true) ?: store.newConversation()
+        _ui.update { it.copy(executionMode = mode, explicitExecutionMode = true) }
+        actions.start(goal, targetId, mode)
+    }
     fun send(text: String, check: Prerequisites.Check): Boolean = sending.send(text, check)
     fun startQueued() = sending.startQueued()
     fun cancelQueued(id: String): Boolean = sending.cancelQueued(id)

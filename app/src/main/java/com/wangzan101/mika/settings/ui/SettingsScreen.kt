@@ -344,6 +344,8 @@ fun SettingsScreen(
             onSplashSkip = { flags.setSplashSkip(it); splashSkip = it },
             autoArchiveDays = autoArchiveDays,
             onOpenAutoArchive = { editingAutoArchive = true },
+            onOpenPortraitMemory = { page = SettingsPage.PortraitMemory },
+            onOpenCustomPrompt = { page = SettingsPage.CustomPrompt },
             onOpenMemory = onOpenMemory,
             onOpenBackup = { page = SettingsPage.Backup },
             onOpenPause = { page = SettingsPage.Pause },
@@ -450,6 +452,8 @@ fun SettingsScreen(
         SettingsPage.EnvVars -> EnvVarSettingsScreen(remember { com.wangzan101.mika.settings.EnvVarStore.get(context) }, onBack = back)
         SettingsPage.Sandbox -> SandboxScreen(onBack = back)
         SettingsPage.ComputeSandbox -> ComputeSandboxScreen(onBack = back)
+        SettingsPage.PortraitMemory -> PortraitMemoryScreen(onBack = back)
+        SettingsPage.CustomPrompt -> CustomPromptScreen(onBack = back)
         SettingsPage.Recovery -> RecoveryScreen(
             onBack = back, onOpenSelfCheck = { page = SettingsPage.SelfCheck }, scrollState = pageScrolls.of(SettingsPage.Recovery),
         )
@@ -585,6 +589,8 @@ internal fun SettingsContent(
     /** 此刻选的界面语言,写在「语言与外观」一行的右边。 */
     language: AppLanguage = AppLanguage.System,
     onOpenLanguage: () -> Unit = {},
+    onOpenPortraitMemory: (() -> Unit)? = null,
+    onOpenCustomPrompt: (() -> Unit)? = null,
     onOpenMemory: (() -> Unit)? = null,
     onOpenBackup: (() -> Unit)? = null,
     /** 「暂停 Mika」页的入口;暂停着时首页这一行写「已暂停」。 */
@@ -687,6 +693,15 @@ internal fun SettingsContent(
                     RowChevron()
                 }
             }
+            onOpenCustomPrompt?.let { openPrompt ->
+                val customStore = (LocalContext.current.applicationContext as? com.wangzan101.mika.MikaApp)?.customPrompt
+                val promptConfig = customStore?.config?.collectAsState()?.value
+                val presetName = promptConfig?.activePreset?.displayName ?: if (promptConfig != null) "自定义" else null
+                ListRow(MikaIcons.Spark, stringResource(R.string.custom_prompt_title), onClick = openPrompt) {
+                    if (presetName != null) RowValue(presetName)
+                    RowChevron()
+                }
+            }
             val (notifText, notifTone) = StatusCopy.notificationSummary(status.notificationOverview().summary)
             ListRow(MikaIcons.Bell, StatusCopy.NOTIFICATIONS, onClick = onOpenNotifications) {
                 RowValue(notifText, notifTone)
@@ -708,16 +723,32 @@ internal fun SettingsContent(
 
         GroupLabel(stringResource(R.string.settings_data))
         GroupCard {
+            var firstData = true
+            fun takeData(): Boolean = firstData.also { firstData = false }
+            onOpenPortraitMemory?.let { openPortrait ->
+                val portraitApp = LocalContext.current.applicationContext as? com.wangzan101.mika.MikaApp
+                val charCount by androidx.compose.runtime.produceState(0, portraitApp) {
+                    value = portraitApp?.let {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            runCatching { it.memory.portraitStore().coreCharCount() }.getOrDefault(0)
+                        }
+                    } ?: 0
+                }
+                ListRow(MikaIcons.Spark, stringResource(R.string.portrait_memory_title), first = takeData(), onClick = openPortrait) {
+                    RowValue("$charCount / 500 字")
+                    RowChevron()
+                }
+            }
             onOpenMemory?.let {
-                ListRow(MikaIcons.Heart, stringResource(R.string.memory_and_skills), first = true, onClick = it) { RowChevron() }
+                ListRow(MikaIcons.Heart, stringResource(R.string.memory_and_skills), first = takeData(), onClick = it) { RowChevron() }
             }
             onOpenBackup?.let {
-                ListRow(MikaIcons.Archive, stringResource(R.string.backup_title), first = onOpenMemory == null, onClick = it) { RowChevron() }
+                ListRow(MikaIcons.Archive, stringResource(R.string.backup_title), first = takeData(), onClick = it) { RowChevron() }
             }
             ListRow(
                 MikaIcons.Archive,
                 stringResource(R.string.settings_auto_archive),
-                first = onOpenMemory == null && onOpenBackup == null,
+                first = takeData(),
                 onClick = onOpenAutoArchive,
             ) {
                 RowValue(

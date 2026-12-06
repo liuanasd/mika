@@ -10,6 +10,7 @@ import com.wangzan101.mika.core.learn.memory.*
 import com.wangzan101.mika.core.model.ModelRole
 import com.wangzan101.mika.core.model.ModelSession
 import com.wangzan101.mika.core.personal.*
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.core.run.RunPhase
 import com.wangzan101.mika.takeover.Takeover
 import com.wangzan101.mika.task.TaskRun
@@ -68,10 +69,12 @@ class PersonalRuntime(private val app: MikaApp) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val store = FilePersonalStore(File(app.filesDir, "personal/main-v1.json"))
     private val replays by lazy { PersonalReplayStore(File(app.filesDir, "personal/replays")) }
+    @Volatile private var pendingExecutionMode: ExecutionMode = ExecutionMode.VirtualDisplay
+    fun setExecutionMode(mode: ExecutionMode) { pendingExecutionMode = mode }
     private val actions = object : PersonalActions {
         override fun start(conversationId: String, goal: String) {
             app.conversations.setTitle(conversationId, goal.take(50))
-            TaskService.start(app, goal, conversationId)
+            TaskService.start(app, goal, conversationId, executionMode = pendingExecutionMode)
         }
         override fun revise(conversationId: String, instruction: String): String {
             val run = app.taskState.run(conversationId) ?: error("任务还未就绪或已经结束，请先查看任务详情。")
@@ -154,6 +157,10 @@ class PersonalRuntime(private val app: MikaApp) {
     }
     private val submit = Mutex()
     suspend fun send(text: String) = submit.withLock { withContext(Dispatchers.IO) { agent.send(text) } }
+    suspend fun send(text: String, mode: ExecutionMode) = submit.withLock {
+        pendingExecutionMode = mode
+        withContext(Dispatchers.IO) { agent.send(text) }
+    }
     fun stop(id: String) {
         scope.launch {
             runCatching {

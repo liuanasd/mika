@@ -97,4 +97,24 @@
     <string name="tool_sms_send">SMS gönder</string>
     <string name="tool_take_user_app">Ekranındaki uygulamayı devral</string>
     <string name="tool_present_to_user">Uygulamayı ekranına geri koy</string>
+    <string name="tool_switch_screen">Ana/sanal ekranı değiştir</string>
+    <string name="tool_describe">Ekranı görsel olarak açıkla</string>
+    <string name="tool_find_visually">Öğeyi görsel olarak bul</string>
+    <string name="tool_do_each">Her öğeyi işle</string>
+    <string name="tool_do_steps">Toplu adımları çalıştır</string>
+    <string name="tool_phone_open_link">Sistem bağlantısını aç</string>
+    <string name="tool_web_interact">Web sayfasıyla etkileş</string>
+    <string name="tool_web_script">Web betiğini çalıştır</string>
+    <string name="tool_profile_edit">Kullanıcı profilini güncelle</string>
+    <string name="tool_schedule_task">Zamanlanmış görevi yönet</string>
+    <string name="tool_spawn_agent">Alt görevi başlat</string>
+    <string name="tool_task_memory_search">Görev geçmişinde ara</string>
+    <string name="tool_task_memory_timeline">Görev zaman çizelgesini gör</string>
+    <string name="tool_task_memory_step">Görev adımını gör</string>
+    <string name="tool_view_past_screens">Geçmiş ekran görüntülerini gör</string>
+    <string name="tool_conversation_search">Geçmiş sohbetlerde ara</string>
+    <string name="tool_conversation_read">Geçmiş sohbeti oku</string>
+    <string name="tool_notices_read">Bildirim kayıtlarını oku</string>
+    <string name="tool_list_device_directory_hints">Dizin notlarını listele</string>
+    <string name="tool_update_device_directory_description">Dizin notunu güncelle</string>
 </resources>

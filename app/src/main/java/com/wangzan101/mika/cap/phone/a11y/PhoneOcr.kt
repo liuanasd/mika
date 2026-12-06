@@ -28,12 +28,17 @@ internal object PhoneOcr {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    suspend fun read(bitmap: Bitmap): List<VisibleTextLine> {
+    suspend fun read(bitmap: Bitmap, rotationDegrees: Int = 0): List<VisibleTextLine> {
         val recognizers = try { listOf(chinese, latin) } catch (e: Exception) {
             bitmap.recycle()
             throw e
         }
-        val image = try { InputImage.fromBitmap(bitmap, 0) } catch (e: Exception) {
+        val safeDeg = when (rotationDegrees) {
+            90, 180, 270 -> rotationDegrees
+            else -> 0
+        }
+        val (logicalW, logicalH) = DisplayRotationMath.logicalSizeForRotation(bitmap.width, bitmap.height, safeDeg)
+        val image = try { InputImage.fromBitmap(bitmap, safeDeg) } catch (e: Exception) {
             bitmap.recycle()
             throw e
         }
@@ -47,14 +52,15 @@ internal object PhoneOcr {
                 result?.textBlocks?.forEach { block -> block.lines.forEach { line ->
                     val box = line.boundingBox ?: return@forEach
                     val value = line.text.trim()
-                    // 有的识别模型不给置信度(为 0),当作没有
+                    // 有的识别模型不给置信度(为 0),当作没有；按逻辑旋转后的宽高校准坐标（横屏游戏严格对应 width > height）
                     if (value.isNotEmpty()) lines += VisibleTextLine(value, listOf(
-                        normalize(box.left, bitmap.width), normalize(box.top, bitmap.height),
-                        normalize(box.right, bitmap.width), normalize(box.bottom, bitmap.height),
+                        normalize(box.left, logicalW), normalize(box.top, logicalH),
+                        normalize(box.right, logicalW), normalize(box.bottom, logicalH),
                     ), line.confidence.takeIf { it > 0f })
                 } }
                 if (remaining.decrementAndGet() == 0) {
                     val complete = lines.toList()
+                    Log.i(TAG, "OCR ${bitmap.width}x${bitmap.height} (rot=$safeDeg, logical=${logicalW}x${logicalH}) -> ${complete.size} lines")
                     bitmap.recycle()
                     // 两套都出错不是「屏上没字」:照实报错,读屏结果才写得出 ocr: failed
                     if (continuation.isActive) {

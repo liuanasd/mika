@@ -97,4 +97,24 @@
     <string name="tool_sms_send">Gửi tin nhắn</string>
     <string name="tool_take_user_app">Tiếp quản ứng dụng trên màn hình của bạn</string>
     <string name="tool_present_to_user">Trả ứng dụng về màn hình của bạn</string>
+    <string name="tool_switch_screen">Chuyển màn hình chính/ảo</string>
+    <string name="tool_describe">Mô tả màn hình trực quan</string>
+    <string name="tool_find_visually">Tìm phần tử trực quan</string>
+    <string name="tool_do_each">Xử lý từng mục</string>
+    <string name="tool_do_steps">Chạy hàng loạt bước</string>
+    <string name="tool_phone_open_link">Mở liên kết hệ thống</string>
+    <string name="tool_web_interact">Tương tác trang web</string>
+    <string name="tool_web_script">Chạy tập lệnh web</string>
+    <string name="tool_profile_edit">Cập nhật hồ sơ người dùng</string>
+    <string name="tool_schedule_task">Quản lý tác vụ hẹn giờ</string>
+    <string name="tool_spawn_agent">Bắt đầu tác vụ con</string>
+    <string name="tool_task_memory_search">Tìm kiếm lịch sử tác vụ</string>
+    <string name="tool_task_memory_timeline">Xem dòng thời gian tác vụ</string>
+    <string name="tool_task_memory_step">Xem bước tác vụ</string>
+    <string name="tool_view_past_screens">Xem ảnh chụp màn hình trước</string>
+    <string name="tool_conversation_search">Tìm kiếm cuộc trò chuyện trước</string>
+    <string name="tool_conversation_read">Đọc cuộc trò chuyện trước</string>
+    <string name="tool_notices_read">Đọc nhật ký thông báo</string>
+    <string name="tool_list_device_directory_hints">Xem ghi chú thư mục</string>
+    <string name="tool_update_device_directory_description">Cập nhật ghi chú thư mục</string>
 </resources>

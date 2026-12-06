@@ -111,8 +111,23 @@ internal class ScreenSession(
     /** 上次写操作之后看过 describe:这期间的坐标点击按看图得来的点对待。 */
     var described = false
     val locator = vision?.let { Locator(screen, it, located, surface.family) }
+    val tapBlacklist = TapBlacklist()
+    var lastSomBoxes: List<com.wangzan101.mika.core.screen.vision.SomBox> = emptyList()
+    private var lastVisualSnapshotId: String? = null
+    private var lastSomDelivered: Boolean = false
 
-    fun clearLocated() { located.clear(); locatedInfo.clear(); described = false }
+    fun hasFreshVisualScreen(): Boolean =
+        visionEnabled && !stale && lastVisualSnapshotId != null && lastSnapshot?.snapshotId == lastVisualSnapshotId
+
+    fun hasFreshSomScreen(): Boolean = hasFreshVisualScreen() && lastSomDelivered
+
+    fun clearLocated() {
+        located.clear()
+        locatedInfo.clear()
+        described = false
+        lastVisualSnapshotId = null
+        lastSomDelivered = false
+    }
 
     private var accessRevision = screen.appAccess.current().revision
 
@@ -120,6 +135,8 @@ internal class ScreenSession(
         val state = screen.appAccess.current()
         if (state.revision != accessRevision) {
             clearLocated()
+            tapBlacklist.clear()
+            lastSomBoxes = emptyList()
             clearPrimed()
             lastSnapshot = null
             recentSnapshots.clear()
@@ -255,6 +272,13 @@ internal class ScreenSession(
             snapshot()
         }
         val (tree, ocr, ocrStatus) = if (captureDegraded) TreeRead(TreeAdequacy.ofTree(s), null, null) else readTree(s)
+        val surfaceOrPoor = surface.id == "phone" && !s.protected && s.captureError == null &&
+            (tree.poor || com.wangzan101.mika.core.screen.vision.SomAnnotator.isSurfaceOrEmptyTree(s))
+        val icons = if (surfaceOrPoor) screenAttempt { screen.detectIconBoxes(prefetchedImage) }.orEmpty() else emptyList()
+        val somBoxes = if (surfaceOrPoor && (s.elements.isNotEmpty() || !ocr.isNullOrEmpty() || icons.isNotEmpty())) {
+            com.wangzan101.mika.core.screen.vision.SomAnnotator.merge(s.elements, ocr.orEmpty(), icons)
+        } else emptyList()
+        lastSomBoxes = somBoxes
         val imageReason = when {
             captureDegraded -> "tree_timeout_vision_fallback"
             adaptiveImage && tree.poor -> tree.reason
@@ -262,7 +286,7 @@ internal class ScreenSession(
         }
         val sendImage = withImage || imageReason != null || captureDegraded
         stabilizer?.latest?.let { shown = it; chain.clear(); chain += it.snapshotId }
-        val seen = interfaceRead(s, ocr.orEmpty())
+        val seen = interfaceRead(s, ocr.orEmpty(), somBoxes)
         val (elements, hidden) = if (surface.id == "phone") {
             ScreenJson.elementsCompact(s, PHONE_MAX_ELEMENTS, PHONE_MAX_ELEMENTS_CHARS)
         } else {
@@ -288,17 +312,21 @@ internal class ScreenSession(
                 put("hint", HINT_DISPLAY_CAPTURE)
             }
             else if (s.protected) { put("protected", true); put("hint", HINT_PROTECTED) }
-            else if (unreadable(s) != null && ocr.isNullOrEmpty()) {
+            else if (unreadable(s) != null && ocr.isNullOrEmpty() && somBoxes.isEmpty()) {
                 put("readable", false)
                 // 窗口不可读不等于画面不可用:有截图和视觉定位时,不能把它盖成只能 Back 或交用户。
                 put("hint", unreadableHint(s, tree, ocrStatus))
             }
-            else if (s.packageName == null && s.elements.isEmpty() && !s.hasWindow) put("hint", Feedback[surface.family.emptyHint])
-            else (sessionKickHint(s, ocr) ?: treeHint(tree, ocrStatus))?.let { put("hint", it) }
+            else if (s.packageName == null && s.elements.isEmpty() && !s.hasWindow && somBoxes.isEmpty()) put("hint", Feedback[surface.family.emptyHint])
+            else (sessionKickHint(s, ocr) ?: treeHint(tree, ocrStatus, somBoxes))?.let { put("hint", it) }
             put("viewport", buildJsonObject { put("width", s.width); put("height", s.height) })
             put("elements", elements)
             if (surface.id == "phone" && s.windows.isNotEmpty()) put("tree", UiTreeJson.compactWindows(s))
             ocr?.let { put("visibleText", VisibleText.json(it)) }
+            if (somBoxes.isNotEmpty()) {
+                put("somElements", com.wangzan101.mika.core.screen.vision.SomAnnotator.toJsonArray(somBoxes))
+                put("somText", com.wangzan101.mika.core.screen.vision.SomAnnotator.formatStructuredElements(somBoxes))
+            }
             if (surface.id == "phone") ScreenMap.json(s, ocr.orEmpty())?.let { put("screenMap", it) }
             val omitted = s.web?.omitted ?: 0
             put("truncated", hidden > 0 || omitted > 0)
@@ -311,8 +339,15 @@ internal class ScreenSession(
         } else null
         // 只有主模型能看图才留图；付款页和普通页面按同一规则处理
         val kept = png?.takeIf { visionEnabled || captureDegraded }
-        shots.remember(Recall(shotId, shots.step, s.packageName, kept, observationText(s, ocr.orEmpty())))
-        val image = png.takeIf { sendImage }
+        shots.remember(Recall(shotId, shots.step, s.packageName, kept, observationText(s, ocr.orEmpty(), somBoxes)))
+        val rawImage = png.takeIf { sendImage }
+        val image = if (rawImage != null && somBoxes.isNotEmpty()) {
+            screenAttempt { screen.annotateSomImage(rawImage, somBoxes) } ?: rawImage
+        } else rawImage
+        if (image != null) {
+            lastVisualSnapshotId = s.snapshotId
+            lastSomDelivered = somBoxes.isNotEmpty()
+        }
         return ToolExecution(content, image = image, frame = png, imageIds = listOfNotNull(image?.let { shotId }), observations = listOf(seen))
     }
 
@@ -366,8 +401,12 @@ internal class ScreenSession(
         val png = if (s.protected || s.captureError != null) null else screenAttempt { obs.frame ?: if (screen.isProtected()) null else screen.screenshotPng() }
         // 回看里这一张补上画面
         val recalls = shots.recalls
-        if (png != null) recalls.indexOfLast { it.id == shotId }.takeIf { it >= 0 }?.let { i ->
-            val r = recalls[i]; recalls[i] = Recall(r.id, r.step, r.app, png, r.elementsText)
+        if (png != null) {
+            recalls.indexOfLast { it.id == shotId }.takeIf { it >= 0 }?.let { i ->
+                val r = recalls[i]; recalls[i] = Recall(r.id, r.step, r.app, png, r.elementsText)
+            }
+            lastVisualSnapshotId = s.snapshotId
+            lastSomDelivered = lastSomBoxes.isNotEmpty()
         }
         return ToolDispatcher.Glance(JsonObject(obs.content - "ok"), png, shotId, obs.observations)
     }
@@ -596,10 +635,14 @@ internal class ScreenSession(
     }
 
     /** 这一次读到的界面状态:可读元素的文字、在哪、网页标题、输入框里的字。 */
-    private fun interfaceRead(s: ScreenSnapshot, ocr: List<VisibleTextLine> = emptyList()): Observation {
+    private fun interfaceRead(
+        s: ScreenSnapshot,
+        ocr: List<VisibleTextLine> = emptyList(),
+        somBoxes: List<com.wangzan101.mika.core.screen.vision.SomBox> = emptyList(),
+    ): Observation {
         val f = inputFields(s)
         val place = s.web?.url?.let(Place::page) ?: s.packageName?.let(Place::app)
-        return Observation(ObsKind.Read, observationText(s, ocr), source = surface.id, place = place, title = s.web?.title,
+        return Observation(ObsKind.Read, observationText(s, ocr, somBoxes), source = surface.id, place = place, title = s.web?.title,
             trust = if (s.web != null) Trust.Untrusted else Trust.Trusted, inputs = InputHints(f.names, f.focused))
     }
 
@@ -625,7 +668,8 @@ internal class ScreenSession(
      * 端口自己会等画面停稳,认的过程中整页变了会重认。
      */
     private suspend fun visibleText(s: ScreenSnapshot, waitMs: Long): Pair<List<VisibleTextLine>?, String?> {
-        if (surface.id != "phone" || s.protected || s.captureError != null || !s.hasWindow) return null to null
+        val canReadGameOrAppFrame = s.hasWindow || s.unreadableApp != null || s.packageName != null
+        if (surface.id != "phone" || s.protected || s.captureError != null || !canReadGameOrAppFrame) return null to null
         var timedOut = true
         val raw = try {
             withTimeoutOrNull(waitMs) { screen.readVisibleText().also { timedOut = false } }
@@ -641,7 +685,13 @@ internal class ScreenSession(
     private fun quality(tree: TreeCheck): String? = tree.quality?.takeIf { surface.id == "phone" && tree.poor }?.wire
 
     /** 树不够用时给模型的说明:屏上文字从哪来、怎么点;配了看图模型时再说没有字的图标怎么找;连字也读不到时说为什么、该怎么找。 */
-    private fun treeHint(tree: TreeCheck, ocrStatus: String? = null): String? = when {
+    private fun treeHint(
+        tree: TreeCheck,
+        ocrStatus: String? = null,
+        somBoxes: List<com.wangzan101.mika.core.screen.vision.SomBox> = emptyList(),
+    ): String? = when {
+        somBoxes.isNotEmpty() && tree.reason == "surface_or_empty_tree" ->
+            "Empty/SurfaceView UI tree auto-switched to on-device OCR + SoM (${somBoxes.size} clickable boxes in somElements/somText). Tap directly via phone_tap(x=..., y=...) or phone_tap(somId=ID); do NOT give up or hand_to_user."
         quality(tree) == null -> null
         ocrStatus != null && locator != null -> Feedback.format("tree_poor.no_text.visual", "ocr" to ocrStatus)
         ocrStatus != null -> Feedback.format("tree_poor.no_text", "ocr" to ocrStatus)
@@ -694,15 +744,28 @@ internal fun screenText(s: ScreenSnapshot): String {
     return (listOfNotNull(where, title, dialog) + names).joinToString("\n").take(MAX_READ_CHARS)
 }
 
-/** 无障碍文字仍是主证据；本机 OCR 只追加树里缺失的屏幕文字。 */
-private fun observationText(s: ScreenSnapshot, ocr: List<VisibleTextLine>): String {
+/** 无障碍文字仍是主证据；本机 OCR 与 SoM 框补充游戏/自绘屏幕可见元素。 */
+private fun observationText(
+    s: ScreenSnapshot,
+    ocr: List<VisibleTextLine>,
+    somBoxes: List<com.wangzan101.mika.core.screen.vision.SomBox> = emptyList(),
+): String {
     val tree = screenText(s)
-    if (ocr.isEmpty()) return tree
-    return listOf(tree, "屏幕可见文字(OCR):", ocr.joinToString("\n") { it.text }).filter(String::isNotEmpty)
+    val som = somBoxes.takeIf { it.isNotEmpty() }?.let {
+        "屏幕元素编号(SoM):\n" + com.wangzan101.mika.core.screen.vision.SomAnnotator.formatStructuredElements(it)
+    }.orEmpty()
+    val ocrText = ocr.takeIf { it.isNotEmpty() }?.let {
+        "屏幕可见文字(OCR):\n" + it.joinToString("\n") { line -> line.text }
+    }.orEmpty()
+    if (som.isEmpty() && ocrText.isEmpty()) return tree
+    return listOf(tree, som, ocrText).filter(String::isNotEmpty)
         .joinToString("\n").take(MAX_READ_CHARS)
 }
 
-internal fun toPx(n: Int, size: Int) = (n * (size - 1) / 999.0).roundToInt()
+internal fun toPx(n: Int, size: Int): Int {
+    if (size <= 0) return 0
+    return (n.coerceIn(0, 999) * (size - 1) / 999.0).roundToInt().coerceIn(0, size - 1)
+}
 
 /** 读屏结果里的页面弹框:模型要先用 web_interact 的 dialog 回话,页面才会接着跑。 */
 internal fun dialogJson(d: PageDialog): JsonObject = buildJsonObject {

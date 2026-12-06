@@ -61,4 +61,7 @@ internal interface SurfaceLayer {
 
     /** 此刻那个地方的版本(网页的手机版、电脑版);没有或读不到为 null。 */
     suspend fun mode(): String?
+
+    /** 最近一次拿到的屏幕宽高(像素);未知或未读过为 null。 */
+    fun viewportSize(): Pair<Int, Int>? = null
 }

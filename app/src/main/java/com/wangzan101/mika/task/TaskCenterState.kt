@@ -128,6 +128,91 @@ class TaskCenterState(lowRam: Boolean) {
     /** 显示中任务的小窗目标声音是否被用户恢复过:按钮据此显示「恢复声音」或「静音」。 */
     val _pipSoundOn = MutableStateFlow(false)
     val pipSoundOn: StateFlow<Boolean> = _pipSoundOn.asStateFlow()
+
+    val _activeExecutionMode = MutableStateFlow(com.wangzan101.mika.core.run.ExecutionMode.VirtualDisplay)
+    val activeExecutionMode: StateFlow<com.wangzan101.mika.core.run.ExecutionMode> = _activeExecutionMode.asStateFlow()
+
+    val _mainScreenActive = MutableStateFlow(false)
+    val mainScreenActive: StateFlow<Boolean> = _mainScreenActive.asStateFlow()
+
+    private val _blankDisplayAlert = MutableStateFlow<Triple<String, String, String>?>(null)
+    val blankDisplayAlert: StateFlow<Triple<String, String, String>?> = _blankDisplayAlert.asStateFlow()
+
+    private val _globalBanner = MutableStateFlow<GlobalBannerState>(GlobalBannerState.Hidden)
+    val globalBanner: StateFlow<GlobalBannerState> = _globalBanner.asStateFlow()
+
+    @Volatile private var currentGoal: String? = null
+    @Volatile private var runStartedAtMs: Long = 0L
+    @Volatile private var bannerDismissed: Boolean = false
+
+    fun beginBannerRun(goal: String, mode: com.wangzan101.mika.core.run.ExecutionMode) {
+        currentGoal = goal
+        runStartedAtMs = System.currentTimeMillis()
+        bannerDismissed = false
+        _activeExecutionMode.value = mode
+        _blankDisplayAlert.value = null
+        refreshGlobalBanner()
+    }
+
+    fun setMainScreenActive(active: Boolean) {
+        _mainScreenActive.value = active
+        refreshGlobalBanner()
+    }
+
+    fun updateExecutionMode(mode: com.wangzan101.mika.core.run.ExecutionMode, mainScreenActive: Boolean) {
+        _activeExecutionMode.value = mode
+        _mainScreenActive.value = mainScreenActive
+        if (mode == com.wangzan101.mika.core.run.ExecutionMode.MainScreen) {
+            _blankDisplayAlert.value = null
+        }
+        refreshGlobalBanner()
+    }
+
+    fun reportVirtualDisplayBlank(conversationId: String, goal: String, packageName: String) {
+        _blankDisplayAlert.value = Triple(conversationId, goal, packageName)
+        bannerDismissed = false
+        refreshGlobalBanner()
+    }
+
+    fun clearVirtualDisplayBlank() {
+        _blankDisplayAlert.value = null
+        refreshGlobalBanner()
+    }
+
+    fun dismissBanner() {
+        bannerDismissed = true
+        _blankDisplayAlert.value = null
+        _globalBanner.value = GlobalBannerState.Hidden
+    }
+
+    fun refreshGlobalBanner() {
+        val currentState = _state.value
+        val terminal = currentState == TaskState.Idle || currentState is TaskState.Succeeded ||
+            currentState is TaskState.Failed || currentState == TaskState.Cancelled
+        if (terminal || _activeExecutionMode.value == com.wangzan101.mika.core.run.ExecutionMode.MainScreen) {
+            _blankDisplayAlert.value = null
+        }
+        if (bannerDismissed) {
+            if (currentState !is TaskState.Running && _blankDisplayAlert.value == null) {
+                _globalBanner.value = GlobalBannerState.Hidden
+                return
+            }
+            bannerDismissed = false
+        }
+        val rawStep = _activities.value.lastOrNull()?.let { it.label.ifBlank { it.target.orEmpty() } }
+            ?: (currentState as? TaskState.Running)?.tool
+        val actNote = rawStep?.let { com.wangzan101.mika.ui.ToolLabels.localizeStepLabel(it) }
+        _globalBanner.value = GlobalBannerReducer.derive(
+            state = currentState,
+            takeoverStage = _takeoverStage.value,
+            mode = _activeExecutionMode.value,
+            goal = _blankDisplayAlert.value?.second ?: currentGoal,
+            stepLabel = actNote,
+            startedAtMs = runStartedAtMs,
+            conversationId = _blankDisplayAlert.value?.first ?: _conversationId.value,
+            blankPackage = _blankDisplayAlert.value?.third,
+        )
+    }
 }
 
 /** 此刻有虚拟屏(或开着网页)的任务所在的会话;没人看时不跟。通话页的任务卡据此显示「看画面」。 */

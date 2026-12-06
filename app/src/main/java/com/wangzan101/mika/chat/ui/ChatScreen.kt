@@ -48,7 +48,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -70,6 +72,7 @@ import com.wangzan101.mika.settings.Prerequisites
 import com.wangzan101.mika.settings.RecommendedTask
 import com.wangzan101.mika.settings.TaskTemplate
 import com.wangzan101.mika.settings.RecommendedTaskStore
+import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.ui.components.ActionSheet
 import com.wangzan101.mika.ui.components.SheetAction
 import com.wangzan101.mika.ui.components.MikaDialog
@@ -77,6 +80,10 @@ import com.wangzan101.mika.ui.components.PageBackground
 import com.wangzan101.mika.ui.components.ScrollToBottomButton
 import com.wangzan101.mika.ui.components.glassSource
 import com.wangzan101.mika.ui.components.rememberGlassBackdrop
+import com.wangzan101.mika.core.run.ExecutionMode
+import com.wangzan101.mika.task.GlobalBannerState
+import com.wangzan101.mika.ui.components.GlobalStatusBanner
+import com.wangzan101.mika.ui.components.LocalMikaHazeState
 import com.wangzan101.mika.ui.components.scrollListToBottom
 import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaMotion
@@ -371,6 +378,15 @@ fun ChatScreen(
 
     val c = MikaTheme.colors
     val backdrop = rememberGlassBackdrop()
+    val mikaApp = context.applicationContext as? MikaApp
+    val globalBannerFlow = remember(mikaApp) { mikaApp?.taskState?.globalBanner ?: MutableStateFlow(GlobalBannerState.Hidden) }
+    val globalBanner by globalBannerFlow.collectAsState()
+    val computeSandboxEnabled = if (mikaApp != null) {
+        val cfg by mikaApp.computeSandbox.config.collectAsState()
+        cfg.enabled && cfg.verified
+    } else {
+        false
+    }
     // 滚动期间暂停离屏磨砂重录，确保高刷屏拖动与惯性跟手无卡顿。
     LaunchedEffect(listState, backdrop) {
         if (backdrop == null) return@LaunchedEffect
@@ -421,28 +437,28 @@ fun ChatScreen(
     val menuOpen = menu != null
     /** 空对话:只有问候和推荐卡片,左右不套消息列表那圈留白,由卡片自己和输入栏对齐。 */
     val emptyConversation = ui.exchanges.isEmpty() && ui.blocked == null && calls.isEmpty()
-    val taskWorking = WorkingParticleState.isActive(
-        composerBusy = ui.composer == ComposerMode.Busy,
-        operatingPhone = ui.operatingPhone,
-        hasWorkingExchange = ui.exchanges.any { it.status == ExchangeStatus.Working },
-        hasRunningDeskTask = ui.deskTasks.any { it.state == DeskTaskPhase.Running },
-        reduceMotion = reduceMotion,
-        scrolling = listState.isScrollInProgress,
-    )
     PageBackground {
-        WorkingParticlesOverlay(
-            active = taskWorking,
+        ChatWorkingParticlesSlot(
+            composerBusy = ui.composer == ComposerMode.Busy,
+            operatingPhone = ui.operatingPhone,
+            hasWorkingExchange = ui.exchanges.any { it.status == ExchangeStatus.Working },
+            hasRunningDeskTask = ui.deskTasks.any { it.state == DeskTaskPhase.Running },
+            reduceMotion = reduceMotion,
+            listState = listState,
             darkTheme = c.isDark,
             modifier = Modifier.fillMaxSize(),
         )
-        CompositionLocalProvider(LocalMessageMenu provides menuHost) {
+        CompositionLocalProvider(
+            LocalMessageMenu provides menuHost,
+            LocalMikaHazeState provides null,
+        ) {
             LazyColumn(
-                Modifier.fillMaxSize().testTag("chat-list").behindMenu(menuOpen) { lift.value }.voiceDim(voiceHolding, reduceMotion).glassSource(backdrop),
+                Modifier.fillMaxSize().clipToBounds().testTag("chat-list").behindMenu(menuOpen) { lift.value }.voiceDim(voiceHolding, reduceMotion).glassSource(backdrop),
                 state = listState,
                 contentPadding = with(density) {
                     PaddingValues(
                         start = if (emptyConversation) 0.dp else 16.dp, end = if (emptyConversation) 0.dp else 16.dp,
-                                        top = topHeight.toDp() + 4.dp, bottom = composerHeight.toDp() + if (emptyConversation) 0.dp else 12.dp,
+                        top = topHeight.toDp() + 14.dp, bottom = composerHeight.toDp() + if (emptyConversation) 0.dp else 12.dp,
                     )
                 },
             ) {
@@ -485,17 +501,17 @@ fun ChatScreen(
             }
         }
 
-        // 状态栏和顶栏后面从页面底色淡出到透明:往上滚的内容不和时间、电量叠在一起
-        val topFade = MikaTheme.colors.bg.let { bg -> remember(bg) { Brush.verticalGradient(0f to bg, 0.4f to bg, 1f to bg.copy(alpha = 0f)) } }
-        Column(Modifier.behindMenu(menuOpen) { lift.value }.background(topFade).onSizeChanged { topHeight = it.height }) {
-            // 悬浮玻璃三块:左组(菜单、新对话) / 标题 / 右组(通话、更多),不铺一整条
-            Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)) {
+        // 顶部状态栏与标题区使用实色背景遮罩（下方附 12dp 渐变过渡条），避免滚动消息透到「Aura」标题文字后面。
+        val topLipFade = MikaTheme.colors.bg.let { bg -> remember(bg) { Brush.verticalGradient(0f to bg, 1f to bg.copy(alpha = 0f)) } }
+        Column(Modifier.behindMenu(menuOpen) { lift.value }.onSizeChanged { topHeight = it.height }) {
+            // 实底包住状态栏 + 顶栏三块胶囊 + 项目胶囊；不使用透底 backdrop 以免文字模糊透出到标题背后
+            Column(Modifier.fillMaxWidth().background(c.bg).windowInsetsPadding(WindowInsets.statusBars)) {
                 // 标题按整行居中,不跟着两边挤
                 Box(
                     Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
                 ) {
                     // 左右各一块玻璃,组里几个图标共用这一块底:左边菜单 + 新对话,右边通话 + 更多
-                    GlassSurface(backdrop = backdrop, modifier = Modifier.align(Alignment.CenterStart), shape = TopBarShape) {
+                    GlassSurface(backdrop = null, modifier = Modifier.align(Alignment.CenterStart), shape = TopBarShape) {
                         Row(Modifier.padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                             // 别的对话里还有任务在跑(并行时):菜单右上角一个小圆点,侧栏「进行中」里能切过去
                             if (!adaptive.hasNavigation || screenDocked) {
@@ -504,21 +520,21 @@ fun ChatScreen(
                             TopBarIcon(MikaIcons.New, stringResource(R.string.chat_new), "chat-new") { vm.newConversation() }
                         }
                     }
-                    GlassSurface(backdrop = backdrop, modifier = Modifier.align(Alignment.Center), shape = TopBarShape) {
+                    GlassSurface(backdrop = null, modifier = Modifier.align(Alignment.Center), shape = TopBarShape) {
                         Row(Modifier.clip(TopBarShape).clickable(role = Role.Button, onClickLabel = stringResource(R.string.chat_usage_title)) { showUsage = true }
                             .testTag("chat-usage-title").height(MikaSize.IconButton + 4.dp).padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(ChatCopy.APP_TITLE, style = MikaType.Title.copy(fontWeight = WordmarkWeight), color = c.ink, maxLines = 1)
                         }
                     }
-                    GlassSurface(backdrop = backdrop, modifier = Modifier.align(Alignment.CenterEnd), shape = TopBarShape) {
+                    GlassSurface(backdrop = null, modifier = Modifier.align(Alignment.CenterEnd), shape = TopBarShape) {
                         Row(Modifier.padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                             // 语音通话是整段对话的事,入口放顶栏,不挤在输入框里
                             if (onVoiceCall != null) {
                                 TopBarIcon(MikaIcons.Handset, stringResource(R.string.voicecall_menu), "chat-call", onClick = onVoiceCall)
                             }
                             ChatMoreMenu(
-                                backdrop,
+                                null,
                                 onNew = { vm.newConversation() },
                                 onRecords = { showRecords = true },
                                 onTasks = { showTasks = true },
@@ -536,7 +552,7 @@ fun ChatScreen(
                         Modifier.fillMaxWidth().padding(bottom = 4.dp),
                         horizontalArrangement = Arrangement.Center,
                     ) {
-                        GlassSurface(backdrop = backdrop, modifier = Modifier.testTag("chat-project-pill")) {
+                        GlassSurface(backdrop = null, modifier = Modifier.testTag("chat-project-pill")) {
                             Row(
                                 Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -548,6 +564,28 @@ fun ChatScreen(
                         }
                     }
                 }
+            }
+            Box(Modifier.fillMaxWidth().height(12.dp).background(topLipFade))
+            Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 6.dp), contentAlignment = Alignment.TopCenter) {
+                GlobalStatusBanner(
+                    state = globalBanner,
+                    onStop = vm::stopAll,
+                    onOpenDetails = { convId -> convId?.let(vm::openConversation) },
+                    onRetry = { goal, _ ->
+                        if (goal.isNotBlank()) vm.send(goal, check)
+                    },
+                    onSwitchToMainScreen = { goal, convId ->
+                        TaskService.switchActiveRunToMainScreen(context, convId, goal)
+                    },
+                    onTakeover = { vm.takeOver() },
+                    onResume = { convId ->
+                        val runKey = convId?.let { mikaApp?.taskState?.run(it)?.key }
+                        TaskService.resume(context, runKey)
+                    },
+                    onApproveConfirmation = { key -> TaskService.approve(context, key) },
+                    onDeclineConfirmation = { key -> TaskService.decline(context, key) },
+                    onDismiss = { mikaApp?.taskState?.dismissBanner() },
+                )
             }
         }
 
@@ -606,6 +644,13 @@ fun ChatScreen(
             onStopTask = vm::cancelDeskTask,
             onTaskDetail = openDeskTask,
             onTaskJump = vm::openConversation,
+            executionMode = ui.executionMode,
+            explicitExecutionMode = ui.explicitExecutionMode,
+            computeSandboxEnabled = computeSandboxEnabled,
+            onSelectExecutionMode = { vm.selectExecutionMode(it) },
+            onCycleExecutionMode = vm::cycleExecutionMode,
+            onClearExecutionMode = vm::clearExecutionMode,
+            hazeState = null,
         )
 
         val pipOccupiesCorner = !screenDocked && pip.visible && pip.mode != PipMode.Done
@@ -1011,3 +1056,30 @@ private fun ChatPipHost(
 
 /** 跳到一张任务卡片后的短暂高亮:哪个对话、哪一行;[at] 让连点同一张也重新计时。 */
 private data class CardFlash(val conversationId: String?, val key: String, val at: Long)
+
+/** 将滚动中状态读取隔离至叶子组件，避免滚动开始/停止引发 ChatScreen 全量重组。 */
+@Composable
+private fun ChatWorkingParticlesSlot(
+    composerBusy: Boolean,
+    operatingPhone: Boolean,
+    hasWorkingExchange: Boolean,
+    hasRunningDeskTask: Boolean,
+    reduceMotion: Boolean,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    darkTheme: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val active by remember(composerBusy, operatingPhone, hasWorkingExchange, hasRunningDeskTask, reduceMotion, listState) {
+        derivedStateOf {
+            WorkingParticleState.isActive(
+                composerBusy = composerBusy,
+                operatingPhone = operatingPhone,
+                hasWorkingExchange = hasWorkingExchange,
+                hasRunningDeskTask = hasRunningDeskTask,
+                reduceMotion = reduceMotion,
+                scrolling = listState.isScrollInProgress,
+            )
+        }
+    }
+    WorkingParticlesOverlay(active = active, darkTheme = darkTheme, modifier = modifier)
+}

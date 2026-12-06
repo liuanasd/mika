@@ -97,4 +97,24 @@
     <string name="tool_sms_send">Отправка SMS</string>
     <string name="tool_take_user_app">Взять приложение с вашего экрана</string>
     <string name="tool_present_to_user">Вернуть приложение на ваш экран</string>
+    <string name="tool_switch_screen">Переключить главный/виртуальный экран</string>
+    <string name="tool_describe">Описать экран визуально</string>
+    <string name="tool_find_visually">Найти элемент визуально</string>
+    <string name="tool_do_each">Обработать каждый элемент</string>
+    <string name="tool_do_steps">Выполнить пакет шагов</string>
+    <string name="tool_phone_open_link">Открыть системную ссылку</string>
+    <string name="tool_web_interact">Взаимодействовать со страницей</string>
+    <string name="tool_web_script">Выполнить веб-скрипт</string>
+    <string name="tool_profile_edit">Обновить профиль пользователя</string>
+    <string name="tool_schedule_task">Управление отложенной задачей</string>
+    <string name="tool_spawn_agent">Запустить подзадачу</string>
+    <string name="tool_task_memory_search">Поиск в истории задач</string>
+    <string name="tool_task_memory_timeline">Посмотреть хронологию задачи</string>
+    <string name="tool_task_memory_step">Посмотреть шаг задачи</string>
+    <string name="tool_view_past_screens">Посмотреть прошлые скриншоты</string>
+    <string name="tool_conversation_search">Поиск в прошлых беседах</string>
+    <string name="tool_conversation_read">Прочитать прошлую беседу</string>
+    <string name="tool_notices_read">Прочитать записи уведомлений</string>
+    <string name="tool_list_device_directory_hints">Посмотреть заметки о папках</string>
+    <string name="tool_update_device_directory_description">Обновить заметку о папке</string>
 </resources>

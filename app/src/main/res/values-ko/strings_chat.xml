@@ -309,4 +309,6 @@
     <string name="chat_example_share">Mika 프로젝트 링크 https://github.com/wangzan101/mika를 친구에게 공유하고, 휴대폰을 대신 조작해 준다고 알려 줘</string>
     <string name="chat_video">동영상</string>
     <string name="chat_video_play">재생</string>
+    <string name="portrait_memory_title">AI 프로필 및 메모리</string>
+    <string name="custom_prompt_title">사용자 지정 프롬프트</string>
 </resources>

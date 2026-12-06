@@ -97,4 +97,24 @@
     <string name="tool_sms_send">إرسال رسالة نصية</string>
     <string name="tool_take_user_app">تولي التطبيق المفتوح على شاشتك</string>
     <string name="tool_present_to_user">إعادة التطبيق إلى شاشتك</string>
+    <string name="tool_switch_screen">تبديل الشاشة الرئيسية/الافتراضية</string>
+    <string name="tool_describe">وصف الشاشة بصرياً</string>
+    <string name="tool_find_visually">تحديد العنصر بصرياً</string>
+    <string name="tool_do_each">معالجة كل عنصر</string>
+    <string name="tool_do_steps">تنفيذ الخطوات دفعةً</string>
+    <string name="tool_phone_open_link">فتح رابط النظام</string>
+    <string name="tool_web_interact">التفاعل مع صفحة الويب</string>
+    <string name="tool_web_script">تشغيل نص برمجي للويب</string>
+    <string name="tool_profile_edit">تحديث ملف المستخدم</string>
+    <string name="tool_schedule_task">إدارة المهمة المجدولة</string>
+    <string name="tool_spawn_agent">بدء وكيل فرعي</string>
+    <string name="tool_task_memory_search">البحث في سجل المهام</string>
+    <string name="tool_task_memory_timeline">عرض الجدول الزمني للمهمة</string>
+    <string name="tool_task_memory_step">عرض خطوة المهمة</string>
+    <string name="tool_view_past_screens">عرض لقطات الشاشة السابقة</string>
+    <string name="tool_conversation_search">البحث في المحادثات السابقة</string>
+    <string name="tool_conversation_read">قراءة محادثة سابقة</string>
+    <string name="tool_notices_read">قراءة سجلات الإشعارات</string>
+    <string name="tool_list_device_directory_hints">عرض ملاحظات الدليل</string>
+    <string name="tool_update_device_directory_description">تحديث ملاحظة الدليل</string>
 </resources>

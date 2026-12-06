@@ -141,8 +141,77 @@ internal suspend fun ToolContext.withPortRef(ref: Pair<String, String>?, act: su
         record = JsonObject(e.record + buildJsonObject { put("portRef", r.portRef); put("portSnapshotId", r.portSnapshotId) }))
 }
 
+/**
+ * 点击动作专用 Soft Ref 执行通道：动态页刷新时自动按新 UI 树软性重匹配，
+ * 若端口仍竞态返回 `ref_expired` 且当前仍在同一稳态页面，自动降级为安全坐标点击。
+ */
+internal suspend fun ToolContext.withSoftPortTap(
+    ref: Pair<String, String>,
+    fallbackTap: suspend (normX: Int, normY: Int, width: Int, height: Int, label: String) -> ToolExecution,
+    act: suspend (Pair<String, String>) -> ToolExecution,
+): ToolExecution {
+    val st = session.stabilizer ?: return act(ref)
+    return when (val r = st.resolveSoft(ref.first, ref.second)) {
+        is SoftResolved.Stale -> refExpired(Feedback["ref_expired"], r.cause.wire)
+        is SoftResolved.SafeFallback -> {
+            val e = fallbackTap(r.normX, r.normY, r.width, r.height, r.label)
+            val content = if (e.content["ok"] == JsonPrimitive(true)) {
+                JsonObject(e.content + ("softRelocated" to JsonPrimitive(true)) + ("relocated" to JsonPrimitive(true)))
+            } else e.content
+            ToolExecution(content, changed = e.changed, outcome = e.outcome, frame = e.frame, images = e.images, record = e.record)
+        }
+        is SoftResolved.Matched -> {
+            val e = act(r.portRef to r.portSnapshotId)
+            if (e.content["error"] == JsonPrimitive("ref_expired")) {
+                val cur = st.latest
+                val orig = st.originalElement(ref.first, ref.second)
+                if (cur != null && orig != null &&
+                    UiTreeNoiseFilter.isPageSteady(orig.first.port, cur.port) &&
+                    orig.first.port.width > 0 && orig.first.port.height > 0
+                ) {
+                    val normX = normalize(orig.second.centerX, orig.first.port.width)
+                    val normY = normalize(orig.second.centerY, orig.first.port.height)
+                    val fb = fallbackTap(normX, normY, cur.port.width, cur.port.height, orig.second.name)
+                    val content = if (fb.content["ok"] == JsonPrimitive(true)) {
+                        JsonObject(fb.content + ("softRelocated" to JsonPrimitive(true)) + ("relocated" to JsonPrimitive(true)))
+                    } else fb.content
+                    return ToolExecution(content, changed = fb.changed, outcome = fb.outcome, frame = fb.frame, images = fb.images, record = fb.record)
+                }
+            }
+            val extra = buildMap {
+                if (r.relocated && e.content["ok"] == JsonPrimitive(true)) put("relocated", JsonPrimitive(true))
+                if (r.softMatched && e.content["ok"] == JsonPrimitive(true)) put("softRelocated", JsonPrimitive(true))
+            }
+            val content = if (extra.isEmpty()) e.content else JsonObject(e.content + extra)
+            ToolExecution(content, changed = e.changed, outcome = e.outcome, frame = e.frame, images = e.images,
+                record = JsonObject(e.record + buildJsonObject { put("portRef", r.portRef); put("portSnapshotId", r.portSnapshotId) }))
+        }
+    }
+}
+
 /** 坐标换算用的一屏:最近一次读屏,还没读过就读一次。 */
 internal suspend fun ToolContext.lastOrSnapshot(): ScreenSnapshot = session.lastSnapshot ?: session.snapshot()
+
+/**
+ * 坐标转换前先校验屏幕有效宽高；若刚切屏/初始化导致宽高为 0×0，则短暂重探测并等待就绪，
+ * 仍无效时返回明确的 `screen_not_ready` 错误，不抛模糊的“参数错误”。
+ */
+internal suspend fun ToolContext.validScreenOrFail(): Pair<ScreenSnapshot?, ToolExecution?> {
+    var s = lastOrSnapshot()
+    var attempts = 0
+    while ((s.width <= 0 || s.height <= 0) && attempts < 2) {
+        attempts++
+        kotlinx.coroutines.delay(150L)
+        s = session.snapshot()
+    }
+    if (s.width <= 0 || s.height <= 0) {
+        return null to com.wangzan101.mika.core.tool.fail(
+            "screen_not_ready",
+            "当前未获取到有效屏幕分辨率（${s.width}×${s.height}），请确认无障碍服务或控制通道已就绪后重试。",
+        )
+    }
+    return s to null
+}
 
 /** 确认申报的 app 按当前那块屏的写法校验(手机上是包名,网页上是站点主机名)。 */
 internal fun ToolContext.confirmTarget(app: String): String = surface.declaredTarget(app)

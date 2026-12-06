@@ -96,6 +96,9 @@ internal fun AgentLoop.owedFollowUp(answered: String?): String? {
  * 否则照样交出,没对上的几处标成未确认。[facts] 是核对要看的任务情况(见 [ReviewFacts])。
  */
 internal suspend fun AgentLoop.conclude(task: String, answer: String, step: Int, facts: ReviewFacts, history: MutableList<Message>?): TaskState? {
+    outcomeHealth.forcedFailureReason(answer)?.let { failureReason ->
+        return TaskState.Failed(failureReason, FailKind.GaveUp)
+    }
     if (!reviewFinalAnswer) {
         val sources = review.sourcesOnly(task, answer, media)
         if (sources.isNotEmpty()) emit(RunEvent.Sources(now(), sources))

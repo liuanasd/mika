@@ -46,7 +46,9 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import kotlin.coroutines.resume
 import kotlin.math.hypot
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -392,10 +394,10 @@ class OverlayWindow internal constructor(
      * 帧提交回调没来(窗口这时不画)也最多等 [GONE_WAIT_MS]。窗口本身留着(位置、状态都不变),只是这段时间里是透明的。
      */
     suspend fun <T> hiddenWhile(block: suspend () -> T): T {
-        val content = frame.getChildAt(0)
+        val content = withContext(Dispatchers.Main.immediate) { frame.getChildAt(0) }
         if (!isOpen || content == null) return block()
-        content.visibility = View.INVISIBLE
-        try {
+        withContext(Dispatchers.Main.immediate) {
+            content.visibility = View.INVISIBLE
             withTimeoutOrNull(GONE_WAIT_MS) {
                 suspendCancellableCoroutine { cont ->
                     frame.viewTreeObserver.registerFrameCommitCallback { if (cont.isActive) cont.resume(Unit) }
@@ -403,9 +405,13 @@ class OverlayWindow internal constructor(
                 }
             }
             repeat(GONE_FRAMES) { nextFrame() }
-            return block()
+        }
+        return try {
+            block()
         } finally {
-            if (isOpen) content.visibility = View.VISIBLE
+            withContext(Dispatchers.Main.immediate) {
+                if (isOpen) content.visibility = View.VISIBLE
+            }
         }
     }
 

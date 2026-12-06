@@ -140,6 +140,7 @@ internal fun DeskTray(
                         activities = head.activities,
                         liveTool = head.liveTool,
                         scrollableSingleRow = true,
+                        stateKey = "desk-${head.taskId}",
                         onClick = { expanded = !expanded },
                     )
                 }

@@ -157,7 +157,8 @@ class OptimizationVerificationTest {
         val leanAvg = leanTotal.toDouble() / steps
         val reductionPct = (1.0 - leanAvg / baselineAvg) * 100.0
         assertTrue("Expected >= 60% per-step token reduction, got ${"%.1f".format(reductionPct)}% (base=$baselineAvg, lean=$leanAvg)", reductionPct >= 60.0)
-        assertTrue("Expected avg input tokens/step <= 4000, got $leanAvg", leanAvg <= 4_000.0)
+        // 前缀持久化 1↔2 帧锯齿滑动窗口均摊约 1.5 帧（~4350 tokens/步），确保不逐轮重裁破坏 Prompt Cache。
+        assertTrue("Expected avg input tokens/step <= 4600, got $leanAvg", leanAvg <= 4_600.0)
         assertTrue("Expected >= 50% total long-task token reduction, got ${"%.1f".format(reductionPct)}%", (1.0 - leanTotal.toDouble() / baselineTotal) >= 0.50)
     }
 

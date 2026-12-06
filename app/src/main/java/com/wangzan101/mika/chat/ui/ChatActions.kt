@@ -1,10 +1,12 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.memory.RunNotes
 
 /** 界面对任务服务能做的事;真机上由 TaskService 实现,测试里换成记录调用。 */
 interface TaskActions {
     fun start(goal: String, conversationId: String)
+    fun start(goal: String, conversationId: String, mode: ExecutionMode) = start(goal, conversationId)
     /** 任务进行中在它的对话里插的话;[messageId] 用来跟这句话的去向。 */
     fun steer(conversationId: String, messageId: String, text: String) = start(text, conversationId)
     /** 任务进行中在这个对话里排下一件;先持久化,失败返回 false。[startIfIdle] 为假只落盘,不抢在原话任务前开始。 */

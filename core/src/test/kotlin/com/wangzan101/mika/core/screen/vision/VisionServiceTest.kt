@@ -123,4 +123,52 @@ class VisionServiceTest {
         assertEquals("快速兜底视觉结果", result)
         assertTrue(switchedReason is ModelError.Network)
     }
+
+    @Test fun circuitBreakerOpensAfterTwoConsecutiveFailuresAndSkipsRemoteCalls() = runTest {
+        VisionService.resetProcessCircuit()
+        try {
+            assertEquals(8_000L, VisionService.DEFAULT_CALL_TIMEOUT_MS)
+            var nowMs = 1_000_000L
+            val alwaysFails = FakeModel(ModelError.Network(), ModelError.Network(), ModelError.Network())
+            val service = VisionService(alwaysFails, ops, clock = { nowMs })
+
+            repeat(2) {
+                try {
+                    service.ask("SYS", "找邮箱", listOf(small))
+                    fail("expected ModelError")
+                } catch (_: ModelError.Network) {
+                }
+            }
+            assertTrue(service.circuitOpen)
+            assertEquals(2, alwaysFails.requests.size)
+
+            try {
+                service.ask("SYS", "再次调用应直接熔断", listOf(small))
+                fail("expected circuit breaker")
+            } catch (e: ModelError.BadResponse) {
+                assertTrue(e.message!!.contains("vision_circuit_open"))
+            }
+            // 熔断后第 3 次调用不能再发网络请求
+            assertEquals(2, alwaysFails.requests.size)
+
+            // 3 分钟进程级冷却内，新建的 VisionService 实例依然直接处于熔断状态
+            nowMs += 60_000L
+            val nextRunModel = FakeModel(ModelError.Network())
+            val nextRunService = VisionService(nextRunModel, ops, clock = { nowMs })
+            assertTrue(nextRunService.circuitOpen)
+            try {
+                nextRunService.ask("SYS", "新任务也应直接跳过", listOf(small))
+                fail("expected process cooldown")
+            } catch (e: ModelError.BadResponse) {
+                assertTrue(e.message!!.contains("vision_circuit_open"))
+            }
+            assertEquals(0, nextRunModel.requests.size)
+
+            // 超过 3 分钟后自动恢复尝试
+            nowMs += VisionService.PROCESS_COOLDOWN_MS + 1L
+            assertFalse(nextRunService.circuitOpen)
+        } finally {
+            VisionService.resetProcessCircuit()
+        }
+    }
 }

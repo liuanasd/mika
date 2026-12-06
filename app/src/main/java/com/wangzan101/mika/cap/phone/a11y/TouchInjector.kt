@@ -47,7 +47,9 @@ internal fun AndroidScreen.clickNodeAt(x: Int, y: Int, clock: EventClock): Boole
     }
     val picked = ClickFallback.pickTarget(x, y, screenWidth, screenHeight, candidates) ?: return false
     clock.mark()
-    return picked.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    return picked.performAction(AccessibilityNodeInfo.ACTION_CLICK).also { clicked ->
+        if (clicked) TouchRippleBus.emit(x, y, screenWidth, screenHeight, displayId)
+    }
 }
 
 /** 优先对节点(或最近的可点祖先)发点击;高风控 careful App 优先注入真人触摸手势(含真实 MotionEvent),失败再退回无障碍点击。 */
@@ -57,9 +59,14 @@ internal suspend fun AndroidScreen.click(node: AccessibilityNodeInfo): Boolean {
     val rect = android.graphics.Rect().also { node.getBoundsInScreen(it) }
     if (prefersTouchGesture() && !rect.isEmpty) {
         if (touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))) return true
-        return target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        return (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)).also { ok ->
+            if (ok && !rect.isEmpty) TouchRippleBus.emit(rect.centerX(), rect.centerY(), screenWidth, screenHeight, displayId)
+        }
     }
-    if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+    if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        if (!rect.isEmpty) TouchRippleBus.emit(rect.centerX(), rect.centerY(), screenWidth, screenHeight, displayId)
+        return true
+    }
     return touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
 }
 
@@ -104,8 +111,11 @@ internal fun AndroidScreen.prefersShellTouch(hasGameOrCanvas: Boolean = isGameOr
  * 确保与虚拟屏旋转坐标系一致且不被引擎/风控吞点;失败后再热降级回无障碍手势。
  */
 internal suspend fun AndroidScreen.touch(at: Pair<Int, Int>): Boolean {
-    val cx = at.first.coerceIn(0, (screenWidth - 1).coerceAtLeast(0))
-    val cy = at.second.coerceIn(0, (screenHeight - 1).coerceAtLeast(0))
+    if (screenWidth <= 0 || screenHeight <= 0) return false
+    val rawX = at.first.coerceIn(0, screenWidth - 1)
+    val rawY = at.second.coerceIn(0, screenHeight - 1)
+    val (cx, cy) = if (mainScreenMode) OverlayExclusion.sanitizeMainScreenPoint(a11y, rawX, rawY, screenWidth, screenHeight) else rawX to rawY
+    TouchRippleBus.emit(cx, cy, screenWidth, screenHeight, displayId)
     val gp = currentGesturePacing()
     delay(gp.approach())
     val landscape = screenWidth > screenHeight && screenWidth > 0 && screenHeight > 0
@@ -126,8 +136,11 @@ internal suspend fun AndroidScreen.touch(at: Pair<Int, Int>): Boolean {
  * 助手断开或注不了时瞬间热降级回无障碍手势。
  */
 internal suspend fun AndroidScreen.drag(points: List<Pair<Int, Int>>, durationMs: Long, bow: Boolean): Boolean {
+    if (screenWidth <= 0 || screenHeight <= 0 || points.isEmpty()) return false
     val clamped = points.map { (px, py) ->
-        px.coerceIn(0, (screenWidth - 1).coerceAtLeast(0)) to py.coerceIn(0, (screenHeight - 1).coerceAtLeast(0))
+        val rx = px.coerceIn(0, screenWidth - 1)
+        val ry = py.coerceIn(0, screenHeight - 1)
+        if (mainScreenMode) OverlayExclusion.sanitizeMainScreenPoint(a11y, rx, ry, screenWidth, screenHeight) else rx to ry
     }
     val gp = currentGesturePacing()
     val preferShell = prefersShellTouch()
@@ -159,13 +172,12 @@ internal fun AndroidScreen.safeInjectTap(x: Int, y: Int): Boolean {
 
 internal fun AndroidScreen.injectStroke(points: List<GesturePacing.Point>): Boolean {
     if (!isShellBinderAlive()) return false
+    val xs = IntArray(points.size) { points[it].x.roundToInt() }
+    val ys = IntArray(points.size) { points[it].y.roundToInt() }
+    val ts = LongArray(points.size) { points[it].t }
     return runCatching {
-        shell.injectStroke(
-            displayId,
-            IntArray(points.size) { points[it].x.roundToInt() },
-            IntArray(points.size) { points[it].y.roundToInt() },
-            LongArray(points.size) { points[it].t },
-        )
+        if (mainScreenMode) shell.injectMainStroke(xs, ys, ts)
+        else shell.injectStroke(displayId, xs, ys, ts)
     }.getOrDefault(false)
 }
 

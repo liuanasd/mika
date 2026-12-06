@@ -18,6 +18,7 @@ import com.wangzan101.mika.core.trigger.ConditionOutcome
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Channel
 import com.wangzan101.mika.core.run.DeliveryState
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunProvenance
 import com.wangzan101.mika.core.run.RunOrigin
@@ -64,7 +65,7 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
     provenance: RunProvenance = RunProvenance(), triggerKey: String? = null,
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null, messageId: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, triggerCondition: String? = null, workflowAttemptId: String? = null,
-    brief: String? = null, preauthorizedCallNumber: String? = null) {
+    brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
     if (pausedBlocks()) {
         finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp = null)
         return
@@ -124,7 +125,7 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
     }
     startNew(newGoal, requestedConversation, provenance, triggerKey, triggerActionGoal, triggerThreadId, mcpExternalId,
         triggerCondition = triggerCondition, channelPeer = channelPeer, channelMessageId = channelMessageId, workflowAttemptId = workflowAttemptId,
-        brief = brief, preauthorizedCallNumber = preauthorizedCallNumber)
+        brief = brief, preauthorizedCallNumber = preauthorizedCallNumber, executionMode = executionMode)
 }
 
 /**
@@ -136,7 +137,7 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null,
     followUp: QueuedFollowUp? = null, triggerCondition: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, workflowAttemptId: String? = null,
-    brief: String? = null, preauthorizedCallNumber: String? = null) {
+    brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
     if (pausedBlocks()) {
         finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp)
         return
@@ -173,6 +174,7 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
             r.run.mcpExternalId = mcpExternalId
             r.run.workflowAttemptId = workflowAttemptId
             r.run.brief = brief
+            r.run.executionMode = executionMode
             r.run.channelPeer = channelPeer
             r.run.channelMessageId = channelMessageId
             acceptChannel(r.run)
@@ -204,10 +206,12 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
             run.mcpExternalId = mcpExternalId
             run.workflowAttemptId = workflowAttemptId
             run.brief = brief
+            run.executionMode = executionMode
             run.channelPeer = channelPeer
             run.channelMessageId = channelMessageId
             acceptChannel(run)
             acknowledgeChannel(channelPeer, channelMessageId)
+            taskState.beginBannerRun(newGoal, executionMode)
             // 先登记再显示:界面收到它的状态时,任务列表里已经有它(对话、原话)
             publishRuns()
             run.show()

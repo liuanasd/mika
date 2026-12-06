@@ -19,6 +19,7 @@ class ManualControl {
     class Interrupted : Exception("The user changed the screen. Read the current screen again before acting.")
     private val _state = MutableStateFlow(State.Automatic)
     val state = _state.asStateFlow()
+    private val steerPaused = MutableStateFlow(false)
     private val ownership = Mutex()
     private val activeActions = MutableStateFlow(0)
     private val input = Mutex()
@@ -38,6 +39,17 @@ class ManualControl {
     suspend fun awaitAutomatic() {
         if (currentCoroutineContext()[Lease]?.let { it.owner === this && it.active } == true) return
         if (_state.first { it == State.Automatic || it == State.Closed } == State.Closed) throw CancellationException("run closed")
+        steerPaused.first { !it || _state.value == State.Closed }
+        if (_state.value == State.Closed) throw CancellationException("run closed")
+    }
+
+    /** 悬浮胶囊快捷输入期间暂停 AgentLoop 后续动作与模型调用；发送或取消后立即恢复。 */
+    fun pauseForSteer() {
+        if (_state.value != State.Closed) steerPaused.value = true
+    }
+
+    fun resumeAfterSteer() {
+        steerPaused.value = false
     }
 
     suspend fun <T> plan(participant: Any = this, block: suspend () -> T): T {
@@ -54,7 +66,7 @@ class ManualControl {
             awaitAutomatic()
             // 普通任务的父/子动作可以并行。只在切换控制权或改尺寸时排空已开始的动作。
             val admitted = ownership.withLock {
-                if (_state.value != State.Automatic) false
+                if (_state.value != State.Automatic || steerPaused.value) false
                 else { activeActions.update { it + 1 }; true }
             }
             if (!admitted) continue
@@ -127,6 +139,7 @@ class ManualControl {
     }
 
     suspend fun close() = input.withLock {
+        steerPaused.value = false
         _state.value = State.Closed
     }
 

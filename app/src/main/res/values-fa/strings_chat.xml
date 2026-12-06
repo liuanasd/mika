@@ -322,4 +322,6 @@
     <string name="chat_example_share">لینک پروژه Mika https://github.com/wangzan101/mika را با یک دوست به اشتراک بگذار و بگو که می‌تواند گوشی را برایش کار کند.</string>
     <string name="chat_video">ویدیو</string>
     <string name="chat_video_play">پخش</string>
+    <string name="portrait_memory_title">پرتره هوش مصنوعی و حافظه</string>
+    <string name="custom_prompt_title">پرامپت سفارشی</string>
 </resources>

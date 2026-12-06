@@ -51,7 +51,12 @@ internal object ScreenReader {
         contentWindows(windows).filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             .firstNotNullOfOrNull { it.root?.packageName?.toString() }
 
-    fun read(windows: List<AccessibilityWindowInfo>, width: Int, height: Int): ScreenRead {
+    fun read(
+        windows: List<AccessibilityWindowInfo>,
+        width: Int,
+        height: Int,
+        excludeRect: Rect? = null,
+    ): ScreenRead {
         val content = contentWindows(windows)
         val entries = mutableListOf<NodeEntry>()
         val texts = mutableListOf<String>()
@@ -74,9 +79,10 @@ internal object ScreenReader {
                 val own = if (n.isPassword) n.hintText?.toString()?.trim()?.ifEmpty { null } else ownLabel(n)
                 own?.let(texts::add)
                 clip(rect, width, height)
+                val maskedByOverlay = excludeRect != null && !excludeRect.isEmpty && excludeRect.contains(rect.centerX(), rect.centerY())
                 clippedBounds = listOf(normalize(rect.left, width), normalize(rect.top, height),
                     normalize(rect.right, width), normalize(rect.bottom, height))
-                val usable = rect.width() >= MIN_SIZE && rect.height() >= MIN_SIZE
+                val usable = !maskedByOverlay && rect.width() >= MIN_SIZE && rect.height() >= MIN_SIZE
                 val interactive = n.isClickable || editable || n.isScrollable
                 if (usable && (own != null || interactive)) {
                     val label = labelOf(n, own)
@@ -235,9 +241,10 @@ internal object ScreenReader {
     // isChecked 在 API 36 起被三态的 checked 取代;minSdk 29 仍需用它
     @Suppress("DEPRECATION")
     private fun mixNode(h0: Long, n: AccessibilityNodeInfo, rect: Rect): Long {
-        var h = mix(h0, n.className)
-        h = mix(h, n.text)
-        h = mix(h, n.contentDescription)
+        val cls = n.className?.toString()
+        var h = mix(h0, cls)
+        h = mix(h, com.wangzan101.mika.core.screen.uistate.UiTreeNoiseFilter.normalizeForTreeHash(cls, n.text))
+        h = mix(h, com.wangzan101.mika.core.screen.uistate.UiTreeNoiseFilter.normalizeForTreeHash(cls, n.contentDescription))
         h = mixInt(h, rect.left)
         h = mixInt(h, rect.top)
         h = mixInt(h, rect.right)

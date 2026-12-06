@@ -276,13 +276,14 @@ class ToolDispatcher internal constructor(
     }
 
     private suspend fun dispatchTool(tool: AgentTool, call: Part.ToolCall, step: Int?, sub: SubActions?): ToolExecution {
+        val vp = surfaces.viewportSize()
         val args = try {
             val el = if (call.argsJson.isBlank()) JsonObject(emptyMap()) else Json.parseToJsonElement(call.argsJson)
             Args(tool.def(ctx), el as? JsonObject ?: throw ArgError("arguments", "must be a JSON object"))
         } catch (e: ArgError) {
-            return invalid(e)
+            return invalid(e, vp)
         } catch (e: kotlinx.serialization.SerializationException) {
-            return invalid(ArgError("arguments", "not valid JSON"))
+            return invalid(ArgError("arguments", "not valid JSON"), vp)
         }
         shots.idAsSnapshot(args.o)?.let { return it }
         misaimed(call.name, args.o)?.let { return it }
@@ -319,7 +320,7 @@ class ToolDispatcher internal constructor(
             } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
                 throw e
             } catch (e: ArgError) {
-                invalid(e)
+                invalid(e, surfaces.viewportSize())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

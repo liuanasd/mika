@@ -26,6 +26,9 @@ protobufPlugin = "0.9.5"
 konfettiCompose = "2.0.5"
 jsch = "2.28.9"
 bcprov = "1.87"
+haze = "1.5.2"
+media3 = "1.5.1"
+onnxruntime = "1.20.0"
 
 [libraries]
 protobuf-lite = { module = "com.google.protobuf:protobuf-javalite", version.ref = "protobuf" }
@@ -63,6 +66,10 @@ shizuku-provider = { module = "dev.rikka.shizuku:provider", version.ref = "shizu
 konfetti-compose = { module = "nl.dionsegijn:konfetti-compose", version.ref = "konfettiCompose" }
 jsch = { module = "com.github.mwiede:jsch", version.ref = "jsch" }
 bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bcprov" }
+haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
+androidx-media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
+androidx-media3-ui = { module = "androidx.media3:media3-ui", version.ref = "media3" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
 
 [plugins]
 protobuf = { id = "com.google.protobuf", version.ref = "protobufPlugin" }

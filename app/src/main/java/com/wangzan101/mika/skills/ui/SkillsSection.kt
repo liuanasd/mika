@@ -1,6 +1,7 @@
 package com.wangzan101.mika.skills.ui
 
 import com.wangzan101.mika.R
+import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.i18n.tr
 import androidx.compose.ui.res.stringResource
 import android.content.Intent
@@ -16,10 +17,16 @@ import com.wangzan101.mika.ui.components.MikaTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -116,6 +123,53 @@ internal fun SkillsSection(vm: MemoryViewModel, ui: SkillsUi, pending: Boolean, 
             GroupLabel(stringResource(R.string.skills_app_knowledge))
             GroupCard {
                 inUse.forEachIndexed { i, row -> AppKnowledgeItem(vm, row, i == 0, viewing == row.id) { toggle(row.id) } }
+            }
+        }
+        val scope = rememberCoroutineScope()
+        var distilled by remember { mutableStateOf<List<com.wangzan101.mika.core.learn.replay.Route>>(emptyList()) }
+        var distilledTick by remember { mutableIntStateOf(0) }
+        LaunchedEffect(distilledTick) {
+            distilled = withContext(Dispatchers.IO) {
+                runCatching { com.wangzan101.mika.skills.SqliteSkillStore.shared(context).all() }.getOrDefault(emptyList())
+            }
+        }
+        if (distilled.isNotEmpty()) {
+            GroupLabel("自动沉淀多步技能 (${distilled.size})")
+            GroupCard {
+                distilled.forEachIndexed { i, route ->
+                    val pkgName = route.packages.firstOrNull()?.substringAfterLast('.') ?: "通用"
+                    Column {
+                        ListRow(
+                            icon = MikaIcons.Spark,
+                            title = route.template,
+                            subtitle = "$pkgName · ${route.steps.size} 步 · 成功 ${route.successes} 次",
+                            first = i == 0,
+                        ) {
+                            MikaSwitch(
+                                checked = !route.disabled,
+                                onCheckedChange = { on ->
+                                    scope.launch(Dispatchers.IO) {
+                                        com.wangzan101.mika.skills.SqliteSkillStore.shared(context).setDisabled(route.id, !on)
+                                        distilledTick++
+                                    }
+                                },
+                            )
+                        }
+                        RowActions {
+                            MikaButton(
+                                stringResource(R.string.confirm_delete),
+                                {
+                                    scope.launch(Dispatchers.IO) {
+                                        com.wangzan101.mika.skills.SqliteSkillStore.shared(context).remove(route.id)
+                                        distilledTick++
+                                    }
+                                },
+                                kind = ButtonKind.Tonal,
+                                size = ButtonSize.Small,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

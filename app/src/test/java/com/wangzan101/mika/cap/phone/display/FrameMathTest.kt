@@ -34,4 +34,16 @@ class FrameMathTest {
         assertFalse(FrameMath.differs(a, b))
         assertFalse(FrameMath.differs(a, null))
     }
+
+    @Test fun whiteAndBlankFramesDetectedWithoutFalsePositiveOnRealUi() {
+        assertTrue(FrameMath.isWhite(w, h) { _, _ -> white })
+        assertTrue(FrameMath.isWhite(w, h) { _, _ -> 0xfffafafa.toInt() })
+        assertTrue(FrameMath.isBlankFrame(w, h) { _, _ -> white })
+        assertTrue(FrameMath.isBlankFrame(w, h) { _, _ -> 0xfff6f6f6.toInt() })
+        assertTrue(FrameMath.isBlankFrame(w, h) { _, _ -> black })
+        // 白底上有明显文字/卡片反差时不得误判为空白屏
+        assertFalse(FrameMath.isWhite(w, h) { _, y -> if (y in 200..300) 0xff333333.toInt() else white })
+        assertFalse(FrameMath.isBlankFrame(w, h) { _, y -> if (y in 200..300) 0xff333333.toInt() else white })
+        assertFalse(FrameMath.isBlankFrame(w, h) { _, _ -> 0xffe0e0e0.toInt() })
+    }
 }

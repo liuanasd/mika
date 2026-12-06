@@ -113,6 +113,8 @@ internal object SettingsSearchIndex {
         pageItem(SettingsPage.Notifications, SettingsFocusKey.LIVE_TASK_UPDATES, R.string.settings_live_task_updates, listOf(PREFERENCES, R.string.notifications_title), SettingsRequirement.LiveTaskUpdates),
         pageItem(SettingsPage.Home, SettingsFocusKey.PERSONAL_START, R.string.settings_personal_start, listOf(PREFERENCES)),
 
+        SettingsSearchEntry("portrait_memory", Page(SettingsPage.PortraitMemory), R.string.portrait_memory_title, listOf(DATA)),
+        SettingsSearchEntry("custom_prompt", Page(SettingsPage.CustomPrompt), R.string.custom_prompt_title, listOf(PREFERENCES)),
         SettingsSearchEntry("memory", SettingsDestination.Memory, R.string.memory_and_skills, listOf(DATA), SettingsRequirement.Memory),
         SettingsSearchEntry("backup", Page(SettingsPage.Backup), R.string.backup_title, listOf(DATA)),
         SettingsSearchEntry("auto_archive", SettingsDestination.AutoArchive, R.string.settings_auto_archive, listOf(DATA)),

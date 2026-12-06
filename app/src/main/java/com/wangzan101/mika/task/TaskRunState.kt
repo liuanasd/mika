@@ -96,14 +96,20 @@ internal class TaskRunState(
     internal val publishLock = Any()
     internal var ended = false
 
-    internal fun setState(s: TaskState) = synchronized(service.taskState.shownLock) {
-        _tagged.value = conversationId to s
-        _state.value = s
+    internal fun setState(s: TaskState) {
+        synchronized(service.taskState.shownLock) {
+            _tagged.value = conversationId to s
+            _state.value = s
+        }
+        service.taskState.refreshGlobalBanner()
     }
 
     /** 成为显示中的任务时,把自己的各项抄到服务对外的流。 */
-    internal fun copyOut() = synchronized(service.taskState.shownLock) {
-        mirrored.forEach { it.copyOut() }
+    internal fun copyOut() {
+        synchronized(service.taskState.shownLock) {
+            mirrored.forEach { it.copyOut() }
+        }
+        service.taskState.refreshGlobalBanner()
     }
 
     /** 此刻要显示的状态;已收尾时为空,不再重画通知。 */

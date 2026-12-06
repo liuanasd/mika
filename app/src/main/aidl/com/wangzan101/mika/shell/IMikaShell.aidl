@@ -159,6 +159,19 @@ interface IMikaShell {
     // 录系统正在放的声音 seconds 秒,WAV 写进返回的管道;info 里放 source(playback_capture / submix)。开不起来为 null。
     @nullable ParcelFileDescriptor recordSystemAudio(int seconds, out Bundle info) = 65;
 
+    // 校验指定的 Mika 虚拟屏及其接收 Surface 是否仍然有效(切后台/休眠后自检用)
+    boolean hasDisplay(int displayId) = 66;
+
+    // 主屏幕直控模式: 在物理主屏(Display.DEFAULT_DISPLAY)上启动指定应用
+    int startAppOnMain(String packageName, boolean cold) = 67;
+
+    // 主屏幕直控模式: 当无障碍截图不可用(如 API 29)时通过 shell screencap 截取物理主屏 PNG 字节
+    @nullable byte[] captureMainScreen() = 68;
+
+    // 主屏幕直控模式: 在物理主屏注入连续触摸轨迹 / 按键事件
+    boolean injectMainStroke(in int[] xs, in int[] ys, in long[] times) = 69;
+    boolean injectMainKey(int keyCode) = 70;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

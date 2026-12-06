@@ -69,7 +69,7 @@ private const val MAX_SEEN = 120
 private const val VISION_ATTEMPTS = 2
 
 /** 视觉定位里值得重试的瞬态失败;环境类失败(防截屏、没开 App、截不到屏)和「找到了但不对/没佐证」(name_mismatch、unverified_grounding)不重试。 */
-private val TRANSIENT_VISION = setOf("not_found", "not_confirmed", "vision_unavailable")
+private val TRANSIENT_VISION = setOf("not_found", "not_confirmed")
 
 private val PROMPTS: Pair<String, String> by lazy {
     val (locate, confirm) = Prompts.role("locate").split("<!-- confirm -->")
@@ -86,13 +86,24 @@ class Locator(private val screen: ScreenPort, private val vision: VisionService,
     private val m = LocateMessages(family)
     private class Box(val l: Int, val t: Int, val r: Int, val b: Int, val seen: String?)
 
-    suspend fun locate(target: String, text: String?): LocateResult {
+    suspend fun locate(target: String, text: String?, allowRemoteVision: Boolean = true): LocateResult {
+        if (text == null) {
+            if (vision.circuitOpen) {
+                return LocateResult.NotFound("vision_circuit_open", "Remote vision is circuit-broken after consecutive failures; use the latest screenshot, OCR visibleText, or SoM coordinates directly.")
+            }
+            if (!allowRemoteVision) {
+                return LocateResult.NotFound("vision_redundant", "Main model already has vision and the current SoM screenshot; tap directly via somId or 0-999 x/y coordinates instead of calling find_visually.")
+            }
+            val shot = capture().let { it as? Shot.Ok ?: return (it as Shot.Missing).asNotFound() }
+            clearForVision()?.let { return it.asNotFound() }
+            return locateByVision(target, null, null, false, shot)
+        }
         val first = capture().let { it as? Shot.Ok ?: return (it as Shot.Missing).asNotFound() }
-        val elements = if (text != null) readElements() else null
+        val elements = readElements()
         val second = capture().let { it as? Shot.Ok ?: return (it as Shot.Missing).asNotFound() }
         val synced = elements != null && hamming(first.hash, second.hash) <= LOCATE_SCREEN_CHANGE
 
-        if (text != null && synced) {
+        if (synced) {
             val hit = exactMatch(elements!!, text)
             if (hit != null) {
                 val b = hit.bounds
@@ -102,8 +113,39 @@ class Locator(private val screen: ScreenPort, private val vision: VisionService,
             }
         }
 
+        // 游戏/自绘 SurfaceView 等无障碍树缺失时，先走 200ms 端侧 OCR 快速直达，命中即返回免调 20–40s 远端视觉模型
+        val ocrLines = runCatching { screen.readVisibleText() }.getOrNull().orEmpty()
+        val ocrHit = exactOrContainsOcrMatch(ocrLines, text)
+        if (ocrHit != null) {
+            val b = ocrHit.bounds
+            val x = mid(b[0], b[2]); val y = mid(b[1], b[3])
+            val (ref, sid) = registry.put(x, y, second.hash)
+            return LocateResult.Found(ref, sid, x, y, intArrayOf(b[0], b[1], b[2], b[3]), ocrHit.text, "ocr", null)
+        }
+
+        if (vision.circuitOpen) {
+            return LocateResult.NotFound("vision_circuit_open", "Remote vision is circuit-broken after consecutive failures; use the latest screenshot, OCR visibleText, or SoM coordinates directly.")
+        }
+        if (!allowRemoteVision) {
+            return LocateResult.NotFound("vision_redundant", "Main model already has vision and the current SoM screenshot; tap directly via somId or 0-999 x/y coordinates instead of calling find_visually.")
+        }
+
         clearForVision()?.let { return it.asNotFound() }
         return locateByVision(target, text, elements, synced, second)
+    }
+
+    private fun exactOrContainsOcrMatch(
+        lines: List<com.wangzan101.mika.core.screen.uistate.VisibleTextLine>,
+        wanted: String,
+    ): com.wangzan101.mika.core.screen.uistate.VisibleTextLine? {
+        val target = norm(wanted)
+        if (target.isEmpty()) return null
+        val valid = lines.filter { it.bounds.size == 4 && it.text.isNotBlank() }
+        val exact = valid.filter { norm(it.text) == target }
+        if (exact.size == 1) return exact[0]
+        if (exact.isNotEmpty()) return exact.first()
+        val containing = valid.filter { target in norm(it.text) }.minByOrNull { it.text.length }
+        return containing
     }
 
     /**
@@ -230,7 +272,7 @@ class Locator(private val screen: ScreenPort, private val vision: VisionService,
             if (s?.captureError == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) {
                 return Shot.Missing(s.captureError, Feedback["display_capture_unavailable"])
             }
-            val empty = s != null && s.packageName == null && s.elements.isEmpty() && !s.hasWindow
+            val empty = s != null && s.packageName == null && s.unreadableApp == null && s.elements.isEmpty() && !s.hasWindow
             return if (empty) Shot.Missing("no_app_open", m.noApp) else Shot.Missing("screenshot_unavailable", m.noShot)
         }
         // 截完再看一次:截图过程中切到了受保护页面

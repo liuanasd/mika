@@ -322,4 +322,6 @@
     <string name="chat_example_share">Mika proje bağlantısını https://github.com/wangzan101/mika bir arkadaşınla paylaş ve telefonu onun yerine kullanabildiğini söyle.</string>
     <string name="chat_video">Video</string>
     <string name="chat_video_play">Oynat</string>
+    <string name="portrait_memory_title">AI Profili ve Bellek</string>
+    <string name="custom_prompt_title">Özel İstem</string>
 </resources>

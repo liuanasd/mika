@@ -340,18 +340,40 @@ internal fun PendingTray(
 internal fun SentAttachments(parsed: AttachmentMessage.Parsed, conversationId: String?, maxWidth: Dp, onOpen: (AttachmentMessage.Item) -> Unit) {
     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (parsed.photos.isNotEmpty()) SentPhotos(parsed.photos, conversationId, maxWidth, onOpen)
-        for (f in parsed.files) SentFileCard(f, maxWidth) { onOpen(f) }
+        val videos = parsed.videos
+        if (conversationId != null) {
+            for (v in videos) {
+                InlineVideoCard(
+                    source = InlineVideoSource.Workspace(conversationId, v.path, v.name, v.size),
+                    maxWidth = minOf(OutputRefMaxWidth, maxWidth),
+                )
+            }
+        } else {
+            for (v in videos) SentFileCard(v, maxWidth) { onOpen(v) }
+        }
+        for (f in parsed.nonVideoFiles) SentFileCard(f, maxWidth) { onOpen(f) }
     }
 }
 
-/** 回答里模型产出的 `/workspace/...` 引用:照片排格子、文件画卡片,和回答一起左对齐。 */
+/** 回答里模型产出的 `/workspace/...` 引用:照片排格子、视频内嵌播放、其余文件画卡片,和回答一起左对齐。 */
 @Composable
 internal fun OutputRefs(answer: String, conversationId: String?, onOpen: (AttachmentMessage.Item) -> Unit) {
     val parsed = remember(answer) { outputRefsParsed(answer) }
     if (!parsed.hasAttachments) return
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (parsed.photos.isNotEmpty()) SentPhotos(parsed.photos, conversationId, OutputRefMaxWidth, onOpen)
-        for (f in parsed.files) SentFileCard(f, OutputRefMaxWidth) { onOpen(f) }
+        val videos = parsed.videos
+        if (conversationId != null) {
+            for (v in videos) {
+                InlineVideoCard(
+                    source = InlineVideoSource.Workspace(conversationId, v.path, v.name, v.size),
+                    maxWidth = OutputRefMaxWidth,
+                )
+            }
+        } else {
+            for (v in videos) SentFileCard(v, OutputRefMaxWidth) { onOpen(v) }
+        }
+        for (f in parsed.nonVideoFiles) SentFileCard(f, OutputRefMaxWidth) { onOpen(f) }
     }
 }
 

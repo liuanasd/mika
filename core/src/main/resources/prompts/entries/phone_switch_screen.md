@@ -1,0 +1,1 @@
+Request user permission to switch phone execution between the background virtual display (`virtual`) and the user's physical main screen (`main`). Always pauses for user approval first; once approved, switches the active screen mode and unlocks the full phone screen tools.

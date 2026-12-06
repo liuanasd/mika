@@ -72,6 +72,7 @@ private class Chat(var app: String = "com.chat", var web: WebInfo? = null, var p
     val taps = mutableListOf<String>()
     val typed = mutableListOf<String>()
     var opened = mutableListOf<String>()
+    val keys = mutableListOf<Int>()
     private var reads = 0
     private fun read(id: String) = ScreenSnapshot(id, app, page, 1080, 2400, web = web)
     override suspend fun snapshot(): ScreenSnapshot = read("s${++reads}")
@@ -84,7 +85,7 @@ private class Chat(var app: String = "com.chat", var web: WebInfo? = null, var p
     override suspend fun scroll(ref: String?, snapshotId: String?, down: Boolean) = ActionResult.Ok()
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = ActionResult.Ok()
     override suspend fun back() = ActionResult.Ok()
-    override suspend fun pressKey(keyCode: Int) = ActionResult.Ok()
+    override suspend fun pressKey(keyCode: Int): ActionResult { keys += keyCode; return ActionResult.Ok() }
     override suspend fun openApp(packageName: String, cold: Boolean): ActionResult { opened += packageName; return ActionResult.Ok() }
     override suspend fun waitStable(timeoutMs: Long) = true
     override suspend fun listApps() = listOf("com.chat" to "Chat")
@@ -283,5 +284,18 @@ class PaymentOnlyAskTest {
         assertTrue(s.opened.isEmpty())
         assertEquals("own_app", m2.result(2).s("error"))
         assertEquals("own_app", m2.result(3).s("error"))
+
+        // 屏上是 Mika 自己时：非 Mika 目标的 phone_launch_app 与 HOME 键放行，防止陷入 own_app 死循环
+        val sEscape = Chat(app = "com.mika")
+        val mEscape = FakeModel(
+            OBSERVE,
+            tools(call("phone_press_key", """{"key":"HOME"}""")),
+            tools(call("phone_launch_app", """{"package":"com.tencent.tmgp.cf"}""")),
+            GIVE_UP,
+        )
+        loop(mEscape, sEscape, self = "com.mika").run("escape")
+        assertTrue(mEscape.result(2)["error"]?.jsonPrimitive?.content != "own_app")
+        assertEquals(listOf("com.tencent.tmgp.cf"), sEscape.opened)
+        assertTrue(mEscape.result(3)["error"] == null)
     }
 }

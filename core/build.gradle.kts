@@ -122,6 +122,7 @@ val repoTest by tasks.registering(Test::class) {
 }
 
 tasks.test {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
     // 跨语言 CLI 契约由 cliTest 显式运行;纯 JVM 测试不要求电脑安装 Python。
     exclude("**/RemoteCliContractTest*")
     // 真网关跨语言测试显式运行,普通 JVM 测试不要求安装 Go。

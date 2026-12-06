@@ -1,9 +1,11 @@
 package com.wangzan101.mika.core.screen.uistate.tools
 
+import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.core.screen.uistate.ScreenFamily
 import com.wangzan101.mika.core.safety.gate.GateTarget
 import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.TapBlacklist
 import com.wangzan101.mika.core.tool.ArgError
 import com.wangzan101.mika.core.tool.Args
 import com.wangzan101.mika.core.tool.COORD
@@ -16,10 +18,12 @@ import com.wangzan101.mika.core.tool.ToolDef
 import com.wangzan101.mika.core.tool.ToolExecution
 import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.tool.argStr
+import com.wangzan101.mika.core.tool.fail
 import com.wangzan101.mika.core.tool.refExpired
 import com.wangzan101.mika.core.tool.int
 import com.wangzan101.mika.core.tool.str
 import com.wangzan101.mika.core.screen.uistate.toPx
+import com.wangzan101.mika.core.screen.uistate.validScreenOrFail
 import com.wangzan101.mika.core.screen.uistate.DESCRIBED_ELEMENT
 import com.wangzan101.mika.core.screen.uistate.DESCRIBED_ROLE
 import com.wangzan101.mika.core.screen.vision.LOCATE_SCREEN_CHANGE
@@ -34,7 +38,7 @@ import com.wangzan101.mika.core.screen.uistate.located
 import com.wangzan101.mika.core.screen.uistate.locatedInfo
 import com.wangzan101.mika.core.screen.uistate.screen
 import com.wangzan101.mika.core.screen.uistate.session
-import com.wangzan101.mika.core.screen.uistate.withPortRef
+import com.wangzan101.mika.core.screen.uistate.withSoftPortTap
 
 internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
     override val verb = Verb.Tap
@@ -50,6 +54,7 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
         describe(),
         mapOf(
             "ref" to str(REF), "snapshotId" to str(SNAP),
+            "somId" to int("SoM box number (1..N) from somElements.", 1, 500),
             "x" to int(COORD, 0, 999), "y" to int(COORD, 0, 999),
             "target" to str("Short label of what is being tapped (coordinate taps)."),
             DESCRIBED_ELEMENT to str(DESCRIBE_TAP), DESCRIBED_ROLE to str(DESCRIBE_ROLE),
@@ -58,29 +63,92 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val ref = a.ref(located = true)
+        val somId = a.int("somId", 1, 500)
         val x = a.coord("x"); val y = a.coord("y")
         val clicks = a.int("clicks", 1, 2) ?: 1
         val target = a.str("target", max = 80)
         // 执行入口已把描述换成编号;走到这里还带着描述说明没经执行入口,不猜
         if (a.str(DESCRIBED_ELEMENT) != null) throw ArgError(DESCRIBED_ELEMENT, "could not be resolved to an element here; use ref+snapshotId")
-        if (ref == null && ctx.described && target == null) {
+        if (ref == null && somId == null && ctx.described && target == null) {
             throw ArgError("target", "required for a coordinate tap after ${family.tool("describe")}: say what you are tapping")
         }
         if (ref != null) {
-            if (x != null || y != null) throw ArgError("x", "give either ref+snapshotId or x+y, not both")
+            if (somId != null || x != null || y != null) throw ArgError("x", "give ref+snapshotId, somId, or x+y, not both")
+        } else if (somId != null) {
+            if (x != null || y != null) throw ArgError("x", "give either somId or x+y, not both")
         } else {
-            if (x == null) throw ArgError("x", "required with y when no ref is given")
-            if (y == null) throw ArgError("y", "required with x when no ref is given")
+            if (x == null) throw ArgError("x", "required with y when no ref or somId is given")
+            if (y == null) throw ArgError("y", "required with x when no ref or somId is given")
         }
         val twice = clicks == 2
+        if (somId != null) {
+            val box = ctx.session.lastSomBoxes.firstOrNull { it.id == somId }
+                ?: return fail("som_id_not_found", "SoM ID $somId was not found in the latest observation; call observe again.")
+            val (s, screenErr) = ctx.validScreenOrFail()
+            if (screenErr != null) return screenErr
+            return guardedCoordinateTap(
+                ctx, box.normCenterX, box.normCenterY,
+                toPx(box.normCenterX, s!!.width), toPx(box.normCenterY, s.height),
+                twice,
+                extraFields = mapOf("somId" to JsonPrimitive(somId), "target" to JsonPrimitive(box.label)),
+            )
+        }
         if (ref != null) {
             if (LOCATED_REF.matches(ref.first)) return tapLocated(ref.first, ref.second, twice, ctx)
-            return ctx.withPortRef(ref) { r ->
-                ctx.action(if (twice) ctx.screen.doubleTapRef(r!!.first, r.second) else ctx.screen.tapRef(r!!.first, r.second))
+            return ctx.withSoftPortTap(
+                ref = ref,
+                fallbackTap = { nx, ny, w, h, label ->
+                    guardedCoordinateTap(
+                        ctx, nx, ny, toPx(nx, w), toPx(ny, h), twice,
+                        extraFields = if (label.isNotBlank()) mapOf("target" to JsonPrimitive(label)) else emptyMap(),
+                    )
+                },
+            ) { r ->
+                ctx.action(if (twice) ctx.screen.doubleTapRef(r.first, r.second) else ctx.screen.tapRef(r.first, r.second))
             }
         }
-        val s = ctx.lastOrSnapshot()
-        return ctx.action(tapAt(ctx, toPx(x!!, s.width), toPx(y!!, s.height), twice))
+        val (s, screenErr) = ctx.validScreenOrFail()
+        if (screenErr != null) return screenErr
+        val normX = x!!.coerceIn(0, 999)
+        val normY = y!!.coerceIn(0, 999)
+        return guardedCoordinateTap(ctx, normX, normY, toPx(x, s!!.width), toPx(y, s.height), twice)
+    }
+
+    private suspend fun guardedCoordinateTap(
+        ctx: ToolContext,
+        normX: Int,
+        normY: Int,
+        pxX: Int,
+        pxY: Int,
+        twice: Boolean,
+        extraFields: Map<String, JsonPrimitive> = emptyMap(),
+    ): ToolExecution {
+        val screenKey = TapBlacklist.screenKeyOf(ctx.lastSnapshot)
+        ctx.session.tapBlacklist.blockedReason(screenKey, normX, normY)?.let { reason ->
+            return fail("tap_blacklisted", reason)
+        }
+        val rawResult = tapAt(ctx, pxX, pxY, twice)
+        val exec = ctx.action(rawResult)
+        val advice = if (rawResult is ActionResult.Ok) {
+            ctx.session.tapBlacklist.recordOutcome(
+                screenKey = screenKey,
+                normX = normX,
+                normY = normY,
+                changed = rawResult.changed,
+                appSwitched = rawResult.appSwitched,
+                switchedByTarget = rawResult.switchedByTarget,
+            )
+        } else null
+        val mergedExtra = buildMap {
+            putAll(extraFields)
+            if (advice?.blacklisted == true) put("tapBlacklisted", JsonPrimitive(true))
+            val existingHint = (exec.content["hint"] as? JsonPrimitive)?.content
+            val combinedHint = listOfNotNull(existingHint, advice?.correctiveHint)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+            if (combinedHint.isNotBlank()) put("hint", JsonPrimitive(combinedHint))
+        }
+        return if (mergedExtra.isEmpty()) exec else ToolExecution(JsonObject(exec.content + mergedExtra), changed = exec.changed)
     }
 
     private suspend fun tapAt(ctx: ToolContext, x: Int, y: Int, twice: Boolean) =
@@ -88,17 +156,22 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
 
     /** 点 find_visually 找到的点:先重新截图,和找到时的画面差太多(或截不到)就不点。 */
     private suspend fun tapLocated(ref: String, snapshotId: String, twice: Boolean, ctx: ToolContext): ToolExecution {
+        val (normPt, _) = ctx.located.get(ref, snapshotId) ?: return refExpired(Feedback["located_stale"], "located_stale")
         val (x, y) = locatedPixel(ctx, ref, snapshotId) ?: return refExpired(Feedback["located_stale"], "located_stale")
         val info = ctx.locatedInfo[ref]
         val target = info?.target
-        val r = ctx.action(tapAt(ctx, x, y, twice))
-        if (target == null || r.content["ok"] != JsonPrimitive(true)) return r
-        // 没佐证的点:点了有没有用只能看效果,提示里先说清楚
-        val hint = listOfNotNull(Feedback["located.unverified"].takeIf { info.unverified }, (r.content["hint"] as? JsonPrimitive)?.content)
-        val extra = mapOf("located" to JsonPrimitive(target)) +
-            (if (info.unverified) mapOf("unverifiedPoint" to JsonPrimitive(true)) else emptyMap()) +
-            (if (hint.isNotEmpty()) mapOf("hint" to JsonPrimitive(hint.joinToString(" "))) else emptyMap())
-        return ToolExecution(JsonObject(r.content + extra), changed = r.changed)
+        val extra = buildMap {
+            target?.let { put("located", JsonPrimitive(it)) }
+            if (info?.unverified == true) put("unverifiedPoint", JsonPrimitive(true))
+        }
+        val result = guardedCoordinateTap(ctx, normPt.x, normPt.y, x, y, twice, extra)
+        if (target == null || result.content["ok"] != JsonPrimitive(true)) return result
+        val hint = listOfNotNull(Feedback["located.unverified"].takeIf { info.unverified }, (result.content["hint"] as? JsonPrimitive)?.content)
+            .filter { it.isNotBlank() }
+        val finalExtra = buildMap {
+            if (hint.isNotEmpty()) put("hint", JsonPrimitive(hint.joinToString(" ")))
+        }
+        return if (finalExtra.isEmpty()) result else ToolExecution(JsonObject(result.content + finalExtra), changed = result.changed)
     }
 
     override fun logTarget(o: JsonObject, r: ToolExecution, ctx: ToolContext): String =

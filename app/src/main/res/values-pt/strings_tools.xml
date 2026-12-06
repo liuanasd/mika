@@ -97,4 +97,24 @@
     <string name="tool_sms_send">Enviar SMS</string>
     <string name="tool_take_user_app">Assumir o app da sua tela</string>
     <string name="tool_present_to_user">Devolver o app à sua tela</string>
+    <string name="tool_switch_screen">Alternar tela principal/virtual</string>
+    <string name="tool_describe">Descrever tela visualmente</string>
+    <string name="tool_find_visually">Localizar elemento visualmente</string>
+    <string name="tool_do_each">Processar cada item</string>
+    <string name="tool_do_steps">Executar etapas em lote</string>
+    <string name="tool_phone_open_link">Abrir link do sistema</string>
+    <string name="tool_web_interact">Interagir com a página web</string>
+    <string name="tool_web_script">Executar script da web</string>
+    <string name="tool_profile_edit">Atualizar perfil do usuário</string>
+    <string name="tool_schedule_task">Gerenciar tarefa agendada</string>
+    <string name="tool_spawn_agent">Iniciar subtarefa</string>
+    <string name="tool_task_memory_search">Pesquisar histórico de tarefas</string>
+    <string name="tool_task_memory_timeline">Ver linha do tempo de tarefas</string>
+    <string name="tool_task_memory_step">Ver etapa da tarefa</string>
+    <string name="tool_view_past_screens">Ver capturas anteriores</string>
+    <string name="tool_conversation_search">Pesquisar conversas anteriores</string>
+    <string name="tool_conversation_read">Ler conversa anterior</string>
+    <string name="tool_notices_read">Ler registros de notificações</string>
+    <string name="tool_list_device_directory_hints">Listar notas de diretórios</string>
+    <string name="tool_update_device_directory_description">Atualizar nota de diretório</string>
 </resources>

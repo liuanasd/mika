@@ -25,6 +25,7 @@ import kotlinx.serialization.json.put
 import com.wangzan101.mika.core.screen.uistate.described
 import com.wangzan101.mika.core.screen.uistate.locatedInfo
 import com.wangzan101.mika.core.screen.uistate.locator
+import com.wangzan101.mika.core.screen.uistate.session
 
 /** 看图类工具:要设置里有看图模型(视觉角色)才提供,和主模型能不能看图无关。 */
 internal class Describe(f: ScreenFamily) : ScreenTool(f, "describe") {
@@ -44,6 +45,19 @@ internal class Describe(f: ScreenFamily) : ScreenTool(f, "describe") {
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val task = a.str("task", max = 1000)!!
         a.str("reason", max = 300)
+        if (ctx.config.vision?.circuitOpen == true) {
+            return fail(
+                "vision_circuit_open",
+                "远端视觉模型已连续失败并熔断，请直接读取当前截图、OCR 文字或 SoM 编号框并按坐标点击，勿再调用 $name。",
+            )
+        }
+        if (ctx.session.hasFreshSomScreen() || ctx.session.hasFreshVisualScreen()) {
+            return ok {
+                put("skipped", true)
+                put("reason", "main_model_already_has_screen")
+                put("message", "主决策模型已具备视觉能力并已获取当前画面与最新识别信息，无需重复调用远端 $name；请直接根据截图与 somId/坐标操作。")
+            }
+        }
         val text = try {
             ctx.locator!!.describe(task)
         } catch (e: ScreenUnavailable) {
@@ -83,7 +97,7 @@ internal class FindVisually(f: ScreenFamily) : ScreenTool(f, "find_visually") {
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val target = a.str("target", max = 120)!!
         val text = a.str("text", max = 60)
-        return when (val r = ctx.locator!!.locate(target, text?.trim())) {
+        return when (val r = ctx.locator!!.locate(target, text?.trim(), allowRemoteVision = !ctx.session.hasFreshSomScreen())) {
             is LocateResult.NotFound -> ok { put("found", false); put("reason", r.reason); put("message", r.message) }
             is LocateResult.Found -> {
                 ctx.locatedInfo[r.ref] = Located(target, text?.trim(), r.seen, r.unverified)

@@ -61,7 +61,12 @@ internal data class CompletionPlan(
                 change.part ?: old?.part ?: false,
             )
         } ?: metric
-        return CompletionPlan(items, metric, u.allCriteriaMet ?: allCriteriaMet, confirmedIds + u.confirmed)
+        val mergedConfirmed = if (u.allCriteriaMet == true && items.size > 1) {
+            confirmedIds + u.confirmed + (1..items.size).toSet()
+        } else {
+            confirmedIds + u.confirmed
+        }
+        return CompletionPlan(items, metric, u.allCriteriaMet ?: allCriteriaMet, mergedConfirmed)
     }
 
     fun event(atMs: Long) = RunEvent.Criteria(atMs, criteria, emptyList(), progress = metric?.event(), complete = complete,
@@ -94,8 +99,11 @@ internal class TaskProgressTracker(private val now: () -> Long, private val emit
             if (i + 1 in plan.confirmedIds) null else "${i + 1}: ${JsonPrimitive(text)}"
         }
         val age = step - lastChange
-        val reminder = if (age >= REMINDER_INTERVAL && age % REMINDER_INTERVAL == 0)
-            " If any is now verified, report its ID and evidence with this reply." else ""
+        val reminder = if (age >= REMINDER_INTERVAL && age % REMINDER_INTERVAL == 0) {
+            " If any is now verified, report its ID and evidence immediately via <task_progress>{\"confirmed\":[{\"id\":ID,\"evidence\":\"...\"}]}</task_progress> with this reply."
+        } else if (age >= 1) {
+            " Mark each verified step via <task_progress>{\"confirmed\":[{\"id\":ID,\"evidence\":\"...\"}]}</task_progress>."
+        } else ""
         return "Pending goal IDs: ${items.joinToString("; ")}.$reminder"
     }
 
@@ -126,7 +134,7 @@ internal class TaskProgressTracker(private val now: () -> Long, private val emit
         return valid
     }
 
-    private companion object { const val REMINDER_INTERVAL = 3 }
+    private companion object { const val REMINDER_INTERVAL = 2 }
 }
 
 /**
@@ -203,10 +211,20 @@ internal object CompletionPlanBlock {
             val entries = value as? JsonArray ?: throw IllegalArgumentException("confirmed must be an array")
             require(entries.size <= MAX_CRITERIA) { "too many confirmations" }
             entries.map { entry ->
-                val obj = entry as? JsonObject ?: throw IllegalArgumentException("invalid confirmation")
-                require(obj.keys == setOf("id", "evidence")) { "confirmation needs id and evidence" }
-                require((obj.string("evidence")?.trim()?.length ?: 0) in 1..MAX_CRITERION) { "missing or oversized evidence" }
-                obj.int("id") ?: throw IllegalArgumentException("missing criterion ID")
+                when (entry) {
+                    is JsonPrimitive -> {
+                        require(!entry.isString) { "invalid confirmation" }
+                        entry.intOrNull ?: throw IllegalArgumentException("missing criterion ID")
+                    }
+                    is JsonObject -> {
+                        require(entry.keys.all { it == "id" || it == "evidence" }) { "confirmation needs id and evidence" }
+                        if ("evidence" in entry) {
+                            require((entry.string("evidence")?.trim()?.length ?: 0) in 1..MAX_CRITERION) { "missing or oversized evidence" }
+                        }
+                        entry.int("id") ?: throw IllegalArgumentException("missing criterion ID")
+                    }
+                    else -> throw IllegalArgumentException("invalid confirmation")
+                }
             }.toSet()
         }
         val metric = root["metric"]?.let { value ->

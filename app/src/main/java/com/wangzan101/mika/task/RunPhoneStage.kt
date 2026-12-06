@@ -92,6 +92,9 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
         calendarBulkWriter = { events ->
             withContext(Dispatchers.IO) { CalendarBulkWriter.insert(service, events) }
         },
+        initialScreenMode = {
+            if (executionMode == com.wangzan101.mika.core.run.ExecutionMode.MainScreen) "main" else "virtual"
+        },
     ) { connectPhone(a, appAccess, metrics, pace, shellUp, states) }
     val accessedPhone = com.wangzan101.mika.core.screen.uistate.AppAccessScreenPort(
         phoneScreen, appAccess,
@@ -161,8 +164,15 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
     }.also { shell.asBinder().linkToDeath(it, 0) }
     shellBinder = shell.asBinder()
     side.launch { conn.shell.map { it != null }.collect { shellUp.value = it } }
+    val isMainScreenMode = executionMode == com.wangzan101.mika.core.run.ExecutionMode.MainScreen
     val vp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
-    val agentDisplay = LazyAgentDisplay(vp.width, vp.height, sizeOf = { it.width to it.height }) {
+    val agentDisplay = LazyAgentDisplay(
+        vp.width,
+        vp.height,
+        sizeOf = { it.width to it.height },
+        isValid = { it.isValid() },
+        onRelease = { it.release() },
+    ) {
         suspend fun create() = resources.acquire(Dispatchers.IO, AgentDisplay::release) { AgentDisplay(shell, vp.width, vp.height, vp.dpi, service.getSystemService(DisplayManager::class.java)) }
         try {
             create()
@@ -241,6 +251,33 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
         shareAudioFile = { path -> phoneRuntime.shareWorkspaceAudio(path) },
         shareImageFile = { path -> shareWorkspaceImage(path) },
         shareVideoFile = { path -> shareWorkspaceVideo(path) },
+        mainScreenMode = isMainScreenMode,
+        moveAuraToBackground = {
+            withContext(Dispatchers.Main) {
+                val homeIntent = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_HOME)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { service.startActivity(homeIntent) }
+                service.taskState.setMainScreenActive(true)
+            }
+        },
+        onVirtualDisplayBlank = { pkg ->
+            if (executionMode != com.wangzan101.mika.core.run.ExecutionMode.MainScreen) {
+                service.taskState.reportVirtualDisplayBlank(conversationId, goal, pkg)
+            }
+        },
+        onVirtualDisplayRendered = {
+            service.taskState.clearVirtualDisplayBlank()
+        },
+        mainScreenMetricsProvider = {
+            com.wangzan101.mika.cap.phone.a11y.OverlayExclusion.mainDisplaySize(service)
+        },
+        onScreenModeChanged = { toMain ->
+            val mode = if (toMain) com.wangzan101.mika.core.run.ExecutionMode.MainScreen
+            else com.wangzan101.mika.core.run.ExecutionMode.VirtualDisplay
+            executionMode = mode
+            service.taskState.updateExecutionMode(mode, mainScreenActive = toMain)
+        },
     )
     val side0 = PhoneSide(shell, a11y, screen, agentDisplay, muter)
     phone = side0

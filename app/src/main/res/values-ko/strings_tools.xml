@@ -97,4 +97,24 @@
     <string name="tool_sms_send">문자 보내기</string>
     <string name="tool_take_user_app">내 화면의 앱 이어받기</string>
     <string name="tool_present_to_user">앱을 내 화면으로 돌려놓기</string>
+    <string name="tool_switch_screen">메인/가상 화면 전환</string>
+    <string name="tool_describe">화면 시각 설명</string>
+    <string name="tool_find_visually">시각적으로 요소 찾기</string>
+    <string name="tool_do_each">항목별 처리</string>
+    <string name="tool_do_steps">일괄 단계 실행</string>
+    <string name="tool_phone_open_link">시스템 링크 열기</string>
+    <string name="tool_web_interact">웹 페이지 상호작용</string>
+    <string name="tool_web_script">웹 스크립트 실행</string>
+    <string name="tool_profile_edit">사용자 프로필 수정</string>
+    <string name="tool_schedule_task">예약 작업 관리</string>
+    <string name="tool_spawn_agent">하위 작업 시작</string>
+    <string name="tool_task_memory_search">작업 기록 검색</string>
+    <string name="tool_task_memory_timeline">작업 타임라인 보기</string>
+    <string name="tool_task_memory_step">작업 단계 보기</string>
+    <string name="tool_view_past_screens">이전 스크린샷 보기</string>
+    <string name="tool_conversation_search">이전 대화 검색</string>
+    <string name="tool_conversation_read">이전 대화 읽기</string>
+    <string name="tool_notices_read">알림 기록 읽기</string>
+    <string name="tool_list_device_directory_hints">디렉터리 설명 보기</string>
+    <string name="tool_update_device_directory_description">디렉터리 설명 업데이트</string>
 </resources>

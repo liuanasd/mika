@@ -74,4 +74,33 @@ class ModelCallerThinkingRetryTest {
         assertTrue(thinkingUpdates.contains(""))
         assertTrue(thinkingUpdates.last() == "步骤 2 思考中")
     }
+
+    @Test
+    fun leanContextCapsRoutineToolStepMaxTokensAndDropsOnTruncationRetry() = runTest {
+        assertEquals(3_072, ModelCaller.ROUTINE_TOOL_MAX_TOKENS)
+        val model = CapturingThinkingModel(
+            listOf(
+                ModelReply(listOf(Part.Thinking("过多思考...")), StopReason.MaxTokens, null),
+                ModelReply(listOf(Part.ToolCall("c2", "phone_tap", """{"x":100,"y":200}""")), StopReason.ToolUse, null),
+                ModelReply(listOf(Part.ToolCall("c3", "phone_tap", """{"x":200,"y":300}""")), StopReason.ToolUse, null),
+            ),
+        )
+        val events = mutableListOf<RunEvent>()
+        val leanFlags = SpeedFlags.OFF.copy(leanContext = true)
+        val caller = ModelCaller(model, toolDispatcher(FakeScreen()), null, leanFlags, RetryPolicy.NONE, events::add, { 100L })
+        caller.reset("SYS")
+
+        val reply = caller.ask(history, toolSpecs, step = 2, onText = {})
+        assertEquals(StopReason.ToolUse, reply.stopReason)
+        assertEquals(2, model.seenHints.size)
+        assertEquals(ModelCaller.ROUTINE_TOOL_MAX_TOKENS, model.seenHints[0]?.maxTokens)
+        assertEquals(null, model.seenHints[1]?.maxTokens)
+        assertEquals("none", model.seenHints[1]?.reasoningEffort)
+
+        // 同任务后续第 3 步直接按 reasoningEffort="none" 发送，不再重复触发 max_tokens_thinking 重试
+        val step3 = caller.ask(history, toolSpecs, step = 3, onText = {})
+        assertEquals(StopReason.ToolUse, step3.stopReason)
+        assertEquals(3, model.seenHints.size)
+        assertEquals("none", model.seenHints[2]?.reasoningEffort)
+    }
 }

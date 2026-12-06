@@ -5,11 +5,13 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
+import android.view.Surface
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -57,11 +59,16 @@ import com.wangzan101.mika.browser.UserBrowser
 import com.wangzan101.mika.calls.CallStandbyRecoveryJob
 import com.wangzan101.mika.calls.activeVoiceProfile
 import com.wangzan101.mika.cap.phone.PhoneServices
+import com.wangzan101.mika.cap.phone.a11y.DisplayRotationMath
+import com.wangzan101.mika.cap.phone.a11y.OverlayExclusion
+import com.wangzan101.mika.cap.phone.a11y.PhoneOcr
 import com.wangzan101.mika.cap.sandbox.AttachmentFailure
 import com.wangzan101.mika.cap.phone.setup.DeveloperSettings
 import com.wangzan101.mika.cap.phone.setup.PairingNotifier
 import com.wangzan101.mika.cap.web.WebHandover
 import com.wangzan101.mika.cap.web.WebSites
+import com.wangzan101.mika.core.screen.vision.SomAnnotator
+import java.io.File
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.chat.CurrentChat
 import com.wangzan101.mika.chat.SharedDraft
@@ -256,6 +263,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        handleDebugOcrSmoke(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -283,6 +291,7 @@ class MainActivity : ComponentActivity() {
         shareHandled = false
         verifiedShareUris = emptyList()
         receiveShare(intent, inCurrentConversation = true)
+        handleDebugOcrSmoke(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -467,6 +476,63 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(EXTRA_OPEN_CALL_STANDBY)
     }
 
+    /** Debug 专用真机 OCR + 跨线程隐藏悬浮窗冒烟入口，Release 包中不会执行。 */
+    private fun handleDebugOcrSmoke(intent: Intent) {
+        if (!BuildConfig.DEBUG || intent.action != ACTION_DEBUG_OCR_SMOKE) return
+        val outFile = File(cacheDir, "ocr_smoke_result.txt")
+        lifecycleScope.launch(Dispatchers.IO) {
+            val report = StringBuilder()
+            val toggle = OverlayExclusion.temporaryHideOverlay
+            val offMainOk = runCatching {
+                toggle?.invoke(true)
+                toggle?.invoke(false)
+            }.onFailure { err ->
+                Log.e(DEBUG_OCR_TAG, "overlayToggle failed", err)
+                report.appendLine("overlayToggleError=${err::class.java.simpleName}: ${err.message}")
+            }.isSuccess
+            val overlayLine = "overlayToggle registered=${toggle != null} offMainOk=$offMainOk"
+            Log.i(DEBUG_OCR_TAG, overlayLine)
+            report.appendLine(overlayLine)
+
+            val shotFile = File(cacheDir, "sgame_live.png")
+            if (!shotFile.isFile || shotFile.length() <= 0L) {
+                val missing = "ERROR missing ${shotFile.absolutePath}"
+                Log.e(DEBUG_OCR_TAG, missing)
+                report.appendLine(missing)
+                outFile.writeText(report.toString())
+                return@launch
+            }
+
+            val bmp = BitmapFactory.decodeFile(shotFile.absolutePath)
+            if (bmp == null) {
+                val err = "ERROR failed to decode ${shotFile.absolutePath}"
+                Log.e(DEBUG_OCR_TAG, err)
+                report.appendLine(err)
+                outFile.writeText(report.toString())
+                return@launch
+            }
+
+            try {
+                val w = bmp.width
+                val h = bmp.height
+                val rotDeg = DisplayRotationMath.ocrRotationDegrees(w, h, w, h, Surface.ROTATION_90)
+                val ocr = PhoneOcr.read(bmp, rotDeg)
+                val somBoxes = SomAnnotator.merge(emptyList(), ocr, emptyList())
+                val summary = "dims=${w}x${h} rotDeg=$rotDeg ocrLines=${ocr.size} somBoxes=${somBoxes.size}"
+                Log.i(DEBUG_OCR_TAG, summary)
+                report.appendLine(summary)
+                somBoxes.forEach { box ->
+                    val line = "[${box.id}] \"${box.label}\" (${box.normCenterX}, ${box.normCenterY}) bounds=${box.bounds}"
+                    Log.i(DEBUG_OCR_TAG, line)
+                    report.appendLine(line)
+                }
+            } finally {
+                bmp.recycle()
+            }
+            outFile.writeText(report.toString())
+        }
+    }
+
     companion object {
         const val EXTRA_OPEN_CONVERSATION = "open_conversation"
         const val EXTRA_OPEN_CALLS = "open_calls"
@@ -475,6 +541,8 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_TEACH = "open_teach"
         const val EXTRA_TEACH_GOAL = "teach_goal"
         const val EXTRA_OPEN_VOICE_CALL = "open_voice_call"
+        internal const val ACTION_DEBUG_OCR_SMOKE = "com.wangzan101.mika.DEBUG_OCR_SMOKE"
+        private const val DEBUG_OCR_TAG = "RealDeviceOcrTest"
         private const val STATE_SHARE_IN_CURRENT = "share_in_current"
         private const val STATE_SHARE_HANDLED = "share_handled"
         private const val STATE_VERIFIED_SHARE_URIS = "verified_share_uris"

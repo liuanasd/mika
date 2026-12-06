@@ -100,7 +100,7 @@ sealed class ModelError(message: String, cause: Throwable? = null) : Exception(m
 object ModelErrors {
     fun transient(e: Throwable): Boolean = when (e) {
         is ModelError.RateLimited, is ModelError.Network, is ModelError.StreamCut -> true
-        is ModelError.Server -> e.status in 500..599
+        is ModelError.Server -> e.status == 408 || e.status == 499 || e.status in 500..599
         is ModelError.Proxy -> e.failure == ProxyFailure.Unreachable
         else -> false
     }

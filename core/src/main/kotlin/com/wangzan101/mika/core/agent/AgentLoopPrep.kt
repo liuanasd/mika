@@ -160,6 +160,7 @@ internal suspend fun AgentLoop.appendSteers(history: MutableList<Message>, inbox
     appendSteers(history, inbox?.takeSteers().orEmpty())
 
 internal suspend fun AgentLoop.appendSteers(history: MutableList<Message>, updates: List<RunInbox.UserSteer>): Boolean {
+    if (updates.isNotEmpty()) outcomeHealth.onUserSteer()
     updates.forEach { update ->
         val shown = screens?.render(update.text)
         val words = ownWords(update.text, shown)

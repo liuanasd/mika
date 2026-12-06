@@ -194,6 +194,9 @@ class AppAccessScreenPort(
     /** 接手前后都看名单:接过来的是受限 App 时照样拒,模型可再 presentToUser 放回去。 */
     override suspend fun takeUserApp(expectedPackage: String?) = checked { inner.takeUserApp(expectedPackage) }
     override suspend fun presentToUser() = inner.presentToUser()
+    override val screenMode: String? get() = inner.screenMode
+    override suspend fun switchScreen(toMainScreen: Boolean, carryCurrentApp: Boolean) =
+        inner.switchScreen(toMainScreen, carryCurrentApp)
 
     companion object {
         /** 有认不出归属的窗口时,隔多久再问一次(刚开的窗口要一会儿才读得到)。 */

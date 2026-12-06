@@ -97,4 +97,24 @@
     <string name="tool_sms_send">ارسال پیامک</string>
     <string name="tool_take_user_app">در دست گرفتن برنامهٔ روی صفحه‌ات</string>
     <string name="tool_present_to_user">برگرداندن برنامه به صفحه‌ات</string>
+    <string name="tool_switch_screen">تغییر صفحه اصلی/مجازی</string>
+    <string name="tool_describe">توصیف بصری صفحه</string>
+    <string name="tool_find_visually">یافتن بصری عنصر</string>
+    <string name="tool_do_each">پردازش هر مورد</string>
+    <string name="tool_do_steps">اجرای دسته‌ای مراحل</string>
+    <string name="tool_phone_open_link">باز کردن پیوند سیستم</string>
+    <string name="tool_web_interact">تعامل با صفحه وب</string>
+    <string name="tool_web_script">اجرای اسکریپت وب</string>
+    <string name="tool_profile_edit">به‌روزرسانی نمایه کاربر</string>
+    <string name="tool_schedule_task">مدیریت کار زمان‌بندی‌شده</string>
+    <string name="tool_spawn_agent">شروع زیرکار</string>
+    <string name="tool_task_memory_search">جستجوی تاریخچه کارها</string>
+    <string name="tool_task_memory_timeline">نمایش خط زمانی کار</string>
+    <string name="tool_task_memory_step">نمایش گام کار</string>
+    <string name="tool_view_past_screens">نمایش اسکرین‌شات‌های قبلی</string>
+    <string name="tool_conversation_search">جستجوی گفتگوهای قبلی</string>
+    <string name="tool_conversation_read">خواندن گفتگوی قبلی</string>
+    <string name="tool_notices_read">خواندن سوابق اعلان‌ها</string>
+    <string name="tool_list_device_directory_hints">فهرست توضیحات پوشه‌ها</string>
+    <string name="tool_update_device_directory_description">به‌روزرسانی توضیح پوشه</string>
 </resources>

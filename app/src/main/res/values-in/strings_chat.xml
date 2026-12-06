@@ -309,4 +309,6 @@
     <string name="chat_example_share">Bagikan tautan proyek Mika https://github.com/wangzan101/mika ke seorang teman, dan bilang Mika bisa mengoperasikan ponsel untuknya.</string>
     <string name="chat_video">Video</string>
     <string name="chat_video_play">Putar</string>
+    <string name="portrait_memory_title">Profil AI &amp; Memori</string>
+    <string name="custom_prompt_title">Prompt Kustom</string>
 </resources>

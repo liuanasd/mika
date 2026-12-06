@@ -85,4 +85,7 @@ class SmsPrivateScreen(private val inner: ScreenPort) : ScreenPort by inner, Aut
     override suspend fun waitFor(condition: String, value: String?, timeoutMs: Long) = if (privateLogin) false else inner.waitFor(condition, value, timeoutMs)
     override suspend fun setWheel(ref: String, snapshotId: String, value: String) = if (privateLogin)
         WheelOutcome(false, null, null, 0, "none", error = "sms_login_private") else inner.setWheel(ref, snapshotId, value)
+    override val screenMode: String? get() = inner.screenMode
+    override suspend fun switchScreen(toMainScreen: Boolean, carryCurrentApp: Boolean): ActionResult =
+        if (privateLogin) blocked else cleaned(inner.switchScreen(toMainScreen, carryCurrentApp))
 }

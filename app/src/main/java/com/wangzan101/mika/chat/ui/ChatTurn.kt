@@ -5,15 +5,24 @@ import com.wangzan101.mika.core.agent.QuoteMessage
 import com.wangzan101.mika.core.agent.AttachedPage
 import com.wangzan101.mika.ui.components.DirectionalIcon
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,7 +65,11 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -159,7 +172,7 @@ internal fun LazyListScope.exchange(
     if (ex.photos.isNotEmpty()) item("p$index") {
         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { GeneratedPhotos(ex.photos, conversationId, 292.dp) }
     }
-    if (ex.videos.isNotEmpty()) item("vi$index") { GeneratedVideoCards(ex.videos, vm) }
+    if (ex.videos.isNotEmpty()) item("vi$index") { GeneratedVideoCards(ex.videos, vm, conversationId) }
     if (ex.files.isNotEmpty()) item("f$index") {
         JumpHighlight(highlightKey == "f$index", reduceMotion) { FileCards(ex.files) }
     }
@@ -337,26 +350,25 @@ internal fun WorkBlock(
 ) {
     val c = MikaTheme.colors
     val paused = ChatCopy.paused(ex.status)
-    val elapsed = rememberElapsed(ex.startedAt)
     Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 24.dp),
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            BreathingDot(paused, reduceMotion)
-            Text(
-                ChatCopy.progressLine(ex),
-                // 等手机座位时点这一行去占着手机的那个对话
-                Modifier.weight(1f).then(ex.seatHolder?.let { id -> Modifier.clickable(role = Role.Button) { openConversation(id) } } ?: Modifier),
-                style = NowText, color = c.ink,
-                maxLines = 2, overflow = TextOverflow.Ellipsis,
-            )
-            if (elapsed != null) Text(ChatCopy.clock(elapsed), style = ClockText, color = c.ink3)
-        }
+                Modifier.fillMaxWidth().heightIn(min = 24.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                BreathingDot(paused, reduceMotion)
+                Text(
+                    ChatCopy.progressLine(ex),
+                    // 等手机座位时点这一行去占着手机的那个对话
+                    Modifier.weight(1f).then(ex.seatHolder?.let { id -> Modifier.clickable(role = Role.Button) { openConversation(id) } } ?: Modifier),
+                    style = NowText, color = c.ink,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                ElapsedClockText(ex.startedAt, ClockText, c.ink3)
+            }
         if (ex.activities.isNotEmpty() || !ex.liveTool.isNullOrBlank()) {
             Box(Modifier.padding(top = 6.dp)) {
-                ToolCapsulesRow(activities = ex.activities, liveTool = ex.liveTool)
+                ToolCapsulesRow(activities = ex.activities, liveTool = ex.liveTool, stateKey = ex.runId?.let { "$it-live-pills" })
             }
         }
         if (!ex.thinking.isNullOrBlank()) {
@@ -364,7 +376,7 @@ internal fun WorkBlock(
                 ThinkingDisclosure(thinking = ex.thinking, live = true, stateKey = ex.runId)
             }
         }
-        ex.goals?.let { GoalChecklistRow(it, ex.runId) }
+        ex.goals?.let { GoalChecklistRow(it, ex.runId, reduceMotion) }
         if (ex.steps.isNotEmpty() || steers.isNotEmpty()) StepLine(ex.steps, ex.stepActions, steers, live = true, paused = paused)
         // 跑的时候就能进运行过程(页面按秒接着长);结束后收进「做了 N 步 · 查看过程」那一行
         ex.recordedRun?.let { id ->
@@ -389,22 +401,117 @@ internal fun WorkBlock(
     }
 }
 
+private val ChecklistDoneBlue = Color(0xFF0A84FF)
+
 @Composable
-private fun GoalChecklistRow(goals: GoalChecklist, runId: String?) {
+private fun GoalChecklistRow(goals: GoalChecklist, runId: String?, reduceMotion: Boolean) {
     val c = MikaTheme.colors
-    var expanded by rememberSaveable(runId) { mutableStateOf(false) }
+    var expanded by rememberSaveable(runId) { mutableStateOf(true) }
+    val countLabel = StatusCopy.goals(goals)
     Column {
         Row(
             Modifier.clickable(role = Role.Button) { expanded = !expanded }.padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(StatusCopy.goals(goals), style = NoteText, color = c.ink2)
+            AnimatedContent(
+                targetState = countLabel,
+                transitionSpec = {
+                    val enter = slideInVertically(tween(180)) { -it / 2 } + fadeIn(tween(180))
+                    val exit = slideOutVertically(tween(150)) { it / 2 } + fadeOut(tween(150))
+                    enter togetherWith exit
+                },
+                label = "checklist-count",
+            ) { label ->
+                Text(label, style = NoteText, color = c.ink2)
+            }
             Icon(MikaIcons.Chevron, null, Modifier.size(16.dp).rotate(if (expanded) -90f else 90f), tint = c.ink3)
         }
-        if (expanded) goals.items.forEachIndexed { i, goal ->
-            Text("${if (i + 1 in goals.confirmed) "✓" else "○"}  $goal", style = NoteText, color = c.ink2)
+        if (expanded) Column(
+            Modifier.padding(bottom = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            goals.items.forEachIndexed { i, goal ->
+                val checked = (i + 1) in goals.confirmed
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    GoalStepCheckBadge(checked = checked, reduceMotion = reduceMotion)
+                    Text(
+                        goal,
+                        style = NoteText,
+                        color = if (checked) c.ink else c.ink2,
+                    )
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun GoalStepCheckBadge(checked: Boolean, reduceMotion: Boolean) {
+    val c = MikaTheme.colors
+    val scale by animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
+        animationSpec = if (reduceMotion) snap() else spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "goal-step-check-scale",
+    )
+    val checkAlpha by animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
+        animationSpec = if (reduceMotion) snap() else tween(160),
+        label = "goal-step-check-alpha",
+    )
+    Box(
+        Modifier.size(16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (!checked && scale <= 0.02f) {
+            Box(
+                Modifier
+                    .size(15.dp)
+                    .border(1.5.dp, c.ink3.copy(alpha = 0.55f), CircleShape),
+            )
+        } else {
+            Canvas(
+                Modifier
+                    .size(16.dp)
+                    .graphicsLayer {
+                        val s = scale.coerceAtLeast(0f)
+                        scaleX = s
+                        scaleY = s
+                        alpha = checkAlpha
+                    },
+            ) {
+                val radius = size.minDimension / 2f
+                drawCircle(color = ChecklistDoneBlue, radius = radius)
+                val path = Path().apply {
+                    moveTo(size.width * 0.27f, size.height * 0.52f)
+                    lineTo(size.width * 0.44f, size.height * 0.69f)
+                    lineTo(size.width * 0.74f, size.height * 0.34f)
+                }
+                drawPath(
+                    path = path,
+                    color = Color.White,
+                    style = Stroke(
+                        width = size.minDimension * 0.14f,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/** 从 [startedAt] 起的用时，隔离到独立叶子节点按秒更新，避免触发整块 WorkBlock 重组。 */
+@Composable
+private fun ElapsedClockText(startedAt: Long, style: androidx.compose.ui.text.TextStyle, color: Color) {
+    val elapsed = rememberElapsed(startedAt) ?: return
+    Text(ChatCopy.clock(elapsed), style = style, color = color)
 }
 
 /** 从 [startedAt] 起的用时,每秒更新;不知道开始时刻(为 0)时为 null。 */

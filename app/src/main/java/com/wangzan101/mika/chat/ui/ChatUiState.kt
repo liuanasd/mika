@@ -19,6 +19,7 @@ import com.wangzan101.mika.task.SteerNote
 import com.wangzan101.mika.task.SteerState
 import com.wangzan101.mika.task.QueuedFollowUp
 import com.wangzan101.mika.core.agent.AttachedPage
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.core.screen.user.UserScreenMessage
 
 enum class StepState { Ok, Run, Wait, Dim }
@@ -283,6 +284,10 @@ data class ChatUi(
     val pendingSharedDraft: SharedDraft? = null,
     /** 输入框上方要随下一句话发出去的引用(长按消息选「引用」);没有为 null。随会话草稿保留。 */
     val quote: QuoteMessage.Quote? = null,
+    /** 当前会话指定的执行模式（/主屏、/副屏、/沙盒）。 */
+    val executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
+    /** 用户是否通过 / 快捷菜单或胶囊显式锁定了模式。 */
+    val explicitExecutionMode: Boolean = false,
 ) {
     /** 任务此刻正在后台的虚拟屏上操作(输入框上方那行提示):开过屏、在干活,不在等你或等解锁。 */
     val operatingPhone: Boolean
@@ -338,4 +343,6 @@ internal fun ChatUi.rebuildForConversation(
     sharedDraft = sharedDraft,
     pendingSharedDraft = null,
     quote = null,
+    executionMode = ExecutionMode.VirtualDisplay,
+    explicitExecutionMode = false,
 )

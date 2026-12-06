@@ -23,6 +23,7 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Channel
 import com.wangzan101.mika.core.run.Delivery
+import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.SendOutcome
 import com.wangzan101.mika.core.run.ChannelInteraction
@@ -212,7 +213,8 @@ class TaskService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
-                messageId = intent.getStringExtra(EXTRA_MESSAGE_ID), brief = intent.getStringExtra(EXTRA_BRIEF))
+                messageId = intent.getStringExtra(EXTRA_MESSAGE_ID), brief = intent.getStringExtra(EXTRA_BRIEF),
+                executionMode = ExecutionMode.fromWire(intent.getStringExtra(EXTRA_EXECUTION_MODE)))
             ACTION_ENQUEUE_FOLLOWUP -> {
                 val thread = intent.getStringExtra(EXTRA_CONVERSATION)
                 val text = intent.getStringExtra(EXTRA_GOAL).orEmpty()
@@ -434,6 +436,7 @@ class TaskService : Service() {
         internal const val EXTRA_GOAL = "goal"
         internal const val EXTRA_MESSAGE_ID = "message_id"
         internal const val EXTRA_BRIEF = "brief"
+        internal const val EXTRA_EXECUTION_MODE = "execution_mode"
         internal const val EXTRA_SOURCE = "source"
         internal const val EXTRA_CONVERSATION = "conversation"
         internal const val EXTRA_TRIGGER_KEY = "trigger_key"
@@ -517,10 +520,11 @@ class TaskService : Service() {
          * 开始任务;其他对话忙时排队。messageId 非空时按插话处理。
          * [goal] 是用户的原话;[brief] 是前台派活时附的补充说明,以 Mika 的说明进任务上下文,不当用户原话。
          */
-        fun start(context: Context, goal: String, conversationId: String? = null, messageId: String? = null, brief: String? = null) {
+        fun start(context: Context, goal: String, conversationId: String? = null, messageId: String? = null, brief: String? = null,
+            executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
             if (FeatureFlags.get(context).quitRequested()) return
             val intent = Intent(context, TaskService::class.java).setAction(ACTION_START)
-                .apply { startExtras(goal, conversationId, messageId, brief).forEach { (k, v) -> putExtra(k, v) } }
+                .apply { startExtras(goal, conversationId, messageId, brief, executionMode).forEach { (k, v) -> putExtra(k, v) } }
             try {
                 context.startForegroundService(intent)
             } catch (e: Exception) {
@@ -531,9 +535,11 @@ class TaskService : Service() {
         }
 
         /** [start] 发出的请求带的几项;没有的不带。 */
-        internal fun startExtras(goal: String, conversationId: String?, messageId: String?, brief: String?): List<Pair<String, String>> =
+        internal fun startExtras(goal: String, conversationId: String?, messageId: String?, brief: String?,
+            executionMode: ExecutionMode = ExecutionMode.VirtualDisplay): List<Pair<String, String>> =
             listOfNotNull(EXTRA_GOAL to goal, conversationId?.let { EXTRA_CONVERSATION to it },
-                messageId?.let { EXTRA_MESSAGE_ID to it }, brief?.let { EXTRA_BRIEF to it })
+                messageId?.let { EXTRA_MESSAGE_ID to it }, brief?.let { EXTRA_BRIEF to it },
+                executionMode.takeIf { it != ExecutionMode.VirtualDisplay }?.let { EXTRA_EXECUTION_MODE to it.wire })
 
         /**
          * 用户明确选了「排队」:先在调用方把原话写进持久账本,再让服务认领。
@@ -616,6 +622,32 @@ class TaskService : Service() {
                 .putExtra(EXTRA_MCP_ID, externalId))
         }
 
+        private fun activeOverlayRun(context: Context, conversationId: String?): TaskRun? {
+            val state = (context.applicationContext as com.wangzan101.mika.MikaApp).taskState
+            return conversationId?.let(state::run) ?: state.runs.value.firstOrNull()
+        }
+
+        /** 顶部悬浮胶囊展开快捷输入时暂停对应任务的 AgentLoop。 */
+        fun pauseForOverlaySteer(context: Context, conversationId: String?) {
+            activeOverlayRun(context, conversationId)?.manualControl?.pauseForSteer()
+        }
+
+        /** 收起或取消顶部悬浮胶囊快捷输入后恢复 AgentLoop。 */
+        fun resumeAfterOverlaySteer(context: Context, conversationId: String?) {
+            activeOverlayRun(context, conversationId)?.manualControl?.resumeAfterSteer()
+        }
+
+        /** 悬浮胶囊提交补充指令：高优先级注入对话收件箱并立即恢复 AgentLoop。 */
+        fun steerFromOverlay(context: Context, conversationId: String?, text: String): Boolean {
+            val run = activeOverlayRun(context, conversationId) ?: return false
+            val cleaned = text.trim()
+            if (cleaned.isNotEmpty()) {
+                run.steer(cleaned)
+            }
+            run.manualControl.resumeAfterSteer()
+            return cleaned.isNotEmpty()
+        }
+
         /**
          * 用户刚暂停了 Mika(标记已经写好):持久排队清空;服务里还有任务(在跑或排着)就让它全部停下。
          * 之后服务门口的 [pausedBlocks] 挡住一切新开始。
@@ -648,6 +680,18 @@ class TaskService : Service() {
 
         /** 用户点了「继续」:被挪走的 App 会被挪回 Mika 的屏幕。 */
         fun resume(context: Context, runKey: String? = null) = send(context, ACTION_RESUME, runKey = runKey)
+
+        /** 用户点击顶部白屏提示「切到主屏继续」：若任务仍在运行则原地平滑切到主屏，否则以主屏模式重开该目标。 */
+        fun switchActiveRunToMainScreen(context: Context, conversationId: String?, goal: String?) {
+            val app = context.applicationContext as com.wangzan101.mika.MikaApp
+            app.taskState.clearVirtualDisplayBlank()
+            val run = conversationId?.let(app.taskState::run) ?: app.taskState.runs.value.firstOrNull()
+            if (run != null && run.switchToMainScreenByUser()) return
+            cancel(context)
+            if (!goal.isNullOrBlank()) {
+                start(context, goal, conversationId, executionMode = ExecutionMode.MainScreen)
+            }
+        }
 
         /** 「我来处理」:把 App 挪到主屏并恢复它的声音。 */
         fun takeOver(context: Context, waitKey: Int? = null, runKey: String? = null) = send(context, ACTION_TAKE_OVER, waitKey, runKey)

@@ -367,6 +367,16 @@ interface ScreenPort {
     /** 把 Agent 屏上正在用的 App 挪到用户主屏的最上面(交还给用户)。 */
     suspend fun presentToUser(): ActionResult = ActionResult.Failed("unsupported")
 
+    /** 当前执行屏幕模式: `"main"` 为物理主屏, `"virtual"` 为后台虚拟副屏;不支持的端口为 null。 */
+    val screenMode: String? get() = null
+
+    /**
+     * 在获得用户许可后在物理主屏([toMainScreen] = true)与后台虚拟副屏([toMainScreen] = false)之间切换执行屏幕。
+     * [carryCurrentApp] 为 true 时尝试将当前前台应用一并迁移/切到目标屏幕。
+     */
+    suspend fun switchScreen(toMainScreen: Boolean, carryCurrentApp: Boolean = true): ActionResult =
+        ActionResult.Failed("unsupported")
+
     /** 屏幕诊断;端口不支持时为 null,由调用方按元素列表粗判。 */
     suspend fun checkScreen(): ScreenCheck? = null
 
@@ -397,4 +407,13 @@ interface ScreenPort {
 
     /** 此刻画面缩成的亮度格子(判动作效果用,见 [FrameGrid.sample]);没有画面、端口不支持时为 null。要便宜:不编码图片。 */
     suspend fun frameGrid(): FrameGrid? = null
+
+    /** 在无障碍树不足或纯自绘页面时运行可选端侧图标检测器；未部署模型文件时平滑返回空列表。 */
+    suspend fun detectIconBoxes(png: ByteArray? = null): List<com.wangzan101.mika.core.screen.vision.IconBox> = emptyList()
+
+    /** 在截屏图像上绘制本地 Set-of-Mark（SoM）数字编号框；默认原样返回。 */
+    suspend fun annotateSomImage(
+        png: ByteArray,
+        boxes: List<com.wangzan101.mika.core.screen.vision.SomBox>,
+    ): ByteArray = png
 }

@@ -10,6 +10,7 @@ import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.screen.uistate.UiElement
+import com.wangzan101.mika.core.screen.uistate.VisibleTextLine
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -41,6 +42,8 @@ internal class LocScreen(
     var height = 2400
     private val queue = ArrayDeque(shots.toList().ifEmpty { listOf(FRAME_A) })
     var peeks = 0
+    var ocrLines: List<VisibleTextLine>? = null
+    override suspend fun readVisibleText(): List<VisibleTextLine>? = ocrLines
     val taps = mutableListOf<String>()
     fun show(vararg next: ByteArray?) { queue.clear(); queue.addAll(next.toList()) }
     private fun read(id: String) = ScreenSnapshot(id, if (hasWindow) "com.android.settings" else null, elements, width, height,
@@ -351,5 +354,31 @@ class LocatorTest {
         val tree = unverified()
         assertEquals("elements", found(locator(LocScreen(listOf(wlan)), tree).locate("WLAN", "WLAN")).source)
         assertEquals(0, tree.requests.size)
+    }
+
+    @Test fun ocrFastPathHitsGameButtonWithoutCallingVisionModel() = runTest {
+        val m = says()
+        val s = LocScreen().apply {
+            ocrLines = listOf(VisibleTextLine("开始游戏", listOf(456, 753, 538, 797), 0.99f))
+        }
+        val r = found(locator(s, m).locate("开始游戏按钮", "开始游戏"))
+        assertEquals("ocr", r.source)
+        assertEquals(497 to 775, r.x to r.y)
+        assertEquals(0, m.requests.size)
+    }
+
+    @Test fun redundantRemoteVisionSkippedWhenAllowRemoteVisionIsFalse() = runTest {
+        val m = says("""{"bbox_2d":[0,100,1000,161],"seen":"邮箱"}""", "是")
+        val s = LocScreen()
+        // 无文字匹配且 allowRemoteVision=false 时，直接返回 vision_redundant，不调远端视觉模型
+        val r = notFound(locator(s, m).locate("右上角信封图标", null, allowRemoteVision = false))
+        assertEquals("vision_redundant", r.reason)
+        assertEquals(0, m.requests.size)
+
+        // 若提供了文字且本地 OCR 命中，即便 allowRemoteVision=false 依然可用本地 OCR 秒回
+        s.ocrLines = listOf(VisibleTextLine("邮箱", listOf(800, 10, 860, 40), 0.99f))
+        val ocrHit = found(locator(s, m).locate("右上角邮箱", "邮箱", allowRemoteVision = false))
+        assertEquals("ocr", ocrHit.source)
+        assertEquals(0, m.requests.size)
     }
 }

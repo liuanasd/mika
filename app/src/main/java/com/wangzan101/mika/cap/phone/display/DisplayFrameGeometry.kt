@@ -12,11 +12,16 @@ internal data class DisplayFrameGeometry(val bufferWidth: Int, val bufferHeight:
         else copy(bufferWidth = width, bufferHeight = height)
 
     /** 按短边限制预览:横竖屏保持相近的像素量,避免横屏只剩一条低分辨率画面。 */
-    fun previewWidth(shortSide: Int): Int =
-        if (width > height) maxOf(1, (width.toLong() * shortSide / height).toInt()) else shortSide
+    fun previewWidth(shortSide: Int): Int {
+        val w = maxOf(1, width)
+        val h = maxOf(1, height)
+        return if (w > h) maxOf(1, (w.toLong() * shortSide / h).toInt()) else shortSide
+    }
 
     fun previewSize(maxWidth: Int): Pair<Int, Int> {
-        val w = minOf(maxWidth, width)
-        return w to maxOf(1, (height.toLong() * w / width).toInt())
+        val w0 = maxOf(1, width)
+        val h0 = maxOf(1, height)
+        val w = minOf(maxWidth, w0).coerceAtLeast(1)
+        return w to maxOf(1, (h0.toLong() * w / w0).toInt())
     }
 }

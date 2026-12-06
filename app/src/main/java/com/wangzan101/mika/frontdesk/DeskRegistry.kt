@@ -64,7 +64,8 @@ class DeskRegistry(
             { app.memory.settings().switches.value.useMemory },
             { app.memory.store().let { it.reloadIfNeeded(); it.items.value } },
         )::recall,
-        crossSession = com.wangzan101.mika.chat.AppCrossSessionStore(app.conversations, app.taskState)::recallForDesk,
+        // 严格会话隔离：新开或当前会话默认不自动串入其他会话的原始聊天记录与结果，仅按当前会话 + 长期用户肖像独立运行。
+        crossSession = null,
     )
 
     private val root = SupervisorJob()

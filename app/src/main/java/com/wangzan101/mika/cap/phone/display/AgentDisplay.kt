@@ -254,6 +254,20 @@ class AgentDisplay(
         frameTimestampNanos.takeIf { !released && it > 0 }
     }
 
+    /** 检查当前虚拟屏与底层接收缓冲区是否仍存活有效。 */
+    fun isValid(): Boolean = !released && displayId > 0 && runCatching {
+        displayManager.getDisplay(displayId) != null && shell.hasDisplay(displayId)
+    }.getOrDefault(false)
+
+    /** 判断最新帧是否为无效纯白/纯黑单色帧（零额外位图拷贝）。还没有收到帧时返回 null。 */
+    fun isBlankFrame(): Boolean? = synchronized(frameLock) {
+        val bmp = fullFrame
+        if (released || !hasFrame || bmp == null) return@synchronized null
+        val w = minOf(bmp.width, bufferWidth)
+        val h = minOf(bmp.height, bufferHeight)
+        if (w <= 1 || h <= 1) null else FrameMath.isBlankFrame(w, h, bmp::getPixel)
+    }
+
     /** OCR 使用原始尺寸的画面副本，避免 PNG 编码和解码；调用方负责 recycle。 */
     fun latestFrameBitmap(): Bitmap? = synchronized(frameLock) {
         val bmp = fullFrame

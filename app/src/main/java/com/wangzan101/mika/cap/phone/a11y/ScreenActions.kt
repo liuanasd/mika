@@ -29,7 +29,16 @@ internal class ScreenActions(private val screen: AndroidScreen) {
 
     suspend fun tapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
-        val (node, relocatedTo) = screen.resolve(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
+        val resolved = screen.resolveTapTarget(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
+        if (resolved is ResolvedTapTarget.FallbackPoint) {
+            val (safeX, safeY) = if (screen.mainScreenMode) {
+                OverlayExclusion.sanitizeMainScreenPoint(screen.a11y, resolved.pxX, resolved.pxY, screen.screenWidth, screen.screenHeight)
+            } else resolved.pxX to resolved.pxY
+            return@withContext screen.verified(
+                relocatedTo = resolved.label.ifBlank { null },
+            ) { screen.tapAt(safeX, safeY) }
+        }
+        val (node, relocatedTo) = (resolved as ResolvedTapTarget.Node).let { it.node to it.relocatedTo }
         val target = screen.ancestorOrSelf(node) { screen.isClickableTarget(it) }
         val rect = Rect().also(node::getBoundsInScreen)
         val gp = screen.currentGesturePacing()
@@ -37,11 +46,25 @@ internal class ScreenActions(private val screen: AndroidScreen) {
             clock.mark()
             screen.touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
         }
-        if (target == null) return@withContext screen.verified(relocatedTo = relocatedTo) {
+        val outward = ClickFallback.mayBeOutward(ScreenReader.labelOf(node), node.viewIdResourceName) ||
+            (target != null && ClickFallback.mayBeOutward(ScreenReader.labelOf(target), target.viewIdResourceName))
+        val reResolveRetry: suspend (AndroidScreen.EventClock) -> Boolean = { clock ->
+            val fresh = screen.resolve(ref, snapshotId)?.first
+            val freshRect = Rect()
+            if (fresh != null) {
+                fresh.getBoundsInScreen(freshRect)
+            }
+            val tapPt = if (!freshRect.isEmpty) freshRect.centerX() to freshRect.centerY() else rect.centerX() to rect.centerY()
+            clock.mark()
+            screen.tapAt(tapPt.first, tapPt.second)
+        }
+        if (target == null) return@withContext screen.verified(
+            relocatedTo = relocatedTo,
+            secondaryRetry = reResolveRetry,
+            retryWhenUnchanged = !outward,
+        ) {
             screen.touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
         }
-        val outward = ClickFallback.mayBeOutward(ScreenReader.labelOf(node), node.viewIdResourceName) ||
-            ClickFallback.mayBeOutward(ScreenReader.labelOf(target), target.viewIdResourceName)
         // 高风控 careful App(如 BOSS直聘): 优先发送真实触摸手势(ACTION_DOWN/UP MotionEvent + 落点抖动),
         // 避免零触摸事件的 ACTION_CLICK 被反作弊 SDK 判为无障碍机器人; 仅在触摸失败且非对外按钮时退回 ACTION_CLICK。
         if (screen.prefersTouchGesture() && !rect.isEmpty) {
@@ -49,23 +72,50 @@ internal class ScreenActions(private val screen: AndroidScreen) {
                 clock.mark()
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }
-            return@withContext screen.verified(relocatedTo = relocatedTo, fallback = a11yFallback, retryWhenUnchanged = !outward) {
+            return@withContext screen.verified(
+                relocatedTo = relocatedTo,
+                fallback = a11yFallback,
+                secondaryRetry = reResolveRetry,
+                retryWhenUnchanged = !outward,
+            ) {
                 screen.touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
             }
         }
-        screen.verified(relocatedTo = relocatedTo, fallback = touchFallback, retryWhenUnchanged = !outward) {
+        screen.verified(
+            relocatedTo = relocatedTo,
+            fallback = touchFallback,
+            secondaryRetry = reResolveRetry,
+            retryWhenUnchanged = !outward,
+        ) {
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
     }
 
     suspend fun tapXY(x: Int, y: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
-        screen.verified(fallback = { clock -> screen.clickNodeAt(x, y, clock) }) { screen.tapAt(x, y) }
+        screen.verified(
+            fallback = { clock -> screen.clickNodeAt(x, y, clock) },
+            secondaryRetry = { clock ->
+                clock.mark()
+                val rawNudgedY = if (y > screen.screenHeight / 2) (y - 6).coerceAtLeast(0) else (y + 6).coerceAtMost((screen.screenHeight - 1).coerceAtLeast(0))
+                val (safeX, safeY) = if (screen.mainScreenMode) {
+                    OverlayExclusion.sanitizeMainScreenPoint(screen.a11y, x, rawNudgedY, screen.screenWidth, screen.screenHeight)
+                } else x to rawNudgedY
+                screen.tapAt(safeX, safeY)
+            },
+        ) { screen.tapAt(x, y) }
     }
 
     suspend fun doubleTapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
-        val target = screen.resolve(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
+        val resolved = screen.resolveTapTarget(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
+        if (resolved is ResolvedTapTarget.FallbackPoint) {
+            val (safeX, safeY) = if (screen.mainScreenMode) {
+                OverlayExclusion.sanitizeMainScreenPoint(screen.a11y, resolved.pxX, resolved.pxY, screen.screenWidth, screen.screenHeight)
+            } else resolved.pxX to resolved.pxY
+            return@withContext screen.verified(relocatedTo = resolved.label.ifBlank { null }) { doubleTapAt(safeX to safeY) }
+        }
+        val target = (resolved as ResolvedTapTarget.Node).let { it.node to it.relocatedTo }
         val rect = android.graphics.Rect().also { target.first.getBoundsInScreen(it) }
         val gp = screen.currentGesturePacing()
         screen.verified(relocatedTo = target.second) { doubleTapAt(gp.within(rect.left, rect.top, rect.right, rect.bottom)) }
@@ -79,8 +129,11 @@ internal class ScreenActions(private val screen: AndroidScreen) {
     // 双击只能是一次手势里的两笔;横屏或自绘游戏界面优先走 Shell 真实手指连续注入,失败再退回无障碍手势
     internal suspend fun doubleTapAt(at: Pair<Int, Int>): Boolean {
         val gp = screen.currentGesturePacing()
-        val cx = at.first.coerceIn(0, (screen.screenWidth - 1).coerceAtLeast(0))
-        val cy = at.second.coerceIn(0, (screen.screenHeight - 1).coerceAtLeast(0))
+        val rawX = at.first.coerceIn(0, (screen.screenWidth - 1).coerceAtLeast(0))
+        val rawY = at.second.coerceIn(0, (screen.screenHeight - 1).coerceAtLeast(0))
+        val (cx, cy) = if (screen.mainScreenMode) {
+            OverlayExclusion.sanitizeMainScreenPoint(screen.a11y, rawX, rawY, screen.screenWidth, screen.screenHeight)
+        } else rawX to rawY
         delay(gp.approach())
         if (screen.prefersShellTouch()) {
             val press = maxOf(gp.doublePress(), TouchRoutePolicy.MIN_GAME_DOUBLE_PRESS_MS)
@@ -181,7 +234,8 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         // 按键注入 → 点屏上返回控件。逐级降级,不把某个设备上的单点失败当整体不可用。
         // 不再退回 performGlobalAction(GLOBAL_ACTION_BACK):它作用在服务当前聚焦的屏,焦点在主屏时会把主屏退掉一层(#789)。
         screen.verified(fallback = { clock -> tapBackControl(clock) }) {
-            screen.shell.injectKey(screen.displayId, KeyEvent.KEYCODE_BACK)
+            if (screen.mainScreenMode) screen.shell.injectMainKey(KeyEvent.KEYCODE_BACK)
+            else screen.shell.injectKey(screen.displayId, KeyEvent.KEYCODE_BACK)
         }
     }
 
@@ -194,7 +248,10 @@ internal class ScreenActions(private val screen: AndroidScreen) {
 
     suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
-        screen.verified { screen.shell.injectKey(screen.displayId, keyCode) }
+        screen.verified {
+            if (screen.mainScreenMode) screen.shell.injectMainKey(keyCode)
+            else screen.shell.injectKey(screen.displayId, keyCode)
+        }
     }
 
     private companion object {

@@ -239,6 +239,19 @@ class CapsuleController(
     /** 胶囊此刻真的显示在亮着的屏幕上;任务服务据此把「需要你」通知发得安静些。 */
     val showing: StateFlow<Boolean> = _showing.asStateFlow()
 
+    /** 顶部灵动岛展示期间隐藏独立的圆形悬浮球，将其入口融入灵动岛左侧下拉框。 */
+    @Volatile internal var suppressedByDynamicIsland: Boolean = false
+
+    fun setSuppressedByDynamicIsland(suppressed: Boolean) {
+        if (suppressedByDynamicIsland == suppressed) return
+        suppressedByDynamicIsland = suppressed
+        if (suppressed && arcOpen) {
+            closeArc(instant = true)
+        } else {
+            syncWindowVisibility()
+        }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     fun start() {
         val screen = DeviceStateWatcher(context) { -1 }

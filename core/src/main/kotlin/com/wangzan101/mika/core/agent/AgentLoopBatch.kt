@@ -71,6 +71,7 @@ internal suspend fun AgentLoop.batch(
     // 要确认不算失败(和单步被拦一样不进失败熔断),但同样交给主模型
     // 为新插话停下的批同样不算失败
     val confirm = exec.content["error"] == JsonPrimitive("confirmation_required") || exec.content["reason"] == JsonPrimitive(BatchRunner.NEW_MESSAGE)
+    outcomeHealth.recordBatchOutcome(exec.content, confirm, tools::verb, currentPlace?.name)
     track.after(tools.verb(first.name), !isError || confirm, runner?.verdicts?.isNotEmpty() == true || exec.content["advice"] != null, exec.changed, false, currentPlace?.name)
     // 批停下(核对没过、要确认):下一步交给主模型
     if (isError) track.markRecovery()

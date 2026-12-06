@@ -1,5 +1,7 @@
 package com.wangzan101.mika.core.screen.uistate
 
+import com.wangzan101.mika.core.screen.vision.SomAnnotator
+
 /**
  * 这一屏的无障碍树够不够用;不够用时写进读屏结果的 treeQuality。
  * [Partial]:树缺了一块(控件大多没名字,或屏上有不少字树里没有);[Unusable]:树里几乎读不到东西;
@@ -35,7 +37,8 @@ internal object TreeAdequacy {
     fun ofTree(s: ScreenSnapshot): TreeCheck {
         if (s.protected) return TreeCheck(TreeQuality.Protected)
         if (s.unreadableApp != null && s.elements.none { it.meaningful }) return TreeCheck(TreeQuality.Unusable, "unreadable_window")
-        if (!s.hasWindow && s.web == null) return TreeCheck(TreeQuality.Adequate)
+        if (!s.hasWindow && s.web == null && s.unreadableApp == null) return TreeCheck(TreeQuality.Adequate)
+        if (SomAnnotator.isSurfaceOrEmptyTree(s)) return TreeCheck(TreeQuality.Unusable, "surface_or_empty_tree")
         if (s.elements.isEmpty()) return TreeCheck(TreeQuality.Unusable, "empty_elements")
         val named = s.elements.filter { it.name.isNotBlank() }
         val controls = s.elements.filter { it.clickable || it.editable }

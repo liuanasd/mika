@@ -97,4 +97,24 @@
     <string name="tool_sms_send">Send text message</string>
     <string name="tool_take_user_app">Take over the app on your screen</string>
     <string name="tool_present_to_user">Put the app back on your screen</string>
+    <string name="tool_switch_screen">Switch main/virtual screen</string>
+    <string name="tool_describe">Describe screen visually</string>
+    <string name="tool_find_visually">Find element visually</string>
+    <string name="tool_do_each">Process each item</string>
+    <string name="tool_do_steps">Run batch steps</string>
+    <string name="tool_phone_open_link">Open system link</string>
+    <string name="tool_web_interact">Interact with web page</string>
+    <string name="tool_web_script">Run web script</string>
+    <string name="tool_profile_edit">Update user profile</string>
+    <string name="tool_schedule_task">Manage scheduled task</string>
+    <string name="tool_spawn_agent">Start subtask agent</string>
+    <string name="tool_task_memory_search">Search task history</string>
+    <string name="tool_task_memory_timeline">View task timeline</string>
+    <string name="tool_task_memory_step">View task step</string>
+    <string name="tool_view_past_screens">View past screenshots</string>
+    <string name="tool_conversation_search">Search past conversations</string>
+    <string name="tool_conversation_read">Read past conversation</string>
+    <string name="tool_notices_read">Read notification records</string>
+    <string name="tool_list_device_directory_hints">List directory notes</string>
+    <string name="tool_update_device_directory_description">Update directory note</string>
 </resources>

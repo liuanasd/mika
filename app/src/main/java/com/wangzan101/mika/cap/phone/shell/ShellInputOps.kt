@@ -188,6 +188,10 @@ internal fun ShellService.sendTap(displayId: Int, x: Int, y: Int): Boolean {
 
 internal fun ShellService.sendStroke(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean {
     if (!ownDisplay(displayId)) return false
+    return sendStrokeUnchecked(displayId, xs, ys, times)
+}
+
+internal fun ShellService.sendStrokeUnchecked(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean {
     val n = times.size
     if (n < 2 || n > STROKE_MAX_POINTS || xs.size != n || ys.size != n || times[0] != 0L ||
         times.last() > STROKE_MAX_MS || (1 until n).any { times[it] < times[it - 1] }

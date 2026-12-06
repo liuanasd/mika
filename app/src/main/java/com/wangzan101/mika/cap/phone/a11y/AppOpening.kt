@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -12,6 +13,82 @@ import com.wangzan101.mika.media.ShareableFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+/** Pure verification & OEM guidance helpers for app launch foreground checks. */
+internal object LaunchVerification {
+    private const val POST_SETTLE_VERIFY_MS = 280L
+
+    private val LAUNCHER_PACKAGES = setOf(
+        "com.bbk.launcher",
+        "com.bbk.launcher2",
+        "com.vivo.launcher",
+        "com.android.launcher",
+        "com.android.launcher2",
+        "com.android.launcher3",
+        "com.google.android.apps.nexuslauncher",
+        "com.miui.home",
+        "com.oppo.launcher",
+        "com.coloros.launcher",
+        "com.huawei.android.launcher",
+        "com.hihonor.android.launcher",
+        "com.sec.android.app.launcher",
+        "com.oneplus.launcher",
+    )
+
+    fun postSettleVerifyDelayMs(mainScreenMode: Boolean): Long =
+        if (mainScreenMode) POST_SETTLE_VERIFY_MS else 0L
+
+    fun isVivoFamily(manufacturer: String = Build.MANUFACTURER, brand: String = Build.BRAND): Boolean {
+        val combined = "$manufacturer $brand".lowercase()
+        return "vivo" in combined || "iqoo" in combined
+    }
+
+    fun vivoBackgroundPopupHint(
+        manufacturer: String = Build.MANUFACTURER,
+        brand: String = Build.BRAND,
+    ): String = if (isVivoFamily(manufacturer, brand)) {
+        " 在 vivo / iQOO（OriginOS）机型上，请到「设置 › 应用与权限 › 权限管理 › 后台弹出界面 / 悬浮窗」为 Aura（Mika）及 Shell 助手开启「允许后台弹出界面」。"
+    } else ""
+
+    fun isLauncherOrSelf(pkg: String?, selfPackage: String): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        if (pkg == selfPackage) return true
+        return pkg in LAUNCHER_PACKAGES || pkg.endsWith(".launcher") || pkg.endsWith(".launcher2") || pkg.endsWith(".launcher3")
+    }
+
+    /**
+     * Verifies whether [targetPackage] actually owns the foreground after waiting.
+     * System overlay dialogs (e.g. permission prompt, resolver) are allowed when the underlying
+     * task belongs to [targetPackage], whereas returning to home launcher or [selfPackage] counts as failed.
+     */
+    fun verifyForeground(
+        targetPackage: String,
+        fgTaskPackage: String?,
+        topWindowPackage: String?,
+        selfPackage: String,
+    ): Boolean {
+        if (fgTaskPackage != null) {
+            if (fgTaskPackage != targetPackage) return false
+            if (topWindowPackage != null && topWindowPackage != targetPackage && isLauncherOrSelf(topWindowPackage, selfPackage)) {
+                return false
+            }
+            return true
+        }
+        return topWindowPackage == targetPackage
+    }
+
+    fun failureHint(
+        targetPackage: String,
+        currentPackage: String?,
+        copySuffix: String = "",
+        manufacturer: String = Build.MANUFACTURER,
+        brand: String = Build.BRAND,
+    ): String {
+        val base = currentPackage?.let { "In the foreground now: $it$copySuffix." }
+            ?: "Nothing came to the foreground for $targetPackage."
+        return base + vivoBackgroundPopupHint(manufacturer, brand)
+    }
+}
 
 /**
  * 打开 App / 分享 / 链接:启动到虚拟屏,等它到前台,认系统问打开哪一个的选择框。
@@ -48,6 +125,9 @@ internal class AppOpening(private val screen: AndroidScreen) {
 
     /** [openApp] / [openAppCopy] 的共同部分;[user] 为空是本来那份。 */
     internal suspend fun open(packageName: String, user: Int?, cold: Boolean): ActionResult = withContext(Dispatchers.IO) {
+        if (screen.mainScreenMode) {
+            return@withContext openOnMainDisplay(packageName, cold)
+        }
         // 同一个 App 不能同时在两块屏上:系统会把整个任务挪过来,等于从另一个任务手里抢走它。装了两份的,两份各算各的
         if (screen.checkOtherTasks) {
             if (onOtherDisplay(packageName, user)) return@withContext AndroidScreen.IN_USE_BY_OTHER
@@ -83,6 +163,34 @@ internal class AppOpening(private val screen: AndroidScreen) {
         val needsNewFrame = cold || user != null || before != packageName
         awaitOpened(packageName, before, hint = if (code == ShellService.START_OK_COLD_IGNORED) AndroidScreen.HINT_COLD_IGNORED else null, user = user,
             launchedAt = if (needsNewFrame) startedAt else 0L)
+    }
+
+    /**
+     * 主屏幕直控模式打开应用：
+     * 1. 先让 Aura 退到后台；
+     * 2. 等待主屏物理宽高 > 0；
+     * 3. 通过内置助手直接拉起至物理主屏并等待界面稳定后再向模型返回。
+     */
+    private suspend fun openOnMainDisplay(packageName: String, cold: Boolean): ActionResult {
+        screen.moveAuraToBackground?.invoke()
+        val dimDeadline = SystemClock.uptimeMillis() + 1_500L
+        while ((screen.screenWidth <= 0 || screen.screenHeight <= 0) && SystemClock.uptimeMillis() < dimDeadline) {
+            delay(AndroidScreen.POLL_MS)
+        }
+        if (screen.screenWidth <= 0 || screen.screenHeight <= 0) {
+            return ActionResult.Failed("screen_not_ready", "主屏幕尺寸未就绪（${screen.screenWidth}×${screen.screenHeight}），请返回桌面或重新解锁后重试。")
+        }
+        val before = ScreenReader.topPackage(screen.windows())
+        val code = runCatching { screen.shell.startAppOnMain(packageName, cold) }.getOrDefault(ShellService.START_ERROR)
+        when (code) {
+            ShellService.START_OK -> Unit
+            ShellService.START_NOT_FOUND -> return ActionResult.Failed("app_not_found")
+            else -> return ActionResult.Failed(
+                "launch_failed",
+                hint = LaunchVerification.vivoBackgroundPopupHint().trim().takeIf { it.isNotEmpty() },
+            )
+        }
+        return awaitOpened(packageName, before, hint = null, sharing = false, user = null, launchedAt = 0L)
     }
 
     /**
@@ -194,13 +302,18 @@ internal class AppOpening(private val screen: AndroidScreen) {
             if (now == before && screen.treeHash() == beforeTree) screen.frameGuardSince = null
         }
         // 打开了:Mika 屏上最上面的任务是它(问不到任务时退回看无障碍读到的最上面的窗口);指定了哪一份时还得是那份用户的任务
-        fun launched(): Boolean = (screen.foregroundTaskPackage()?.let { it == packageName } ?: (ScreenReader.topPackage(screen.windows()) == packageName)) &&
-            (user == null || screen.userOf(runCatching { screen.shell.topTaskId(screen.displayId) }.getOrDefault(-1)).let { it < 0 || it == user })
+        fun launched(): Boolean {
+            val fg = screen.foregroundTaskPackage()
+            val topWin = ScreenReader.topPackage(screen.windows())
+            val userOk = user == null || screen.userOf(runCatching { screen.shell.topTaskId(screen.displayId) }.getOrDefault(-1)).let { it < 0 || it == user }
+            return userOk && LaunchVerification.verifyForeground(packageName, fg, topWin, screen.a11y.packageName)
+        }
         fun picker(): String? = if (sharing) screen.systemPickerOf(packageName, before) else null
         val deadline = SystemClock.uptimeMillis() + AndroidScreen.LAUNCH_WAIT_MS
         // 系统先问打开哪一个时 App 不会自己到前台:看到选择框就不再干等
         while (!launched() && screen.chooserOf(packageName, before) == null && picker() == null && SystemClock.uptimeMillis() < deadline) delay(AndroidScreen.POLL_MS)
         screen.waitStable(AndroidScreen.SETTLE_CAP_MS)
+        LaunchVerification.postSettleVerifyDelayMs(screen.mainScreenMode).takeIf { it > 0L }?.let { delay(it) }
         val onTop = launched()
         val task = if (onTop) screen.shell.topTaskId(screen.displayId) else -1
         screen._target.value = AndroidScreen.TargetApp(packageName, task, if (task >= 0) screen.userOf(task) else user ?: -1)
@@ -229,14 +342,43 @@ internal class AppOpening(private val screen: AndroidScreen) {
         // 没打开就照实说,并说清此刻最上面的是什么,不报成功
         if (!onTop) {
             clearGuardIfUnchanged()
-            val now = screen.foregroundTaskPackage() ?: ScreenReader.topPackage(screen.windows())
+            val now = ScreenReader.topPackage(screen.windows())?.takeIf { LaunchVerification.isLauncherOrSelf(it, screen.a11y.packageName) }
+                ?: screen.foregroundTaskPackage()
+                ?: ScreenReader.topPackage(screen.windows())
             // 要的是另一份,最上面却是这个 App 的别的那份
             val copy = if (user != null && now == packageName) " (a different copy of the app)" else ""
-            return ActionResult.Failed("app_not_in_front", hint = now?.let { "In the foreground now: $it$copy." } ?: "Nothing came to the foreground.")
+            return ActionResult.Failed("app_not_in_front", hint = LaunchVerification.failureHint(packageName, now, copy))
         }
         // 树稳定只是窗口到了顶,画面可能还没合成:等这次启动之后的第一帧;等不到就持续拦住旧帧,
         // 不把上一屏留在缓冲里的残影当这次打开的画面交给模型(issue #253)
-        if (launchedAt > 0) screen.awaitFrameAfter(launchedAt)
+        if (!screen.mainScreenMode && launchedAt > 0) {
+            screen.awaitFrameAfter(launchedAt)
+            // 虚拟副屏首帧纯白/纯黑单色帧检测：冷启动开屏页常短暂为纯白底，先渐进等待首屏绘制完成再仅补拉一次，避免误判白屏
+            val settleDelaysMs = longArrayOf(350L, 500L, 650L, 800L)
+            for ((idx, waitMs) in settleDelaysMs.withIndex()) {
+                if (screen.isBlankFrame() != true || screen.hasMeaningfulContent()) break
+                Log.w(AndroidScreen.TAG, "virtual display blank frame detected for $packageName (settle ${idx + 1}/${settleDelaysMs.size})")
+                delay(waitMs)
+                if (idx == 2) {
+                    runCatching {
+                        val did = screen.displayId
+                        if (user != null) screen.shell.startAppInUser(did, packageName, user, false)
+                        else screen.shell.startApp(did, packageName)
+                    }
+                    screen.awaitFrameAfter(System.nanoTime())
+                }
+                screen.waitStable(600L)
+            }
+            if (screen.isBlankFrame() == true && !screen.hasMeaningfulContent()) {
+                screen.onVirtualDisplayBlank?.invoke(packageName)
+                val appTitle = screen.appLabel(packageName) ?: packageName
+                return ActionResult.Failed(
+                    "virtual_display_blank",
+                    "应用「$appTitle」在后台虚拟副屏上持续白屏/黑屏（可能受系统渲染限制）。可调用 phone_switch_screen(mode=\"main\", reason=\"$appTitle 在虚拟副屏持续白屏，请求切到物理主屏幕继续\") 向用户申请切换，或等待用户点击顶部「切到主屏继续」。",
+                )
+            }
+            screen.onVirtualDisplayRendered?.invoke()
+        }
         // 打开了,但另一个包的窗口盖在上面(权限弹窗、账号选择器):照实说是谁,仍算打开了
         val cover = ScreenReader.topPackage(screen.windows())?.takeIf { it != packageName }
         return screen.ok(hint = hint).let { if (cover != null) it.copy(coveredBy = cover, appSwitched = null, switchedByTarget = false) else it }

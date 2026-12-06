@@ -329,3 +329,74 @@ private fun CapsuleController.sendSaved(chat: CardView.Chat, text: String, title
     showNote(CapsuleVoice.sent(CardInputKind.Start, title), CapsuleKind.Done, opensMika = false, NOTE_SENT_MS)
     refresh()
 }
+
+/** 融入灵动岛左侧圆形图标下拉菜单的功能入口。 */
+internal data class DynamicIslandOrbEntry(
+    val id: String,
+    val label: String,
+    val entry: LaunchEntry,
+    val taskId: String? = null,
+)
+
+internal fun CapsuleController.dynamicIslandOrbEntries(): List<DynamicIslandOrbEntry> {
+    val saved = runCatching { savedTasks() }.getOrDefault(emptyList())
+    val canTalk = canTalk()
+    val slots = CapsuleLauncher.resolve(flags.capsuleSlots(), saved, canTalk)
+    val out = ArrayList<DynamicIslandOrbEntry>(slots.size + 3)
+    val seen = HashSet<String>()
+    fun addEntry(slot: LaunchSlot, customLabel: String? = null) {
+        if (!canTalk && slot.entry == LaunchEntry.Talk) return
+        val key = CapsuleLauncher.key(slot)
+        if (!seen.add(key)) return
+        val lbl = customLabel ?: if (slot.entry == LaunchEntry.Saved) {
+            saved.firstOrNull { it.id == slot.taskId }?.title ?: CapsuleLauncher.label(slot.entry)
+        } else {
+            CapsuleLauncher.label(slot.entry)
+        }
+        out += DynamicIslandOrbEntry(key, lbl, slot.entry, slot.taskId)
+    }
+    slots.forEach { addEntry(it) }
+    // 补充「新对话 / 语音通话 / 打开 Aura」常用直达项
+    addEntry(LaunchSlot(LaunchEntry.NewChat))
+    addEntry(LaunchSlot(LaunchEntry.VoiceCall))
+    addEntry(LaunchSlot(LaunchEntry.OpenMika))
+    return out
+}
+
+internal fun CapsuleController.triggerDynamicIslandOrbEntry(
+    item: DynamicIslandOrbEntry,
+    fallbackOpenApp: () -> Unit,
+    fallbackQuickSteer: () -> Unit,
+) {
+    val hasCardHost = view != null && cardWindow != null
+    when (item.entry) {
+        LaunchEntry.AskScreen -> if (hasCardHost) {
+            launchCard { launchTarget()?.let { previewScreen(into = it) } }
+        } else fallbackQuickSteer()
+        LaunchEntry.Talk -> if (hasCardHost) {
+            scope.launch { launchTarget()?.let { beginTalk(byTouch = false, into = it) } }
+        } else fallbackQuickSteer()
+        LaunchEntry.Type -> if (hasCardHost) {
+            launchCard { launchTarget()?.let(::typeInto) }
+        } else fallbackQuickSteer()
+        LaunchEntry.NewChat -> if (hasCardHost) {
+            launchCard { typeInto(CardView.Chat(null, fresh = true)) }
+        } else fallbackOpenApp()
+        LaunchEntry.Favorites -> if (hasCardHost) {
+            launchCard { launchTarget()?.let(::showSaved) }
+        } else fallbackOpenApp()
+        LaunchEntry.Saved -> {
+            val task = savedTasks().firstOrNull { it.id == item.taskId }
+            if (task != null && hasCardHost) {
+                val target = CapsuleLauncher.savedAction(task)
+                if (target == SavedAction.Fill) launchCard { launchTarget()?.let { pickSaved(task, it) } }
+                else scope.launch { launchTarget()?.let { pickSaved(task, it) } }
+            } else {
+                fallbackOpenApp()
+            }
+        }
+        LaunchEntry.VoiceCall -> actions.voiceChat()
+        LaunchEntry.Teach -> openTeach()
+        LaunchEntry.OpenMika -> fallbackOpenApp()
+    }
+}

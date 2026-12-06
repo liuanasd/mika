@@ -96,10 +96,12 @@ class SqliteSkillStore(
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
-            val old = queryByTemplateLocked(r.template)
-            val merged = replacing(r, old)
+            val sig = normalizeTemplateSignature(r.template)
+            val candidates = (queryByTemplateLocked(r.template) + queryNormalizedLocked(sig, r.packages))
+                .distinctBy { it.id }
+            val merged = replacing(r, candidates)
             upsertLocked(merged, failCount = merged.consecutiveMisses)
-            old.filter { it.id != merged.id }.forEach {
+            candidates.filter { it.id != merged.id }.forEach {
                 db.delete(SkillDatabase.TABLE_SKILLS, "id = ?", arrayOf(it.id))
             }
             evictIfNeededLocked()
@@ -107,6 +109,11 @@ class SqliteSkillStore(
         } finally {
             db.endTransaction()
         }
+    }
+
+    fun setDisabled(id: String, disabled: Boolean) = synchronized(lock) {
+        val existing = queryByIdLocked(id) ?: return
+        upsertLocked(existing.copy(disabled = disabled), failCount = queryFailCountLocked(id))
     }
 
     override fun update(id: String, change: (Route) -> Route?) = synchronized(lock) {
@@ -233,6 +240,26 @@ class SqliteSkillStore(
         }
         return out
     }
+
+    private fun queryNormalizedLocked(normalizedSig: String, packages: List<String>): List<Route> {
+        if (normalizedSig.isBlank()) return emptyList()
+        val out = mutableListOf<Route>()
+        dbHelper.readableDatabase.query(SkillDatabase.TABLE_SKILLS, null, null, null, null, null, null).use { c ->
+            while (c.moveToNext()) {
+                val r = runCatching { readRow(c) }.getOrNull() ?: continue
+                val sameSig = normalizeTemplateSignature(r.template) == normalizedSig
+                val pkgOverlap = r.packages.isEmpty() || packages.isEmpty() || r.packages.any { it in packages }
+                if (sameSig && pkgOverlap) out += r
+            }
+        }
+        return out
+    }
+
+    private fun normalizeTemplateSignature(template: String): String =
+        template.trim()
+            .lowercase()
+            .replace(Regex("\\{\\d+\\}"), "{}")
+            .replace(Regex("\\s+"), " ")
 
     private fun queryFailCountLocked(id: String): Int =
         dbHelper.readableDatabase.query(SkillDatabase.TABLE_SKILLS, arrayOf("fail_count"), "id = ?", arrayOf(id), null, null, null, "1").use { c ->

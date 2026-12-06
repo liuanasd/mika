@@ -51,21 +51,21 @@ internal class Args(val tool: ToolDef, val o: JsonObject) {
         return d.toInt()
     }
 
-    /** 坐标容忍 [a,b](取中点)。 */
+    /** 坐标容忍数字字符串、浮点与区间 [a,b](取中点)；对有限的轻微越界自动 Clamp 到 0..999，拒绝 NaN/Infinity。 */
     fun coord(k: String): Int? {
-        val v = o[k]
+        val v = o[k] ?: return null
+        if (v is JsonNull) return null
         if (v is JsonArray && v.size == 2) {
-            val a = (v[0] as? JsonPrimitive)?.content?.toDoubleOrNull()
-            val b = (v[1] as? JsonPrimitive)?.content?.toDoubleOrNull()
+            val a = (v[0] as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()
+            val b = (v[1] as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()
             if (a != null && b != null) {
                 val mid = (a + b) / 2
                 if (!mid.isFinite()) throw ArgError(k, "must be a finite number")
-                val c = mid.roundToInt()
-                if (c !in 0..999) throw ArgError(k, "must be between 0 and 999")
-                return c
+                return mid.roundToInt().coerceIn(0, 999)
             }
         }
-        return int(k, 0, 999)
+        val d = number(k) ?: return null
+        return d.roundToInt().coerceIn(0, 999)
     }
 
     fun strList(k: String, min: Int, max: Int, itemMax: Int = 200): List<String>? {
@@ -86,7 +86,7 @@ internal class Args(val tool: ToolDef, val o: JsonObject) {
         if (v !is JsonArray) throw ArgError(k, "must be an array of integers")
         if (v.size < min || v.size > max) throw ArgError(k, "must have $min-$max items")
         return v.map { e ->
-            val d = (e as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toDoubleOrNull()
+            val d = (e as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() }
             if (d == null || d != Math.floor(d) || d < 1 || d > Int.MAX_VALUE) throw ArgError(k, "items must be positive integers")
             d.toInt()
         }
@@ -95,8 +95,8 @@ internal class Args(val tool: ToolDef, val o: JsonObject) {
     fun bool(k: String, default: Boolean): Boolean {
         val p = prim(k) ?: return default
         return when (p.content.trim().lowercase()) {
-            "true" -> true
-            "false", "" -> false
+            "true", "1" -> true
+            "false", "0", "" -> false
             else -> throw ArgError(k, "must be a boolean")
         }
     }

@@ -42,6 +42,13 @@ sealed interface Resolved {
     data class Stale(val cause: StaleCause) : Resolved
 }
 
+/** 面向点击类操作的 Soft Ref 解析结果：除精确/重定位匹配外，动态页支持多特征软重匹配或稳态安全坐标降级。 */
+sealed interface SoftResolved {
+    data class Matched(val portRef: String, val portSnapshotId: String, val relocated: Boolean, val softMatched: Boolean) : SoftResolved
+    data class SafeFallback(val normX: Int, val normY: Int, val width: Int, val height: Int, val label: String) : SoftResolved
+    data class Stale(val cause: StaleCause) : SoftResolved
+}
+
 /** 沿用旧编号允许的最大中心位移:屏幕短边的这个比例(与端口找回的上限一致)。 */
 const val STABLE_REF_MAX_SHIFT = RELOCATE_MAX_SHIFT
 
@@ -69,6 +76,7 @@ class RefStabilizer(private val prefix: String = "s") {
     private var born = mapOf<String, Int>()
     /** 最近 [KEEP_CENTERS] 屏里每个模型编号的中心;旧 snapshotId 翻译时限制累计位移。 */
     private val centers = LinkedHashMap<Int, Map<String, Pair<Int, Int>>>()
+    private val snapshots = LinkedHashMap<Int, ModelSnapshot>()
 
     fun next(port: ScreenSnapshot): ModelSnapshot {
         val n = ++count
@@ -96,7 +104,11 @@ class RefStabilizer(private val prefix: String = "s") {
         born = bornNow
         centers[n] = elements.associate { it.ref to (it.centerX to it.centerY) }
         while (centers.size > KEEP_CENTERS) centers.remove(centers.keys.first())
-        return ModelSnapshot("$prefix$n", port, elements, toPort).also { latest = it }
+        return ModelSnapshot("$prefix$n", port, elements, toPort).also {
+            snapshots[n] = it
+            while (snapshots.size > KEEP_CENTERS) snapshots.remove(snapshots.keys.first())
+            latest = it
+        }
     }
 
     fun resolve(ref: String, snapshotId: String): Resolved {
@@ -118,6 +130,54 @@ class RefStabilizer(private val prefix: String = "s") {
             if (hypot((then.first - now.first).toDouble(), (then.second - now.second).toDouble()) > limit) return Resolved.Stale(StaleCause.ElementMoved)
         }
         return Resolved.Current(portRef, cur.port.snapshotId, relocated = n != count)
+    }
+
+    fun originalElement(ref: String, snapshotId: String): Pair<ModelSnapshot, UiElement>? {
+        val n = snapshotId.removePrefix(prefix).takeIf { snapshotId.startsWith(prefix) }?.toIntOrNull() ?: return null
+        val orig = snapshots[n] ?: return null
+        val elem = orig.elements.firstOrNull { it.ref == ref } ?: return null
+        return orig to elem
+    }
+
+    /**
+     * 点击专用 Soft Ref 解析：
+     * 1. 先走标准稳定 ref 解析；
+     * 2. 若仅因动态页刷新（进度条、倒计时、转圈金币等）导致精确 ref 失效且同一 App 未切走，
+     *    尝试在最新 UI 树中进行多特征软性重匹配；
+     * 3. 若未找到同名控件但页面整体未跳变（稳态），降级返回安全原始位置坐标，避免误报 `ref_expired`。
+     */
+    fun resolveSoft(ref: String, snapshotId: String): SoftResolved {
+        val strict = resolve(ref, snapshotId)
+        if (strict is Resolved.Current) {
+            return SoftResolved.Matched(strict.portRef, strict.portSnapshotId, strict.relocated, softMatched = false)
+        }
+        val staleCause = (strict as Resolved.Stale).cause
+        val cur = latest ?: return SoftResolved.Stale(staleCause)
+        val (origSnap, origElem) = originalElement(ref, snapshotId) ?: return SoftResolved.Stale(staleCause)
+        if (origSnap.port.packageName != null && cur.port.packageName != null &&
+            origSnap.port.packageName != cur.port.packageName
+        ) {
+            return SoftResolved.Stale(StaleCause.RefRetired)
+        }
+        val cand = UiTreeNoiseFilter.findSoftCandidate(
+            target = origElem,
+            candidates = cur.port.elements,
+            width = cur.port.width,
+            height = cur.port.height,
+            origWidth = origSnap.port.width,
+            origHeight = origSnap.port.height,
+        )
+        if (cand != null) {
+            return SoftResolved.Matched(cand.ref, cur.port.snapshotId, relocated = true, softMatched = true)
+        }
+        if (UiTreeNoiseFilter.isPageSteady(origSnap.port, cur.port) &&
+            origSnap.port.width > 0 && origSnap.port.height > 0
+        ) {
+            val normX = normalize(origElem.centerX, origSnap.port.width)
+            val normY = normalize(origElem.centerY, origSnap.port.height)
+            return SoftResolved.SafeFallback(normX, normY, cur.port.width, cur.port.height, origElem.name)
+        }
+        return SoftResolved.Stale(staleCause)
     }
 
     private fun identifiable(e: UiElement) = e.name.isNotBlank() || !e.resourceId.isNullOrBlank()

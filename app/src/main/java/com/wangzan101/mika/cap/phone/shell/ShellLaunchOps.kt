@@ -67,6 +67,24 @@ internal inline fun ShellService.inUseCode(packages: Collection<String>, display
 internal fun ShellService.linkInUseOnMain(packages: List<String>): Boolean =
     ShellLinks.inUse(packages, tasksOn(Display.DEFAULT_DISPLAY).flatMap(::packagesOf).toSet())
 
+/** 主屏幕直控模式下直接在物理主屏 [Display.DEFAULT_DISPLAY] 启动目标 App。 */
+internal fun ShellService.launchOnMainDisplay(packageName: String, cold: Boolean): Int = synchronized(launchLock) {
+    if (cold) {
+        runCatching { exec("am", "force-stop", "--user", "current", packageName) }
+    }
+    val intent = launchIntent(packageName, myUser) ?: return START_NOT_FOUND
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
+    val ok = try {
+        startAsShell(intent, null, options, USER_CURRENT, "main:$packageName")
+    } catch (t: Throwable) {
+        Log.w(TAG, "startActivityAsUser on main failed, falling back to am start", t)
+        val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
+        exec("am", "start", "--display", "${Display.DEFAULT_DISPLAY}", "-n", component) == 0
+    }
+    if (ok) START_OK else START_ERROR
+}
+
 /**
  * 在 [userId] 那份用户里启动 [packageName](见 [startApp]);占用只看这一份(包名 + 用户)。
  * [userId] 是 Mika 自己的用户时按原来的方式启动(USER_CURRENT、包管理器给的入口);别的用户先在那份用户里查启动入口,

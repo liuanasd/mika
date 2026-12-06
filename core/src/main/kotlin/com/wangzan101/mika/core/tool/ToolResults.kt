@@ -21,7 +21,15 @@ internal fun fail(error: String, message: String, recoverable: Boolean = true) =
 internal fun refExpired(message: String, cause: String) =
     ToolExecution(JsonObject(fail("ref_expired", message).content + ("cause" to JsonPrimitive(cause))))
 
-internal fun invalid(e: ArgError) = fail("invalid_arguments", e.message ?: "invalid arguments")
+internal fun invalid(e: ArgError, viewport: Pair<Int, Int>? = null): ToolExecution = ToolExecution(buildJsonObject {
+    val sizeNote = viewport?.takeIf { it.first > 0 && it.second > 0 }?.let { "；当前屏幕宽高为 ${it.first}×${it.second}px（归一化坐标 0–999）" }.orEmpty()
+    val detail = e.message ?: "invalid arguments"
+    put("ok", false)
+    put("error", "invalid_arguments")
+    put("field", e.field)
+    put("message", "参数有误（字段 ${e.field}：$detail$sizeNote）。请核对必填项或范围后重发调用。")
+    put("recoverable", true)
+})
 
 /** 按错误码给的现成说明。 */
 internal fun failCode(code: String) = fail(code, FAILURE_MESSAGES.getValue(code))

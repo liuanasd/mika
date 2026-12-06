@@ -1,0 +1,18 @@
+{
+  "fixture": "sgame-baseline",
+  "capturedAt": "2026-12-06T13:51:59",
+  "auditMetrics": {
+    "runId": "20261206-132403-q3yq76",
+    "events": 47,
+    "steps": 15,
+    "p50_ms": 6402,
+    "p95_ms": 22104,
+    "tool_calls": 15,
+    "tool_failures": 6,
+    "tool_failure_rate": 0.4,
+    "ref_expired_count": 0,
+    "task_end_status": null,
+    "false_done": false,
+    "alerts": []
+  }
+}

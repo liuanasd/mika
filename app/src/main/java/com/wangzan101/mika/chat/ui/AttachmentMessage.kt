@@ -15,13 +15,16 @@ object AttachmentMessage {
     /** 一个附件:工作区里的路径和写在消息里的大小(「2 KB」)。 */
     data class Item(val path: String, val size: String) {
         val name: String get() = path.substringAfterLast('/')
-        /** 按扩展名认照片;照片排成格子,其余是文件卡片。 */
+        /** 按扩展名认照片;照片排成格子,视频内嵌播放,其余是文件卡片。 */
         val photo: Boolean get() = isPhoto(name)
+        val video: Boolean get() = isVideo(name)
     }
 
     /** 拆开的一句话:[photos]、[files] 按出现先后,[words] 是附件行以外的话(去掉首尾空白)。 */
     data class Parsed(val photos: List<Item>, val files: List<Item>, val words: String) {
         val hasAttachments: Boolean get() = photos.isNotEmpty() || files.isNotEmpty()
+        val videos: List<Item> get() = files.filter { it.video }
+        val nonVideoFiles: List<Item> get() = files.filterNot { it.video }
     }
 
     fun parse(text: String): Parsed {
@@ -46,7 +49,11 @@ object AttachmentMessage {
         else -> ""
     }
 
+    private val VIDEO_EXTENSIONS = setOf("mp4", "webm", "mov")
+
     fun isPhoto(name: String): Boolean = ViewerKinds.of(null, name) == ViewerKind.Image
+
+    fun isVideo(name: String): Boolean = name.substringAfterLast('.', "").lowercase() in VIDEO_EXTENSIONS
 }
 
 /** 照片格子怎么排:1 张一大张(保持比例),2 张并排,3 张起三列、多了换行。 */

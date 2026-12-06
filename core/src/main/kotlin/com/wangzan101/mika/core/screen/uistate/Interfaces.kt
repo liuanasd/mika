@@ -283,15 +283,42 @@ internal class Interfaces(
                     "${e.ref} ${e.role} 「${e.name.take(40)}」 at ${e.bounds}$near$off"
                 })))
             DescribedMatch.None -> {
-                // 打字而这一屏的树缺了一块或不能用:树里对不上不等于屏上没有,改看图找这个框
+                // 实时 UI 树缺了一块或不可用时，优先尝试端侧 OCR 文字定位，再考虑视觉模型找点
                 val locator = session.locator
                 val named = DescribedTarget.match(snap.elements, ElementQuery(text, role)) as? DescribedMatch.Found
                 val unexposedField = named?.exact == true && !named.element.role.endsWith("Button", ignoreCase = true)
-                if (verb == Verb.TypeText && locator != null && (session.treeBlind(snap) || unexposedField)) bySight(session, locator, args, shown)
-                else Described.Failed(fail("element_not_found", Feedback.format("described.none",
-                    "text" to shown, "role" to (role?.let { " with role $it" } ?: ""), "observe" to observe)))
+                val ocrResolved = if ((verb == Verb.Tap || verb == Verb.TypeText) && (session.treeBlind(snap) || unexposedField)) {
+                    byOcr(session, args, shown, verb)
+                } else null
+                ocrResolved
+                    ?: if (verb == Verb.TypeText && locator != null && (session.treeBlind(snap) || unexposedField)) bySight(session, locator, args, shown)
+                    else Described.Failed(fail("element_not_found", Feedback.format("described.none",
+                        "text" to shown, "role" to (role?.let { " with role $it" } ?: ""), "observe" to observe)))
             }
         }
+    }
+
+    /** 端侧 OCR 兜底定位：在无障碍树缺损的页面上优先用本地识别文字中心坐标定位。 */
+    private suspend fun byOcr(session: ScreenSession, args: JsonObject, shown: String, verb: Verb?): Described? {
+        val lines = screenAttempt { session.screen.readVisibleText() } ?: return null
+        val needle = shown.trim()
+        if (needle.isEmpty()) return null
+        val match = lines.firstOrNull { it.text.trim().equals(needle, ignoreCase = true) && it.bounds.size == 4 }
+            ?: lines.firstOrNull { it.text.contains(needle, ignoreCase = true) && it.bounds.size == 4 }
+            ?: return null
+        val l = match.bounds[0]; val t = match.bounds[1]; val r = match.bounds[2]; val b = match.bounds[3]
+        val cx = ((l + r) / 2).coerceIn(0, 999)
+        val cy = ((t + b) / 2).coerceIn(0, 999)
+        val extra = buildMap<String, JsonPrimitive> {
+            put("x", JsonPrimitive(cx))
+            put("y", JsonPrimitive(cy))
+            if (verb == Verb.Tap && "target" !in args) put("target", JsonPrimitive(match.text.take(80)))
+        }
+        return Described.Resolved(
+            JsonObject(args.filterKeys { it != DESCRIBED_ELEMENT && it != DESCRIBED_ROLE } + extra),
+            null,
+            JsonObject(mapOf("resolvedFrom" to JsonPrimitive(shown), "foundByOcr" to JsonPrimitive(true), "matched" to JsonPrimitive(match.text.take(80)))),
+        )
     }
 
     /**
@@ -375,6 +402,9 @@ internal class Interfaces(
 
     /** 运行状态里写的这块屏此刻的版本(网页的手机版、电脑版);没有或读不到为 null。 */
     override suspend fun mode(): String? = focus.surfaces.firstNotNullOfOrNull { it.mode }?.invoke()
+
+    override fun viewportSize(): Pair<Int, Int>? =
+        session.lastSnapshot?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width to it.height }
 }
 
 private val APP_TARGET_VERBS = setOf(Verb.LaunchApp, Verb.OpenLink, Verb.ShareText, Verb.SetAlarm, Verb.SetTimer, Verb.ShowAlarms, Verb.AddCalendarEvent)

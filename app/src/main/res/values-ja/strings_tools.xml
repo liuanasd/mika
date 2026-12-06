@@ -97,4 +97,24 @@
     <string name="tool_sms_send">SMS を送信</string>
     <string name="tool_take_user_app">画面のアプリを引き継ぐ</string>
     <string name="tool_present_to_user">アプリを画面に戻す</string>
+    <string name="tool_switch_screen">メイン/仮想画面を切り替え</string>
+    <string name="tool_describe">画面を視覚的に説明</string>
+    <string name="tool_find_visually">要素を視覚的に検索</string>
+    <string name="tool_do_each">項目ごとに処理</string>
+    <string name="tool_do_steps">ステップを一括実行</string>
+    <string name="tool_phone_open_link">システムリンクを開く</string>
+    <string name="tool_web_interact">Web ページを操作</string>
+    <string name="tool_web_script">Web スクリプトを実行</string>
+    <string name="tool_profile_edit">ユーザープロフィールを更新</string>
+    <string name="tool_schedule_task">スケジュールタスクを管理</string>
+    <string name="tool_spawn_agent">サブタスクを開始</string>
+    <string name="tool_task_memory_search">タスク履歴を検索</string>
+    <string name="tool_task_memory_timeline">タスクタイムラインを表示</string>
+    <string name="tool_task_memory_step">タスクステップを表示</string>
+    <string name="tool_view_past_screens">過去のスクリーンショットを表示</string>
+    <string name="tool_conversation_search">過去の会話を検索</string>
+    <string name="tool_conversation_read">過去の会話を読む</string>
+    <string name="tool_notices_read">通知記録を読む</string>
+    <string name="tool_list_device_directory_hints">ディレクトリの説明を表示</string>
+    <string name="tool_update_device_directory_description">ディレクトリの説明を更新</string>
 </resources>

@@ -18,6 +18,7 @@ import com.wangzan101.mika.core.learn.knowledge.GuideCatalog
 import com.wangzan101.mika.core.learn.knowledge.KnowledgeStore
 import com.wangzan101.mika.core.learn.memory.MemoryExtractor
 import com.wangzan101.mika.core.learn.memory.MemoryStore
+import com.wangzan101.mika.core.learn.memory.MistakeReviewInput
 import com.wangzan101.mika.core.learn.memory.TaskMemoryRecorder
 import com.wangzan101.mika.core.learn.memory.UserUtterances
 import com.wangzan101.mika.core.model.ChatModel
@@ -64,6 +65,7 @@ internal class RunTeardown(
     private val workflowAttemptId: () -> String?,
     private val noticeTainted: () -> Boolean,
     private val provenance: () -> RunProvenance,
+    private val injectedMistakeIds: () -> List<String> = { emptyList() },
 ) {
     /** 真正失败后的断点交代:只按记录拼,不再请模型,也不把短失败原因改写成成功。 */
     suspend fun checkpointSummary(): String? {
@@ -165,6 +167,44 @@ internal class RunTeardown(
             noticeTainted = noticeTainted() || k.agent.carriedObserved,
             userSteers = state._steers.value.filter { it.state == SteerState.Joined }.map { it.text },
         ))
+        val summaryText = when (end) {
+            is TaskState.Succeeded -> end.answer
+            is TaskState.Failed -> end.reason
+            else -> ""
+        }
+        val joinedSteers = state._steers.value.filter { it.state == SteerState.Joined }.map { it.text }
+        val cleanUtterances = (k.utterances?.all.orEmpty() + joinedSteers).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (!noticeTainted() && !k.agent.carriedObserved && cleanUtterances.isNotEmpty()) {
+            memoryRuntime.schedulePortraitDistill(
+                conversationId = conversationId,
+                userUtterances = cleanUtterances,
+                finalSummary = summaryText,
+                model = k.light ?: k.model,
+            )
+        }
+        if (!noticeTainted()) {
+            val acts = synchronized(state.activityLog) { state.activityLog.filterIsInstance<RunEvent.Activity>() }
+            val failedNotes = acts.filter { it.failed }.map { act ->
+                listOfNotNull(act.label.takeIf { it.isNotBlank() }, act.effect?.takeIf { it.isNotBlank() }).joinToString(": ")
+            }.filter { it.isNotBlank() }
+            val retried = acts.zipWithNext().mapNotNull { (a, b) ->
+                if (a.label == b.label && a.label.isNotBlank() && !a.label.contains("observe", true) && !a.label.contains("看屏幕")) a.label else null
+            }
+            val appName = acts.firstOrNull { !it.target.isNullOrBlank() && it.label.contains("open_app", true) }?.target
+            memoryRuntime.scheduleMistakeReview(
+                MistakeReviewInput(
+                    goal = k.agent.taskText ?: goal,
+                    appName = appName,
+                    succeeded = end is TaskState.Succeeded && outcome != RunOutcome.Partial && outcome != RunOutcome.NotPossible,
+                    partialOrMissed = outcome == RunOutcome.Partial,
+                    finalSummary = summaryText,
+                    failedToolNotes = failedNotes,
+                    retriedTools = retried,
+                    userSteers = joinedSteers,
+                    injectedMistakeIds = injectedMistakeIds(),
+                ),
+            )
+        }
         if (runId == null || notes.memoryNotes.isEmpty() && notes.usedMemory.isEmpty() && notes.skillNotes.isEmpty()) return
         memoryRuntime.publish(notes)
         withContext(Dispatchers.IO) {
