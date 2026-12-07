@@ -163,4 +163,10 @@
     <string name="desk_report_cancelled">لغو شد</string>
     <string name="desk_task_not_started">کار شروع نشد. Mika را باز کنید و دوباره امتحان کنید.</string>
     <string name="sheet_no_matches">موردی پیدا نشد</string>
+    <string name="compute_sandbox_title">محیط اجرای ایزوله</string>
+    <string name="compute_sandbox_sub">اجرای راه دور در محیط ایزوله از طریق سرور مجازی لینوکس خودتان</string>
+    <string name="compute_sandbox_disabled">غیرفعال</string>
+    <string name="compute_sandbox_ready_gvisor">فعال · gVisor</string>
+    <string name="compute_sandbox_ready_docker">فعال · Docker</string>
+    <string name="compute_sandbox_unverified">در انتظار بررسی</string>
 </resources>

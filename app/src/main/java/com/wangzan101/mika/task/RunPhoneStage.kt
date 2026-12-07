@@ -263,11 +263,11 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
         },
         onVirtualDisplayBlank = { pkg ->
             if (executionMode != com.wangzan101.mika.core.run.ExecutionMode.MainScreen) {
-                service.taskState.reportVirtualDisplayBlank(conversationId, goal, pkg)
+                service.taskState.reportVirtualDisplayBlank(key, conversationId, goal, pkg)
             }
         },
         onVirtualDisplayRendered = {
-            service.taskState.clearVirtualDisplayBlank()
+            service.taskState.clearVirtualDisplayBlank(key)
         },
         mainScreenMetricsProvider = {
             com.wangzan101.mika.cap.phone.a11y.OverlayExclusion.mainDisplaySize(service)

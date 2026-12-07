@@ -77,6 +77,8 @@ class DaemonHttpClient(
             preinstalledTools = obj.strList("preinstalled_tools"),
             netIsolatedBridge = obj.str("net_isolated_bridge") ?: "",
             error = obj.str("error"),
+            workspaceFsHardened = (obj["workspace_fs_hardened"] as? JsonPrimitive)
+                ?.takeUnless { it.isString }?.booleanOrNull == true,
         )
     }
 

@@ -179,4 +179,10 @@
     <string name="desk_report_cancelled">İptal edildi</string>
     <string name="desk_task_not_started">Görev hiç başlamadı. Mika\'yı açıp tekrar deneyin.</string>
     <string name="sheet_no_matches">Eşleşen sonuç yok</string>
+    <string name="compute_sandbox_title">İşlem korumalı alanı</string>
+    <string name="compute_sandbox_sub">Kendi Linux VPS sunucunuz üzerinden yalıtılmış uzaktan yürütme</string>
+    <string name="compute_sandbox_disabled">Kapalı</string>
+    <string name="compute_sandbox_ready_gvisor">Açık · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Açık · Docker</string>
+    <string name="compute_sandbox_unverified">Denetim bekleniyor</string>
 </resources>

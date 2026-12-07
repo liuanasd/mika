@@ -128,4 +128,20 @@ class GlobalBannerReducerTest {
         assertEquals("任务已暂停", banner.title)
         assertEquals("你在操作这个页面", banner.detail)
     }
+    @Test
+    fun blankDisplayAlertCarriesTheOriginatingRunKey() {
+        val state = GlobalBannerReducer.derive(
+            state = TaskState.Held(GateReason("waiting", "Wait", resumable = true)),
+            takeoverStage = Takeover.Stage.None,
+            mode = ExecutionMode.VirtualDisplay,
+            goal = "Open app",
+            stepLabel = null,
+            startedAtMs = 1000L,
+            conversationId = "conversation",
+            blankPackage = "com.example.app",
+            blankRunKey = "original-run",
+        ) as GlobalBannerState.Alert
+        assertEquals(AlertKind.VirtualDisplayBlank, state.kind)
+        assertEquals("original-run", state.blankRunKey)
+    }
 }

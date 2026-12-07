@@ -72,6 +72,9 @@ object SlashMode {
         return SlashCommandParse(mode, rest)
     }
 
+    internal fun mayRoute(command: SlashCommandParse?, composerIdle: Boolean): Boolean =
+        command == null || composerIdle
+
     fun badgeLabel(mode: ExecutionMode): String = when (mode) {
         ExecutionMode.MainScreen -> "主屏直控"
         ExecutionMode.VirtualDisplay -> "虚拟副屏"

@@ -574,8 +574,8 @@ fun ChatScreen(
                     onRetry = { goal, _ ->
                         if (goal.isNotBlank()) vm.send(goal, check)
                     },
-                    onSwitchToMainScreen = { goal, convId ->
-                        TaskService.switchActiveRunToMainScreen(context, convId, goal)
+                    onSwitchToMainScreen = { runKey ->
+                        TaskService.switchActiveRunToMainScreen(context, runKey)
                     },
                     onTakeover = { vm.takeOver() },
                     onResume = { convId ->
@@ -597,7 +597,17 @@ fun ChatScreen(
             onText = vm::input,
             mode = ui.composer,
             hasHistory = ui.exchanges.isNotEmpty(),
-            onSend = { vm.send(input, check) },
+            onSend = {
+                val blockedMode = !SlashMode.mayRoute(
+                    SlashMode.parseLeadingCommand(input, vm.computeSandboxEnabled()),
+                    ui.composer == ComposerMode.Idle,
+                )
+                if (blockedMode) {
+                    Toast.makeText(context, R.string.follow_up_already_started, Toast.LENGTH_SHORT).show()
+                } else {
+                    vm.send(input, check)
+                }
+            },
             onStop = vm::stopAll,
             working = ui.deskTasks.any { it.inProgress } || ui.exchanges.any { it.deskReply != null && it.status == ExchangeStatus.Working },
             queued = ui.queued,

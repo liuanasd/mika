@@ -162,4 +162,10 @@
     <string name="desk_report_cancelled">أُلغيت</string>
     <string name="desk_task_not_started">لم تبدأ المهمة. افتح Mika وحاول مرة أخرى.</string>
     <string name="sheet_no_matches">لا توجد نتائج مطابقة</string>
+    <string name="compute_sandbox_title">بيئة تنفيذ معزولة</string>
+    <string name="compute_sandbox_sub">تنفيذ عن بُعد في بيئة معزولة عبر خادم Linux VPS خاص بك</string>
+    <string name="compute_sandbox_disabled">متوقفة</string>
+    <string name="compute_sandbox_ready_gvisor">مفعّلة · gVisor</string>
+    <string name="compute_sandbox_ready_docker">مفعّلة · Docker</string>
+    <string name="compute_sandbox_unverified">بانتظار التحقق</string>
 </resources>

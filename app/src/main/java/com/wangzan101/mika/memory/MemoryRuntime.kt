@@ -3,11 +3,9 @@ package com.wangzan101.mika.memory
 import android.content.Context
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.core.learn.memory.LocalPortraitMemoryProvider
-import com.wangzan101.mika.core.learn.memory.Mem0RestMemoryProvider
 import com.wangzan101.mika.core.learn.memory.MemoryItem
 import com.wangzan101.mika.core.learn.memory.MemoryNote
 import com.wangzan101.mika.core.learn.memory.MemoryProvider
-import com.wangzan101.mika.core.learn.memory.MemoryProviderKind
 import com.wangzan101.mika.core.learn.memory.MemoryStore
 import com.wangzan101.mika.core.learn.memory.MistakeDistiller
 import com.wangzan101.mika.core.learn.memory.MistakeLedgerStore
@@ -202,20 +200,9 @@ class MemoryRuntime(context: Context) {
         }
     }
 
-    fun activeMemoryProvider(): MemoryProvider {
-        val sw = settings().switches.value
-        val local = localMemoryProvider()
-        return if (MemoryProviderKind.fromWire(sw.memoryProviderKind) == MemoryProviderKind.Mem0Rest && sw.mem0Endpoint.isNotBlank()) {
-            Mem0RestMemoryProvider(
-                endpointUrl = sw.mem0Endpoint,
-                apiKey = ::mem0ApiKey,
-                userId = { sw.mem0UserId.ifBlank { "default" } },
-                localCache = portraitStore(),
-            )
-        } else {
-            local
-        }
-    }
+    // Suspend external sync until remote entry IDs can be reconciled with local edits/deletes.
+    // Leave the saved endpoint, identity and encrypted key untouched for a later migration.
+    fun activeMemoryProvider(): MemoryProvider = localMemoryProvider()
 
     /** 仅当开启记忆与用户肖像时返回固定无时间戳的核心肖像，用于 Prompt Cache 前缀稳定注入。 */
     fun portraitPromptText(): String? {

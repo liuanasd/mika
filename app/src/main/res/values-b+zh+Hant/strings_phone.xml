@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">問是否允許時選「允許」，勾上「始終允許使用此網路」</string>
     <string name="phone_trouble_wireless_wifi">不需要能上網，連著 Wi-Fi 就行</string>
     <string name="phone_success_sub">Mika 可以替你操作 App 了</string>
+    <string name="phone_switch_wireless_action">改用手機直接啟動（免 USB）</string>
+    <string name="phone_switch_wireless_sub">在手機上完成一次無線偵錯配對後，即使重新啟動或拔除 USB，Mika 也能在手機上直接啟動，無需電腦。</string>
 </resources>

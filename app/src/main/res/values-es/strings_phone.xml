@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">Cuando pregunte, elige “Permitir” y marca “Permitir siempre en esta red”</string>
     <string name="phone_trouble_wireless_wifi">No hace falta internet, solo Wi-Fi</string>
     <string name="phone_success_sub">Mika ya puede usar apps por ti</string>
+    <string name="phone_switch_wireless_action">Cambiar al inicio directo en el teléfono (sin USB)</string>
+    <string name="phone_switch_wireless_sub">Empareja una vez mediante la depuración inalámbrica para que Mika se inicie directamente en el teléfono tras reiniciar o desconectar el USB, sin ordenador.</string>
 </resources>

@@ -295,7 +295,7 @@ fun ComputeSandboxScreen(onBack: () -> Unit) {
                     label = "主机指纹",
                     value = draft.hostFingerprint.orEmpty(),
                     onChange = { draft = draft.copy(hostFingerprint = it.ifBlank { null }) },
-                    placeholder = "SHA256:...（可选，扫码自动填充）",
+                    placeholder = "SHA256:...（必填，扫码自动填充）",
                 )
             }
 
@@ -312,7 +312,9 @@ fun ComputeSandboxScreen(onBack: () -> Unit) {
                             }
                         }
                     },
-                    enabled = !runtime.checking && draft.host.isNotBlank() && draft.bearerToken.isNotBlank() && draft.privateKeyPem.isNotBlank(),
+                    enabled = !runtime.checking && draft.host.isNotBlank() && draft.bearerToken.isNotBlank() &&
+                        draft.privateKeyPem.isNotBlank() &&
+                        com.wangzan101.mika.cap.computesandbox.SshTunnelManager.configuredFingerprint(draft.hostFingerprint) != null,
                     modifier = Modifier.fillMaxWidth(),
                     kind = ButtonKind.Primary,
                     size = ButtonSize.Medium,

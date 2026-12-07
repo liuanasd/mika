@@ -11,6 +11,8 @@ import com.wangzan101.mika.core.cap.computesandbox.SandboxProvider
 import com.wangzan101.mika.core.cap.computesandbox.SandboxProviderKind
 import com.wangzan101.mika.core.cap.computesandbox.SandboxResetResult
 import okhttp3.OkHttpClient
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 
 /**
  * 基于 SSH 本地端口转发（127.0.0.1:<localPort> -> 127.0.0.1:18765）的 BYO-VPS 计算沙盒实现。
@@ -28,11 +30,21 @@ class SshTunnelVpsProvider(
 
     override fun preinstalledTools(): List<String> = store.current.lastPreinstalledTools
 
-    private suspend fun baseUrl(forceReconnect: Boolean = false): String =
-        tunnel.ensureConnected(store.current, forceReconnect = forceReconnect)
+    // Prior self-checks are not sufficient after a daemon upgrade, restart or rollback.
+    // Resolve and validate the same auth snapshot used by the following request.
+    private suspend fun checkedBase(config: ComputeSandboxConfig, reconnect: Boolean = false): String {
+        val base = tunnel.ensureConnected(config, forceReconnect = reconnect)
+        val health = requireHardenedWorkspace(http.health({ base }, config.bearerToken))
+        if (!health.ok) throw IOException(health.error ?: "VPS 沙盒安全自检失败")
+        return base
+    }
 
-    override suspend fun health(): SandboxHealth =
-        http.health({ baseUrl(forceReconnect = false) }, store.current.bearerToken)
+    override suspend fun health(): SandboxHealth {
+        val config = store.current
+        return requireHardenedWorkspace(
+            http.health({ tunnel.ensureConnected(config) }, config.bearerToken),
+        )
+    }
 
     override suspend fun exec(
         sessionId: String,
@@ -40,31 +52,48 @@ class SshTunnelVpsProvider(
         timeoutSec: Int,
         allowNetwork: Boolean,
         sync: Boolean,
-    ): SandboxExecResult = http.exec(
-        resolveBaseUrl = { baseUrl(forceReconnect = false) },
-        recoverBaseUrl = { baseUrl(forceReconnect = true) },
-        token = store.current.bearerToken,
-        sessionId = sessionId,
-        command = command,
-        timeoutSec = timeoutSec,
-        allowNetwork = allowNetwork,
-        sync = sync,
-    )
+    ): SandboxExecResult {
+        val config = store.current
+        return http.exec(
+            resolveBaseUrl = { checkedBase(config) },
+            recoverBaseUrl = { checkedBase(config, reconnect = true) },
+            token = config.bearerToken,
+            sessionId = sessionId,
+            command = command,
+            timeoutSec = timeoutSec,
+            allowNetwork = allowNetwork,
+            sync = sync,
+        )
+    }
 
-    override suspend fun writeFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
-        http.writeFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, content, recoverBaseUrl = { baseUrl(true) })
+    override suspend fun writeFile(sessionId: String, path: String, content: String): SandboxFileWriteResult {
+        val config = store.current
+        return http.writeFile({ checkedBase(config) }, config.bearerToken, sessionId, path, content,
+            recoverBaseUrl = { checkedBase(config, reconnect = true) })
+    }
 
-    override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult =
-        http.readFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, maxBytes, recoverBaseUrl = { baseUrl(true) })
+    override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult {
+        val config = store.current
+        return http.readFile({ checkedBase(config) }, config.bearerToken, sessionId, path, maxBytes,
+            recoverBaseUrl = { checkedBase(config, reconnect = true) })
+    }
 
-    override suspend fun writeFileBytes(sessionId: String, path: String, bytes: ByteArray) =
-        http.writeFileBytes({ baseUrl(false) }, store.current.bearerToken, sessionId, path, bytes, recoverBaseUrl = { baseUrl(true) })
+    override suspend fun writeFileBytes(sessionId: String, path: String, bytes: ByteArray): SandboxFileWriteResult {
+        val config = store.current
+        return http.writeFileBytes({ checkedBase(config) }, config.bearerToken, sessionId, path, bytes,
+            recoverBaseUrl = { checkedBase(config, reconnect = true) })
+    }
 
-    override suspend fun readFileBytes(sessionId: String, path: String, maxBytes: Int) =
-        http.readFileBytes({ baseUrl(false) }, store.current.bearerToken, sessionId, path, maxBytes, recoverBaseUrl = { baseUrl(true) })
+    override suspend fun readFileBytes(sessionId: String, path: String, maxBytes: Int): com.wangzan101.mika.core.cap.computesandbox.SandboxBinaryReadResult {
+        val config = store.current
+        return http.readFileBytes({ checkedBase(config) }, config.bearerToken, sessionId, path, maxBytes,
+            recoverBaseUrl = { checkedBase(config, reconnect = true) })
+    }
 
-    override suspend fun reset(sessionId: String): SandboxResetResult =
-        http.reset({ baseUrl(false) }, store.current.bearerToken, sessionId)
+    override suspend fun reset(sessionId: String): SandboxResetResult {
+        val config = store.current
+        return http.reset({ checkedBase(config) }, config.bearerToken, sessionId)
+    }
 
     override suspend fun runSelfCheck(): SandboxCheckReport = runSelfCheckFor(store.current)
 
@@ -97,6 +126,24 @@ class SshTunnelVpsProvider(
             }
             steps[0] = steps[0].copy(passed = true, detail = "隧道已建立 (${candidate.maskedHost()}:${candidate.sshPort})")
             onStepUpdate?.invoke(steps.toList())
+
+            // 没有安全能力声明的旧守护进程不能执行探测命令。
+            val health = try {
+                requireHardenedWorkspace(probeHttp.health({ base }, candidate.bearerToken))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Exception) {
+                val detail = "读取 /health 失败：${t.message}"
+                steps[2] = steps[2].copy(passed = false, detail = detail)
+                onStepUpdate?.invoke(steps.toList())
+                return SandboxCheckReport(passed = false, steps = steps.toList(), errorSummary = detail)
+            }
+            if (!health.ok) {
+                val detail = health.error ?: "沙盒健康状态异常（${health.status}）"
+                steps[2] = steps[2].copy(passed = false, detail = detail)
+                onStepUpdate?.invoke(steps.toList())
+                return SandboxCheckReport(passed = false, steps = steps.toList(), health = health, errorSummary = detail)
+            }
 
             // 2. 容器内 echo ok 执行
             val execRes = try {
@@ -133,21 +180,6 @@ class SshTunnelVpsProvider(
             steps[1] = steps[1].copy(passed = true, detail = "容器返回 ok（耗时 ${execRes.durationMs} ms）")
             onStepUpdate?.invoke(steps.toList())
 
-            // 3. 读取隔离模式与内存
-            val health = try {
-                probeHttp.health({ base }, candidate.bearerToken)
-            } catch (t: Throwable) {
-                val detail = "读取 /health 失败：${t.message}"
-                steps[2] = steps[2].copy(passed = false, detail = detail)
-                onStepUpdate?.invoke(steps.toList())
-                return SandboxCheckReport(passed = false, steps = steps.toList(), errorSummary = detail)
-            }
-            if (!health.ok) {
-                val detail = health.error ?: "沙盒健康状态异常（${health.status}）"
-                steps[2] = steps[2].copy(passed = false, detail = detail)
-                onStepUpdate?.invoke(steps.toList())
-                return SandboxCheckReport(passed = false, steps = steps.toList(), health = health, errorSummary = detail)
-            }
             val isoLabel = if (health.isolationMode == "gvisor") "gVisor (runsc)" else "受限 Docker"
             steps[2] = steps[2].copy(
                 passed = true,
@@ -164,6 +196,16 @@ class SshTunnelVpsProvider(
         } finally {
             probeTunnel.closeNow()
         }
+    }
+
+    companion object {
+        internal fun requireHardenedWorkspace(health: SandboxHealth): SandboxHealth =
+            if (!health.ok || health.workspaceFsHardened) health
+            else health.copy(
+                ok = false,
+                status = "workspace_upgrade_required",
+                error = "VPS 沙盒守护进程需要升级；旧版文件隔离未通过检查。",
+            )
     }
 
     fun observedFingerprint(): String? = tunnel.lastObservedFingerprint

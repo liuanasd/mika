@@ -162,4 +162,10 @@
     <string name="desk_report_cancelled">Отменено</string>
     <string name="desk_task_not_started">Задача так и не началась. Откройте Mika и попробуйте снова.</string>
     <string name="sheet_no_matches">Ничего не найдено</string>
+    <string name="compute_sandbox_title">Вычислительная песочница</string>
+    <string name="compute_sandbox_sub">Изолированное удалённое выполнение на собственном VPS с Linux</string>
+    <string name="compute_sandbox_disabled">Выключено</string>
+    <string name="compute_sandbox_ready_gvisor">Включено · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Включено · Docker</string>
+    <string name="compute_sandbox_unverified">Ожидает проверки</string>
 </resources>

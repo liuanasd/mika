@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">Khi được hỏi, chọn “Cho phép” và đánh dấu “Luôn cho phép trên mạng này”</string>
     <string name="phone_trouble_wireless_wifi">Không cần internet, chỉ cần Wi-Fi</string>
     <string name="phone_success_sub">Giờ Mika có thể dùng ứng dụng thay bạn</string>
+    <string name="phone_switch_wireless_action">Chuyển sang khởi động trực tiếp trên điện thoại (không cần USB)</string>
+    <string name="phone_switch_wireless_sub">Ghép nối một lần qua Gỡ lỗi không dây để Mika khởi động trực tiếp trên điện thoại sau khi khởi động lại hoặc rút cáp USB mà không cần máy tính.</string>
 </resources>

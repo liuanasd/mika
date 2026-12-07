@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">هنگام درخواست «اجازه» را انتخاب و «همیشه در این شبکه مجاز باشد» را علامت بزنید</string>
     <string name="phone_trouble_wireless_wifi">اینترنت لازم نیست، فقط Wi-Fi</string>
     <string name="phone_success_sub">میکا اکنون می‌تواند برایتان با برنامه‌ها کار کند</string>
+    <string name="phone_switch_wireless_action">تغییر به اجرای مستقیم روی تلفن (بدون USB)</string>
+    <string name="phone_switch_wireless_sub">یک بار با اشکال‌زدایی بی‌سیم جفت کنید تا Mika پس از راه‌اندازی مجدد یا قطع USB مستقیماً روی تلفن اجرا شود و به رایانه نیاز نباشد.</string>
 </resources>

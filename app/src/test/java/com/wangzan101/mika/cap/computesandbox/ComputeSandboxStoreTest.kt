@@ -72,4 +72,24 @@ class ComputeSandboxStoreTest {
         assertTrue(SshTunnelManager.translateSshError(RuntimeException("Auth fail"), cfg).contains("公钥认证"))
         assertTrue(SshTunnelManager.translateSshError(RuntimeException("Connection refused"), cfg).contains("22"))
     }
+    @org.junit.Test
+    fun onlyVerifiedSha256FingerprintFormatIsAccepted() {
+        val pin = SshTunnelManager.sha256Fingerprint(byteArrayOf(1, 2, 3))
+        org.junit.Assert.assertEquals(pin, SshTunnelManager.configuredFingerprint(pin))
+        org.junit.Assert.assertNull(SshTunnelManager.configuredFingerprint(null))
+        org.junit.Assert.assertNull(SshTunnelManager.configuredFingerprint("SHA256:abc"))
+    }
+
+    @org.junit.Test
+    fun refusesDaemonWithoutWorkspaceHardening() {
+        val oldDaemon = com.wangzan101.mika.core.cap.computesandbox.SandboxHealth(ok = true, status = "ok")
+        org.junit.Assert.assertEquals(
+            "workspace_upgrade_required",
+            SshTunnelVpsProvider.requireHardenedWorkspace(oldDaemon).status,
+        )
+        org.junit.Assert.assertTrue(
+            SshTunnelVpsProvider.requireHardenedWorkspace(oldDaemon.copy(workspaceFsHardened = true)).ok,
+        )
+    }
+
 }

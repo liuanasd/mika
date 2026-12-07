@@ -22,6 +22,7 @@ data class SandboxHealth(
     val preinstalledTools: List<String> = emptyList(),
     val netIsolatedBridge: String = "",
     val error: String? = null,
+    val workspaceFsHardened: Boolean = false,
 )
 
 @Serializable

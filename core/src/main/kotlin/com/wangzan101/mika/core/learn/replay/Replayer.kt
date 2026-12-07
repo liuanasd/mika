@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.learn.replay
 
+import com.wangzan101.mika.core.screen.uistate.PopupAutoDismisser
 import com.wangzan101.mika.core.net.jsonObjectOrNull
 import com.wangzan101.mika.core.action.ActionExecutor
 import com.wangzan101.mika.core.action.ActionOutcome
@@ -86,7 +87,7 @@ class Replayer(
             val matchedAnchors = step.before.texts.count { it in names }
             if (matchedAnchors < need) return diverged("the page before the action does not match", seen)
             // 遇非预期弹窗遮挡时立即中断回放，交还大模型或弹窗处理器接管，绝不盲点
-            if (com.wangzan101.mika.core.cap.phone.PopupAutoDismisser.findCandidate(snap) != null) {
+            if (PopupAutoDismisser.findCandidate(snap) != null) {
                 return diverged("an unexpected popup appeared on screen", seen)
             }
             val strongAnchors = step.before.packageName != null && snap.packageName == step.before.packageName &&

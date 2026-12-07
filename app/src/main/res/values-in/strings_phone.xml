@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">Saat diminta, pilih “Izinkan” dan centang “Selalu izinkan di jaringan ini”</string>
     <string name="phone_trouble_wireless_wifi">Tidak perlu internet, cukup Wi-Fi</string>
     <string name="phone_success_sub">Mika kini bisa memakai aplikasi untuk Anda</string>
+    <string name="phone_switch_wireless_action">Beralih ke mulai langsung di ponsel (tanpa USB)</string>
+    <string name="phone_switch_wireless_sub">Pasangkan sekali melalui Debugging Nirkabel agar Mika dapat dimulai langsung di ponsel setelah restart atau USB dicabut, tanpa komputer.</string>
 </resources>

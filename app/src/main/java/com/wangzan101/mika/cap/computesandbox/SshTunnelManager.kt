@@ -97,13 +97,16 @@ class SshTunnelManager {
         configureEd25519ForJsch()
 
         var mismatchDetail: String? = null
-        val expectedFp = normalizeFingerprint(config.hostFingerprint)
+        // Require an independently verified pin before any SSH connection or bearer-bearing probe.
+        val expectedFp = requireNotNull(configuredFingerprint(config.hostFingerprint)) {
+            "必须填写 VPS 的 SHA256 主机指纹，请通过可信的服务器控制台核对后重新配对"
+        }
         jsch.hostKeyRepository = object : HostKeyRepository {
             override fun check(hostKeyHost: String?, key: ByteArray?): Int {
                 if (key == null) return HostKeyRepository.NOT_INCLUDED
                 val actualFp = sha256Fingerprint(key)
                 lastObservedFingerprint = actualFp
-                if (expectedFp != null && actualFp != expectedFp) {
+                if (actualFp != expectedFp) {
                     mismatchDetail = "服务器主机指纹与配对信息不匹配（期望 $expectedFp，实际 $actualFp）"
                     return HostKeyRepository.CHANGED
                 }
@@ -171,6 +174,13 @@ class SshTunnelManager {
             val digest = MessageDigest.getInstance("SHA-256").digest(keyBytes)
             val b64 = Base64.getEncoder().withoutPadding().encodeToString(digest)
             return "SHA256:$b64"
+        }
+
+        internal fun configuredFingerprint(raw: String?): String? {
+            val normalized = normalizeFingerprint(raw) ?: return null
+            if (!normalized.startsWith("SHA256:")) return null
+            val digest = runCatching { Base64.getDecoder().decode(normalized.removePrefix("SHA256:")) }.getOrNull()
+            return normalized.takeIf { digest?.size == 32 }
         }
 
         internal fun normalizeFingerprint(raw: String?): String? {

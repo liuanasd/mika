@@ -162,4 +162,10 @@
     <string name="desk_report_cancelled">キャンセルしました</string>
     <string name="desk_task_not_started">タスクを開始できませんでした。Mika を開いてもう一度お試しください</string>
     <string name="sheet_no_matches">一致する項目はありません</string>
+    <string name="compute_sandbox_title">コンピューティングサンドボックス</string>
+    <string name="compute_sandbox_sub">自分の Linux VPS を使った隔離環境でのリモート実行</string>
+    <string name="compute_sandbox_disabled">無効</string>
+    <string name="compute_sandbox_ready_gvisor">有効 · gVisor</string>
+    <string name="compute_sandbox_ready_docker">有効 · Docker</string>
+    <string name="compute_sandbox_unverified">確認待ち</string>
 </resources>

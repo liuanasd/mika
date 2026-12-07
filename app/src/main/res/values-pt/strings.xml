@@ -162,4 +162,10 @@
     <string name="desk_report_cancelled">Cancelada</string>
     <string name="desk_task_not_started">A tarefa não chegou a começar. Abra o Mika e tente de novo.</string>
     <string name="sheet_no_matches">Nenhum resultado</string>
+    <string name="compute_sandbox_title">Ambiente isolado de execução</string>
+    <string name="compute_sandbox_sub">Execução remota isolada através do seu próprio VPS com Linux</string>
+    <string name="compute_sandbox_disabled">Desativado</string>
+    <string name="compute_sandbox_ready_gvisor">Ativado · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Ativado · Docker</string>
+    <string name="compute_sandbox_unverified">Verificação pendente</string>
 </resources>

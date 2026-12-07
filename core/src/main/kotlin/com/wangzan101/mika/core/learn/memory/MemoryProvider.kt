@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -69,14 +70,23 @@ data class Mem0HttpResponse(val code: Int, val body: String) {
 }
 
 class OkHttpMem0Transport(
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build(),
 ) : Mem0RestTransport {
+    private val client = client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     override fun request(method: String, url: String, apiKey: String?, bodyJson: String?): Mem0HttpResponse {
-        val builder = Request.Builder().url(url).header("Accept", "application/json")
+        val endpoint = url.toHttpUrlOrNull()
+        require(endpoint != null && endpoint.isHttps && endpoint.username.isEmpty() && endpoint.password.isEmpty()) {
+            "Mem0 requires an HTTPS endpoint without embedded credentials."
+        }
+        val builder = Request.Builder().url(endpoint).header("Accept", "application/json")
         if (!apiKey.isNullOrBlank()) {
             builder.header("Authorization", "Token $apiKey")
         }
