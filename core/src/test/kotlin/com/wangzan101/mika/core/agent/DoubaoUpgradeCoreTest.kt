@@ -1,7 +1,7 @@
 package com.wangzan101.mika.core.agent
 
 import com.wangzan101.mika.core.cap.phone.HotIntentCatalog
-import com.wangzan101.mika.core.cap.phone.PopupAutoDismisser
+import com.wangzan101.mika.core.screen.uistate.PopupAutoDismisser
 import com.wangzan101.mika.core.learn.replay.Anchors
 import com.wangzan101.mika.core.learn.replay.Route
 import com.wangzan101.mika.core.learn.replay.RouteStep

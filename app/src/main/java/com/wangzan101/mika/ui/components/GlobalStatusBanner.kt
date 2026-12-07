@@ -151,7 +151,7 @@ fun GlobalStatusBanner(
     onStop: () -> Unit = {},
     onOpenDetails: (conversationId: String?) -> Unit = {},
     onRetry: (goal: String, conversationId: String?) -> Unit = { _, _ -> },
-    onSwitchToMainScreen: (goal: String?, conversationId: String?) -> Unit = { _, _ -> },
+    onSwitchToMainScreen: (String) -> Unit = {},
     onTakeover: () -> Unit = {},
     onResume: (conversationId: String?) -> Unit = {},
     onApproveConfirmation: (Int) -> Unit = {},
@@ -642,7 +642,7 @@ private fun AlertIsland(
     banner: GlobalBannerState.Alert,
     maxWidth: Dp,
     onRetry: (String, String?) -> Unit,
-    onSwitchToMainScreen: (String?, String?) -> Unit,
+    onSwitchToMainScreen: (String) -> Unit,
     onTakeover: () -> Unit,
     onResume: (String?) -> Unit,
     onStop: () -> Unit,
@@ -701,9 +701,9 @@ private fun AlertIsland(
                     onStop()
                 }
             }
-            if (banner.kind == AlertKind.VirtualDisplayBlank) {
+            if (banner.kind == AlertKind.VirtualDisplayBlank && banner.blankRunKey != null) {
                 BannerActionChip("切到主屏继续", c.accent, c.accentSoft) {
-                    onSwitchToMainScreen(banner.retryGoal, banner.conversationId)
+                    onSwitchToMainScreen(banner.blankRunKey)
                 }
             }
             if (banner.kind == AlertKind.TakeoverNeeded) {

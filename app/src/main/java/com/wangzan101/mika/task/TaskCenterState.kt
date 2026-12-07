@@ -135,8 +135,8 @@ class TaskCenterState(lowRam: Boolean) {
     val _mainScreenActive = MutableStateFlow(false)
     val mainScreenActive: StateFlow<Boolean> = _mainScreenActive.asStateFlow()
 
-    private val _blankDisplayAlert = MutableStateFlow<Triple<String, String, String>?>(null)
-    val blankDisplayAlert: StateFlow<Triple<String, String, String>?> = _blankDisplayAlert.asStateFlow()
+    private data class BlankDisplay(val runKey: String, val conversationId: String, val goal: String, val packageName: String)
+    private val _blankDisplayAlert = MutableStateFlow<BlankDisplay?>(null)
 
     private val _globalBanner = MutableStateFlow<GlobalBannerState>(GlobalBannerState.Hidden)
     val globalBanner: StateFlow<GlobalBannerState> = _globalBanner.asStateFlow()
@@ -168,16 +168,21 @@ class TaskCenterState(lowRam: Boolean) {
         refreshGlobalBanner()
     }
 
-    fun reportVirtualDisplayBlank(conversationId: String, goal: String, packageName: String) {
-        _blankDisplayAlert.value = Triple(conversationId, goal, packageName)
+    fun reportVirtualDisplayBlank(runKey: String, conversationId: String, goal: String, packageName: String) {
+        _blankDisplayAlert.value = BlankDisplay(runKey, conversationId, goal, packageName)
         bannerDismissed = false
         refreshGlobalBanner()
     }
 
-    fun clearVirtualDisplayBlank() {
-        _blankDisplayAlert.value = null
-        refreshGlobalBanner()
+    fun clearVirtualDisplayBlank(runKey: String) {
+        val current = _blankDisplayAlert.value ?: return
+        if (current.runKey == runKey && _blankDisplayAlert.compareAndSet(current, null)) refreshGlobalBanner()
     }
+
+    fun blankDisplayRun(runKey: String): TaskRun? =
+        _blankDisplayAlert.value?.takeIf { it.runKey == runKey }?.let { alert ->
+            _runs.value.firstOrNull { it.key == alert.runKey && it.conversationId == alert.conversationId }
+        }
 
     fun dismissBanner() {
         bannerDismissed = true
@@ -202,15 +207,17 @@ class TaskCenterState(lowRam: Boolean) {
         val rawStep = _activities.value.lastOrNull()?.let { it.label.ifBlank { it.target.orEmpty() } }
             ?: (currentState as? TaskState.Running)?.tool
         val actNote = rawStep?.let { com.wangzan101.mika.ui.ToolLabels.localizeStepLabel(it) }
+        val blank = _blankDisplayAlert.value
         _globalBanner.value = GlobalBannerReducer.derive(
             state = currentState,
             takeoverStage = _takeoverStage.value,
             mode = _activeExecutionMode.value,
-            goal = _blankDisplayAlert.value?.second ?: currentGoal,
+            goal = blank?.goal ?: currentGoal,
             stepLabel = actNote,
             startedAtMs = runStartedAtMs,
-            conversationId = _blankDisplayAlert.value?.first ?: _conversationId.value,
-            blankPackage = _blankDisplayAlert.value?.third,
+            conversationId = blank?.conversationId ?: _conversationId.value,
+            blankPackage = blank?.packageName,
+            blankRunKey = blank?.runKey,
         )
     }
 }

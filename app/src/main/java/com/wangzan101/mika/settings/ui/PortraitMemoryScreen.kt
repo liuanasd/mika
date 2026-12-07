@@ -70,6 +70,7 @@ import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaShapes
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.MikaType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,7 +79,7 @@ import kotlinx.coroutines.withContext
  * 设置 › 「AI 肖像与记忆」可视化管理页：
  * - 展示当前核心肖像全文与字数占用（如 `218 / 500`）与 4 栏结构；
  * - 支持总开关、会话结束自动学习开关、查看/晋升候选记忆、手动新增/编辑（自动置 pinned=true）、删除单条、一键回滚上一版与一键清空；
- * - 预留 Mem0 REST 外部记忆扩展切换口，以及展示自动蒸馏沉淀技能（启用/停用/删除）。
+ * - 说明 Mem0 REST 同步暂停状态，以及展示自动蒸馏沉淀技能（启用/停用/删除）。
  */
 @Composable
 fun PortraitMemoryScreen(onBack: () -> Unit) {
@@ -92,7 +93,6 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
     var storeReady by remember { mutableStateOf<UserPortraitStore?>(null) }
     var mistakeStoreReady by remember { mutableStateOf<MistakeLedgerStore?>(null) }
     var activeTab by remember { mutableIntStateOf(1) }
-    var mem0KeyDraft by remember { mutableStateOf("") }
     var distilledSkills by remember { mutableStateOf<List<Route>>(emptyList()) }
     var skillsTick by remember { mutableIntStateOf(0) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
@@ -105,15 +105,25 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
     var selectedMistakeAction by remember { mutableStateOf<MistakeEntry?>(null) }
     var confirmClearMistakes by remember { mutableStateOf(false) }
 
+    fun writeMemory(action: suspend () -> Unit) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                action()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                feedbackBanner = "记忆操作未完成，请查看存储状态后重试。"
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             val st = runtime.portraitStore()
             val ms = runtime.mistakeLedgerStore()
-            val key = runtime.mem0ApiKey()
             val skills = runCatching { SqliteSkillStore.shared(context).all() }.getOrDefault(emptyList())
             storeReady = st
             mistakeStoreReady = ms
-            mem0KeyDraft = key
             distilledSkills = skills
         }
     }
@@ -132,6 +142,8 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
     val portraitState = store?.state?.collectAsState()?.value
     val mistakeStore = mistakeStoreReady
     val mistakeState = mistakeStore?.state?.collectAsState()?.value
+    val portraitReadFailure = store?.let { runtime.portraitBackend().brokenNotice }?.collectAsState()?.value
+    val mistakeReadFailure = mistakeStore?.let { runtime.mistakeBackend().brokenNotice }?.collectAsState()?.value
     val behaviorContent by app.behaviorDoc.content.collectAsState()
 
     PageScaffold(stringResource(R.string.portrait_memory_title), onBack) {
@@ -142,6 +154,11 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
                     selected = activeTab,
                     onSelect = { activeTab = it },
                 )
+            }
+        }
+        if ((activeTab == 1 && portraitReadFailure != null) || (activeTab == 2 && mistakeReadFailure != null)) {
+            GroupCard {
+                EmptyNote("记忆文件无法读取，已保留原文件并暂停写入。确认不需要旧数据后，可使用「清空」重置。")
             }
         }
         feedbackBanner?.let { msg ->
@@ -277,7 +294,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
                         MikaButton(
                             "回滚上一版 (${portraitState.snapshots.size})",
                             {
-                                scope.launch(Dispatchers.IO) {
+                                writeMemory {
                                     val res = runtime.activeMemoryProvider().rollback()
                                     feedbackBanner = when (res) {
                                         is PortraitMutationResult.Applied -> "已回滚到上一版本快照"
@@ -333,7 +350,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
                                 MikaButton(
                                     "晋升为核心（置顶）",
                                     {
-                                        scope.launch(Dispatchers.IO) {
+                                        writeMemory {
                                             val res = runtime.activeMemoryProvider().promoteCandidate(cand.id)
                                             feedbackBanner = if (res is PortraitMutationResult.Rejected) res.detail else "已晋升并置顶"
                                         }
@@ -343,7 +360,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
                                 MikaButton(
                                     "忽略删除",
                                     {
-                                        scope.launch(Dispatchers.IO) {
+                                        writeMemory {
                                             runtime.activeMemoryProvider().deleteEntry(cand.id)
                                         }
                                     },
@@ -359,58 +376,11 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
 
         GroupLabel("记忆扩展提供方（MemoryProvider）")
         GroupCard {
-            val kinds = MemoryProviderKind.entries
-            val selectedKind = MemoryProviderKind.fromWire(switches.memoryProviderKind)
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SegmentedControl(
-                    options = kinds.map { it.displayName },
-                    selected = kinds.indexOf(selectedKind),
-                    onSelect = { idx ->
-                        settings.update { it.copy(memoryProviderKind = kinds[idx].wire) }
-                    },
-                )
-                if (selectedKind == MemoryProviderKind.Mem0Rest) {
-                    var endpoint by remember(switches.mem0Endpoint) { mutableStateOf(switches.mem0Endpoint) }
-                    var userId by remember(switches.mem0UserId) { mutableStateOf(switches.mem0UserId) }
-                    var keyInput by remember(mem0KeyDraft) { mutableStateOf(mem0KeyDraft) }
-                    MikaTextField(
-                        value = endpoint,
-                        onValueChange = { endpoint = it },
-                        label = { Text("Mem0 Endpoint (如 https://api.mem0.ai)") },
-                        modifier = Modifier.fillMaxWidth().keepsKeyboard(),
-                    )
-                    MikaTextField(
-                        value = userId,
-                        onValueChange = { userId = it },
-                        label = { Text("User ID") },
-                        modifier = Modifier.fillMaxWidth().keepsKeyboard(),
-                    )
-                    MikaTextField(
-                        value = keyInput,
-                        onValueChange = { keyInput = it },
-                        label = { Text("API Key（Keystore AES-GCM 加密保存）") },
-                        modifier = Modifier.fillMaxWidth().keepsKeyboard(),
-                    )
-                    MikaButton(
-                        "保存 Mem0 配置",
-                        onClick = {
-                            settings.update { it.copy(mem0Endpoint = endpoint.trim(), mem0UserId = userId.trim().ifEmpty { "default" }) }
-                            scope.launch(Dispatchers.IO) {
-                                runtime.saveMem0ApiKey(keyInput)
-                                mem0KeyDraft = keyInput.trim()
-                                feedbackBanner = "已加密保存 Mem0 扩展配置（本地缓存仍同步生效）"
-                            }
-                        },
-                        size = ButtonSize.Small,
-                    )
-                } else {
-                    Text(
-                        "当前启用本地端侧加密肖像引擎（Android Keystore + 双重脱敏硬拦截），预留 Mem0 /v1/memories 扩展适配随时可切。",
-                        style = MikaType.Caption,
-                        color = c.ink3,
-                    )
-                }
-            }
+            val configuredMem0 = MemoryProviderKind.fromWire(switches.memoryProviderKind) == MemoryProviderKind.Mem0Rest
+            EmptyNote(
+                if (configuredMem0) "Mem0 同步已暂停，原配置保留。此版本仅更新设备上的加密记忆，不会修改或清除远端已有数据。"
+                else "本版本使用本地加密记忆。Mem0 同步已暂停，本地操作不会修改或清除远端数据。",
+            )
         }
 
         GroupLabel("自动蒸馏沉淀技能（${distilledSkills.size} 条）")
@@ -500,7 +470,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             listOf(
                 SheetAction("编辑（自动置顶保护）") { editingMistake = entry },
                 SheetAction("删除此条", destructive = true) {
-                    scope.launch(Dispatchers.IO) {
+                    writeMemory {
                         mistakeStore?.delete(entry.id)
                         feedbackBanner = "已删除错题条目"
                     }
@@ -518,7 +488,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             initialRule = "",
             onDismiss = { addingMistake = false },
             onSave = { scene, mistake, rule ->
-                scope.launch(Dispatchers.IO) {
+                writeMemory {
                     val res = mistakeStore?.record(scene, mistake, rule, pinned = true)
                     when (res) {
                         is MistakeMutationResult.Applied -> {
@@ -541,7 +511,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             initialRule = target.avoidanceRule,
             onDismiss = { editingMistake = null },
             onSave = { scene, mistake, rule ->
-                scope.launch(Dispatchers.IO) {
+                writeMemory {
                     val res = mistakeStore?.updateManual(target.id, scene, mistake, rule)
                     when (res) {
                         is MistakeMutationResult.Applied -> {
@@ -565,7 +535,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
                 TextButton(
                     onClick = {
                         confirmClearMistakes = false
-                        scope.launch(Dispatchers.IO) {
+                        writeMemory {
                             mistakeStore?.clearAll()
                             feedbackBanner = "已清空 AI 错题本"
                         }
@@ -582,7 +552,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             listOf(
                 SheetAction("编辑（自动置顶保护）") { editingEntry = entry },
                 SheetAction("删除此条", destructive = true) {
-                    scope.launch(Dispatchers.IO) {
+                    writeMemory {
                         runtime.activeMemoryProvider().deleteEntry(entry.id)
                     }
                 },
@@ -598,7 +568,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             initialText = "",
             onDismiss = { addingNew = false },
             onSave = { cat, text ->
-                scope.launch(Dispatchers.IO) {
+                writeMemory {
                     val res = runtime.activeMemoryProvider().addManual(cat, text)
                     when (res) {
                         is PortraitMutationResult.Applied -> addingNew = false
@@ -616,7 +586,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             initialText = target.content,
             onDismiss = { editingEntry = null },
             onSave = { cat, text ->
-                scope.launch(Dispatchers.IO) {
+                writeMemory {
                     val res = runtime.activeMemoryProvider().editManual(target.id, cat, text)
                     when (res) {
                         is PortraitMutationResult.Applied -> editingEntry = null
@@ -631,12 +601,12 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
         MikaDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清空全部用户肖像？") },
-            text = { Text("将清除全部核心肖像、候选缓冲与历史快照，此操作不可恢复。") },
+            text = { Text("将清除本机核心肖像、候选缓冲与历史快照，远端已有数据不受影响。此操作不可恢复。") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         confirmClear = false
-                        scope.launch(Dispatchers.IO) {
+                        writeMemory {
                             runtime.activeMemoryProvider().clearAll()
                             feedbackBanner = "已清空用户肖像记忆"
                         }

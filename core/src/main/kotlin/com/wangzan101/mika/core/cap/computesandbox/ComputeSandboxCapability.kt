@@ -1,7 +1,6 @@
 package com.wangzan101.mika.core.cap.computesandbox
 
-import com.wangzan101.mika.core.cap.sandbox.SandboxPort
-import com.wangzan101.mika.core.cap.sandbox.SandboxStatus
+import com.wangzan101.mika.core.workspace.WorkspaceTransferPort
 import com.wangzan101.mika.core.capability.Capability
 import com.wangzan101.mika.core.capability.CapabilityKey
 import com.wangzan101.mika.core.capability.CapabilityStatus
@@ -20,7 +19,7 @@ internal class ComputeSandboxCapability(
     val sessionId: () -> String,
     val defaultTimeoutSec: () -> Int = { 60 },
     val allowNetwork: () -> Boolean = { false },
-    val localSandbox: SandboxPort? = null,
+    val localSandbox: WorkspaceTransferPort? = null,
     val localWorkspace: () -> String = { "default" },
 ) : Capability {
     override val id: String = COMPUTE_SANDBOX
@@ -30,7 +29,7 @@ internal class ComputeSandboxCapability(
     fun available(): Boolean = provider?.isEnabledAndHealthy() == true
 
     fun localWorkspaceAvailable(): Boolean =
-        localSandbox != null && localSandbox.status() !is SandboxStatus.Unsupported
+        localSandbox?.supportsWorkspaceTransfer() == true
 
     override fun status(): CapabilityStatus =
         if (available()) CapabilityStatus.Available else CapabilityStatus.Unavailable("compute sandbox disabled or unverified")

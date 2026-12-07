@@ -1,11 +1,12 @@
 name: CI
 
-# 只做 CI：单元测试、Android 打包、CLI 契约和网关集成。发布（CD）仍是手工流程。
+# 单元测试、Android 打包、CLI 契约和网关集成；发布必须通过同一提交的这些检查。
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -41,6 +42,8 @@ jobs:
           path: |
             core/build/test-results/test
             core/build/reports/tests/test
+            core/build/test-results/repoTest
+            core/build/reports/tests/repoTest
           retention-days: 7
           if-no-files-found: ignore
 
@@ -148,3 +151,21 @@ jobs:
             core/build/reports/tests/relayTest
           retention-days: 7
           if-no-files-found: ignore
+
+  sandbox-server:
+    name: sandbox-server (Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: sandbox-server/go.mod
+          cache: false
+      - name: Sandbox server unit tests
+        working-directory: sandbox-server
+        run: go test ./...
+      - name: Installer syntax check
+        run: bash -n sandbox-server/install.sh

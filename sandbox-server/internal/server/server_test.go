@@ -36,16 +36,17 @@ func newFakeRuntime(t *testing.T) *fakeRuntime {
 
 func (f *fakeRuntime) Health(ctx context.Context) (runtime.HealthInfo, error) {
 	return runtime.HealthInfo{
-		OK:                true,
-		Status:            "ready",
-		IsolationMode:     "gvisor",
-		FreeMemMB:         1400,
-		TotalMemMB:        2048,
-		MemLimit:          "768m",
-		PidsLimit:         128,
-		ActiveContainers:  1,
-		PreinstalledTools: append([]string(nil), runtime.PreinstalledToolsSummary...),
-		NetIsolatedBridge: runtime.SandboxNetworkName,
+		OK:                  true,
+		Status:              "ready",
+		IsolationMode:       "gvisor",
+		FreeMemMB:           1400,
+		TotalMemMB:          2048,
+		MemLimit:            "768m",
+		PidsLimit:           128,
+		ActiveContainers:    1,
+		PreinstalledTools:   append([]string(nil), runtime.PreinstalledToolsSummary...),
+		NetIsolatedBridge:   runtime.SandboxNetworkName,
+		WorkspaceFSHardened: true,
 	}, nil
 }
 
@@ -179,15 +180,21 @@ func TestServerSecurityAndEndpoints(t *testing.T) {
 		t.Fatalf("health failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var health runtime.HealthInfo
-	_ = json.Unmarshal(rec.Body.Bytes(), &health)
-	if health.IsolationMode != "gvisor" || !health.OK || len(health.PreinstalledTools) == 0 || health.NetIsolatedBridge != runtime.SandboxNetworkName {
+	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil || string(wire["workspace_fs_hardened"]) != "true" {
+		t.Fatalf("missing hardened filesystem capability: %s", rec.Body.String())
+	}
+	if !health.WorkspaceFSHardened || health.IsolationMode != "gvisor" || !health.OK || len(health.PreinstalledTools) == 0 || health.NetIsolatedBridge != runtime.SandboxNetworkName {
 		t.Fatalf("unexpected health: %+v", health)
 	}
 
 	// 3. Path traversal blocked on upload & download
 	badUp := doReq(t, h, http.MethodPost, "/files/upload", tok, map[string]any{
-		"session_id": "s1",
-		"path":       "../../etc/shadow",
+		"session_id":   "s1",
+		"path":         "../../etc/shadow",
 		"content_text": "nope",
 	})
 	if badUp.Code != http.StatusForbidden {

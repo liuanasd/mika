@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">عند السؤال، اختر «Allow» وحدد «Always allow on this network»</string>
     <string name="phone_trouble_wireless_wifi">لا حاجة إلى الإنترنت، يكفي Wi-Fi</string>
     <string name="phone_success_sub">يمكن لـ Mika الآن استخدام التطبيقات نيابةً عنك</string>
+    <string name="phone_switch_wireless_action">التبديل إلى التشغيل مباشرة على الهاتف (دون USB)</string>
+    <string name="phone_switch_wireless_sub">أجرِ الاقتران مرة واحدة عبر التصحيح اللاسلكي ليبدأ Mika مباشرة على هاتفك بعد إعادة التشغيل أو فصل USB، دون الحاجة إلى حاسوب.</string>
 </resources>

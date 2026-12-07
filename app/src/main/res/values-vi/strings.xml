@@ -179,4 +179,10 @@
     <string name="desk_report_cancelled">Đã hủy</string>
     <string name="desk_task_not_started">Tác vụ chưa từng bắt đầu. Hãy mở Mika và thử lại.</string>
     <string name="sheet_no_matches">Không có kết quả phù hợp</string>
+    <string name="compute_sandbox_title">Hộp cát tính toán</string>
+    <string name="compute_sandbox_sub">Thực thi từ xa trong môi trường cô lập qua VPS Linux của bạn</string>
+    <string name="compute_sandbox_disabled">Đã tắt</string>
+    <string name="compute_sandbox_ready_gvisor">Đã bật · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Đã bật · Docker</string>
+    <string name="compute_sandbox_unverified">Đang chờ kiểm tra</string>
 </resources>

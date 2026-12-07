@@ -373,8 +373,21 @@ class TaskRun(
         val screen = phone?.screen ?: return false
         if (job?.isActive != true) return false
         scope.launch {
-            runCatching { screen.switchScreen(toMainScreen = true, carryCurrentApp = true) }
-            resume()
+            val switched = try {
+                manualControl.reconfigure {
+                    if (job?.isActive != true || stopPressed || phone?.screen !== screen) return@reconfigure false
+                    screen.switchScreen(toMainScreen = true, carryCurrentApp = true) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "Main screen switch failed", e)
+                false
+            }
+            if (switched && job?.isActive == true && !stopPressed) {
+                service.taskState.clearVirtualDisplayBlank(key)
+                resume()
+            }
         }
         return true
     }

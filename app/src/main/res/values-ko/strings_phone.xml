@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">물어보면 “허용”을 선택하고 “이 네트워크에서 항상 허용”에 체크하세요</string>
     <string name="phone_trouble_wireless_wifi">인터넷은 필요 없어요. Wi-Fi에만 연결되면 돼요</string>
     <string name="phone_success_sub">이제 Mika가 앱을 대신 사용할 수 있어요</string>
+    <string name="phone_switch_wireless_action">휴대전화에서 직접 시작으로 전환(USB 불필요)</string>
+    <string name="phone_switch_wireless_sub">무선 디버깅으로 한 번 페어링하면 재부팅하거나 USB를 분리한 뒤에도 PC 없이 휴대전화에서 Mika를 직접 시작할 수 있습니다.</string>
 </resources>

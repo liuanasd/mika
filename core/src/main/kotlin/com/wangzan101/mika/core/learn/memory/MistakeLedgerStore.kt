@@ -162,6 +162,7 @@ class MistakeLedgerStore(
 
     fun clearAll() = synchronized(lock) {
         val next = MistakeLedgerState(emptyList(), clock())
+        persistence.wipe()
         persistence.save(next)
         _state.value = next
     }

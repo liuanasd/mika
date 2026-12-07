@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">確認が出たら「許可」を選び、「このネットワークで常に許可」にチェック</string>
     <string name="phone_trouble_wireless_wifi">インターネット接続は不要。Wi-Fi につながっていれば大丈夫です</string>
     <string name="phone_success_sub">Mika がアプリを操作できるようになりました</string>
+    <string name="phone_switch_wireless_action">スマートフォンでの直接起動に切り替え（USB 不要）</string>
+    <string name="phone_switch_wireless_sub">ワイヤレスデバッグで一度ペア設定すると、再起動や USB の取り外し後もパソコンなしで Mika をスマートフォンから直接起動できます。</string>
 </resources>

@@ -681,15 +681,13 @@ class TaskService : Service() {
         /** 用户点了「继续」:被挪走的 App 会被挪回 Mika 的屏幕。 */
         fun resume(context: Context, runKey: String? = null) = send(context, ACTION_RESUME, runKey = runKey)
 
-        /** 用户点击顶部白屏提示「切到主屏继续」：若任务仍在运行则原地平滑切到主屏，否则以主屏模式重开该目标。 */
-        fun switchActiveRunToMainScreen(context: Context, conversationId: String?, goal: String?) {
+        /** 只切换白屏提示对应的原任务；过期提示不能取消、切换或重跑另一个任务。 */
+        fun switchActiveRunToMainScreen(context: Context, runKey: String) {
             val app = context.applicationContext as com.wangzan101.mika.MikaApp
-            app.taskState.clearVirtualDisplayBlank()
-            val run = conversationId?.let(app.taskState::run) ?: app.taskState.runs.value.firstOrNull()
-            if (run != null && run.switchToMainScreenByUser()) return
-            cancel(context)
-            if (!goal.isNullOrBlank()) {
-                start(context, goal, conversationId, executionMode = ExecutionMode.MainScreen)
+            val run = app.taskState.blankDisplayRun(runKey)
+            if (run == null || !run.switchToMainScreenByUser()) {
+                app.taskState.clearVirtualDisplayBlank(runKey)
+                android.widget.Toast.makeText(context, R.string.personal_system_task_done_detail, android.widget.Toast.LENGTH_SHORT).show()
             }
         }
 

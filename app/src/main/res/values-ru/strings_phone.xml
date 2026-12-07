@@ -223,4 +223,6 @@
     <string name="phone_trouble_wireless_allow">На запрос выберите «Разрешить» и отметьте «Всегда разрешать в этой сети»</string>
     <string name="phone_trouble_wireless_wifi">Интернет не нужен, достаточно Wi-Fi</string>
     <string name="phone_success_sub">Теперь Mika может работать с приложениями за вас</string>
+    <string name="phone_switch_wireless_action">Переключиться на запуск прямо на телефоне (без USB)</string>
+    <string name="phone_switch_wireless_sub">Выполните сопряжение через беспроводную отладку один раз, чтобы запускать Mika прямо на телефоне после перезагрузки или отключения USB, без компьютера.</string>
 </resources>

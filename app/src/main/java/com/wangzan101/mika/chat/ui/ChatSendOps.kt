@@ -89,6 +89,8 @@ internal class ChatSendOps(private val vm: ChatViewModel, private val session: C
 
     private fun route(words: String, ui: ChatUi, check: Prerequisites.Check): Routed {
         val parsedCmd = SlashMode.parseLeadingCommand(words, vm.computeSandboxEnabled())
+        // An explicit mode command starts a new run, never an answer or a steer to the current one.
+        if (!SlashMode.mayRoute(parsedCmd, ui.composer == ComposerMode.Idle)) return Routed.NotSent
         if (parsedCmd != null && parsedCmd.strippedText.isEmpty()) {
             vm.selectExecutionMode(parsedCmd.mode, clearSlashInput = false)
             _ui.update { it.copy(input = "") }

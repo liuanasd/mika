@@ -514,6 +514,7 @@ class ChatViewModel(
     fun clearQuote() = sending.clearQuote()
     fun selectExecutionMode(mode: ExecutionMode, clearSlashInput: Boolean = true) {
         _ui.update { current ->
+            if (current.composer != ComposerMode.Idle) return@update current
             val cleaned = if (clearSlashInput && SlashMode.shouldShowMenu(current.input)) "" else current.input
             current.copy(input = cleaned, executionMode = mode, explicitExecutionMode = true)
         }
@@ -521,6 +522,7 @@ class ChatViewModel(
     fun cycleExecutionMode() {
         val sandboxOn = computeSandboxEnabled()
         _ui.update { current ->
+            if (current.composer != ComposerMode.Idle) return@update current
             current.copy(
                 executionMode = SlashMode.nextMode(current.executionMode, sandboxOn),
                 explicitExecutionMode = true,

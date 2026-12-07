@@ -162,4 +162,10 @@
     <string name="desk_report_cancelled">취소됨</string>
     <string name="desk_task_not_started">작업을 시작하지 못했어요. Mika를 열고 다시 시도해 주세요.</string>
     <string name="sheet_no_matches">일치하는 항목이 없습니다</string>
+    <string name="compute_sandbox_title">컴퓨팅 샌드박스</string>
+    <string name="compute_sandbox_sub">자체 Linux VPS를 통한 격리된 원격 실행</string>
+    <string name="compute_sandbox_disabled">꺼짐</string>
+    <string name="compute_sandbox_ready_gvisor">켜짐 · gVisor</string>
+    <string name="compute_sandbox_ready_docker">켜짐 · Docker</string>
+    <string name="compute_sandbox_unverified">확인 대기 중</string>
 </resources>

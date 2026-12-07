@@ -155,17 +155,17 @@ build_daemon() {
   local src_dir="$1"
   local arch="$2"
   log "Building aura-sandboxd static Go binary..."
-  if command -v go >/dev/null 2>&1; then
-    (
-      cd "$src_dir"
-      CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "${BIN_PATH}.tmp" ./cmd/aura-sandboxd
-    )
+  if command -v go >/dev/null 2>&1 && (
+    cd "$src_dir" &&
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "${BIN_PATH}.tmp" ./cmd/aura-sandboxd
+  ); then
+    :
   else
     docker run --rm \
       -v "${src_dir}:/src:ro" \
       -v /usr/local/bin:/out \
       -w /src \
-      golang:1.23-alpine \
+      golang:1.26-alpine \
       sh -c "CGO_ENABLED=0 GOOS=linux GOARCH=${arch} go build -trimpath -ldflags='-s -w' -o /out/aura-sandboxd.tmp ./cmd/aura-sandboxd"
   fi
   chmod 755 "${BIN_PATH}.tmp"

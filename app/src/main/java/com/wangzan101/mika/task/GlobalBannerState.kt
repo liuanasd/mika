@@ -34,6 +34,7 @@ sealed interface GlobalBannerState {
         val retryGoal: String? = null,
         val blankPackage: String? = null,
         val confirmationKey: Int? = null,
+        val blankRunKey: String? = null,
     ) : GlobalBannerState
 }
 
@@ -51,6 +52,7 @@ object GlobalBannerReducer {
         conversationId: String?,
         blankPackage: String? = null,
         nowMs: Long = System.currentTimeMillis(),
+        blankRunKey: String? = null,
     ): GlobalBannerState {
         if (state is TaskState.WaitingConfirmation) {
             val isSwitch = state.request.app.startsWith(SCREEN_SWITCH_CONFIRM_PREFIX)
@@ -72,6 +74,7 @@ object GlobalBannerReducer {
                 conversationId = conversationId,
                 retryGoal = goal,
                 blankPackage = blankPackage,
+                blankRunKey = blankRunKey,
             )
         }
         if (takeoverStage == Takeover.Stage.Waiting || state is TaskState.WaitingTakeover) {

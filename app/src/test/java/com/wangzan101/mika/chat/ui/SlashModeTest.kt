@@ -45,4 +45,12 @@ class SlashModeTest {
         assertEquals(ExecutionMode.ComputeSandbox, SlashMode.nextMode(ExecutionMode.MainScreen, computeSandboxEnabled = true))
         assertEquals(ExecutionMode.VirtualDisplay, SlashMode.nextMode(ExecutionMode.ComputeSandbox, computeSandboxEnabled = true))
     }
+    @Test
+    fun explicitModeDoesNotSteerExistingRun() {
+        val command = SlashMode.parseLeadingCommand("/主屏 打开设置", computeSandboxEnabled = false)
+        assertEquals(ExecutionMode.MainScreen, command?.mode)
+        assertFalse(SlashMode.mayRoute(command, composerIdle = false))
+        assertTrue(SlashMode.mayRoute(command, composerIdle = true))
+        assertTrue(SlashMode.mayRoute(null, composerIdle = false))
+    }
 }

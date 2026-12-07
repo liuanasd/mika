@@ -8,6 +8,7 @@ import com.wangzan101.mika.core.learn.knowledge.ScriptEntry
 import com.wangzan101.mika.core.workspace.SandboxError
 import com.wangzan101.mika.core.workspace.WorkspaceFileGate
 import com.wangzan101.mika.core.workspace.SandboxTree
+import com.wangzan101.mika.core.workspace.WorkspaceTransferPort
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
@@ -26,11 +27,13 @@ sealed interface SandboxStatus {
 }
 
 /** Agent 接触 Linux 沙箱的唯一入口;路径都是沙箱里的路径([SandboxPaths])。 */
-interface SandboxPort {
+interface SandboxPort : WorkspaceTransferPort {
+    override fun supportsWorkspaceTransfer(): Boolean = status() !is SandboxStatus.Unsupported
+
     val folderFiles: FolderFiles? get() = null
 
     /** 沙箱目录的树锁:往工作区写的都在它的许可里写。 */
-    val tree: SandboxTree
+    override val tree: SandboxTree
 
     fun status(): SandboxStatus
 
@@ -64,16 +67,16 @@ interface SandboxPort {
     fun hostPath(workspace: String, sandboxPath: String, forWrite: Boolean): File?
 
     /** 宿主侧读写沙箱目录里的文件都过这一道:打开一次、在句柄上核实、再在这个句柄上读写。 */
-    val files: WorkspaceFileGate
+    override val files: WorkspaceFileGate
 
     /** 规范化后的沙箱路径 → (宿主根目录, 根下相对路径),交给 [files];技能目录只读,越界为 null。工作区目录不存在时建上。 */
-    fun hostRoot(workspace: String, normalized: String, forWrite: Boolean): Pair<File, String>?
+    override fun hostRoot(workspace: String, normalized: String, forWrite: Boolean): Pair<File, String>?
 
     /** 存到手机的「下载/Mika」,返回 "Download/Mika/<名字>"。 */
     suspend fun share(file: File, name: String): String
 
-    fun freeBytes(): Long
-    fun workspaceBytes(workspace: String): Long
+    override fun freeBytes(): Long
+    override fun workspaceBytes(workspace: String): Long
 
     /**
      * 存完整输出到 /workspace/.mika/out-<n>.txt,返回沙箱路径。经 [files] 新建(.mika 被换成链接等时抛异常,不写任何东西)。

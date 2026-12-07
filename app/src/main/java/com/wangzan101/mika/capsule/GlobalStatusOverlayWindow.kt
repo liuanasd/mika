@@ -305,8 +305,8 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                                 val mode = app.taskState.activeExecutionMode.value
                                 TaskService.start(app, goal, convId, executionMode = mode)
                             },
-                            onSwitchToMainScreen = { goal, convId ->
-                                TaskService.switchActiveRunToMainScreen(app, convId, goal)
+                            onSwitchToMainScreen = { runKey ->
+                                TaskService.switchActiveRunToMainScreen(app, runKey)
                             },
                             onTakeover = {
                                 edgeGlow.hide()

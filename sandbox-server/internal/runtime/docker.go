@@ -69,16 +69,17 @@ var PreinstalledToolsSummary = []string{
 }
 
 type HealthInfo struct {
-	OK                bool     `json:"ok"`
-	Status            string   `json:"status"`
-	IsolationMode     string   `json:"isolation_mode"`
-	FreeMemMB         int64    `json:"free_mem_mb"`
-	TotalMemMB        int64    `json:"total_mem_mb"`
-	MemLimit          string   `json:"mem_limit"`
-	PidsLimit         int      `json:"pids_limit"`
-	ActiveContainers  int      `json:"active_containers"`
-	PreinstalledTools []string `json:"preinstalled_tools,omitempty"`
-	NetIsolatedBridge string   `json:"net_isolated_bridge,omitempty"`
+	OK                  bool     `json:"ok"`
+	Status              string   `json:"status"`
+	IsolationMode       string   `json:"isolation_mode"`
+	FreeMemMB           int64    `json:"free_mem_mb"`
+	TotalMemMB          int64    `json:"total_mem_mb"`
+	MemLimit            string   `json:"mem_limit"`
+	PidsLimit           int      `json:"pids_limit"`
+	ActiveContainers    int      `json:"active_containers"`
+	PreinstalledTools   []string `json:"preinstalled_tools,omitempty"`
+	NetIsolatedBridge   string   `json:"net_isolated_bridge,omitempty"`
+	WorkspaceFSHardened bool     `json:"workspace_fs_hardened"`
 }
 
 type ExecRequest struct {
@@ -249,11 +250,12 @@ func (r *DockerRuntime) Health(ctx context.Context) (HealthInfo, error) {
 	defer cancel()
 	if err := exec.CommandContext(pingCtx, "docker", "info", "--format", "{{.ServerVersion}}").Run(); err != nil {
 		return HealthInfo{
-			OK:            false,
-			Status:        "docker_unavailable",
-			IsolationMode: r.isolationMode,
-			MemLimit:      r.memLimit,
-			PidsLimit:     r.pidsLimit,
+			OK:                  false,
+			Status:              "docker_unavailable",
+			WorkspaceFSHardened: true,
+			IsolationMode:       r.isolationMode,
+			MemLimit:            r.memLimit,
+			PidsLimit:           r.pidsLimit,
 		}, fmt.Errorf("docker unavailable: %w", err)
 	}
 	totalMB, freeMB := readProcMemMB()
@@ -262,16 +264,17 @@ func (r *DockerRuntime) Health(ctx context.Context) (HealthInfo, error) {
 	}
 	active := r.countActiveContainers(pingCtx)
 	return HealthInfo{
-		OK:                true,
-		Status:            "ready",
-		IsolationMode:     r.isolationMode,
-		FreeMemMB:         freeMB,
-		TotalMemMB:        totalMB,
-		MemLimit:          r.memLimit,
-		PidsLimit:         r.pidsLimit,
-		ActiveContainers:  active,
-		PreinstalledTools: append([]string(nil), PreinstalledToolsSummary...),
-		NetIsolatedBridge: SandboxNetworkName,
+		OK:                  true,
+		Status:              "ready",
+		IsolationMode:       r.isolationMode,
+		FreeMemMB:           freeMB,
+		TotalMemMB:          totalMB,
+		MemLimit:            r.memLimit,
+		PidsLimit:           r.pidsLimit,
+		ActiveContainers:    active,
+		PreinstalledTools:   append([]string(nil), PreinstalledToolsSummary...),
+		NetIsolatedBridge:   SandboxNetworkName,
+		WorkspaceFSHardened: true,
 	}, nil
 }
 
@@ -586,20 +589,10 @@ func (r *DockerRuntime) WriteFile(sessionID, relPath string, data []byte) (strin
 	if err != nil {
 		return "", err
 	}
-	rel, err := sbfs.WriteFile(wsDir, relPath, data)
-	if err != nil {
-		return "", err
-	}
 	if os.Geteuid() == 0 {
-		if target, rerr := sbfs.ResolveSafePath(wsDir, rel); rerr == nil {
-			_ = os.Chown(target, 1000, 1000)
-			// Ensure parent directories inside wsDir are also owned by 1000:1000.
-			for dir := filepath.Dir(target); len(dir) > len(wsDir); dir = filepath.Dir(dir) {
-				_ = os.Chown(dir, 1000, 1000)
-			}
-		}
+		return sbfs.WriteFileOwned(wsDir, relPath, data, 1000, 1000)
 	}
-	return rel, nil
+	return sbfs.WriteFile(wsDir, relPath, data)
 }
 
 func (r *DockerRuntime) ReadFile(sessionID, relPath string) ([]byte, error) {
@@ -815,4 +808,3 @@ func (r *DockerRuntime) ensureIsolatedBridgeReady(ctx context.Context) error {
 	}
 	return nil
 }
-

@@ -7,21 +7,32 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  verify:
+    # A local reusable workflow runs on this caller's exact commit, not on the current tip of main.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build-apk:
     name: Build Mika APK
+    needs: verify
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,10 +44,42 @@ jobs:
         with:
           cache-provider: basic
 
+      - name: Resolve release target
+        id: target
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          TAG=latest
+          MODE=preview
+          MARKER=.github/mika-stable-release
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            MODE=tag
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && -f "$MARKER" ]]; then
+            # Compare the pushed commit with the actual previous main tip (not its first parent).
+            # A first/force push whose prior commit cannot be resolved must not promote anything.
+            if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              if ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "$MARKER"; then
+                TAG="$(cat "$MARKER")"
+                MODE=marker
+              fi
+            fi
+          fi
+          if [[ "$MODE" != preview ]]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid stable release tag"; exit 1; }
+            VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)"
+            [[ "$TAG" == "v$VERSION" ]] || { echo "::error::Stable release tag does not match app versionName"; exit 1; }
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
       - name: Configure Release Signing
         id: signing
         shell: bash
         env:
+          RELEASE_MODE: ${{ steps.target.outputs.mode }}
           KEYSTORE_B64: ${{ secrets.MIKA_RELEASE_KEYSTORE_B64 }}
           STORE_PASS: ${{ secrets.MIKA_RELEASE_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.MIKA_RELEASE_KEY_ALIAS }}
@@ -48,8 +91,8 @@ jobs:
             echo "keystore_path=${RUNNER_TEMP}/aura-release.jks" >> "$GITHUB_OUTPUT"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
-            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-              echo "::error::Missing MIKA_RELEASE_* secrets required for tagged release ${GITHUB_REF_NAME}."
+            if [[ "$RELEASE_MODE" != preview ]]; then
+              echo "::error::Missing MIKA_RELEASE_* secrets required for stable releases."
               exit 1
             fi
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -70,21 +113,33 @@ jobs:
             ./gradlew :app:assembleDebug --stacktrace
           fi
 
+      - name: Verify APK signing identity
+        if: steps.signing.outputs.signed == 'true'
+        shell: bash
+        env:
+          # Matches the signer used by the signed Mika 0.4.5 APK.
+          MIKA_OTA_CERT_SHA256: 33bc4eef8e96cf7dffed118f47742ce60c90b9290c31cb0e23a53b933097ee5c
+        run: |
+          set -euo pipefail
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          for apk in app/build/outputs/apk/release/{app-arm64-v8a-release.apk,app-universal-release.apk}; do
+            CERTS="$("$APKSIGNER" verify --print-certs "$apk")"
+            mapfile -t DIGESTS < <(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)$/\1/p' <<< "$CERTS")
+            DIGEST="${DIGESTS[0]:-}"
+            if [[ "${#DIGESTS[@]}" != 1 || "${DIGEST,,}" != "$MIKA_OTA_CERT_SHA256" ]]; then
+              echo "::error::APK signing certificate does not match Mika's OTA signer: ${apk##*/}"
+              exit 1
+            fi
+          done
+
       - name: Prepare APK and SHA256
         id: pkg
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            LABEL="${GITHUB_REF_NAME}"
-            IS_TAG="true"
-          else
-            LABEL="latest"
-            IS_TAG="false"
-          fi
+          LABEL="${{ steps.target.outputs.tag }}"
           echo "label=${LABEL}" >> "$GITHUB_OUTPUT"
-          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
 
           if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
             cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/Mika-${LABEL}-arm64.apk"
@@ -104,47 +159,76 @@ jobs:
           compression-level: 0
 
       - name: Publish GitHub Release
+        # Debug APKs remain CI artifacts; they must never overwrite the signed OTA APK.
+        if: steps.signing.outputs.signed == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.pkg.outputs.label }}"
-          SIGNED="${{ steps.signing.outputs.signed }}"
-          if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
-            TITLE="Aura ${TAG}"
+          TAG="${{ steps.target.outputs.tag }}"
+          MODE="${{ steps.target.outputs.mode }}"
+          if [[ "$MODE" != tag ]]; then
+            # Reject stale main runs, including a re-run after main has moved.
+            LIVE_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+            [[ "$LIVE_SHA" == "$GITHUB_SHA" ]] || { echo "::notice::Skipping stale main build"; exit 0; }
+          fi
+          if [[ "$MODE" != preview ]]; then
+            TITLE="Mika ${TAG}"
             HEADING="Signed release \`${TAG}\` (\`${GITHUB_SHA::7}\`). Download \`Mika-${TAG}-arm64.apk\` (recommended for modern Android) or \`Mika-${TAG}.apk\` (universal)."
           else
             TITLE="Mika Latest Build"
-            if [[ "$SIGNED" == "true" ]]; then
-              HEADING="Auto-built **signed release** APK from \`main\` (\`${GITHUB_SHA::7}\`). Supports direct in-app over-the-air updates."
-            else
-              HEADING="Auto-built APK from \`main\` (\`${GITHUB_SHA::7}\`). Download \`Mika-latest.apk\` directly on Android."
-            fi
+            HEADING="Auto-built signed preview from \`main\` (\`${GITHUB_SHA::7}\`). Stable in-app updates are published separately."
           fi
 
           RELEASE_NOTES=$(cat <<EOF
           ${HEADING}
 
-          ### Remote Compute Sandbox (BYO-VPS One-Line Install)
-          Run on your Linux VPS (as root) to enable the isolated SSH-forwarded compute sandbox (\`127.0.0.1:18765\`, gVisor / hardened Docker):
+          ### Updating from Aura 0.4.4
+          Aura 0.4.4 used a different Android signing certificate and cannot install this APK as an in-place update.
+          Keep the existing installation until you have a backup and a migration plan for your local data.
 
-          \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
-          \`\`\`
-
-          Then scan or paste the printed \`aura-sandbox://v1?...\` pairing string in **Settings › Advanced & Experimental › Compute Sandbox**.
+          ### Remote Compute Sandbox
+          The Android APK update does not upgrade your Linux sandbox companion.
+          Review [the sandbox source and setup instructions at this release's exact commit](https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}/sandbox-server) before upgrading the companion separately.
           EOF
           )
 
           ASSETS=(dist/*.apk dist/SHA256SUMS.txt)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
-          else
-            if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
-              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --latest
-            else
-              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --prerelease
-            fi
-          fi
+          case "$MODE" in
+            marker)
+              # The promotion must create a fresh tag at this tested SHA, not reuse a moved tag.
+              TAG_REFS="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')"
+              if grep -Fxq "refs/tags/$TAG" <<< "$TAG_REFS"; then
+                echo "::error::Stable release tag already exists: $TAG"
+                exit 1
+              fi
+              LIVE_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+              [[ "$LIVE_SHA" == "$GITHUB_SHA" ]] || { echo "::notice::Skipping stale main build"; exit 0; }
+              # Atomically create the ref without overwriting one created concurrently.
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
+              gh release create "$TAG" "${ASSETS[@]}" --target "$GITHUB_SHA" --verify-tag --title "$TITLE" --notes "$RELEASE_NOTES" --draft
+              LIVE_TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq '.sha')"
+              [[ "$LIVE_TAG_SHA" == "$GITHUB_SHA" ]] || { echo "::error::Stable tag no longer points at tested commit; leaving draft unpublished"; exit 1; }
+              # The APK uploads above may take time. Do not finalize a stale main build.
+              LIVE_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+              [[ "$LIVE_SHA" == "$GITHUB_SHA" ]] || { echo "::error::Main moved during upload; leaving draft unpublished"; exit 1; }
+              gh release edit "$TAG" --draft=false --latest
+              ;;
+            tag)
+              # Do not edit or upload to an existing stable release.
+              LIVE_TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq '.sha')"
+              [[ "$LIVE_TAG_SHA" == "$GITHUB_SHA" ]] || { echo "::error::Stable tag no longer points at tested commit"; exit 1; }
+              gh release create "$TAG" "${ASSETS[@]}" --verify-tag --title "$TITLE" --notes "$RELEASE_NOTES" --latest
+              ;;
+            preview)
+              if IS_PREVIEW="$(gh release view "$TAG" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)' 2>/dev/null)"; then
+                [[ "$IS_PREVIEW" == true ]] || { echo "::error::Refusing to change a non-preview release"; exit 1; }
+                gh release upload "$TAG" "${ASSETS[@]}" --clobber
+                gh release edit "$TAG" --title "$TITLE" --notes "$RELEASE_NOTES"
+              else
+                gh release create "$TAG" "${ASSETS[@]}" --target "$GITHUB_SHA" --title "$TITLE" --notes "$RELEASE_NOTES" --prerelease
+              fi
+              ;;
+          esac
