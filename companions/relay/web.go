@@ -136,6 +136,9 @@ func (g *gateway) asset(w http.ResponseWriter, r *http.Request) {
 	case "/console.js":
 		name = "web/console.js"
 		kind = "text/javascript; charset=utf-8"
+	case "/supervise.js":
+		name = "web/supervise.js"
+		kind = "text/javascript; charset=utf-8"
 	}
 	b, err := webFiles.ReadFile(name)
 	if err != nil {

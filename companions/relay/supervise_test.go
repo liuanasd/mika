@@ -1,0 +1,277 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/coder/websocket"
+)
+
+func superviseLogin(t *testing.T, f *fixture, c *websocket.Conn, supToken, taskID string) *http.Cookie {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := readFrame(t, c)
+		if req.Method != http.MethodGet || req.Path != "/api/v1/supervise/session" || req.Headers["authorization"] != "Bearer "+supToken {
+			t.Errorf("unexpected supervise login probe: %s %s auth=%q", req.Method, req.Path, req.Headers["authorization"])
+		}
+		sendFrame(t, c, frame{
+			Type: "response", ID: req.ID, Status: 200,
+			Headers: map[string]string{"content-type": "application/json"},
+			Body:    []byte(`{"authorized":true,"task_id":"` + taskID + `","supervisor_id":"dot","supervisor_name":"Dot"}`),
+		})
+	}()
+	form := url.Values{"token": {supToken}}
+	status, headers, _ := f.request(t, "POST", "/supervise/login", "", form.Encode(), "application/x-www-form-urlencoded")
+	if status != 200 {
+		t.Fatalf("supervise login status %d", status)
+	}
+	<-done
+	cookies := (&http.Response{Header: headers}).Cookies()
+	if len(cookies) == 0 || cookies[0].Name != superviseCookie || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("missing strict httponly supervise cookie: %v", cookies)
+	}
+	return cookies[0]
+}
+
+func TestSupervisePageIsolationLoginAndGuidanceForwarding(t *testing.T) {
+	f := newFixture(t)
+	status, headers, page := f.request(t, "GET", "/supervise", "", "", "")
+	if status != 200 || !strings.Contains(string(page), "Mika Supervise") {
+		t.Fatalf("supervise page: %d", status)
+	}
+	if csp := headers.Get("Content-Security-Policy"); !strings.Contains(csp, "connect-src 'self'") {
+		t.Fatalf("supervise CSP unexpected: %q", csp)
+	}
+
+	if unauth, _, _ := f.request(t, "GET", "/supervise/api/task", "", "", ""); unauth != 401 {
+		t.Fatalf("expected 401 without session, got %d", unauth)
+	}
+
+	f.pair(t)
+	c := f.connect(t)
+	supToken := "sup_task_specific_token_123"
+	cookie := superviseLogin(t, f, c, supToken, "task-ro-1")
+
+	// Session endpoint never exposes the token and pins task_id.
+	sessStatus, _, sessBody := requestWithCookie(t, f, "GET", "/supervise/session", cookie)
+	if sessStatus != 200 || !strings.Contains(string(sessBody), `"task_id":"task-ro-1"`) || strings.Contains(string(sessBody), supToken) {
+		t.Fatalf("unexpected session body: %d %s", sessStatus, sessBody)
+	}
+
+	// GET /supervise/api/task pins path strictly to authorized task-ro-1 and strips Origin/Cookie.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		req := readFrame(t, c)
+		if req.Method != "GET" || req.Path != "/api/v1/supervise/tasks/task-ro-1" {
+			t.Errorf("unexpected task read forward: %s %s", req.Method, req.Path)
+		}
+		if req.Headers["authorization"] != "Bearer "+supToken || req.Headers["origin"] != "" || req.Headers["cookie"] != "" {
+			t.Errorf("bad forwarded headers: %v", req.Headers)
+		}
+		sendFrame(t, c, frame{
+			Type: "response", ID: req.ID, Status: 200,
+			Headers: map[string]string{"content-type": "application/json"},
+			Body:    []byte(`{"task_id":"task-ro-1","status":"running"}`),
+		})
+	}()
+	req, _ := http.NewRequest("GET", f.server.URL+"/supervise/api/task", nil)
+	req.AddCookie(cookie)
+	req.Header.Set("Origin", f.server.URL)
+	resp, err := f.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	<-readDone
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"task_id":"task-ro-1"`) {
+		t.Fatalf("task proxy failed: %d %s", resp.StatusCode, body)
+	}
+
+	// POST /supervise/api/guidance rejects foreign Origin and forwards same-origin guidance to task-ro-1.
+	badReq, _ := http.NewRequest("POST", f.server.URL+"/supervise/api/guidance", strings.NewReader(`{}`))
+	badReq.AddCookie(cookie)
+	badReq.Header.Set("Origin", "https://evil.example")
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := f.client.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != 403 {
+		t.Fatalf("expected 403 for foreign origin guidance, got %d", badResp.StatusCode)
+	}
+
+	gDone := make(chan struct{})
+	go func() {
+		defer close(gDone)
+		req := readFrame(t, c)
+		if req.Method != "POST" || req.Path != "/api/v1/supervise/tasks/task-ro-1/guidance" {
+			t.Errorf("unexpected guidance path: %s %s", req.Method, req.Path)
+		}
+		sendFrame(t, c, frame{
+			Type: "response", ID: req.ID, Status: 202,
+			Headers: map[string]string{"content-type": "application/json"},
+			Body:    []byte(`{"accepted":true,"task_id":"task-ro-1"}`),
+		})
+	}()
+	gReq, _ := http.NewRequest("POST", f.server.URL+"/supervise/api/guidance", strings.NewReader(`{"guidance_id":"g1","observed":"o","why_pivot":"w","next_step":"n","proof":"p"}`))
+	gReq.AddCookie(cookie)
+	gReq.Header.Set("Origin", f.server.URL)
+	gReq.Header.Set("Content-Type", "application/json")
+	gResp, err := f.client.Do(gReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gResp.Body.Close()
+	<-gDone
+	if gResp.StatusCode != 202 {
+		t.Fatalf("expected 202 for guidance, got %d", gResp.StatusCode)
+	}
+}
+
+func TestSuperviseConnectivityProbeGeneratesFreshNonSensitiveHTML(t *testing.T) {
+	f := newFixture(t)
+	s1, h1, b1 := f.request(t, http.MethodGet, "/supervise/connectivity", "", "", "")
+	if s1 != http.StatusOK {
+		t.Fatalf("connectivity status 1: %d", s1)
+	}
+	if ct := h1.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("unexpected content-type: %q", ct)
+	}
+	if reqID := h1.Get("X-Request-Id"); !strings.HasPrefix(reqID, "req-") {
+		t.Fatalf("missing X-Request-Id: %q", reqID)
+	}
+	html1 := string(b1)
+	for _, want := range []string{"Mika Supervise Connectivity", "CONN-", "req-", gatewayVersion, ">ok<"} {
+		if !strings.Contains(html1, want) {
+			t.Fatalf("missing %q in connectivity html", want)
+		}
+	}
+	for _, forbidden := range []string{testOwner, "Bearer", "127.0.0.1", "task_id"} {
+		if strings.Contains(html1, forbidden) {
+			t.Fatalf("sensitive string %q leaked in connectivity page", forbidden)
+		}
+	}
+
+	s2, h2, b2 := f.request(t, http.MethodGet, "/supervise/connectivity", "", "", "")
+	if s2 != http.StatusOK {
+		t.Fatalf("connectivity status 2: %d", s2)
+	}
+	if h1.Get("X-Request-Id") == h2.Get("X-Request-Id") || html1 == string(b2) {
+		t.Fatalf("expected fresh random verification code and request_id per call")
+	}
+
+	postStatus, _, _ := f.request(t, http.MethodPost, "/supervise/connectivity", "", "", "")
+	if postStatus != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /supervise/connectivity, got %d", postStatus)
+	}
+}
+
+func TestSuperviseFullControlLoginActionsAndRevocation(t *testing.T) {
+	f := newFixture(t)
+	f.pair(t)
+	c := f.connect(t)
+	fullToken := "mika_full_control_token_xyz"
+
+	// 1. Login probes /api/v1/control/overview and sets full-control session.
+	loginDone := make(chan struct{})
+	go func() {
+		defer close(loginDone)
+		req := readFrame(t, c)
+		if req.Method != http.MethodGet || req.Path != "/api/v1/control/overview" || req.Headers["authorization"] != "Bearer "+fullToken {
+			t.Errorf("unexpected full login probe: %s %s auth=%q", req.Method, req.Path, req.Headers["authorization"])
+		}
+		sendFrame(t, c, frame{
+			Type: "response", ID: req.ID, Status: 200,
+			Headers: map[string]string{"content-type": "application/json"},
+			Body:    []byte(`{"api_version":2,"phone_connected":true}`),
+		})
+	}()
+	form := url.Values{"token": {fullToken}}
+	status, headers, body := f.request(t, "POST", "/supervise/login", "", form.Encode(), "application/x-www-form-urlencoded")
+	<-loginDone
+	if status != 200 || !strings.Contains(string(body), `"mode":"full"`) {
+		t.Fatalf("full login failed: %d %s", status, body)
+	}
+	cookies := (&http.Response{Header: headers}).Cookies()
+	if len(cookies) == 0 {
+		t.Fatalf("missing session cookie")
+	}
+	cookie := cookies[0]
+
+	// 2. Task action forwards safely to /api/v1/control/tasks/<id>/pause and strips Cookie/Origin.
+	actDone := make(chan struct{})
+	go func() {
+		defer close(actDone)
+		req := readFrame(t, c)
+		if req.Method != "POST" || req.Path != "/api/v1/control/tasks/conv-1/pause" || req.Headers["origin"] != "" || req.Headers["cookie"] != "" {
+			t.Errorf("unexpected task-action forward: %s %s hdr=%v", req.Method, req.Path, req.Headers)
+		}
+		sendFrame(t, c, frame{
+			Type: "response", ID: req.ID, Status: 200,
+			Headers: map[string]string{"content-type": "application/json"},
+			Body:    []byte(`{"ok":true}`),
+		})
+	}()
+	actReq, _ := http.NewRequest("POST", f.server.URL+"/supervise/api/task-action", strings.NewReader(`{"task_id":"conv-1","action":"pause","payload":{}}`))
+	actReq.AddCookie(cookie)
+	actReq.Header.Set("Origin", f.server.URL)
+	actReq.Header.Set("Content-Type", "application/json")
+	actResp, err := f.client.Do(actReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actResp.Body.Close()
+	<-actDone
+	if actResp.StatusCode != 200 {
+		t.Fatalf("expected 200 on task-action pause, got %d", actResp.StatusCode)
+	}
+
+	// Rejects unknown action without hitting phone
+	badAct, _ := http.NewRequest("POST", f.server.URL+"/supervise/api/task-action", strings.NewReader(`{"task_id":"conv-1","action":"shell_exec"}`))
+	badAct.AddCookie(cookie)
+	badAct.Header.Set("Origin", f.server.URL)
+	badAct.Header.Set("Content-Type", "application/json")
+	badResp, err := f.client.Do(badAct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != 400 {
+		t.Fatalf("expected 400 on invalid action, got %d", badResp.StatusCode)
+	}
+
+	// 3. Phone returning 401 immediately revokes gateway session.
+	revDone := make(chan struct{})
+	go func() {
+		defer close(revDone)
+		req := readFrame(t, c)
+		sendFrame(t, c, frame{
+			Type: "response", ID: req.ID, Status: 401,
+			Headers: map[string]string{"content-type": "application/json"},
+			Body:    []byte(`{"error":{"code":"invalid_token"}}`),
+		})
+	}()
+	revReq, _ := http.NewRequest("GET", f.server.URL+"/supervise/api/overview", nil)
+	revReq.AddCookie(cookie)
+	revResp, err := f.client.Do(revReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revResp.Body.Close()
+	<-revDone
+	if revResp.StatusCode != 401 {
+		t.Fatalf("expected 401 on revoked token, got %d", revResp.StatusCode)
+	}
+	sessStatus, _, sessBody := requestWithCookie(t, f, "GET", "/supervise/session", cookie)
+	if sessStatus != 200 || !strings.Contains(string(sessBody), `"connected":false`) {
+		t.Fatalf("expected session cleared after 401, got %d %s", sessStatus, sessBody)
+	}
+}

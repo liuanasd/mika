@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Mika Supervise · 远程 AI 控制台</title>
+<link rel="stylesheet" href="/console.css">
+</head>
+<body>
+<div id="login" class="login" hidden>
+  <form id="login-form" class="login-card">
+    <div class="brand"><span class="mark">M</span><h1>Mika 远程控制</h1></div>
+    <p class="lead">输入手机 Mika「设置 → 远程 AI 控制」中的授权令牌完成首次安全授权。</p>
+    <label for="token" class="label">授权令牌</label>
+    <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required>
+    <button type="submit" id="connect" class="primary">授权登录控制台</button>
+    <p id="login-error" class="error" hidden></p>
+    <p class="note">令牌仅驻留在网关安全 HttpOnly 会话中，不落盘、不进浏览器存储；手机关闭远程控制或重置令牌时会话立即失效。<a href="/supervise/connectivity">连通性自检</a></p>
+  </form>
+</div>
+<noscript><p class="login-card">此控制台需要启用 JavaScript；非 JS 环境可先访问 <a href="/supervise/connectivity">/supervise/connectivity</a>。</p></noscript>
+
+<div id="app" class="app" hidden>
+  <header class="top">
+    <div class="brand">
+      <span class="dot" id="online"></span>
+      <strong>Mika 远程控制台</strong>
+      <span id="top-sub" class="sub"></span>
+    </div>
+    <div class="options" style="margin-top:0">
+      <button id="refresh-now" class="ghost" type="button">立即刷新增量</button>
+      <button id="global-pause-btn" class="ghost" type="button">全局暂停</button>
+      <button id="logout" class="ghost" type="button">退出登录</button>
+    </div>
+  </header>
+
+  <main class="layout has-detail">
+    <section class="list" id="left-pane">
+      <h2 class="section-title"><span>系统与模型控制</span><span id="cursor-badge" class="count"></span></h2>
+      <div class="login-card" style="width:100%;padding:16px">
+        <div id="system-status" class="sub">连接检查中…</div>
+        <label class="label" for="model-select">选择已配置模型</label>
+        <select id="model-select"></select>
+        <div class="options">
+          <button id="switch-global-model" class="ghost" type="button">设为全局主模型</button>
+          <button id="switch-conv-model" class="ghost" type="button">设为当前对话模型</button>
+        </div>
+        <div id="tool-toggles" class="options"></div>
+      </div>
+
+      <h2 class="section-title"><span>创建对话 / 启动工作 AI</span></h2>
+      <form id="create-task-form" class="login-card" style="width:100%;padding:16px">
+        <label class="label" for="new-goal">任务目标</label>
+        <textarea id="new-goal" rows="2" placeholder="输入清晰目标（例如：打开某个页面并核对信息 / 在测试目录创建报告）" required></textarea>
+        <label class="label" for="new-conv-select">目标对话（留空则新建对话）</label>
+        <select id="new-conv-select"><option value="">新建独立对话</option></select>
+        <label class="label" for="new-task-type">任务类型</label>
+        <select id="new-task-type">
+          <option value="">自动识别</option>
+          <option value="software_dev">software_dev（软件开发）</option>
+          <option value="bug_fix">bug_fix（缺陷修复）</option>
+          <option value="code_review">code_review（代码审查）</option>
+          <option value="linux_ops">linux_ops（Linux运维）</option>
+          <option value="network_debug">network_debug（网络排障）</option>
+          <option value="security_audit">security_audit（安全审计）</option>
+          <option value="automated_test">automated_test（自动化测试）</option>
+          <option value="data_analysis">data_analysis（数据分析）</option>
+          <option value="docs">docs（文档编写）</option>
+          <option value="research">research（信息研究）</option>
+          <option value="general_complex">general_complex（通用复杂任务）</option>
+        </select>
+        <button type="submit" class="primary" id="start-task-btn">创建并启动任务</button>
+        <p id="create-msg" class="note" hidden></p>
+      </form>
+
+      <h2 class="section-title"><span>运行中任务</span><span id="running-count" class="count"></span></h2>
+      <div id="running-list" class="running"></div>
+
+      <h2 class="section-title"><span>已有对话</span></h2>
+      <div id="conv-list" class="conversations"></div>
+    </section>
+
+    <section class="detail" id="detail-pane">
+      <div class="detail-top">
+        <h2 id="detail-title">当前未选中任务</h2>
+        <span id="status-badge" class="status"></span>
+        <span id="wake-banner" class="sub"></span>
+      </div>
+
+      <div id="task-actions" class="options" style="margin-bottom:12px">
+        <button id="btn-pause" class="ghost" type="button">暂停任务</button>
+        <button id="btn-resume" class="primary" type="button">恢复 / 检查点续跑</button>
+        <button id="btn-stop" class="ghost" type="button">停止任务</button>
+        <button id="btn-restart" class="ghost" type="button">有限重启尝试</button>
+      </div>
+
+      <div id="task-summary" class="turns"></div>
+
+      <form id="answer-form" class="login-card" style="width:100%;padding:16px;margin-top:12px" hidden>
+        <h3 style="margin:0;font-size:15px">工作 AI 提问等待回复</h3>
+        <div id="answer-prompt" class="note"></div>
+        <label class="label" for="answer-input">回复内容</label>
+        <input id="answer-input" type="text" required>
+        <button type="submit" class="primary">发送回复</button>
+      </form>
+
+      <h2 class="section-title"><span>对话轮次与历史</span></h2>
+      <div id="conv-turns" class="turns"></div>
+
+      <h2 class="section-title"><span>实时纠偏指导 / 追加指令</span></h2>
+      <form id="guidance-form" class="login-card" style="width:100%;padding:16px">
+        <label class="label" for="g-observed">发现了什么（可选）</label>
+        <textarea id="g-observed" rows="2" placeholder="当前偏离、错误或新证据"></textarea>
+        <label class="label" for="g-why">为什么换方向（可选）</label>
+        <textarea id="g-why" rows="2" placeholder="原路径不合理原因"></textarea>
+        <label class="label" for="g-next">下一步只做什么 / 直接指令（必填）</label>
+        <textarea id="g-next" rows="2" required placeholder="具体下一步动作，不改变用户目标"></textarea>
+        <label class="label" for="g-proof">用什么证明做对了（可选）</label>
+        <textarea id="g-proof" rows="2" placeholder="期望的验证证据"></textarea>
+        <button type="submit" class="primary" id="g-submit">向当前任务发送指导</button>
+        <p id="g-msg" class="note" hidden></p>
+      </form>
+
+      <h2 class="section-title"><span>规划、检查点与策略切换</span></h2>
+      <form id="plan-form" class="login-card" style="width:100%;padding:16px">
+        <label class="label" for="plan-type">任务类型</label>
+        <input id="plan-type" type="text" placeholder="software_dev / bug_fix / automated_test / ..." required>
+        <label class="label" for="plan-switch-reason">策略调整原因</label>
+        <input id="plan-switch-reason" type="text" placeholder="首次定路线或根据证据切换策略的原因">
+        <label class="label" for="plan-route">执行路线（每行一步）</label>
+        <textarea id="plan-route" rows="2"></textarea>
+        <label class="label" for="plan-checkpoints">检查点（每行一条）</label>
+        <textarea id="plan-checkpoints" rows="2"></textarea>
+        <label class="label" for="plan-criteria">验收条件（每行一条）</label>
+        <textarea id="plan-criteria" rows="2"></textarea>
+        <button type="submit" class="ghost">保存规划与策略</button>
+        <p id="plan-msg" class="note" hidden></p>
+      </form>
+
+      <h2 class="section-title"><span>最终验收与打回修复</span></h2>
+      <div class="login-card" style="width:100%;padding:16px">
+        <div id="acceptance-status" class="note">当前验收状态：pending</div>
+        <label class="label" for="accept-note">验收说明 / 发现问题</label>
+        <textarea id="accept-note" rows="2" placeholder="核对实际工具证据后填写通过理由或打回修复要求"></textarea>
+        <div class="options">
+          <button id="btn-accept-pass" class="primary" type="button">验收通过 (PASS)</button>
+          <button id="btn-accept-fail" class="ghost" type="button">打回并自动安排修复 (FAIL)</button>
+          <button id="btn-accept-unverified" class="ghost" type="button">证据不足 (UNVERIFIED)</button>
+        </div>
+        <p id="accept-msg" class="note" hidden></p>
+      </div>
+
+      <h2 class="section-title"><span>指导追踪（received → joined → acted）</span></h2>
+      <div id="guidances" class="turns"></div>
+
+      <h2 class="section-title"><span>脱敏工具执行证据</span></h2>
+      <div id="evidence" class="turns"></div>
+
+      <h2 class="section-title"><span>增量结构化事件</span></h2>
+      <div id="events-box" class="turns"></div>
+    </section>
+  </main>
+</div>
+<script src="/supervise.js"></script>
+</body>
+</html>

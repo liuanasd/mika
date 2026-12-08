@@ -17,6 +17,8 @@ import (
 
 const maxBody = 1 << 20
 
+var gatewayVersion = "mika-relay/0.4.6-control"
+
 // Both ends must speak the same tunnel protocol; a phone offering another version is refused before upgrade.
 const subprotocol = "mika-relay.v2"
 
@@ -65,6 +67,7 @@ type gateway struct {
 	pairUntil       time.Time
 	limits          map[string]limitEntry
 	console         *consoleStore
+	supervise       *superviseStore
 	now             func() time.Time
 	requestTimeout  time.Duration
 	// trustProxy reads the caller's address from the reverse proxy's X-Forwarded-For entry.
@@ -72,7 +75,7 @@ type gateway struct {
 }
 
 func newGateway(base, owner string, s *store) *gateway {
-	return &gateway{base: base, ownerHash: digest(owner), store: s, limits: map[string]limitEntry{}, console: newConsoleStore(), now: time.Now, requestTimeout: 65 * time.Second}
+	return &gateway{base: base, ownerHash: digest(owner), store: s, limits: map[string]limitEntry{}, console: newConsoleStore(), supervise: newSuperviseStore(), now: time.Now, requestTimeout: 65 * time.Second}
 }
 func (g *gateway) disconnect() {
 	g.mu.Lock()
@@ -182,8 +185,22 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.consoleLogin(w, r)
 	case "/web/logout":
 		g.consoleLogout(w, r)
+	case "/supervise":
+		g.supervisePage(w, r)
+	case "/supervise/connectivity":
+		g.superviseConnectivity(w, r)
+	case "/supervise.js":
+		g.asset(w, r)
+	case "/supervise/session":
+		g.superviseSessionEndpoint(w, r)
+	case "/supervise/login":
+		g.superviseLogin(w, r)
+	case "/supervise/logout":
+		g.superviseLogout(w, r)
 	default:
-		if strings.HasPrefix(r.URL.Path, "/web/api/") {
+		if strings.HasPrefix(r.URL.Path, "/supervise/api/") {
+			g.superviseProxy(w, r)
+		} else if strings.HasPrefix(r.URL.Path, "/web/api/") {
 			g.consoleProxy(w, r)
 		} else if relayPath(r.URL.Path) {
 			g.proxy(w, r)

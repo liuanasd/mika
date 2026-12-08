@@ -38,9 +38,15 @@ body {
   color: var(--ink);
   -webkit-font-smoothing: antialiased;
 }
-button, input { font: inherit; }
+button, input, textarea { font: inherit; }
 button { cursor: pointer; }
 [hidden] { display: none !important; }
+textarea, select, .login-card input[type="text"], .login-card input[type="password"] {
+  width: 100%; padding: 11px 13px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--surface-2); color: var(--ink); outline: none; resize: vertical; font: inherit;
+}
+dl { margin: 8px 0; }
+dd { margin: 4px 0 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; word-break: break-all; }
 
 .login { min-height: 100%; display: grid; place-items: center; padding: 24px; }
 .login-card {
