@@ -29,6 +29,29 @@ class TaskGateTest {
     private val reported = mutableListOf<TaskState?>()
 
     @Test
+    fun scheduledStartupWaitsAfterFailedWakeAndResumesWithoutRetry() = runTest {
+        locked.value = true
+        var attempts = 0
+        val failures = mutableListOf<String>()
+        val scheduled = TaskGate(locked, shellUp,
+            unattendedUnlock = { attempts++; "accessibility_unavailable" },
+            recoverUnlockFailure = { true },
+            onRecoveryFailure = { failures += it },
+            waitForUserAtStart = true) { true }
+        var finished = false
+        launch { scheduled.pass { reported += it }; finished = true }
+        runCurrent()
+        assertFalse(finished)
+        assertEquals(TaskState.Held(TaskGate.LOCKED), reported.last())
+        assertEquals(listOf("accessibility_unavailable"), failures)
+        locked.value = false
+        runCurrent()
+        assertTrue(finished)
+        assertEquals(1, attempts)
+        assertEquals(null, reported.last())
+    }
+
+    @Test
     fun passesImmediatelyWhenNothingBlocks() = runTest {
         gate.pass { reported += it }
         assertEquals(listOf<TaskState?>(null), reported)

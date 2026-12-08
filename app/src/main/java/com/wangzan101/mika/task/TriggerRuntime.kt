@@ -325,12 +325,17 @@ object TriggerRuntime {
         val alarms = context.getSystemService(AlarmManager::class.java)
         val intent = Intent(context, TriggerAlarmReceiver::class.java).setAction(ACTION)
         val pending = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        alarms.cancel(pending)
         val at = atMs?.takeUnless { FeatureFlags.get(context).schedulesSuspended() }
-        if (at != null) {
-            if (canScheduleExactly(context)) alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
-            else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
+        if (at == null) {
+            alarms.cancel(pending)
+            return
         }
+        // Android replaces the previous alarm for the same PendingIntent. Don't cancel it first:
+        // a scheduling failure must not silently remove an unrelated pending wake-up.
+        armWithExactFallback(canScheduleExactly(context),
+            exact = { alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
+            inexact = { alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
+            onExactDenied = { Log.w("MikaTrigger", "exact alarm permission changed while scheduling", it) })
     }
 
     private const val ACTION = "com.wangzan101.mika.task.TRIGGER_ALARM"
