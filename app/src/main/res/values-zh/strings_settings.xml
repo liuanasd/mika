@@ -13,8 +13,8 @@
     <string name="settings_not_set">未设置</string>
     <string name="settings_phone_ops">手机操作</string>
     <string name="settings_during_work">任务运行</string>
-    <string name="settings_anti_ban">防封保护</string>
-    <string name="settings_anti_ban_sub">默认开启；全应用拟人手势、随机落点、节奏停顿与高频冷却</string>
+    <string name="settings_anti_ban">操作节奏保护</string>
+    <string name="settings_anti_ban_sub">默认开启，限制过于频繁的手势操作</string>
     <string name="settings_memory_data">记忆与数据</string>
     <string name="settings_saved_data">保存的数据</string>
     <string name="settings_web_logins">网站登录</string>
@@ -48,7 +48,7 @@
     <string name="settings_task_notifs">任务通知</string>
     <string name="settings_live_task_updates">实时任务通知</string>
     <string name="settings_live_task_updates_detail">在系统设置中选择是否在状态栏显示进行中的任务</string>
-    <string name="settings_keep_on">屏幕保持常亮</string>
+    <string name="settings_keep_on">工作时持续亮屏</string>
     <string name="settings_mute">被操作的 App 静音</string>
     <string name="settings_animations_off">干活时关掉系统动画</string>
     <string name="settings_animations_off_summary">切换页面快一些，但任务进行时整台手机都没有动画，包括你正在用的 App；任务结束后还原你原来的设置</string>

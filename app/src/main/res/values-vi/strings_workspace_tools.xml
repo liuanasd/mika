@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">Hộp cát tính toán</string>
+    <string name="compute_sandbox_sub">Thực thi từ xa trong môi trường cô lập qua VPS Linux của bạn</string>
+    <string name="compute_sandbox_disabled">Đã tắt</string>
+    <string name="compute_sandbox_ready_gvisor">Đã bật · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Đã bật · Docker</string>
+    <string name="compute_sandbox_unverified">Đang chờ kiểm tra</string>
+    <string name="phone_switch_wireless_action">Chuyển sang khởi động trực tiếp trên điện thoại (không cần USB)</string>
+    <string name="phone_switch_wireless_sub">Ghép nối một lần qua Gỡ lỗi không dây để Mika khởi động trực tiếp trên điện thoại sau khi khởi động lại hoặc rút cáp USB mà không cần máy tính.</string>
+    <string name="settings_anti_ban">Điều tiết nhịp thao tác</string>
+    <string name="settings_anti_ban_sub">Bật theo mặc định để hạn chế các cử chỉ nhanh lặp lại</string>
+    <string name="tool_sandbox_python">Chạy Python trong môi trường cách ly</string>
+    <string name="tool_sandbox_edit_file">Sửa tệp trong môi trường cách ly</string>
+    <string name="tool_sandbox_list_files">Liệt kê tệp trong môi trường cách ly</string>
+    <string name="tool_sandbox_search_files">Tìm tệp trong môi trường cách ly</string>
+    <string name="tool_sandbox_info">Xem thông tin môi trường cách ly</string>
+    <string name="tool_sandbox_reset">Đặt lại môi trường cách ly</string>
+</resources>

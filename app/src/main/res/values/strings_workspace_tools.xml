@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tool_sandbox_python">Run Python in sandbox</string>
+    <string name="tool_sandbox_edit_file">Edit sandbox file</string>
+    <string name="tool_sandbox_list_files">List sandbox files</string>
+    <string name="tool_sandbox_search_files">Search sandbox files</string>
+    <string name="tool_sandbox_info">View sandbox info</string>
+    <string name="tool_sandbox_reset">Reset sandbox</string>
+</resources>

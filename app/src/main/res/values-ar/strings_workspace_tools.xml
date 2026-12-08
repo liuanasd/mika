@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">بيئة تنفيذ معزولة</string>
+    <string name="compute_sandbox_sub">تنفيذ عن بُعد في بيئة معزولة عبر خادم Linux VPS خاص بك</string>
+    <string name="compute_sandbox_disabled">متوقفة</string>
+    <string name="compute_sandbox_ready_gvisor">مفعّلة · gVisor</string>
+    <string name="compute_sandbox_ready_docker">مفعّلة · Docker</string>
+    <string name="compute_sandbox_unverified">بانتظار التحقق</string>
+    <string name="phone_switch_wireless_action">التبديل إلى التشغيل مباشرة على الهاتف (دون USB)</string>
+    <string name="phone_switch_wireless_sub">أجرِ الاقتران مرة واحدة عبر التصحيح اللاسلكي ليبدأ Mika مباشرة على هاتفك بعد إعادة التشغيل أو فصل USB، دون الحاجة إلى حاسوب.</string>
+    <string name="settings_anti_ban">ضبط وتيرة التفاعل</string>
+    <string name="settings_anti_ban_sub">مفعّل افتراضيًا للحد من الإيماءات السريعة المتكررة</string>
+    <string name="tool_sandbox_python">تشغيل بايثون في البيئة المعزولة</string>
+    <string name="tool_sandbox_edit_file">تحرير ملف في البيئة المعزولة</string>
+    <string name="tool_sandbox_list_files">عرض ملفات البيئة المعزولة</string>
+    <string name="tool_sandbox_search_files">البحث في ملفات البيئة المعزولة</string>
+    <string name="tool_sandbox_info">عرض معلومات البيئة المعزولة</string>
+    <string name="tool_sandbox_reset">إعادة ضبط البيئة المعزولة</string>
+</resources>

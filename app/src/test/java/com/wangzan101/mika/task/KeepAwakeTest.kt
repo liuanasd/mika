@@ -21,6 +21,35 @@ class KeepAwakeTest {
     }
 
     @Test
+    fun workScreenPreferenceAppliesToAnAlreadyRunningTask() = runTest {
+        val lock = FakeLock()
+        val awake = KeepAwake(lock, backgroundScope, initiallyEnabled = false)
+        awake.onState(TaskState.Running(1, ""))
+        assertFalse(lock.held)
+        awake.setEnabled(true)
+        assertTrue(lock.held)
+        awake.setEnabled(false)
+        assertFalse(lock.held)
+        awake.onState(TaskState.Running(2, ""))
+        assertFalse(lock.held)
+        awake.setEnabled(true)
+        assertTrue(lock.held)
+        awake.onState(TaskState.Succeeded("ok"))
+        assertFalse(lock.held)
+    }
+
+    @Test
+    fun togglingAfterCompletionCannotReacquireScreenLease() = runTest {
+        val lock = FakeLock()
+        val awake = KeepAwake(lock, backgroundScope)
+        awake.onState(TaskState.Running(1, ""))
+        awake.setEnabled(false)
+        awake.close()
+        awake.setEnabled(true)
+        assertFalse(lock.held)
+    }
+
+    @Test
     fun holdsWhileRunningAndReleasesAtEnd() = runTest {
         val lock = FakeLock()
         val awake = KeepAwake(lock, backgroundScope)

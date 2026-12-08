@@ -1,7 +1,5 @@
 package com.wangzan101.mika.core.cap.computesandbox
 
-import com.wangzan101.mika.core.cap.sandbox.SandboxPort
-import com.wangzan101.mika.core.cap.sandbox.SandboxStatus
 import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.screen.observation.ObsKind
 import com.wangzan101.mika.core.screen.observation.Observation
@@ -251,7 +249,7 @@ internal object SandboxSyncFromPhoneTool : ComputeSandboxTool {
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val cap = ctx.computeSandboxCap ?: return unavailable()
         val provider = cap.provider ?: return unavailable()
-        val local = cap.localSandbox?.takeIf { it.status() !is SandboxStatus.Unsupported }
+        val local = cap.localSandbox?.takeIf { it.supportsWorkspaceTransfer() }
             ?: return failJson("phone_workspace_unavailable", "Phone local workspace is unavailable.")
 
         val rawPhone = a.str("phonePath", max = 4096) ?: return failJson("invalid_path", "phonePath is required")
@@ -325,7 +323,7 @@ internal object SandboxPullToPhoneTool : ComputeSandboxTool {
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val cap = ctx.computeSandboxCap ?: return unavailable()
         val provider = cap.provider ?: return unavailable()
-        val local = cap.localSandbox?.takeIf { it.status() !is SandboxStatus.Unsupported }
+        val local = cap.localSandbox?.takeIf { it.supportsWorkspaceTransfer() }
             ?: return failJson("phone_workspace_unavailable", "Phone local workspace is unavailable.")
 
         val rawRemote = a.str("remotePath", max = 1024) ?: return failJson("invalid_path", "remotePath is required")
@@ -458,7 +456,7 @@ internal object SandboxRunPythonTool : ComputeSandboxTool {
         }
         val cleanedResult = rawResult.copy(stdout = filteredLines.joinToString("\n").trimEnd('\n'))
         val pulledPhonePaths = mutableListOf<String>()
-        val local = if (autoPull && cleanedResult.ok) cap.localSandbox?.takeIf { it.status() !is SandboxStatus.Unsupported } else null
+        val local = if (autoPull && cleanedResult.ok) cap.localSandbox?.takeIf { it.supportsWorkspaceTransfer() } else null
         if (local != null && detectedRemote.isNotEmpty()) {
             val ws = cap.localWorkspace()
             for (rel in detectedRemote.take(4)) {

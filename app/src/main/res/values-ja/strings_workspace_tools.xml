@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">コンピューティングサンドボックス</string>
+    <string name="compute_sandbox_sub">自分の Linux VPS を使った隔離環境でのリモート実行</string>
+    <string name="compute_sandbox_disabled">無効</string>
+    <string name="compute_sandbox_ready_gvisor">有効 · gVisor</string>
+    <string name="compute_sandbox_ready_docker">有効 · Docker</string>
+    <string name="compute_sandbox_unverified">確認待ち</string>
+    <string name="phone_switch_wireless_action">スマートフォンでの直接起動に切り替え（USB 不要）</string>
+    <string name="phone_switch_wireless_sub">ワイヤレスデバッグで一度ペア設定すると、再起動や USB の取り外し後もパソコンなしで Mika をスマートフォンから直接起動できます。</string>
+    <string name="settings_anti_ban">操作ペースの制御</string>
+    <string name="settings_anti_ban_sub">既定で有効になっており、短時間に繰り返されるジェスチャーを制限します</string>
+    <string name="tool_sandbox_python">サンドボックスで Python を実行</string>
+    <string name="tool_sandbox_edit_file">サンドボックスのファイルを編集</string>
+    <string name="tool_sandbox_list_files">サンドボックスのファイル一覧</string>
+    <string name="tool_sandbox_search_files">サンドボックスのファイルを検索</string>
+    <string name="tool_sandbox_info">サンドボックス情報を表示</string>
+    <string name="tool_sandbox_reset">サンドボックスをリセット</string>
+</resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tool_sandbox_python">沙盒运行 Python</string>
+    <string name="tool_sandbox_edit_file">编辑沙盒文件</string>
+    <string name="tool_sandbox_list_files">列出沙盒文件</string>
+    <string name="tool_sandbox_search_files">搜索沙盒文件</string>
+    <string name="tool_sandbox_info">查看沙盒信息</string>
+    <string name="tool_sandbox_reset">重置沙盒环境</string>
+</resources>

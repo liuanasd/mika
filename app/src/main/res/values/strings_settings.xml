@@ -26,8 +26,8 @@
     <string name="settings_not_set">Not set</string>
     <string name="settings_phone_ops">Phone control</string>
     <string name="settings_during_work">Task running</string>
-    <string name="settings_anti_ban">Anti-ban protection</string>
-    <string name="settings_anti_ban_sub">On by default; human gestures, jitter, pacing dwell and cooldowns</string>
+    <string name="settings_anti_ban">Interaction pacing</string>
+    <string name="settings_anti_ban_sub">On by default; limits rapid repeated gestures</string>
     <string name="settings_memory_data">Memory &amp; data</string>
     <string name="settings_saved_data">Saved data</string>
     <string name="settings_web_logins">Website sign-ins</string>
@@ -63,7 +63,7 @@
     <string name="settings_task_notifs">Task notifications</string>
     <string name="settings_live_task_updates">Live task updates</string>
     <string name="settings_live_task_updates_detail">Choose whether to show your running tasks in the status bar</string>
-    <string name="settings_keep_on">Keep screen on</string>
+    <string name="settings_keep_on">Keep screen on while working</string>
     <string name="settings_mute">Mute the app being used</string>
     <string name="settings_animations_off">Turn off animations while working</string>
     <string name="settings_animations_off_summary">Faster page switching, but animations stop on the whole phone while tasks run, including the apps you are using; restored when tasks end</string>

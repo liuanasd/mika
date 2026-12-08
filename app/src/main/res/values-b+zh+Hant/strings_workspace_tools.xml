@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">運算沙箱</string>
+    <string name="compute_sandbox_sub">透過自備的 Linux VPS 隔離執行程式碼</string>
+    <string name="compute_sandbox_disabled">未啟用</string>
+    <string name="compute_sandbox_ready_gvisor">已啟用 · gVisor</string>
+    <string name="compute_sandbox_ready_docker">已啟用 · Docker</string>
+    <string name="compute_sandbox_unverified">待檢查</string>
+    <string name="phone_switch_wireless_action">改用手機直接啟動（免 USB）</string>
+    <string name="phone_switch_wireless_sub">在手機上完成一次無線偵錯配對後，即使重新啟動或拔除 USB，Mika 也能在手機上直接啟動，無需電腦。</string>
+    <string name="settings_anti_ban">操作節奏保護</string>
+    <string name="settings_anti_ban_sub">預設開啟，限制過於頻繁的手勢操作</string>
+    <string name="tool_sandbox_python">在沙箱執行 Python</string>
+    <string name="tool_sandbox_edit_file">編輯沙箱檔案</string>
+    <string name="tool_sandbox_list_files">列出沙箱檔案</string>
+    <string name="tool_sandbox_search_files">搜尋沙箱檔案</string>
+    <string name="tool_sandbox_info">查看沙箱資訊</string>
+    <string name="tool_sandbox_reset">重設沙箱環境</string>
+</resources>

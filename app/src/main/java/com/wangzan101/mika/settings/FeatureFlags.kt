@@ -167,6 +167,8 @@ class FeatureFlags(private val prefs: SharedPreferences) {
     /** 干活时屏幕保持常亮;默认开,用户可以关。 */
     fun keepScreenOn(): Boolean = prefs.getBoolean(KEEP_SCREEN_ON, true)
 
+    fun keepScreenOnChanges(): Flow<Boolean> = booleanChanges(KEEP_SCREEN_ON, ::keepScreenOn)
+
     fun setKeepScreenOn(on: Boolean) {
         prefs.edit().putBoolean(KEEP_SCREEN_ON, on).commit()
     }

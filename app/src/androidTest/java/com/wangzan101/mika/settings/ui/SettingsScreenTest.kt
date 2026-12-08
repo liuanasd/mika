@@ -288,7 +288,7 @@ class SettingsScreenTest {
                 onParallelMax = { max = it; picked += it }, onBack = {},
             )
         }
-        compose.onNodeWithText("屏幕保持常亮").assertIsDisplayed()
+        compose.onNodeWithText("工作时持续亮屏").assertIsDisplayed()
         compose.onNodeWithText("2 个").assertIsDisplayed()
         compose.onNodeWithText("+").performClick()
         compose.waitForIdle()
