@@ -68,8 +68,21 @@ class MemoryStore(
         val text = clean(content)
         val kws = cleanKeywords(keywords)
         check(text, kws, source)?.let { return Result.failure(it) }
-        if (_items.value.size >= limit) return Result.failure(MemoryRejected("memory_full"))
         val now = clock()
+        if (_items.value.size >= limit) {
+            val (compacted, report) = MemoryCompactor.compact(
+                items = _items.value,
+                nowMs = now,
+                targetMax = (limit - 1).coerceAtLeast(1),
+            )
+            // 仅当存在重复可合并或有超过 7 天未使用的过期记忆可裁剪时才自动腾挪；全新独立记忆超限仍严格报 memory_full
+            val hasStale = _items.value.any { !it.pinned && it.status == MemoryStatus.active && (now - (it.lastUsedAt ?: it.updatedAt)) >= STALE_AUTO_PRUNE_MS }
+            if (compacted.size < limit && (report.mergedDuplicates > 0 || hasStale)) {
+                commit(compacted)
+            } else {
+                return Result.failure(MemoryRejected("memory_full"))
+            }
+        }
         val id = ids()
         if (_items.value.any { it.id == id }) return Result.failure(MemoryRejected("duplicate_id"))
         val item = MemoryItem(
@@ -79,6 +92,32 @@ class MemoryStore(
         )
         commit(_items.value + item)
         Result.success(remember { Change.Added(item, it) })
+    }
+
+    /** 写入或智能合并同类近重复记忆，避免重复条款膨胀记忆库。 */
+    fun addOrMerge(kind: MemoryKind, content: String, keywords: List<String>, source: MemorySource): Result<Change> = synchronized(lock) {
+        if (!reloadIfNeeded()) return Result.failure(MemoryRejected("unavailable"))
+        val text = clean(content)
+        val kws = cleanKeywords(keywords)
+        check(text, kws, source)?.let { return Result.failure(it) }
+        val dup = MemoryCompactor.findDuplicate(_items.value, kind, text)
+        if (dup != null) {
+            val mergedKws = (dup.keywords + kws).distinct().take(MAX_KEYWORDS)
+            val preferNew = text.length > dup.content.length && !dup.pinned
+            val mergedContent = if (preferNew) text else dup.content
+            return update(dup.id, mergedContent, mergedKws, source)
+        }
+        return add(kind, content, keywords, source)
+    }
+
+    /** 立即整理并压缩记忆库（合并重复条款、按复用权重与时间衰减裁剪过期非置顶条目）。 */
+    fun compactNow(targetMax: Int = (limit * 9 / 10).coerceAtLeast(1)): Result<MemoryCompactionReport> = synchronized(lock) {
+        if (!reloadIfNeeded()) return Result.failure(MemoryRejected("unavailable"))
+        val (compacted, report) = MemoryCompactor.compact(_items.value, clock(), targetMax)
+        if (report.changed) {
+            commit(compacted)
+        }
+        Result.success(report)
     }
 
     /**
@@ -196,6 +235,7 @@ class MemoryStore(
         const val MAX_CONTENT = 200
         const val MAX_KEYWORDS = 8
         const val UNDO_KEEP = 50
+        private const val STALE_AUTO_PRUNE_MS = 7L * 86_400_000L
         private val WHITESPACE = Regex("\\s+")
     }
 }

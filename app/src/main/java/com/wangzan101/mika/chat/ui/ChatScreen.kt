@@ -578,6 +578,7 @@ fun ChatScreen(
                         TaskService.switchActiveRunToMainScreen(context, convId, goal)
                     },
                     onTakeover = { vm.takeOver() },
+                    onHandBack = { vm.handBack() },
                     onResume = { convId ->
                         val runKey = convId?.let { mikaApp?.taskState?.run(it)?.key }
                         TaskService.resume(context, runKey)

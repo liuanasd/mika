@@ -6,6 +6,7 @@ package com.wangzan101.mika.settings.ui
  */
 object SettingsFocusKey {
     // 首页
+    const val ANTI_BAN_PROTECTION = "anti_ban_protection"
     const val PERSONAL_START = "personal_start"
 
     // 任务运行
@@ -72,6 +73,7 @@ object SettingsFocusKey {
 
     /** 全部页内定位标识,供单测核对索引没有漏标或拼错。 */
     val ALL: Set<String> = setOf(
+        ANTI_BAN_PROTECTION,
         PERSONAL_START,
         AUTONOMOUS,
         KEEP_SCREEN_ON,

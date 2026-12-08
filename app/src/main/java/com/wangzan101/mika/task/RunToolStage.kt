@@ -100,7 +100,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
             val childTools = toolDispatcher(privatePhone, model.capabilities.vision,
                 web = childWeb, webPacing = { PagePacing.human() }, webPlacePace = { PlacePace.of(catalog.sitePace(it)) },
                 webIdleScroll = { IdleScroll(Random.Default) },
-                appPacing = { pace.appPacing() }, appTempo = { pace.of(it).tempo }, appCapped = { pace.capped(it) }, appIdleScroll = { IdleScroll(Random.Default) },
+                appPacing = { pace.appPacing() }, appTempo = { pace.effectiveTempo(it) }, appCapped = { pace.capped(it) }, appIdleScroll = { IdleScroll(Random.Default) },
                 sandbox = sandbox, workspace = { workspaceKey.wire }, runSpec = childSpec,
                 computeSandbox = (service.application as MikaApp).computeSandbox.provider(),
                 computeSandboxTimeoutSec = { (service.application as MikaApp).computeSandbox.config.value.defaultTimeoutSec },
@@ -113,7 +113,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
                 // 子任务跟着询问 / 自主;询问时它也过关卡,子任务里花钱的一步一律不做
                 confirmations = runApproval.gate(), approvals = runApproval, autonomous = runApproval.startedAutonomous,
                 promptTransform = { promptHook.transform(it) },
-                reviewFinalAnswer = false, flags = speed, outwardPacing = OutwardPacing.human(), personaLabel = personaLabel)
+                reviewFinalAnswer = false, flags = speed, outwardPacing = if (pace.antiBanEnabled) OutwardPacing.human() else OutwardPacing.Off, personaLabel = personaLabel)
         },
         store = (service.application as MikaApp).childRuns,
         ownerAlive = { job?.isActive == true },
@@ -161,7 +161,10 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         },
         // 设置里允许 Mika 改自己时,才把 settings_list、settings_set 发给模型
         selfConfig = if (FeatureFlags.get(service).selfConfig()) {
-            com.wangzan101.mika.settings.SelfConfigImpl(FeatureFlags.get(service))
+            com.wangzan101.mika.settings.SelfConfigImpl(
+                FeatureFlags.get(service),
+                (service.application as? MikaApp)?.customPrompt,
+            )
         } else null,
         stableRefs = speed.inlineScreen, inlineScreen = speed.inlineScreen,
         adaptiveVision = speed.adaptiveVision,
@@ -176,7 +179,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         // 在 App 里一步一步操作:动作之间停一会儿,限制浏览快慢的 App 停得更久、屏数有上限
         // (全局档位 + 设置里的按应用覆盖)
         appPacing = { pace.appPacing() },
-        appTempo = { pace.of(it).tempo },
+        appTempo = { pace.effectiveTempo(it) },
         appCapped = { pace.capped(it) },
         appIdleScroll = { IdleScroll(Random.Default) },
         // 上传只认当前工作区里的普通文件(与沙箱同一套路径规则);技能目录、工作区外一律越界

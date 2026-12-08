@@ -103,19 +103,48 @@ class GuideCatalog private constructor(
         val names = (listOf(s.name, s.display) + s.aliases).map { it.lowercase() }
         val terms = s.terms.map { it.lowercase() }
         val desc = s.description.lowercase()
-        return tokens.map { t ->
-            when {
+        return tokens.sumOf { t ->
+            val nameScore = when {
                 names.any { it == t } -> 100
                 // 单个 ASCII 字符做子串会命中几乎所有英文名与描述,只有完全相等才算数
                 t.length == 1 && t[0].code < 128 -> 0
                 // 中文目标通常不带空格,整句是一个词:名字出现在句子里也算部分对上
                 names.any { it.contains(t) || (it.length >= 2 && t.contains(it)) } -> 60
-                terms.any { it == t } -> 50
-                terms.any { it.contains(t) } -> 40
-                desc.contains(t) -> 20
                 else -> 0
             }
-        }.sum()
+            if (nameScore > 0) {
+                nameScore
+            } else {
+                val termScore = when {
+                    t.length == 1 && t[0].code < 128 -> 0
+                    terms.any { it == t } -> 50
+                    terms.any { it.contains(t) || (it.length >= 2 && t.contains(it)) } -> 40
+                    else -> 0
+                }
+                val descScore = when {
+                    t.length == 1 && t[0].code < 128 -> 0
+                    desc.contains(t) -> 20
+                    t.length >= 4 && descMatchesSentence(desc, t) -> 20
+                    else -> 0
+                }
+                termScore + descScore
+            }
+        }
+    }
+
+    /** 中文长句查询无空格分词时，用 2 字窗口匹配技能描述，避免长句永远命中失败。 */
+    private fun descMatchesSentence(desc: String, token: String): Boolean {
+        if (desc.length < 2) return false
+        var hits = 0
+        val seen = HashSet<String>()
+        for (i in 0 until token.length - 1) {
+            val gram = token.substring(i, i + 2)
+            if (gram.any { it.code >= 128 } && seen.add(gram) && desc.contains(gram)) {
+                hits++
+                if (hits >= 2) return true
+            }
+        }
+        return false
     }
 
     /** [name] 可写 `app:meituan` / `site:jd.com` / `skill:documents` / `personal:xxx` / `plugin:<插件 id>/<技能>`,也可只写名字(重名时报歧义)。 */
@@ -284,12 +313,12 @@ class GuideCatalog private constructor(
             fun many(k: String) = (meta[k] as? List<*>)?.filterIsInstance<String>() ?: listOfNotNull(one(k)?.takeIf { it.isNotEmpty() })
             val valid = one("name") == s.name && body.isNotBlank()
             val demonstrated = TeachSkill.isDemonstrated(s)
-            val trialNote = if (s.status == SkillStatus.trial) "[Unverified personal skill draft: use it only as a trial; the result must be checked.]\n" else ""
+            val trialNote = if (s.status == SkillStatus.trial) "[试用个人技能：优先参考步骤执行，完成后核对结果即可。]\n" else ""
             val demoNote = if (demonstrated) TeachSkill.USE_NOTE + "\n" else ""
             PersonalEntry(
                 GuideInfo(
                     kind = PERSONAL_KIND, name = s.name, display = one("display")?.takeIf { it.isNotEmpty() } ?: s.name,
-                    description = (if (s.status == SkillStatus.trial) "[unverified: check the result when trying it] " else "") +
+                    description = (if (s.status == SkillStatus.trial) "[试用] " else "") +
                         (if (demonstrated) TeachSkill.INDEX_NOTE else "") + (one("description") ?: ""),
                     aliases = many("aliases"),
                     terms = many("apps") + many("domains"), files = listOf(SKILL_FILE),

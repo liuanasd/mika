@@ -14,7 +14,7 @@ class SelfConfigImplTest {
 
     @Test fun offersOnlyPreferencesAvailableToday() {
         val keys = SelfConfigImpl(flags()).options().map { it.key }.toSet()
-        assertEquals(setOf("operating_pace", "mute_apps", "appearance", "accent_color", "capsule", "keep_screen_on"), keys)
+        assertEquals(setOf("anti_ban_protection", "operating_pace", "mute_apps", "appearance", "accent_color", "capsule", "keep_screen_on"), keys)
     }
 
     @Test fun modelsKeysAndAnythingThatDeletesDataAreNotOffered() {
@@ -27,6 +27,8 @@ class SelfConfigImplTest {
     @Test fun changingAPreferenceTakesEffect() {
         val f = flags()
         val s = SelfConfigImpl(f)
+        assertNull(s.set("anti_ban_protection", "off"))
+        assertEquals(false, f.antiBanProtection())
         assertNull(s.set("operating_pace", "fast"))
         assertEquals(OperatingPace.FAST, f.operatingPace())
         assertNull(s.set("mute_apps", "off"))
@@ -49,5 +51,15 @@ class SelfConfigImplTest {
         assertNotNull(s.set("mute_apps", "maybe"))
         assertEquals("there is no such setting", s.set("api_key", "sk-123"))
         assertEquals("there is no such setting", s.set("container_network", "on"))
+    }
+
+    @Test fun customPromptOptionExposesFullCustomTextReadOnly() {
+        val tmp = java.nio.file.Files.createTempFile("cp-test", ".json").toFile().apply { deleteOnExit() }
+        val store = CustomPromptStore(tmp)
+        store.saveCustomText("回答用三句话总结结论")
+        val s = SelfConfigImpl(flags(), store)
+        val opt = s.options().first { it.key == "custom_prompt" }
+        assertTrue(opt.value.contains("回答用三句话总结结论"))
+        assertNotNull(s.set("custom_prompt", "改掉"))
     }
 }

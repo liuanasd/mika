@@ -1,0 +1,1 @@
+Search UTF-8 text files inside the remote compute sandbox's /workspace with a regular-expression pattern (optional `path` and `maxResults` 1-100). Returns matching `file:line: content` hits.

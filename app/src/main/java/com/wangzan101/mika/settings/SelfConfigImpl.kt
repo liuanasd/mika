@@ -12,15 +12,27 @@ import com.wangzan101.mika.core.self.SelfConfig
  */
 class SelfConfigImpl(
     private val flags: FeatureFlags,
+    private val customPrompt: CustomPromptStore? = null,
 ) : SelfConfig {
-    override fun options(): List<SelfConfig.Option> = listOf(
-        SelfConfig.Option(KEY_PACE, "操作节奏", flags.operatingPace().name.lowercase(), listOf("fast", "standard", "human")),
-        SelfConfig.Option(KEY_MUTE, "干活时把被操作的 App 静音", onOff(flags.muteTarget()), ON_OFF),
-        SelfConfig.Option(KEY_THEME, "外观", flags.themeMode().name.lowercase(), listOf("system", "light", "dark")),
-        SelfConfig.Option(KEY_ACCENT, "强调色", flags.themeAccent().name.lowercase(), ACCENTS),
-        SelfConfig.Option(KEY_CAPSULE, "悬浮胶囊", flags.capsuleMode().name.lowercase(), listOf("off", "duringtasks", "always")),
-        SelfConfig.Option(KEY_KEEP_ON, "干活时屏幕常亮", onOff(flags.keepScreenOn()), ON_OFF),
-    )
+    override fun options(): List<SelfConfig.Option> = buildList {
+        add(SelfConfig.Option(KEY_ANTI_BAN, "防封保护", onOff(flags.antiBanProtection()), ON_OFF))
+        add(SelfConfig.Option(KEY_PACE, "操作节奏", flags.operatingPace().name.lowercase(), listOf("fast", "standard", "human")))
+        add(SelfConfig.Option(KEY_MUTE, "干活时把被操作的 App 静音", onOff(flags.muteTarget()), ON_OFF))
+        add(SelfConfig.Option(KEY_THEME, "外观", flags.themeMode().name.lowercase(), listOf("system", "light", "dark")))
+        add(SelfConfig.Option(KEY_ACCENT, "强调色", flags.themeAccent().name.lowercase(), ACCENTS))
+        add(SelfConfig.Option(KEY_CAPSULE, "悬浮胶囊", flags.capsuleMode().name.lowercase(), listOf("off", "duringtasks", "always")))
+        add(SelfConfig.Option(KEY_KEEP_ON, "干活时屏幕常亮", onOff(flags.keepScreenOn()), ON_OFF))
+        if (customPrompt != null) {
+            val cfg = customPrompt.config.value
+            val summary = if (!cfg.enabled) {
+                "off"
+            } else {
+                val mode = cfg.activePreset?.id ?: CustomPromptStore.CUSTOM_PRESET_ID
+                "on($mode,${cfg.customText.length}字): ${cfg.customText}"
+            }
+            add(SelfConfig.Option(KEY_CUSTOM_PROMPT, "自定义提示词（只读）", summary, emptyList()))
+        }
+    }
 
     override fun set(key: String, value: String): String? {
         val v = value.trim().lowercase()
@@ -35,6 +47,7 @@ class SelfConfigImpl(
             return null
         }
         return when (key) {
+            KEY_ANTI_BAN -> bool { flags.setAntiBanProtection(it) }
             KEY_PACE -> {
                 val pace = OperatingPace.entries.firstOrNull { it.name.equals(v, true) }
                     ?: return "operating pace is one of fast, standard, human"
@@ -61,6 +74,7 @@ class SelfConfigImpl(
                 null
             }
             KEY_KEEP_ON -> bool { flags.setKeepScreenOn(it) }
+            KEY_CUSTOM_PROMPT -> "custom_prompt is read-only; ask the user to edit it in Settings -> Custom Prompt"
             else -> "there is no such setting"
         }
     }
@@ -70,6 +84,7 @@ class SelfConfigImpl(
     private companion object {
         val ON_OFF = listOf("on", "off")
         const val ON_OFF_HINT = "value is on or off"
+        const val KEY_ANTI_BAN = "anti_ban_protection"
         const val KEY_PACE = "operating_pace"
         const val KEY_MUTE = "mute_apps"
         const val KEY_THEME = "appearance"
@@ -77,5 +92,6 @@ class SelfConfigImpl(
         val ACCENTS = ThemeAccent.entries.map { it.name.lowercase() }
         const val KEY_CAPSULE = "capsule"
         const val KEY_KEEP_ON = "keep_screen_on"
+        const val KEY_CUSTOM_PROMPT = "custom_prompt"
     }
 }

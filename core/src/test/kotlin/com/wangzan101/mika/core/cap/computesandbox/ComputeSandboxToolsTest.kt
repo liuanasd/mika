@@ -32,6 +32,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
@@ -325,6 +326,209 @@ class ComputeSandboxToolsTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun sessionIdsSanitizeColonsAndInvalidCharacters() {
+        assertEquals("p-proj_1", SandboxSessionIds.sanitize("p:proj_1"))
+        assertEquals("c-abc-123", SandboxSessionIds.sanitize("c:abc/123"))
+        assertEquals("default", SandboxSessionIds.sanitize("   "))
+        assertEquals("default", SandboxSessionIds.sanitize(":::"))
+    }
+
+    @Test
+    fun codeActPythonRunsAutoPullsArtifactsAndSanitizesSessionId() = runTest {
+        val local = PortableSandbox()
+        val chartBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x01, 0x02, 0x03)
+        val server = MockWebServer()
+        var seenExecSessionId: String? = null
+        var seenUploadSessionId: String? = null
+        var seenDownloadSessionId: String? = null
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                return when {
+                    request.path == "/files/upload" -> {
+                        val obj = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        seenUploadSessionId = obj["session_id"]?.jsonPrimitive?.content
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"ok":true,"path":"/workspace/.mika/py_1.py","size":40}""")
+                    }
+                    request.path == "/exec" -> {
+                        val body = request.body.readUtf8()
+                        val obj = Json.parseToJsonElement(body).jsonObject
+                        seenExecSessionId = obj["session_id"]?.jsonPrimitive?.content
+                        val cmd = obj["command"]?.jsonPrimitive?.content.orEmpty()
+                        val marker = Regex("__AURA_ARTIFACT_\\d+__").find(cmd)?.value ?: "__AURA_ARTIFACT_0__"
+                        val out = "sum=5050\\n$marker/workspace/out/plot.png\\n"
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"ok":true,"task_id":"t-py","status":"completed","stdout":"$out","stderr":"","exit_code":0,"timed_out":false,"duration_ms":30}""")
+                    }
+                    request.path?.startsWith("/files/download") == true -> {
+                        seenDownloadSessionId = request.requestUrl?.queryParameter("session_id")
+                        val b64 = Base64.getEncoder().encodeToString(chartBytes)
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"ok":true,"path":"out/plot.png","content_base64":"$b64","size":${chartBytes.size}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val provider = HttpCloudSandboxProvider(
+                baseUrlProvider = { baseUrl },
+                tokenProvider = { "token-valid-12345678" },
+                enabledAndHealthyCheck = { true },
+            )
+            val colonDispatcher = toolDispatcher(
+                FakeScreen(),
+                workspace = { "p:proj_99" },
+                computeSandbox = provider,
+            )
+            colonDispatcher.execute(Part.ToolCall("c-sid", "sandbox_exec", """{"command":"echo hi"}"""), ActionPass())
+            assertEquals("p-proj_99", seenExecSessionId)
+
+            val dispatcher = toolDispatcher(
+                FakeScreen(),
+                sandbox = local,
+                workspace = { "default" },
+                computeSandbox = provider,
+            )
+            val res = dispatcher.execute(
+                Part.ToolCall("c-py", "sandbox_run_python", """{"code":"print('sum=' + str(sum(range(101))))"}"""),
+                ActionPass(),
+            )
+            assertEquals("default", seenUploadSessionId)
+            assertEquals("default", seenExecSessionId)
+            assertEquals("default", seenDownloadSessionId)
+            assertEquals(true, res.content["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("sum=5050", res.content["stdout"]?.jsonPrimitive?.content)
+            val pulled = res.content["pulled_files"]?.jsonArray?.map { it.jsonPrimitive.content }
+            assertEquals(listOf("/workspace/out/plot.png"), pulled)
+            val localChart = File(local.workspaceDir("default"), "out/plot.png")
+            assertTrue(localChart.isFile)
+            assertArrayEquals(chartBytes, localChart.readBytes())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun editAppendPaginatedReadAndMetaToolsWorkCleanly() = runTest {
+        val remoteFiles = linkedMapOf("script.py" to "line1\nline2\nfoo = 1\nfoo = 2\nline5")
+        val server = MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                return when {
+                    request.path == "/health" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"status":"ready","isolation_mode":"docker","free_mem_mb":1500,"total_mem_mb":2048,"preinstalled_tools":["python3.11"]}""")
+                    request.path?.startsWith("/files/download") == true -> {
+                        val b64 = Base64.getEncoder().encodeToString(remoteFiles.getValue("script.py").toByteArray())
+                        MockResponse().setResponseCode(200).setBody("""{"ok":true,"path":"script.py","content_base64":"$b64","size":${b64.length}}""")
+                    }
+                    request.path == "/files/upload" -> {
+                        val obj = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        val path = obj["path"]!!.jsonPrimitive.content
+                        val decoded = String(Base64.getDecoder().decode(obj["content_base64"]!!.jsonPrimitive.content))
+                        remoteFiles[path] = decoded
+                        MockResponse().setResponseCode(200).setBody("""{"ok":true,"path":"/workspace/$path","size":${decoded.length}}""")
+                    }
+                    request.path == "/exec" -> {
+                        val cmd = Json.parseToJsonElement(request.body.readUtf8()).jsonObject["command"]!!.jsonPrimitive.content
+                        val decodedCmd = Regex("b64decode\\('([^']+)'\\)").find(cmd)?.groupValues?.get(1)
+                            ?.let { String(Base64.getDecoder().decode(it)) }
+                            ?: cmd
+                        val stdout = when {
+                            decodedCmd.contains("lstat") -> """[{"path":"script.py","size":30,"is_dir":false}]"""
+                            decodedCmd.contains("enumerate(fh,1)") -> """["script.py:3: foo = 1"]"""
+                            else -> "/dev/sda1 10G 2G 8G 20% /workspace\nscript.py"
+                        }
+                        MockResponse().setResponseCode(200).setBody(
+                            buildJsonObjectString(stdout),
+                        )
+                    }
+                    request.path == "/sandbox/reset" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"ok":true,"status":"reset"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val provider = HttpCloudSandboxProvider(
+                baseUrlProvider = { baseUrl },
+                tokenProvider = { "token-valid-12345678" },
+                enabledAndHealthyCheck = { true },
+            )
+            val dispatcher = toolDispatcher(FakeScreen(), computeSandbox = provider)
+
+            // Ambiguous match without replaceAll -> fails cleanly
+            val amb = dispatcher.execute(
+                Part.ToolCall("e1", "sandbox_edit_file", """{"path":"script.py","oldText":"foo","newText":"bar"}"""),
+                ActionPass(),
+            )
+            assertEquals(false, amb.content["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("ambiguous_match", amb.content["error"]?.jsonPrimitive?.content)
+
+            // Unique replacement -> succeeds
+            val uniq = dispatcher.execute(
+                Part.ToolCall("e2", "sandbox_edit_file", """{"path":"script.py","oldText":"foo = 1","newText":"bar = 1"}"""),
+                ActionPass(),
+            )
+            assertEquals(true, uniq.content["ok"]?.jsonPrimitive?.booleanOrNull)
+
+            // Append write
+            val app = dispatcher.execute(
+                Part.ToolCall("w1", "sandbox_write_file", """{"path":"script.py","content":"\nline6","append":true}"""),
+                ActionPass(),
+            )
+            assertEquals(true, app.content["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(remoteFiles.getValue("script.py").endsWith("line6"))
+
+            // Paginated read
+            val rd = dispatcher.execute(
+                Part.ToolCall("r1", "sandbox_read_file", """{"path":"script.py","offsetLine":2,"limitLines":2}"""),
+                ActionPass(),
+            )
+            assertEquals(true, rd.content["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("line2\nbar = 1", rd.content["content"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(6), rd.content["total_lines"])
+
+            // List / Search / Info / Reset
+            val ls = dispatcher.execute(Part.ToolCall("l1", "sandbox_list_files", "{}"), ActionPass())
+            assertEquals(true, ls.content["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(1, ls.content["entries"]?.jsonArray?.size)
+
+            val sr = dispatcher.execute(Part.ToolCall("s1", "sandbox_search_files", """{"pattern":"bar"}"""), ActionPass())
+            assertEquals(JsonPrimitive(1), sr.content["count"])
+
+            val info = dispatcher.execute(Part.ToolCall("i1", "sandbox_workspace_info", "{}"), ActionPass())
+            assertEquals("docker", info.content["isolation_mode"]?.jsonPrimitive?.content)
+
+            val rst = dispatcher.execute(Part.ToolCall("x1", "sandbox_reset_session", "{}"), ActionPass())
+            assertEquals("reset", rst.content["status"]?.jsonPrimitive?.content)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    private fun buildJsonObjectString(stdout: String): String =
+        kotlinx.serialization.json.buildJsonObject {
+            put("ok", JsonPrimitive(true))
+            put("task_id", JsonPrimitive("t-1"))
+            put("status", JsonPrimitive("completed"))
+            put("stdout", JsonPrimitive(stdout))
+            put("stderr", JsonPrimitive(""))
+            put("exit_code", JsonPrimitive(0))
+            put("timed_out", JsonPrimitive(false))
+            put("duration_ms", JsonPrimitive(5))
+        }.toString()
 
     /** Cross-platform test SandboxPort that avoids POSIX-only file view errors on Windows NTFS. */
     private class PortableSandbox : SandboxPort {

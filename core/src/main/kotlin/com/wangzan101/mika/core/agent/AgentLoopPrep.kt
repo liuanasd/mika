@@ -84,7 +84,12 @@ internal suspend fun AgentLoop.prepareHistory(opening: LoopOpening): LoopHistory
         if (c.isNotEmpty()) emit(RunEvent.State(now(), APP_CANDIDATES_STATE, c.joinToString(",") { it.pkg }))
     }
     openingMark("candidates")
-    val index = if (skills != null && recommendSkills) GuideRecommender.index(skills, opening.task) else null
+    val index = if (skills != null && recommendSkills) {
+        listOfNotNull(
+            GuideRecommender.matchedSkillBodies(skills, opening.task),
+            GuideRecommender.index(skills, opening.task),
+        ).joinToString("\n\n").ifEmpty { null }
+    } else null
     val start = ctx.start(
         opening.task, priorTurns = opening.context?.let { (it.parts.single() as Part.Text).text }?.let { prior ->
             // 之前几轮读到的东西查得到时说一句(只在有记过运行的轮次、提供了 history_read 时)

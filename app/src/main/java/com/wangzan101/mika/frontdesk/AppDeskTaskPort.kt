@@ -66,6 +66,7 @@ class AppDeskTaskPort(
     private val notStarted: () -> String,
     private val interrupted: () -> String,
     private val startTimeoutMs: Long = DESK_START_TIMEOUT_MS,
+    private val startWithMode: ((words: String, conversationId: String, brief: String?, mode: String?) -> Unit)? = null,
 ) : DeskTaskPort {
     /** [adopted]:不是这里派的,是重开会话时接回的;它在不在服务里只看服务那份,不当成刚派出的占位。 */
     private class Followed(
@@ -84,6 +85,9 @@ class AppDeskTaskPort(
 
     override fun dispatch(words: String, note: String, parentConversation: String): DispatchOutcome =
         startIn(openChild(parentConversation), words, note)
+
+    override fun dispatch(words: String, note: String, parentConversation: String, mode: String?): DispatchOutcome =
+        startIn(openChild(parentConversation), words, note, mode)
 
     /** 文件放进子会话的工作区期间不占这把锁(复制可能要一会儿),放好了才按此刻的并行情况开始或排队。 */
     override suspend fun dispatchWithFiles(parentConversation: String, prepare: suspend (child: String) -> String?): DispatchOutcome {
@@ -110,12 +114,17 @@ class AppDeskTaskPort(
 
     /** 在子会话 [child] 里开始(或排上队)这件活;没交给任务服务时删掉子会话。 */
     @Synchronized
-    private fun startIn(child: String, words: String, note: String): DispatchOutcome {
+    private fun startIn(child: String, words: String, note: String, mode: String? = null): DispatchOutcome {
         val outcome = predict(child)
         val entry = Followed(MutableStateFlow(TaskState.Idle), (outcome as? DispatchOutcome.Queued)?.position)
         followed[child] = entry
         try {
-            start(words, child, note.trim().takeWhole(DESK_NOTE_MAX_CHARS).ifBlank { null })
+            val cleanedBrief = note.trim().takeWhole(DESK_NOTE_MAX_CHARS).ifBlank { null }
+            if (mode != null && startWithMode != null) {
+                startWithMode.invoke(words, child, cleanedBrief, mode)
+            } else {
+                start(words, child, cleanedBrief)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

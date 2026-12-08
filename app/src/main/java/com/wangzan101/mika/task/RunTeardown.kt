@@ -61,7 +61,7 @@ internal class RunTeardown(
     private val env: TaskEnvironment,
     private val memoryRuntime: MemoryRuntime,
     private val snapshot: () -> TaskModelSnapshot?,
-    private val routeStore: FileRouteStore,
+    private val routeStore: com.wangzan101.mika.core.learn.replay.RouteStore,
     private val workflowAttemptId: () -> String?,
     private val noticeTainted: () -> Boolean,
     private val provenance: () -> RunProvenance,
@@ -173,13 +173,18 @@ internal class RunTeardown(
             else -> ""
         }
         val joinedSteers = state._steers.value.filter { it.state == SteerState.Joined }.map { it.text }
-        val cleanUtterances = (k.utterances?.all.orEmpty() + joinedSteers).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val cleanUtterances = (listOf(goal) + k.utterances?.all.orEmpty() + joinedSteers)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
         if (!noticeTainted() && !k.agent.carriedObserved && cleanUtterances.isNotEmpty()) {
             memoryRuntime.schedulePortraitDistill(
                 conversationId = conversationId,
                 userUtterances = cleanUtterances,
                 finalSummary = summaryText,
                 model = k.light ?: k.model,
+                immediate = true,
+                source = "task_teardown",
             )
         }
         if (!noticeTainted()) {

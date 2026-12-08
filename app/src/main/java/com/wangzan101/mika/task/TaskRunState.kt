@@ -148,7 +148,15 @@ internal class TaskRunState(
         addShared(SharedFile(s.savedAs.substringAfterLast('/'), s.bytes, s.savedAs, s.uri))
     }
 
-    fun clearTakeoverStage() { _takeoverStage.value = Takeover.Stage.None }
+    internal fun setTakeoverStage(stage: Takeover.Stage) {
+        _takeoverStage.value = stage
+        service.taskState.refreshGlobalBanner()
+    }
+
+    fun clearTakeoverStage() {
+        _takeoverStage.value = Takeover.Stage.None
+        service.taskState.refreshGlobalBanner()
+    }
 
     fun draftText(): String? = (_state.value as? TaskState.Running)?.preview?.takeIf(String::isNotBlank)
 

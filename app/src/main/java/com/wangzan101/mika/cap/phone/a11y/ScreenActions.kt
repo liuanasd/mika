@@ -44,7 +44,7 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         val gp = screen.currentGesturePacing()
         val touchFallback: suspend (AndroidScreen.EventClock) -> Boolean = { clock ->
             clock.mark()
-            screen.touch(gp.within(rect.left, rect.top, rect.right, rect.bottom))
+            screen.touchViaShellFirst(gp.within(rect.left, rect.top, rect.right, rect.bottom))
         }
         val outward = ClickFallback.mayBeOutward(ScreenReader.labelOf(node), node.viewIdResourceName) ||
             (target != null && ClickFallback.mayBeOutward(ScreenReader.labelOf(target), target.viewIdResourceName))
@@ -56,7 +56,7 @@ internal class ScreenActions(private val screen: AndroidScreen) {
             }
             val tapPt = if (!freshRect.isEmpty) freshRect.centerX() to freshRect.centerY() else rect.centerX() to rect.centerY()
             clock.mark()
-            screen.tapAt(tapPt.first, tapPt.second)
+            screen.touchViaShellFirst(tapPt)
         }
         if (target == null) return@withContext screen.verified(
             relocatedTo = relocatedTo,
@@ -101,7 +101,7 @@ internal class ScreenActions(private val screen: AndroidScreen) {
                 val (safeX, safeY) = if (screen.mainScreenMode) {
                     OverlayExclusion.sanitizeMainScreenPoint(screen.a11y, x, rawNudgedY, screen.screenWidth, screen.screenHeight)
                 } else x to rawNudgedY
-                screen.tapAt(safeX, safeY)
+                screen.touchViaShellFirst(safeX to safeY)
             },
         ) { screen.tapAt(x, y) }
     }

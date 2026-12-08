@@ -1,0 +1,1 @@
+Inspect the remote compute sandbox runtime health, isolation mode (gVisor/Docker), available memory, network state, preinstalled packages, current sanitized session ID, and workspace disk/file summary.

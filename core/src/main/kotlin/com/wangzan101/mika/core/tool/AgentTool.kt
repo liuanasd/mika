@@ -30,7 +30,7 @@ enum class Verb {
     SetAlarm, SetTimer, ShowAlarms, AddCalendarEvent, BulkAddCalendarEvents, SetWheel,
     Navigate, ReadPage, EvaluateJs, SiteCommand, Tabs, Downloads, Upload, SiteMode, Script, Interact, Capture, WaitFor, KeepOpen,
     RunCommand, RunBundledScript, PluginScript, ReadFile, WriteFile, SearchFiles, ShareFile, ViewImage, ListFolderFiles,
-    SandboxExec, SandboxWriteFile, SandboxReadFile, SandboxSyncFromPhone, SandboxPullToPhone,
+    SandboxExec, SandboxRunPython, SandboxWriteFile, SandboxEditFile, SandboxReadFile, SandboxListFiles, SandboxSearchFiles, SandboxWorkspaceInfo, SandboxResetSession, SandboxSyncFromPhone, SandboxPullToPhone,
     EditFile, ListFiles, JobStatus, JobOutput, JobStop,
     ListDeviceFiles, CopyDeviceFile, CopyMediaToWorkspace, SearchDeviceFiles, ListDeviceDirectoryHints, UpdateDeviceDirectoryDescription,
     AudioGenerate, AudioSave, AudioTranscribe, Speak,

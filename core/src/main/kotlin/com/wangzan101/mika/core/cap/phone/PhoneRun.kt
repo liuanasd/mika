@@ -3,6 +3,7 @@ package com.wangzan101.mika.core.cap.phone
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
+import com.wangzan101.mika.core.run.isSteerPending
 import com.wangzan101.mika.core.run.waitOrSteer
 import com.wangzan101.mika.core.tool.failCode
 import com.wangzan101.mika.core.tool.ArgError
@@ -65,6 +66,11 @@ internal object PhoneRun : PhoneTool {
             val op = command.string("op") ?: throw ArgError("commands[$index].op", "required")
             if (op !in setOf("launch", "tap", "type", "clear", "scroll", "swipe", "key", "back", "wait", "assert", "observe"))
                 throw ArgError("commands[$index].op", "unknown operation")
+            if (isSteerPending()) {
+                stop = SKIPPED_FOR_NEW_MESSAGE
+                steps += row(index, op, false, stop, executed = false)
+                break
+            }
             val whenText = command.string("whenText")
             if (whenText != null && !hasText(ctx, whenText)) {
                 stop = "condition_unmet"
@@ -158,12 +164,19 @@ internal object PhoneRun : PhoneTool {
             if (content["captureError"] != null || screen?.get("captureError") != null) { stop = "display_capture_unavailable"; break }
             if (screen?.get("imageReason") != null) { stop = "screen_needs_review"; break }
         }
-        val last = run(sub, ctx, commands.size, "phone_list_elements", JsonObject(emptyMap()))
-        if (last.content["ok"] == JsonPrimitive(true)) finalScreen = last.content
-        else if (stop == null) stop = "final_read_failed"
+        if (stop != SKIPPED_FOR_NEW_MESSAGE && !isSteerPending()) {
+            val last = run(sub, ctx, commands.size, "phone_list_elements", JsonObject(emptyMap()))
+            if (last.content["ok"] == JsonPrimitive(true)) finalScreen = last.content
+            else if (stop == null) stop = "final_read_failed"
+        }
         return ToolExecution(buildJsonObject {
             put("ok", stop == null)
-            stop?.let { put("error", "phone_run_stopped"); put("reason", it); put("recoverable", true) }
+            stop?.let {
+                put("error", if (it == SKIPPED_FOR_NEW_MESSAGE) SKIPPED_FOR_NEW_MESSAGE else "phone_run_stopped")
+                put("reason", it)
+                put("recoverable", true)
+                if (it == SKIPPED_FOR_NEW_MESSAGE) put("counts_as_failure", false)
+            }
             put("completed", steps.count { it["ok"] == JsonPrimitive(true) })
             put("total", commands.size)
             put("steps", JsonArray(steps))

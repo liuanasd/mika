@@ -37,7 +37,7 @@ sealed interface GlobalBannerState {
     ) : GlobalBannerState
 }
 
-enum class AlertKind { Error, TakeoverNeeded, Paused, VirtualDisplayBlank, ConfirmationNeeded }
+enum class AlertKind { Error, TakeoverNeeded, TakeoverActive, Paused, VirtualDisplayBlank, ConfirmationNeeded }
 
 /** 纯函数状态归约：根据当前任务、接管阶段与虚拟屏白屏信号推导出全局顶部状态栏显示状态。 */
 object GlobalBannerReducer {
@@ -72,6 +72,16 @@ object GlobalBannerReducer {
                 conversationId = conversationId,
                 retryGoal = goal,
                 blankPackage = blankPackage,
+            )
+        }
+        if (takeoverStage == Takeover.Stage.HandedOver) {
+            val detail = (state as? TaskState.WaitingTakeover)?.message?.takeIf { it.isNotBlank() }
+                ?: "完成手动操作后点击继续"
+            return GlobalBannerState.Alert(
+                kind = AlertKind.TakeoverActive,
+                title = "等待你处理",
+                detail = detail,
+                conversationId = conversationId,
             )
         }
         if (takeoverStage == Takeover.Stage.Waiting || state is TaskState.WaitingTakeover) {

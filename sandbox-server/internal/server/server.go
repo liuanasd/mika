@@ -147,6 +147,21 @@ func NewHandler(token string, rt runtime.SandboxRuntime) http.Handler {
 		})
 	})
 
+	mux.HandleFunc("GET /files/list", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		sessionID := q.Get("session_id")
+		relPath := q.Get("path")
+		entries, err := rt.ListFiles(sessionID, relPath)
+		if err != nil {
+			writeFSErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"entries": entries,
+		})
+	})
+
 	mux.HandleFunc("POST /sandbox/reset", func(w http.ResponseWriter, r *http.Request) {
 		var req resetRequest
 		if r.Body != nil {

@@ -36,15 +36,20 @@ internal class EachRunner(
         scroll: suspend () -> Unit,
         doItem: suspend (EachCursor.Item) -> Boolean,
         maxItems: Int = MAX_ITEMS,
+        shouldStop: suspend () -> Boolean = { false },
     ): Summary {
         val cursor = ScrollCursor(role, text)
         val outcomes = mutableListOf<Outcome>()
         var justScrolled = false
         while (outcomes.size < maxItems) {
+            if (shouldStop()) break
             val elements = read()
+            if (shouldStop()) break
             when (val s = cursor.advance(elements, justScrolled)) {
                 is ScrollCursor.Step.DoNext -> {
+                    if (shouldStop()) break
                     val ok = doItem(s.item)
+                    if (shouldStop()) break
                     outcomes += Outcome(s.item.contentKey, ok)
                     if (ok || onError == OnError.Skip) {
                         cursor.finish(s.item)
@@ -53,7 +58,11 @@ internal class EachRunner(
                         return Summary(outcomes.count { it.ok }, outcomes.count { !it.ok }, s.item.contentKey, outcomes)
                     }
                 }
-                ScrollCursor.Step.Scroll -> { scroll(); justScrolled = true }
+                ScrollCursor.Step.Scroll -> {
+                    if (shouldStop()) break
+                    scroll()
+                    justScrolled = true
+                }
                 ScrollCursor.Step.End -> return Summary(outcomes.count { it.ok }, outcomes.count { !it.ok }, null, outcomes)
             }
         }

@@ -43,6 +43,7 @@ class DeskRegistry(
     private val clock: () -> Long = System::currentTimeMillis,
     context: CoroutineContext = Dispatchers.Default,
     private val crossSession: (suspend (conversationId: String, lastUserText: String) -> String?)? = null,
+    private val userConfig: (() -> String?)? = null,
 ) {
     constructor(app: MikaApp) : this(app, CoroutineScope(SupervisorJob() + Dispatchers.Default))
 
@@ -58,14 +59,53 @@ class DeskRegistry(
             scope,
             { tr(R.string.desk_task_not_started) },
             { tr(R.string.task_interrupted) },
+            startWithMode = { words, child, brief, mode ->
+                val execMode = if (mode == "sandbox" && app.computeSandbox.activeProviderOrNull() != null) {
+                    com.wangzan101.mika.core.run.ExecutionMode.ComputeSandbox
+                } else {
+                    com.wangzan101.mika.core.run.ExecutionMode.VirtualDisplay
+                }
+                TaskService.start(app, words, child, brief = brief, executionMode = execMode)
+            },
         ),
         DeskNotifier(app.conversations) { DeskNotifier.post(app, it) },
         AppDeskMemory(
             { app.memory.settings().switches.value.useMemory },
             { app.memory.store().let { it.reloadIfNeeded(); it.items.value } },
         )::recall,
-        // 严格会话隔离：新开或当前会话默认不自动串入其他会话的原始聊天记录与结果，仅按当前会话 + 长期用户肖像独立运行。
-        crossSession = null,
+        crossSession = { cid, lastText ->
+            if (!app.memory.settings().switches.value.useMemory) {
+                null
+            } else {
+                com.wangzan101.mika.chat.AppCrossSessionStore(app.conversations, app.taskState)
+                    .recallForDesk(cid, lastText)
+            }
+        },
+        userConfig = {
+            val customCfg = app.customPrompt.config.value
+            val antiBanOn = com.wangzan101.mika.settings.FeatureFlags.get(app).antiBanProtection()
+            buildString {
+                if (customCfg.enabled) {
+                    append("自定义提示词：已启用（${customCfg.modeLabel}，${customCfg.customText.length}字）\n")
+                    append("自定义提示词原文：${customCfg.customText}")
+                } else {
+                    append("自定义提示词：未启用（当前为空）")
+                }
+                append("\n防封保护：${if (antiBanOn) "已开启" else "已关闭"}")
+                val sbCfg = app.computeSandbox.config.value
+                val sbReady = sbCfg.enabled && sbCfg.verified
+                append("\n远程计算沙盒：${if (sbReady) "已就绪（可传 mode=\"sandbox\" 直接运行 Python/图表/数据分析）" else "未配置"}")
+                val portrait = runCatching { app.memory.portraitPromptText() }.getOrNull()
+                if (!portrait.isNullOrBlank()) {
+                    append("\n用户长期肖像（实时）：\n").append(portrait)
+                }
+                val skills = runCatching { app.memory.skills().list() }.getOrNull().orEmpty()
+                if (skills.isNotEmpty()) {
+                    append("\n已掌握个人技能（${skills.size}个）：")
+                    append(skills.take(8).joinToString("、") { "${it.name}(${it.status.name})" })
+                }
+            }
+        },
     )
 
     private val root = SupervisorJob()
@@ -97,6 +137,7 @@ class DeskRegistry(
             { desk(conversationId).active.value },
             memory,
             crossSession?.let { cs -> { text -> cs(conversationId, text) } },
+            userConfig,
         )
 
     /**

@@ -92,7 +92,7 @@ class RunLearning(
     private val extractor: MemoryExtractor?,
     private val drafter: SkillDrafter?,
     private val ids: () -> String,
-    /** 评测钩子:草稿起好直接收下(训练轮)。 */
+    /** 评测钩子:草稿起好直接静默收下(训练轮)。 */
     private val autoApprove: Boolean = false,
     private val yieldToForeground: suspend () -> Unit = {},
     private val appDrafter: AppKnowledgeDrafter? = null,
@@ -177,20 +177,33 @@ class RunLearning(
         // 照着个人技能做成的只记一次结果,不再起草;只是读过、没照着做的不挡起草(这次是自己办成的)
         val followed = used.firstOrNull().takeIf { SkillOutcomes.resultOf(a.end, a.outcome) == SkillResult.verified }
         val done = a.end as? TaskState.Succeeded
-        if (Eligibility.check(events, followed, a.tools, done = LearnGate.done(a.end, a.outcome)) != null) return null
+        val skipReason = Eligibility.check(events, followed, a.tools, done = LearnGate.done(a.end, a.outcome), minActions = 3)
+        if (skipReason != null) {
+            safeLog("draft skipped: $skipReason")
+            return null
+        }
         val r = guarded(null) {
             yieldToForeground()
             d.draft(DraftInput(runId, a.goal, done?.answer.orEmpty(), done?.sources.orEmpty(), events, a.toolNames, a.tools, userGuidance = a.userSteers), skills, catalog)
         }
-        val draft = r as? DraftResult.Draft ?: return null
+        val draft = r as? DraftResult.Draft ?: run {
+            safeLog("draft dropped: $r")
+            return null
+        }
         // 是对一份待确认草稿的更新:写回那份草稿,不另起一份
         val id = draft.replacesPending ?: ids()
         guarded(Unit) { skills.putPending(id, draft.skill) }
+        val description = FrontMatter.parse(draft.skill.markdown).first["description"] as? String ?: draft.skill.name
         if (autoApprove) {
             guarded(null) { skills.approve(id) }
             return null
         }
-        val description = FrontMatter.parse(draft.skill.markdown).first["description"] as? String ?: draft.skill.name
+        if (switches.autoApproveSkills && !SkillDrafter.isHighRisk(draft.skill)) {
+            val approved = guarded(null) { skills.approve(id) }
+            if (approved != null) {
+                return SkillNote("已自动学会技能「${approved.name}」（试用中，可在记忆与技能页管理）")
+            }
+        }
         return SkillNote(tr(R.string.skill_learned, description), draftId = id)
     }
 
@@ -219,12 +232,22 @@ class RunLearning(
         val draft = r as? DraftResult.Draft ?: return null
         val id = draft.replacesPending ?: ids()
         guarded(Unit) { skills.putPending(id, draft.skill) }
+        val description = FrontMatter.parse(draft.skill.markdown).first["description"] as? String ?: draft.skill.name
         if (autoApprove) {
             guarded(null) { skills.approve(id) }
             return null
         }
-        val description = FrontMatter.parse(draft.skill.markdown).first["description"] as? String ?: draft.skill.name
+        if (switches.autoApproveSkills && !SkillDrafter.isHighRisk(draft.skill)) {
+            val approved = guarded(null) { skills.approve(id) }
+            if (approved != null) {
+                return SkillNote("已自动学会技能「${approved.name}」（试用中，可在记忆与技能页管理）")
+            }
+        }
         return SkillNote(tr(R.string.skill_learned, description), draftId = id)
+    }
+
+    private fun safeLog(msg: String) {
+        runCatching { android.util.Log.i("MikaSkill", msg) }
     }
 
     /** 这次动过手、有知识条目的每个 App 各判一次;同一个 App 已有待确认的修订就不再起草。 */

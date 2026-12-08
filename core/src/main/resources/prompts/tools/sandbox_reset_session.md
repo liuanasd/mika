@@ -1,0 +1,1 @@
+Reset the current remote compute sandbox session container and clear its /workspace files. Only use when the environment is broken, polluted, or the user explicitly asks for a clean workspace.

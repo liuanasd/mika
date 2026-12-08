@@ -85,6 +85,18 @@ data class SandboxCheckReport(
     val errorSummary: String? = null,
 )
 
+/** 将 WorkspaceKey / ConversationId 等清洗为仅含 `[A-Za-z0-9_-]` 的安全沙盒会话编号（解决 `p:xxx` 含冒号触发 HTTP 400 的问题）。 */
+object SandboxSessionIds {
+    private val INVALID_CHARS = Regex("[^A-Za-z0-9_-]")
+
+    fun sanitize(raw: String): String {
+        val cleaned = INVALID_CHARS.replace(raw.trim().replace(':', '-'), "-")
+            .trim('-')
+            .take(64)
+        return cleaned.ifEmpty { "default" }
+    }
+}
+
 /**
  * 可插拔计算沙盒提供方抽象：
  * - [DisabledProvider]：未启用；

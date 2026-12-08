@@ -21,6 +21,9 @@ class SteerSignal internal constructor(internal val pending: StateFlow<Boolean>)
 /** 撤掉的调用给模型的错误码:这次什么也没做(等待被截断、动作之前的停留没走完),先读用户的新话。 */
 const val SKIPPED_FOR_NEW_MESSAGE = "skipped_for_new_message"
 
+/** 当前运行协程上是否已有待处理的用户插话。 */
+suspend fun isSteerPending(): Boolean = coroutineContext[SteerSignal]?.pending?.value == true
+
 /**
  * 跑一段撤掉也什么都不丢的 [block]:用户插话已在等或在它进行中到达,就撤掉它、返回 null;否则返回它的结果。
  * 不在运行里(没有 [SteerSignal])时照常跑完。

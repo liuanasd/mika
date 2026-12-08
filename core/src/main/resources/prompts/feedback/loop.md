@@ -173,7 +173,7 @@ The user approved this once. Do this one action right away, without tapping anyt
 No answer came within the time limit.
 
 ## handback_note
-Getting the phone back only means control was returned; it does not mean the step succeeded. Read the current screen first to check the result, then continue or report.
+用户已完成手动处理，请先观察当前最新屏幕再继续原任务。Getting the phone back only means control was returned; previous screen snapshots and refs have been invalidated. Read the current screen first (observe) to inspect the latest state before taking the next action or concluding.
 
 ## no_handback_note
 There was no handback. Do not say the user took care of it; report how the takeover ended as it is, and try another way or end if needed.

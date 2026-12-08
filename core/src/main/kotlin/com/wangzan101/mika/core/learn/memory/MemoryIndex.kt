@@ -58,8 +58,13 @@ class MemoryIndex(private val items: List<MemoryItem>) {
     private val lengths = docs.map { d -> d.values.sum() }
     private val keywordTerms: List<Set<String>> = items.map { it.keywords.flatMap { k -> Tokenize.terms(k.lowercase()) }.toSet() }
 
-    /** 按分数从高到低。 */
-    fun search(query: String, limit: Int, includePending: Boolean = false): List<Pair<MemoryItem, Double>> {
+    /** 按分数从高到低（融合 BM25 + 复用次数 + 近期活跃权重 + 置顶加成）。 */
+    fun search(
+        query: String,
+        limit: Int,
+        includePending: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Pair<MemoryItem, Double>> {
         val eligible = items.indices.filter { includePending || items[it].status == MemoryStatus.active }
         if (eligible.isEmpty() || limit <= 0) return emptyList()
         val corpus = max(eligible.size, MIN_CORPUS).toDouble()
@@ -86,11 +91,16 @@ class MemoryIndex(private val items: List<MemoryItem>) {
                 (multi.size == 1 && df.getValue(multi.single()) == 1 && multi.single() in keywordTerms[i])
             if (!relevant) return@mapNotNull null
             val norm = K1 * (1 - B + B * lengths[i] / avgLen.coerceAtLeast(1.0))
-            val score = matched.sumOf { t ->
+            val baseScore = matched.sumOf { t ->
                 val tf = doc.getValue(t)
                 idf.getValue(t) * tf * (K1 + 1) / (tf + norm)
             }
-            items[i] to score
+            val item = items[i]
+            val useBoost = 1.0 + 0.15 * ln(1.0 + item.useCount.coerceAtLeast(0).toDouble())
+            val ageDays = ((nowMs - (item.lastUsedAt ?: item.updatedAt)).coerceAtLeast(0L)).toDouble() / DAY_MS
+            val recencyBoost = 0.75 + 0.25 * kotlin.math.exp(-ageDays / 60.0)
+            val pinBoost = if (item.pinned) 1.15 else 1.0
+            item to (baseScore * useBoost * recencyBoost * pinBoost)
         }.sortedByDescending { it.second }.take(limit)
     }
 
@@ -99,6 +109,7 @@ class MemoryIndex(private val items: List<MemoryItem>) {
         const val B = 0.75
         const val KEYWORD_TF = 2
         const val MIN_CORPUS = 50
+        private const val DAY_MS = 86_400_000.0
         // 只作用于查询词:口头的虚词两字组合,几乎每句话都有,不能单凭它们算相关
         val STOP_TERMS = setOf(
             "帮我", "给我", "一下", "我的", "不要", "这个", "那个", "可以", "一个", "用户",

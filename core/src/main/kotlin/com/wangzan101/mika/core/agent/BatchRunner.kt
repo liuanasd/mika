@@ -2,6 +2,7 @@ package com.wangzan101.mika.core.agent
 
 import com.wangzan101.mika.core.screen.observation.Observation
 import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
+import com.wangzan101.mika.core.run.waitOrSteer
 import com.wangzan101.mika.core.safety.guard.OperationGuards
 import com.wangzan101.mika.core.safety.guard.GuardVerdict
 import com.wangzan101.mika.core.action.ActionExecutor
@@ -92,12 +93,17 @@ class BatchRunner(
             return Stop(i, NEW_MESSAGE, skipped.first(), executed = false, rest = skipped.drop(1))
         }
         for ((i, s) in steps.withIndex()) {
-            if (i > 0 && steerWaiting()) {
+            if (steerWaiting()) {
                 stop = skipFrom(i)
                 break
             }
             // 上一步的界面还在变时判定会读到过渡画面,expect 也会误判
-            if (i > 0) tools.settle(SETTLE_MS)
+            if (i > 0) {
+                if (waitOrSteer { tools.settle(SETTLE_MS); Unit } == null || steerWaiting()) {
+                    stop = skipFrom(i)
+                    break
+                }
+            }
             val out = executor.run(Part.ToolCall("$callId.${i + 1}", s.tool, s.argsJson), Origin.Batch(step))
             val before = out.before
             note(s, null, before)

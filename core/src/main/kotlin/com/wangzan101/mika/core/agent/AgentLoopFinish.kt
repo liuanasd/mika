@@ -65,7 +65,7 @@ internal suspend fun AgentLoop.routedOrRedirect(
  * 接着才是插话,模型下一次看到的和用户看到的一样。没看到字、或没有插话时什么也不记。
  * 思考内容和半截工具调用本来就不在 preview 里。界面上的那段字在这里清掉,改由 `reply_interrupted` 事件挂到插话上方。
  */
-internal suspend fun AgentLoop.keepInterrupted(history: MutableList<Message>, inbox: RunInbox?, step: Int) {
+internal suspend fun AgentLoop.keepInterrupted(history: MutableList<Message>, inbox: RunInbox?, step: Int): Boolean {
     val steers = inbox?.takeSteers().orEmpty()
     interruptedStep = step
     val current = _state.value as? TaskState.Running
@@ -75,7 +75,7 @@ internal suspend fun AgentLoop.keepInterrupted(history: MutableList<Message>, in
         history += Message(Role.Assistant, listOf(Part.Text(partial)), Author.Mika)
         emit(RunEvent.State(now(), "reply_interrupted", RunEvent.clip(Redactor.text(partial))))
     }
-    appendSteers(history, steers)
+    return appendSteers(history, steers)
 }
 
 /**

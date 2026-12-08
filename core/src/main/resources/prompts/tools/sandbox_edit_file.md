@@ -1,0 +1,1 @@
+Edit an existing UTF-8 file inside the remote compute sandbox's /workspace by exact search-and-replace (`oldText` -> `newText`, optional `replaceAll`). Safer and cheaper than rewriting entire long scripts with `sandbox_write_file`.

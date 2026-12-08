@@ -128,6 +128,21 @@ class MemoryViewModel(
     fun add(kind: MemoryKind, content: String, keywords: List<String>) =
         report(store.add(kind, content, keywords, MemorySource("manual", atMs = clock())).exceptionOrNull())
 
+    fun compactMemories() {
+        val res = store.compactNow()
+        val msg = res.fold(
+            onSuccess = { r ->
+                if (!r.changed) {
+                    "当前 ${r.afterCount} 条记忆已很紧凑，无需压缩"
+                } else {
+                    "已整理压缩：合并 ${r.mergedDuplicates} 条重复，清理 ${r.prunedStale} 条过期，剩余 ${r.afterCount} 条"
+                }
+            },
+            onFailure = { "整理压缩失败：${it.message ?: "存储暂不可用"}" },
+        )
+        local.update { it.copy(message = msg) }
+    }
+
     fun requestClear() = local.update { it.copy(clearStage = 1) }
     fun cancelClear() = local.update { it.copy(clearStage = 0) }
     fun confirmClear() {

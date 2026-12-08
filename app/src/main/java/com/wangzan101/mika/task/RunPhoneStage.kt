@@ -67,7 +67,12 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     // 在 App 里操作的节奏(设置 › 任务运行,未覆盖的 App 跟随全局;评测、真机验收按钩子覆盖,
     // 钩子设了档位时按应用覆盖不参与——评测要的是确定)
     val hooked = env.evalHooks.operatingPace
-    val pace = AppPacePlan(hooked ?: FeatureFlags.get(service).operatingPace(), if (hooked == null) FeatureFlags.get(service).appPaceOverrides() else emptyMap())
+    val flags = FeatureFlags.get(service)
+    val pace = AppPacePlan(
+        global = hooked ?: flags.operatingPace(),
+        overrides = if (hooked == null) flags.appPaceOverrides() else emptyMap(),
+        antiBanEnabled = if (hooked == null) flags.antiBanProtection() else false,
+    )
     // 助手是否连着;没接上手机之前当作连着(网页、沙箱的步骤不看它)
     val shellUp = MutableStateFlow(true)
     val states = DeviceStateWatcher(
@@ -237,13 +242,13 @@ internal suspend fun TaskRun.connectPhone(a: RunAssembly, appAccess: com.wangzan
         clipSaved = { original, ours -> recovery.saveClip(original, ours) },
         handedOver = { handoverRef?.handedOver == true },
         pacing = if (pace.global == com.wangzan101.mika.core.cap.phone.OperatingPace.FAST) fastGesture else humanGesture,
-        // 预置 careful(HUMAN) App 优先走真实触摸与滑动手势,并保留完整真人按压/落指节奏
-        preferTouchGesture = { pkg -> pace.of(pkg) == com.wangzan101.mika.core.cap.phone.OperatingPace.HUMAN },
+        // 防封开启或 preset careful(HUMAN) App 优先走真实触摸与滑动手势,并保留完整真人按压/落指节奏
+        preferTouchGesture = { pkg -> pace.preferTouchGesture(pkg) },
         gesturePacingFor = { pkg ->
-            if (pace.of(pkg) == com.wangzan101.mika.core.cap.phone.OperatingPace.FAST) fastGesture else humanGesture
+            if (!pace.antiBanEnabled && pace.of(pkg) == com.wangzan101.mika.core.cap.phone.OperatingPace.FAST) fastGesture else humanGesture
         },
-        // 打字一段一段出来;限制浏览快慢的 App(设置里像人/覆盖)打得更慢
-        typing = { pkg -> pace.of(pkg).typing() },
+        // 打字一段一段出来;防封开启时至少用 STANDARD 拟人分段打字,careful App 打得更慢
+        typing = { pkg -> pace.typingPace(pkg).typing() },
         // 启动前就静上,开头几秒也没声;启动被拒就还原
         beforeOpen = muter::beforeOpen,
         notOpened = muter::notOpened,

@@ -296,6 +296,10 @@ internal class OutcomeFailureGuard {
                 verb == Verb.ReadFile ||
                 verb == Verb.WriteFile ||
                 verb == Verb.SandboxExec ||
+                verb == Verb.SandboxRunPython ||
+                verb == Verb.SandboxWriteFile ||
+                verb == Verb.SandboxEditFile ||
+                verb == Verb.SandboxReadFile ||
                 verb == Verb.RunCommand
 
         private fun isPassiveReadVerb(verb: Verb?): Boolean =

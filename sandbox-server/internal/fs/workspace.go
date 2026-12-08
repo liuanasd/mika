@@ -3,10 +3,19 @@ package fs
 import (
 	"errors"
 	"fmt"
+	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
+
+type FileEntry struct {
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	IsDir     bool   `json:"is_dir"`
+	ModTimeMs int64  `json:"mod_time_ms"`
+}
 
 const MaxFileBytes int64 = 20 * 1024 * 1024 // 20 MiB
 
@@ -18,11 +27,13 @@ var (
 )
 
 // SanitizeSessionID restricts session IDs to safe filesystem and container identifier characters.
+// Colons (e.g. "p:project1") are normalized to "-" so project workspace keys remain valid.
 func SanitizeSessionID(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "default", nil
 	}
+	s = strings.ReplaceAll(s, ":", "-")
 	if len(s) > 64 {
 		return "", ErrInvalidSession
 	}
@@ -184,4 +195,67 @@ func ReadFile(root, rel string) ([]byte, error) {
 		return nil, ErrFileTooLarge
 	}
 	return os.ReadFile(target)
+}
+
+func ListFiles(root, rel string, maxEntries int) ([]FileEntry, error) {
+	if maxEntries <= 0 {
+		maxEntries = 200
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	canonRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	trimmed = strings.TrimPrefix(trimmed, "/workspace")
+	trimmed = strings.Trim(trimmed, "/")
+	startDir := canonRoot
+	if trimmed != "" && trimmed != "." {
+		resolved, rerr := ResolveSafePath(canonRoot, trimmed)
+		if rerr != nil {
+			return nil, rerr
+		}
+		startDir = resolved
+	}
+	var out []FileEntry
+	err = filepath.WalkDir(startDir, func(path string, d iofs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		if path == startDir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() && (name == ".pylib" || name == ".mika") {
+			return filepath.SkipDir
+		}
+		relPath, rerr := filepath.Rel(canonRoot, path)
+		if rerr != nil {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		out = append(out, FileEntry{
+			Path:      filepath.ToSlash(relPath),
+			Size:      info.Size(),
+			IsDir:     d.IsDir(),
+			ModTimeMs: info.ModTime().UnixMilli(),
+		})
+		if len(out) >= maxEntries {
+			return iofs.SkipAll
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, iofs.SkipAll) {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Path < out[j].Path
+	})
+	return out, nil
 }

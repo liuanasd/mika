@@ -83,4 +83,7 @@ func TestSanitizeSessionID(t *testing.T) {
 	if got, err := SanitizeSessionID("conv_123-abc"); err != nil || got != "conv_123-abc" {
 		t.Fatalf("unexpected valid session result: %q %v", got, err)
 	}
+	if got, err := SanitizeSessionID("p:proj_42"); err != nil || got != "p-proj_42" {
+		t.Fatalf("unexpected colon-normalized session result: %q %v", got, err)
+	}
 }

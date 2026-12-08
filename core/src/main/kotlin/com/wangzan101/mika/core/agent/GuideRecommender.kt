@@ -35,6 +35,27 @@ internal object GuideRecommender {
             ?.joinToString("\n") { (header, items) -> header + "\n" + items.joinToString("\n", transform = ::line) }
     }
 
+    /** 任务匹配度最高的 1-2 份技能正文预注入（省去模型先调 skill_read 的开销，优先个人学成技能）。 */
+    fun matchedSkillBodies(
+        catalog: GuideCatalog,
+        task: String,
+        maxSkills: Int = 2,
+        maxCharsPerSkill: Int = 1_400,
+    ): String? {
+        if (task.isBlank()) return null
+        val matched = catalog.find(task, limit = 6, minScore = 40, among = SKILL_KINDS)
+            .sortedByDescending { it.kind == PERSONAL_KIND }
+            .take(maxSkills)
+        if (matched.isEmpty()) return null
+        val rendered = matched.mapNotNull { info ->
+            val body = catalog.fullText(info)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val clipped = if (body.length <= maxCharsPerSkill) body else body.take(maxCharsPerSkill) + "\n…(truncated)"
+            "### ${id(info)} (${info.display})\n$clipped"
+        }
+        if (rendered.isEmpty()) return null
+        return "Matched skills preloaded for this task (follow directly when applicable):\n" + rendered.joinToString("\n\n")
+    }
+
     /** skill_read 成功读了个人技能时给出技能名。 */
     fun viewedPersonal(verb: Verb?, content: JsonObject): String? {
         if (verb != Verb.SkillRead || content["ok"] != JsonPrimitive(true)) return null

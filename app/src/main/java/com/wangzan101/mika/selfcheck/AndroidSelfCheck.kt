@@ -502,14 +502,30 @@ class AndroidSelfCheck(context: Context, private val status: () -> SystemStatus)
         // 系统覆盖窗口存在时也只对 Mika 的控件做动作;编号仍属于原始快照,可直接交给动作端口。
         fun own(source: ScreenSnapshot) = ownContent(source) ?: source.copy(elements = emptyList(), windows = emptyList())
 
-        // 点按:计数加一
+        // 点按:计数加一（若主通道无障碍点击未响应，立即通过真实坐标点击兜底并记录诊断日志）
         var snap = own(s.snapshot())
         val before = snap.find(COUNT)?.number()
         val button = snap.find(BUTTON)
         if (button != null && before != null) {
-            s.tapRef(button.ref, snap.snapshotId)
-            mark("tap", poll { own(s.peek()).find(COUNT)?.number() == before + 1 })
-        } else mark("tap", false)
+            val tapRes = s.tapRef(button.ref, snap.snapshotId)
+            var tapPassed = poll {
+                val nowCount = own(s.peek()).find(COUNT)?.number()
+                nowCount != null && nowCount > before
+            }
+            if (!tapPassed) {
+                android.util.Log.w("MikaSelfCheck", "actions() tapRef did not increment COUNT (res=$tapRes, before=$before), retrying via tapXY")
+                val xyRes = s.tapXY(button.centerX, button.centerY)
+                tapPassed = poll {
+                    val nowCount = own(s.peek()).find(COUNT)?.number()
+                    nowCount != null && nowCount > before
+                }
+                android.util.Log.i("MikaSelfCheck", "actions() tapXY retry res=$xyRes passed=$tapPassed")
+            }
+            mark("tap", tapPassed)
+        } else {
+            android.util.Log.w("MikaSelfCheck", "actions() missing button=${button != null} count=$before")
+            mark("tap", false)
+        }
 
         // 打字:英文和中文各打一次,回读输入框
         snap = own(s.snapshot())

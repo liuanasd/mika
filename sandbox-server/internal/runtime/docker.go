@@ -27,7 +27,7 @@ const (
 	DefaultSyncWaitMs  = 8000
 	MaxSyncWaitMs      = 30000
 	DefaultTimeoutSec  = 60
-	MaxTimeoutSec      = 300
+	MaxTimeoutSec      = 600
 	MaxOutputBytes     = 512 * 1024 // 512 KiB per stream
 	MaxRetainedTasks   = 500
 	TaskRetentionTTL   = 30 * time.Minute
@@ -110,6 +110,7 @@ type SandboxRuntime interface {
 	KillTask(ctx context.Context, taskID string) (TaskSnapshot, error)
 	WriteFile(sessionID, relPath string, data []byte) (string, error)
 	ReadFile(sessionID, relPath string) ([]byte, error)
+	ListFiles(sessionID, relPath string) ([]sbfs.FileEntry, error)
 	Reset(ctx context.Context, sessionID string) error
 	Close()
 }
@@ -608,6 +609,14 @@ func (r *DockerRuntime) ReadFile(sessionID, relPath string) ([]byte, error) {
 		return nil, err
 	}
 	return sbfs.ReadFile(wsDir, relPath)
+}
+
+func (r *DockerRuntime) ListFiles(sessionID, relPath string) ([]sbfs.FileEntry, error) {
+	_, wsDir, err := r.sessionWorkspaceDir(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return sbfs.ListFiles(wsDir, relPath, 200)
 }
 
 func (r *DockerRuntime) Reset(ctx context.Context, sessionID string) error {

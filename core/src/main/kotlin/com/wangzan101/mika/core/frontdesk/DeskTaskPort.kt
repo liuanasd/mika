@@ -9,6 +9,10 @@ interface DeskTaskPort {
     /** 派一件新任务:[words] 是用户原话,[note] 是前台补的说明(两者分开交给后台),挂在 [parentConversation] 下。 */
     fun dispatch(words: String, note: String, parentConversation: String): DispatchOutcome
 
+    /** 支持指定执行模式（`virtual` / `sandbox`）的新任务派单；未实现时默认回退标准派单。 */
+    fun dispatch(words: String, note: String, parentConversation: String, mode: String?): DispatchOutcome =
+        dispatch(words, note, parentConversation)
+
     /**
      * 派一件要带文件的新任务(用户在输入框带着附件发来的一句):先开好子会话(挂在 [parentConversation] 下),
      * [prepare] 把文件放进子会话的工作区,给出交给后台的原话(用户的话后面接上文件行);它返回 null(文件没放进去)

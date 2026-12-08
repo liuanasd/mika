@@ -454,6 +454,11 @@ class ToolDispatcher internal constructor(
         capabilities.firstOrNull { it.id == surface }?.afterWrite(ctx, verb(tool), result)
     }
 
+    /** 用户接管或手动操作恢复前强制失效全部旧屏幕/UI 树缓存。 */
+    fun invalidateScreenCaches() {
+        surfaces.invalidateAll()
+    }
+
     /** 接管的结局交回后才知道,由循环补记进动作清单(核查器据此知道接管有没有真的发生)。 */
     fun noteTakeover(reason: String, back: HandBack) {
         val effect = when (back.outcome) {
@@ -463,7 +468,10 @@ class ToolDispatcher internal constructor(
             HandBackOutcome.aborted -> "任务被取消"
         }
         evidenceLog.noteTakeover("${stepLabel()} ${ctx.tools.nameOf(Verb.HandToUser)}($reason) $effect")
-        if (back.outcome == HandBackOutcome.complete) capabilities.forEach { it.onUserAnswered(ctx) }
+        if (back.outcome == HandBackOutcome.complete) {
+            invalidateScreenCaches()
+            capabilities.forEach { it.onUserAnswered(ctx) }
+        }
     }
 
     /** 动作清单里的「第 N 步」和循环的轮次一致(批里的几步同属一轮);回放没有轮次。 */

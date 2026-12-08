@@ -66,6 +66,7 @@ class AndroidSelfPort(
         val host = page?.url?.let(WebUrlPolicy::host)
         val run = app.taskState.run(conversationId)
         val running = run?.state?.value as? TaskState.Running
+        val customCfg = app.customPrompt.config.value
         SelfStatus(
             appVersion = BuildConfig.VERSION_NAME,
             appBuild = BuildConfig.GIT_HASH,
@@ -99,6 +100,11 @@ class AndroidSelfPort(
             mcpInbound = app.mcp.settings.enabled.value || app.mcp.usb.enabled.value,
             mcpServers = app.mcpServers.servers.value.map { it.name },
             relayEnabled = app.mcp.relaySettings.config.value.enabled,
+            customPromptEnabled = customCfg.enabled,
+            customPromptMode = customCfg.modeLabel,
+            customPromptChars = customCfg.customText.length,
+            customPromptText = customCfg.customText.takeIf { customCfg.enabled },
+            antiBanProtection = flags.antiBanProtection(),
         )
     }
 

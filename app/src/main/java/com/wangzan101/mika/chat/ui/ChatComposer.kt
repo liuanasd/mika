@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -162,6 +163,7 @@ internal fun Composer(
     onSelectExecutionMode: (ExecutionMode) -> Unit = {},
     onCycleExecutionMode: () -> Unit = {},
     onClearExecutionMode: () -> Unit = {},
+    onOpenComputeSandbox: (() -> Unit)? = null,
     hazeState: HazeState? = LocalMikaHazeState.current,
 ) {
     val c = MikaTheme.colors
@@ -327,6 +329,20 @@ internal fun Composer(
                             }
                         }
                         MainModelChip(mainModel, onClick = onMainModel, onReset = onResetMainModel, Modifier.padding(start = 2.dp))
+                        SandboxModePill(
+                            active = executionMode == ExecutionMode.ComputeSandbox,
+                            ready = computeSandboxEnabled,
+                            onClick = {
+                                if (computeSandboxEnabled) {
+                                    if (executionMode == ExecutionMode.ComputeSandbox) onClearExecutionMode()
+                                    else onSelectExecutionMode(ExecutionMode.ComputeSandbox)
+                                } else {
+                                    onOpenComputeSandbox?.invoke()
+                                        ?: Toast.makeText(context, "请先在「设置 → 远程计算沙盒」完成配置与自检", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
                         Spacer(Modifier.weight(1f))
                         // 话筒常驻:按住才听,点一下提示按住(引擎不可用则直接弹说明页);键盘出来以后长按输入框留给系统选字
                         if (vh != null) {
@@ -455,5 +471,51 @@ private fun ExecutionModeChip(
         ) {
             Icon(MikaIcons.Close, "取消模式", Modifier.size(12.dp), tint = accent)
         }
+    }
+}
+
+@Composable
+private fun SandboxModePill(
+    active: Boolean,
+    ready: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = MikaTheme.colors
+    val cyan = Color(0xFF06B6D4)
+    val bg = when {
+        active -> cyan.copy(alpha = 0.16f)
+        ready -> c.fill
+        else -> c.fill.copy(alpha = 0.65f)
+    }
+    val fg = when {
+        active -> cyan
+        ready -> c.ink2
+        else -> c.ink3
+    }
+    val dot = when {
+        active -> cyan
+        ready -> c.ok
+        else -> c.ink3.copy(alpha = 0.55f)
+    }
+    Row(
+        modifier = modifier
+            .keepsKeyboard()
+            .testTag("composer-sandbox-pill")
+            .clip(MikaShapes.Pill)
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(Modifier.size(6.dp).background(dot, CircleShape))
+        Text(
+            "沙盒",
+            style = MikaType.Caption,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            color = fg,
+            maxLines = 1,
+        )
     }
 }

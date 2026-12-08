@@ -9,16 +9,37 @@ object FrontMatter {
         val end = (1 until lines.size).firstOrNull { lines[it].trimEnd() == "---" }
             ?: return emptyMap<String, Any>() to text
         val map = LinkedHashMap<String, Any>()
+        var currentListKey: String? = null
+        val currentList = mutableListOf<String>()
+        fun flushList() {
+            currentListKey?.let { key ->
+                if (currentList.isNotEmpty()) map[key] = currentList.toList()
+            }
+            currentListKey = null
+            currentList.clear()
+        }
         for (line in lines.subList(1, end)) {
             if (line.isBlank() || line.trimStart().startsWith("#")) continue
+            val trimmed = line.trimStart()
+            if (trimmed.startsWith("- ") && currentListKey != null) {
+                val item = unquote(trimmed.removePrefix("- "))
+                if (item.isNotEmpty()) currentList += item
+                continue
+            }
+            flushList()
             val i = line.indexOf(':')
             if (i <= 0) continue
             val key = line.substring(0, i).trim()
             val raw = line.substring(i + 1).trim()
-            map[key] = if (raw.startsWith("[") && raw.endsWith("]")) {
-                splitList(raw.substring(1, raw.length - 1)).map(::unquote).filter { it.isNotEmpty() }
-            } else unquote(raw)
+            if (raw.isEmpty()) {
+                currentListKey = key
+            } else {
+                map[key] = if (raw.startsWith("[") && raw.endsWith("]")) {
+                    splitList(raw.substring(1, raw.length - 1)).map(::unquote).filter { it.isNotEmpty() }
+                } else unquote(raw)
+            }
         }
+        flushList()
         return map to lines.drop(end + 1).joinToString("\n").trim()
     }
 

@@ -1,6 +1,23 @@
 package com.wangzan101.mika.ui.components
 
+import android.graphics.Bitmap
 import android.graphics.Rect
+import android.view.Display
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import com.wangzan101.mika.cap.phone.display.PipInput
+import com.wangzan101.mika.capsule.TouchRippleLayer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.LinearEasing
@@ -153,6 +170,7 @@ fun GlobalStatusBanner(
     onRetry: (goal: String, conversationId: String?) -> Unit = { _, _ -> },
     onSwitchToMainScreen: (goal: String?, conversationId: String?) -> Unit = { _, _ -> },
     onTakeover: () -> Unit = {},
+    onHandBack: (conversationId: String?) -> Unit = {},
     onResume: (conversationId: String?) -> Unit = {},
     onApproveConfirmation: (Int) -> Unit = {},
     onDeclineConfirmation: (Int) -> Unit = {},
@@ -163,6 +181,11 @@ fun GlobalStatusBanner(
     orbActions: List<IslandOrbAction> = emptyList(),
     orbDropdownExpanded: Boolean = false,
     onToggleOrbDropdown: ((Boolean) -> Unit)? = null,
+    virtualPreviewFrame: Bitmap? = null,
+    virtualPreviewExpanded: Boolean = false,
+    onToggleVirtualPreview: ((Boolean) -> Unit)? = null,
+    virtualPreviewPipInput: PipInput? = null,
+    virtualPreviewTouchEnabled: Boolean = false,
     onBoundsChanged: ((Rect) -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -207,23 +230,38 @@ fun GlobalStatusBanner(
                 orbActions = orbActions,
                 orbDropdownExpanded = orbDropdownExpanded,
                 onToggleOrbDropdown = onToggleOrbDropdown,
+                virtualPreviewFrame = virtualPreviewFrame,
+                virtualPreviewExpanded = virtualPreviewExpanded,
+                onToggleVirtualPreview = onToggleVirtualPreview,
+                virtualPreviewPipInput = virtualPreviewPipInput,
+                virtualPreviewTouchEnabled = virtualPreviewTouchEnabled,
+                onSwitchToMainScreen = { onSwitchToMainScreen(null, banner.conversationId) },
                 onStop = onStop,
                 onOpen = onOpenDetails,
             )
             is GlobalBannerState.Completed -> CompletedIsland(banner, maxWidth, onOpenDetails)
-            is GlobalBannerState.Alert -> AlertIsland(
-                banner = banner,
-                maxWidth = maxWidth,
-                onRetry = onRetry,
-                onSwitchToMainScreen = onSwitchToMainScreen,
-                onTakeover = onTakeover,
-                onResume = onResume,
-                onStop = onStop,
-                onApproveConfirmation = onApproveConfirmation,
-                onDeclineConfirmation = onDeclineConfirmation,
-                onOpen = onOpenDetails,
-                onDismiss = onDismiss,
-            )
+            is GlobalBannerState.Alert -> if (banner.kind == AlertKind.TakeoverActive) {
+                TakeoverActiveIsland(
+                    banner = banner,
+                    maxWidth = maxWidth,
+                    onHandBack = onHandBack,
+                    onStop = onStop,
+                )
+            } else {
+                AlertIsland(
+                    banner = banner,
+                    maxWidth = maxWidth,
+                    onRetry = onRetry,
+                    onSwitchToMainScreen = onSwitchToMainScreen,
+                    onTakeover = onTakeover,
+                    onResume = onResume,
+                    onStop = onStop,
+                    onApproveConfirmation = onApproveConfirmation,
+                    onDeclineConfirmation = onDeclineConfirmation,
+                    onOpen = onOpenDetails,
+                    onDismiss = onDismiss,
+                )
+            }
         }
     }
 }
@@ -338,6 +376,12 @@ private fun RunningIsland(
     orbActions: List<IslandOrbAction>,
     orbDropdownExpanded: Boolean,
     onToggleOrbDropdown: ((Boolean) -> Unit)?,
+    virtualPreviewFrame: Bitmap?,
+    virtualPreviewExpanded: Boolean,
+    onToggleVirtualPreview: ((Boolean) -> Unit)?,
+    virtualPreviewPipInput: PipInput?,
+    virtualPreviewTouchEnabled: Boolean,
+    onSwitchToMainScreen: () -> Unit,
     onStop: () -> Unit,
     onOpen: (String?) -> Unit,
 ) {
@@ -367,11 +411,14 @@ private fun RunningIsland(
         animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
         label = "dot-alpha",
     ).value
+    val canVirtualPreview = banner.mode == ExecutionMode.VirtualDisplay && onToggleVirtualPreview != null
+    val isSandboxMode = banner.mode == ExecutionMode.ComputeSandbox
     val modeTag = when (banner.mode) {
         ExecutionMode.MainScreen -> "主屏"
-        ExecutionMode.VirtualDisplay -> "副屏"
-        ExecutionMode.ComputeSandbox -> "沙盒"
+        ExecutionMode.VirtualDisplay -> if (canVirtualPreview) (if (virtualPreviewExpanded) "副屏 ▴" else "副屏 ▾") else "副屏"
+        ExecutionMode.ComputeSandbox -> "☁ 沙盒"
     }
+    val sandboxCyan = Color(0xFF06B6D4)
     val shape = RoundedCornerShape(22.dp)
     fun submitDraft() {
         val cleaned = draft.trim()
@@ -429,19 +476,29 @@ private fun RunningIsland(
                     Modifier
                         .weight(1f, fill = false)
                         .clickable {
-                            if (canQuickSteer && banner.mode == ExecutionMode.MainScreen) {
-                                onToggleQuickSteer?.invoke(!quickSteerExpanded)
-                            } else {
-                                onOpen(banner.conversationId)
+                            when {
+                                canQuickSteer && banner.mode == ExecutionMode.MainScreen -> onToggleQuickSteer?.invoke(!quickSteerExpanded)
+                                canVirtualPreview -> onToggleVirtualPreview?.invoke(!virtualPreviewExpanded)
+                                else -> onOpen(banner.conversationId)
                             }
                         },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    val badgeBg = when {
+                        isSandboxMode -> sandboxCyan.copy(alpha = 0.16f)
+                        virtualPreviewExpanded && canVirtualPreview -> c.accent.copy(alpha = 0.22f)
+                        else -> c.accentSoft
+                    }
+                    val badgeFg = if (isSandboxMode) sandboxCyan else c.accent
                     Box(
-                        Modifier.clip(RoundedCornerShape(10.dp)).background(c.accentSoft).padding(horizontal = 6.dp, vertical = 2.dp),
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(badgeBg)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .testTag("global-banner-mode-badge"),
                     ) {
-                        Text(modeTag, style = MikaType.Caption.copy(fontWeight = FontWeight.SemiBold), color = c.accent)
+                        Text(modeTag, style = MikaType.Caption.copy(fontWeight = FontWeight.SemiBold), color = badgeFg)
                     }
                     val displayStepLabel = remember(banner.stepLabel) { ToolLabels.localizeStepLabel(banner.stepLabel) }
                     Text(
@@ -473,6 +530,16 @@ private fun RunningIsland(
                 ) {
                     Text("中止", style = MikaType.Caption.copy(fontWeight = FontWeight.SemiBold), color = c.bad)
                 }
+            }
+            if (virtualPreviewExpanded && canVirtualPreview) {
+                VirtualDisplayMiniPreview(
+                    frame = virtualPreviewFrame,
+                    pipInput = virtualPreviewPipInput,
+                    touchEnabled = virtualPreviewTouchEnabled,
+                    onSwitchToMainScreen = onSwitchToMainScreen,
+                    onOpenAura = { onOpen(banner.conversationId) },
+                    onCollapse = { onToggleVirtualPreview?.invoke(false) },
+                )
             }
             if (orbDropdownExpanded && orbActions.isNotEmpty() && onToggleOrbDropdown != null) {
                 Column(
@@ -636,6 +703,68 @@ private fun CompletedIsland(
     }
 }
 
+@Composable
+private fun TakeoverActiveIsland(
+    banner: GlobalBannerState.Alert,
+    maxWidth: Dp,
+    onHandBack: (String?) -> Unit,
+    onStop: () -> Unit,
+) {
+    val c = MikaTheme.colors
+    val amber = Color(0xFFF59E0B)
+    val pulse = rememberInfiniteTransition(label = "takeover-dot").animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "takeover-dot-alpha",
+    ).value
+    Row(
+        Modifier
+            .widthIn(max = maxWidth)
+            .mikaFrostedGlass(
+                shape = RoundedCornerShape(22.dp),
+                tintColor = c.surface,
+                edgeColor = amber.copy(alpha = 0.65f),
+                fallbackAlpha = 0.94f,
+            )
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .testTag("global-banner-takeover-active"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            Modifier
+                .size(8.dp)
+                .alpha(pulse)
+                .clip(CircleShape)
+                .background(amber),
+        )
+        Text(
+            banner.title,
+            Modifier.weight(1f, fill = false),
+            style = MikaType.Caption.copy(fontWeight = FontWeight.SemiBold),
+            color = c.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        BannerActionChip(
+            label = "我处理好了 · 继续",
+            textColor = Color.White,
+            bg = amber,
+            modifier = Modifier.testTag("global-banner-takeover-continue"),
+        ) {
+            onHandBack(banner.conversationId)
+        }
+        BannerActionChip(
+            label = "中止",
+            textColor = c.bad,
+            bg = c.bad.copy(alpha = 0.14f),
+            modifier = Modifier.testTag("global-banner-takeover-stop"),
+            onClick = onStop,
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AlertIsland(
@@ -694,7 +823,7 @@ private fun AlertIsland(
                 }
             }
             if (banner.kind == AlertKind.Paused) {
-                BannerActionChip("继续", c.accent, c.accentSoft, Modifier.testTag("global-banner-resume")) {
+                BannerActionChip("我处理好了 · 继续", Color.White, c.accent, Modifier.testTag("global-banner-resume")) {
                     onResume(banner.conversationId)
                 }
                 BannerActionChip("中止", c.bad, c.bad.copy(alpha = 0.14f), Modifier.testTag("global-banner-alert-stop")) {
@@ -707,8 +836,11 @@ private fun AlertIsland(
                 }
             }
             if (banner.kind == AlertKind.TakeoverNeeded) {
-                BannerActionChip("立即接管", accent, accent.copy(alpha = 0.14f)) {
+                BannerActionChip("立即接管", Color.White, accent, Modifier.testTag("global-banner-takeover-start")) {
                     onTakeover()
+                }
+                BannerActionChip("中止", c.bad, c.bad.copy(alpha = 0.14f), Modifier.testTag("global-banner-alert-stop")) {
+                    onStop()
                 }
             }
             if (banner.kind == AlertKind.Error && !banner.retryGoal.isNullOrBlank()) {
@@ -733,5 +865,118 @@ private fun BannerActionChip(label: String, textColor: Color, bg: Color, modifie
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         Text(label, style = MikaType.Caption.copy(fontWeight = FontWeight.SemiBold), color = textColor)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VirtualDisplayMiniPreview(
+    frame: Bitmap?,
+    pipInput: PipInput?,
+    touchEnabled: Boolean,
+    onSwitchToMainScreen: () -> Unit,
+    onOpenAura: () -> Unit,
+    onCollapse: () -> Unit,
+) {
+    val c = MikaTheme.colors
+    val scope = rememberCoroutineScope()
+    var enlarged by remember { mutableStateOf(false) }
+    val previewWidth = if (enlarged) 210.dp else 134.dp
+    val validFrame = frame?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+    val aspect = validFrame?.let { (it.width.toFloat() / it.height.toFloat()).coerceIn(0.35f, 2.2f) } ?: (9f / 20f)
+    val previewShape = RoundedCornerShape(14.dp)
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(c.fill.copy(alpha = 0.88f))
+            .padding(8.dp)
+            .testTag("global-banner-virtual-preview"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            Modifier
+                .width(previewWidth)
+                .aspectRatio(aspect)
+                .clip(previewShape)
+                .background(c.surface)
+                .border(1.dp, c.accent.copy(alpha = 0.35f), previewShape)
+                .then(
+                    if (touchEnabled && pipInput != null) {
+                        islandPreviewTouchModifier(pipInput, scope)
+                    } else {
+                        Modifier
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (validFrame != null) {
+                val img = remember(validFrame) { validFrame.asImageBitmap() }
+                Image(
+                    bitmap = img,
+                    contentDescription = "副屏实时画面",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit,
+                )
+                TouchRippleLayer(
+                    filterDisplayId = { it != Display.DEFAULT_DISPLAY },
+                    minRadiusDp = 3f,
+                    maxRadiusDp = 16f,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text("等待副屏画面…", style = MikaType.Caption, color = c.ink3)
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            BannerActionChip(if (enlarged) "缩小" else "放大", c.ink, c.surface) {
+                enlarged = !enlarged
+            }
+            BannerActionChip("切主屏", c.accent, c.accentSoft) {
+                onCollapse()
+                onSwitchToMainScreen()
+            }
+            BannerActionChip("进 Aura", c.ink, c.surface) {
+                onCollapse()
+                onOpenAura()
+            }
+            BannerActionChip("收起", c.ink3, c.surface) {
+                onCollapse()
+            }
+        }
+    }
+}
+
+private fun islandPreviewTouchModifier(input: PipInput, scope: CoroutineScope): Modifier = Modifier.pointerInput(input) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        down.consume()
+        val points = mutableListOf(down.position)
+        var lastUptime = down.uptimeMillis
+        var moved = false
+        while (true) {
+            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+            if (!change.pressed) break
+            change.consume()
+            points += change.position
+            lastUptime = change.uptimeMillis
+            if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) moved = true
+        }
+        val pts = points.map { p ->
+            (p.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f) to
+                (p.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+        }
+        if (!moved) {
+            val (fx, fy) = pts.last()
+            scope.launch { input.tap(fx, fy) }
+        } else {
+            val duration = (lastUptime - down.uptimeMillis).coerceIn(80L, 600L)
+            scope.launch { input.swipe(pts, duration) }
+        }
     }
 }

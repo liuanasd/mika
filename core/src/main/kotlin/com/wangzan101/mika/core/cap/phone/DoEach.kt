@@ -4,6 +4,8 @@ import com.wangzan101.mika.core.agent.EachCursor
 import com.wangzan101.mika.core.agent.EachRunner
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.prompt.Prompts
+import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
+import com.wangzan101.mika.core.run.isSteerPending
 import com.wangzan101.mika.core.tool.ArgError
 import com.wangzan101.mika.core.tool.Args
 import com.wangzan101.mika.core.tool.Risk
@@ -92,10 +94,16 @@ internal object DoEach : PhoneTool {
 
         val runner = EachRunner(role, text, onError)
         var subIndex = 0
+        var steered = false
+        suspend fun checkSteer(): Boolean {
+            if (!steered && isSteerPending()) steered = true
+            return steered
+        }
         // @item 按 ref 直点:read 用登记式的读屏(ref 才能被 tap 解析),并把这一屏的 snapshotId 交给这轮动作。
         var currentSnapshotId: String? = null
         val summary = runner.run(
             read = {
+                if (checkSteer()) return@run emptyList()
                 val snapshot = screenAttempt { ctx.session.snapshot(internal = true) }
                 currentSnapshotId = snapshot?.snapshotId
                 if (snapshot == null) emptyList()
@@ -105,26 +113,41 @@ internal object DoEach : PhoneTool {
                 }
             },
             scroll = {
+                if (checkSteer()) return@run
                 if (reveal) sub.run(Part.ToolCall("${ctx.callId}.${++subIndex}.phone_scroll", "phone_scroll", buildJsonObject { put("direction", "down"); put("amount", 3) }.toString()))
             },
             doItem = { current ->
+                if (checkSteer()) return@run false
                 val resolved = JsonArray(body.map { resolveItem(it, current, currentSnapshotId) })
                 val result = sub.run(Part.ToolCall("${ctx.callId}.${++subIndex}.phone_run", "phone_run", buildJsonObject { put("commands", resolved) }.toString()))
+                if (result.content["reason"] == JsonPrimitive(SKIPPED_FOR_NEW_MESSAGE) ||
+                    result.content["error"] == JsonPrimitive(SKIPPED_FOR_NEW_MESSAGE) ||
+                    isSteerPending()
+                ) {
+                    steered = true
+                    return@run false
+                }
                 result.content["ok"] == JsonPrimitive(true)
             },
             maxItems = maxItems,
+            shouldStop = ::checkSteer,
         )
 
         val stoppedAt = summary.stoppedAt
-        val reason = when (stoppedAt) {
-            null -> null
-            "__guard__" -> "max_items_reached"
+        val reason = when {
+            steered -> SKIPPED_FOR_NEW_MESSAGE
+            stoppedAt == null -> null
+            stoppedAt == "__guard__" -> "max_items_reached"
             else -> "item_failed"
         }
         return ToolExecution(buildJsonObject {
-            put("ok", stoppedAt == null)
+            put("ok", !steered && stoppedAt == null)
             put("done", summary.done)
             put("failed", summary.failed)
+            if (steered) {
+                put("error", SKIPPED_FOR_NEW_MESSAGE)
+                put("counts_as_failure", false)
+            }
             stoppedAt?.takeIf { it != "__guard__" }?.let { put("stoppedAt", it) }
             reason?.let { put("reason", it) }
             put("perItem", JsonArray(summary.perItem.map { o -> buildJsonObject { put("item", o.contentKey); put("ok", o.ok) } }))

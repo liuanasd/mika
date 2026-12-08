@@ -29,4 +29,17 @@ class DeskBackgroundTest {
         assertNull(background.opening(emptyList()))
         assertTrue(asked.isEmpty())
     }
+
+    @Test fun rendersUserConfigIncludingCustomPromptText() = runBlocking {
+        val bg = deskBackground(
+            tasks = { emptyList() },
+            memory = { null },
+            crossSession = null,
+            userConfig = { "自定义提示词原文：优先分点输出\n防封保护：已开启" },
+        )
+        val rendered = bg.render("")!!
+        assertTrue(rendered.contains(DeskBackground.USER_CONFIG_HEADING))
+        assertTrue(rendered.contains("优先分点输出"))
+        assertTrue(rendered.contains("防封保护：已开启"))
+    }
 }

@@ -288,6 +288,13 @@ class AndroidScreen(
 
     override val screenMode: String get() = if (mainScreenMode) "main" else "virtual"
 
+    /** 用户手动接管交回后强制失效旧截屏与旧节点编号缓存，保证下一轮先观测最新真实屏幕。 */
+    fun invalidateAfterUserTakeover() {
+        capture.invalidateMainFrameCache()
+        ids.clear()
+        focusGuard.reset()
+    }
+
     override suspend fun switchScreen(toMainScreen: Boolean, carryCurrentApp: Boolean): ActionResult = withContext(Dispatchers.IO) {
         if (mainScreenMode == toMainScreen) {
             return@withContext ActionResult.Ok(

@@ -73,6 +73,12 @@ import com.wangzan101.mika.ui.theme.MikaType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private fun formatDistillTime(ms: Long): String =
+    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ms))
 
 /**
  * 设置 › 「AI 肖像与记忆」可视化管理页：
@@ -133,12 +139,14 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
     val mistakeStore = mistakeStoreReady
     val mistakeState = mistakeStore?.state?.collectAsState()?.value
     val behaviorContent by app.behaviorDoc.content.collectAsState()
+    val lastDistill by runtime.lastPortraitDistillStatus.collectAsState()
+    val lastMistakeReview by runtime.lastMistakeReviewStatus.collectAsState()
 
     PageScaffold(stringResource(R.string.portrait_memory_title), onBack) {
         GroupCard {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 SegmentedControl(
-                    options = listOf("BEHAVIOR.md", "USER_PORTRAIT.md", "MISTAKES.md"),
+                    options = listOf("行为标准", "用户肖像", "错题本"),
                     selected = activeTab,
                     onSelect = { activeTab = it },
                 )
@@ -250,9 +258,25 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
                                 .background(gaugeColor),
                         )
                     }
+                    val distillStatusText = remember(lastDistill) {
+                        val rec = lastDistill
+                        when {
+                            rec == null -> "最近提炼：尚未触发"
+                            !rec.ok -> "最近提炼失败（${formatDistillTime(rec.atMs)}）：${rec.detail}"
+                            else -> "最近提炼：${formatDistillTime(rec.atMs)} · ${rec.detail}"
+                        }
+                    }
+                    Text(
+                        distillStatusText,
+                        Modifier.testTag("portrait-distill-status"),
+                        style = MikaType.Caption,
+                        color = if (lastDistill?.ok == false) c.bad else c.ink3,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     if (renderedText.isBlank()) {
                         Text(
-                            "暂无核心肖像条目。你可以手动添加置顶偏好，或在多轮日常对话中自动积累确认。",
+                            "暂无核心肖像条目。你可以手动添加偏好，或在日常对话中自动积累、更新与纠偏。",
                             style = MikaType.Caption,
                             color = c.ink3,
                         )
@@ -331,11 +355,11 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
                             )
                             RowActions {
                                 MikaButton(
-                                    "晋升为核心（置顶）",
+                                    "晋升为核心",
                                     {
                                         scope.launch(Dispatchers.IO) {
-                                            val res = runtime.activeMemoryProvider().promoteCandidate(cand.id)
-                                            feedbackBanner = if (res is PortraitMutationResult.Rejected) res.detail else "已晋升并置顶"
+                                            val res = runtime.activeMemoryProvider().promoteCandidate(cand.id, pinned = false)
+                                            feedbackBanner = if (res is PortraitMutationResult.Rejected) res.detail else "已晋升为核心（后续可随对话动态调整）"
                                         }
                                     },
                                     size = ButtonSize.Small,
@@ -487,6 +511,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             MistakeLedgerTabContent(
                 mistakeStore = mistakeStore,
                 mistakeState = mistakeState,
+                lastMistakeReview = lastMistakeReview,
                 onAdd = { addingMistake = true },
                 onAction = { selectedMistakeAction = it },
                 onClearAll = { confirmClearMistakes = true },
@@ -580,7 +605,16 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
         ActionSheet(
             entry.content,
             listOf(
-                SheetAction("编辑（自动置顶保护）") { editingEntry = entry },
+                SheetAction(if (entry.pinned) "解锁（允许随对话动态调整）" else "锁定置顶（禁止 AI 自动改写）") {
+                    scope.launch(Dispatchers.IO) {
+                        val res = runtime.activeMemoryProvider().setPinned(entry.id, !entry.pinned)
+                        feedbackBanner = when (res) {
+                            is PortraitMutationResult.Applied -> if (entry.pinned) "已解锁，后续可随对话演化更新" else "已锁定置顶保护"
+                            is PortraitMutationResult.Rejected -> res.detail
+                        }
+                    }
+                },
+                SheetAction("编辑") { editingEntry = entry },
                 SheetAction("删除此条", destructive = true) {
                     scope.launch(Dispatchers.IO) {
                         runtime.activeMemoryProvider().deleteEntry(entry.id)
@@ -599,7 +633,7 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
             onDismiss = { addingNew = false },
             onSave = { cat, text ->
                 scope.launch(Dispatchers.IO) {
-                    val res = runtime.activeMemoryProvider().addManual(cat, text)
+                    val res = runtime.activeMemoryProvider().addManual(cat, text, pinned = false)
                     when (res) {
                         is PortraitMutationResult.Applied -> addingNew = false
                         is PortraitMutationResult.Rejected -> feedbackBanner = res.detail
@@ -611,13 +645,13 @@ fun PortraitMemoryScreen(onBack: () -> Unit) {
 
     editingEntry?.let { target ->
         PortraitEditDialog(
-            title = "编辑用户肖像（将自动置顶）",
+            title = "编辑用户肖像",
             initialCategory = target.category,
             initialText = target.content,
             onDismiss = { editingEntry = null },
             onSave = { cat, text ->
                 scope.launch(Dispatchers.IO) {
-                    val res = runtime.activeMemoryProvider().editManual(target.id, cat, text)
+                    val res = runtime.activeMemoryProvider().editManual(target.id, cat, text, pinned = target.pinned)
                     when (res) {
                         is PortraitMutationResult.Applied -> editingEntry = null
                         is PortraitMutationResult.Rejected -> feedbackBanner = res.detail
@@ -702,6 +736,7 @@ private fun PortraitEditDialog(
 private fun MistakeLedgerTabContent(
     mistakeStore: MistakeLedgerStore?,
     mistakeState: com.wangzan101.mika.core.learn.memory.MistakeLedgerState?,
+    lastMistakeReview: com.wangzan101.mika.memory.DistillStatusRecord?,
     onAdd: () -> Unit,
     onAction: (MistakeEntry) -> Unit,
     onClearAll: () -> Unit,
@@ -763,6 +798,22 @@ private fun MistakeLedgerTabContent(
                 "仅作为历史软参考注入最相关的 2–3 条；若界面改版或 AI 自由探索跑通原路，旧错题会自动降权淘汰。",
                 style = MikaType.Caption,
                 color = c.ink3,
+            )
+            val reviewText = remember(lastMistakeReview) {
+                val rec = lastMistakeReview
+                when {
+                    rec == null -> "最近错题复盘：尚未触发"
+                    !rec.ok -> "最近复盘异常（${formatDistillTime(rec.atMs)}）：${rec.detail}"
+                    else -> "最近复盘：${formatDistillTime(rec.atMs)} · ${rec.detail}"
+                }
+            }
+            Text(
+                reviewText,
+                Modifier.testTag("mistake-review-status"),
+                style = MikaType.Caption,
+                color = if (lastMistakeReview?.ok == false) c.bad else c.ink3,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             RowActions {
                 MikaButton("手动添加", onAdd, size = ButtonSize.Small)
@@ -867,33 +918,31 @@ private fun BehaviorDocTabContent(
 
     GroupLabel("AI 行为标准文档（docs/BEHAVIOR.md · ${draft.length} / ${BehaviorDocPolicy.MAX_CHARS} 字）")
     GroupCard {
-        KeyboardDismissArea {
-            Column(
-                Modifier
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .keepsKeyboard()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                "明确具体指令走最短路径直达；开放性/扫尾目标自由探索并自检漏项。内核级工具协议与付款/删除/外发确认红线由底层只读锁定。",
+                style = MikaType.Caption,
+                color = c.ink3,
+            )
+            MikaTextField(
+                value = draft,
+                onValueChange = { draft = it.take(BehaviorDocPolicy.MAX_CHARS) },
+                label = { Text("BEHAVIOR.md 正文") },
+                singleLine = false,
+                minLines = 8,
+                modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    "明确具体指令走最短路径直达；开放性/扫尾目标自由探索并自检漏项。内核级工具协议与付款/删除/外发确认红线由底层只读锁定。",
-                    style = MikaType.Caption,
-                    color = c.ink3,
-                )
-                MikaTextField(
-                    value = draft,
-                    onValueChange = { draft = it.take(BehaviorDocPolicy.MAX_CHARS) },
-                    label = { Text("BEHAVIOR.md 正文") },
-                    singleLine = false,
-                    minLines = 8,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .keepsKeyboard()
-                        .testTag("behavior-doc-editor"),
-                )
-                RowActions {
-                    MikaButton("保存 BEHAVIOR.md", { onSave(draft) }, size = ButtonSize.Small)
-                    MikaButton("恢复默认", onReset, kind = ButtonKind.Tonal, size = ButtonSize.Small)
-                }
+                    .testTag("behavior-doc-editor"),
+            )
+            RowActions {
+                MikaButton("保存 BEHAVIOR.md", { onSave(draft) }, size = ButtonSize.Small)
+                MikaButton("恢复默认", onReset, kind = ButtonKind.Tonal, size = ButtonSize.Small)
             }
         }
     }

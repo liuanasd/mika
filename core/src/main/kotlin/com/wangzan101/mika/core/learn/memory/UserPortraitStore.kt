@@ -74,6 +74,7 @@ sealed interface PortraitOp {
         val category: PortraitCategory,
         val content: String,
         val explicit: Boolean = false,
+        val highConfidence: Boolean = false,
     ) : PortraitOp
 
     @Serializable
@@ -152,7 +153,7 @@ class UserPortraitStore(
         }.trim()
     }
 
-    fun addManual(category: PortraitCategory, rawContent: String): PortraitMutationResult = synchronized(lock) {
+    fun addManual(category: PortraitCategory, rawContent: String, pinned: Boolean = true): PortraitMutationResult = synchronized(lock) {
         val clean = normalizeEntryContent(rawContent)
         val validationError = validateContent(clean)
         if (validationError != null) return validationError
@@ -169,7 +170,7 @@ class UserPortraitStore(
                 content = clean,
                 confirmCount = maxOf(existingExact.confirmCount + 1, 2),
                 lastConfirmedAtMs = now,
-                pinned = true,
+                pinned = pinned,
                 explicitInstruction = true,
                 inCandidateBuffer = false,
             )
@@ -182,7 +183,7 @@ class UserPortraitStore(
                 confirmCount = 2,
                 createdAtMs = now,
                 lastConfirmedAtMs = now,
-                pinned = true,
+                pinned = pinned,
                 explicitInstruction = true,
                 inCandidateBuffer = false,
             )
@@ -197,7 +198,7 @@ class UserPortraitStore(
         PortraitMutationResult.Applied(entry, promoted = existingExact?.isCandidate == true, evictedIds = evictedIds)
     }
 
-    fun editManual(id: String, category: PortraitCategory, rawContent: String): PortraitMutationResult = synchronized(lock) {
+    fun editManual(id: String, category: PortraitCategory, rawContent: String, pinned: Boolean? = null): PortraitMutationResult = synchronized(lock) {
         val clean = normalizeEntryContent(rawContent)
         val validationError = validateContent(clean)
         if (validationError != null) return validationError
@@ -212,7 +213,7 @@ class UserPortraitStore(
             content = clean,
             confirmCount = maxOf(target.confirmCount, 2),
             lastConfirmedAtMs = now,
-            pinned = true,
+            pinned = pinned ?: target.pinned,
             explicitInstruction = true,
             inCandidateBuffer = false,
         )
@@ -225,7 +226,7 @@ class UserPortraitStore(
         PortraitMutationResult.Applied(updated, promoted = target.isCandidate, evictedIds = evictedIds)
     }
 
-    fun promoteCandidate(id: String): PortraitMutationResult = synchronized(lock) {
+    fun promoteCandidate(id: String, pinned: Boolean = true): PortraitMutationResult = synchronized(lock) {
         val now = clock()
         val prev = _state.value
         val idx = prev.entries.indexOfFirst { it.id == id }
@@ -234,7 +235,7 @@ class UserPortraitStore(
         val promoted = target.copy(
             confirmCount = maxOf(target.confirmCount + 1, 2),
             lastConfirmedAtMs = now,
-            pinned = true,
+            pinned = pinned,
             explicitInstruction = true,
             inCandidateBuffer = false,
         )
@@ -245,6 +246,17 @@ class UserPortraitStore(
         }
         saveWithSnapshot(prev, compacted, now)
         PortraitMutationResult.Applied(promoted, promoted = true, evictedIds = evictedIds)
+    }
+
+    fun setPinned(id: String, pinned: Boolean): PortraitMutationResult = synchronized(lock) {
+        val prev = _state.value
+        val idx = prev.entries.indexOfFirst { it.id == id }
+        if (idx < 0) return PortraitMutationResult.Rejected("not_found", "未找到对应条目")
+        val target = prev.entries[idx]
+        val nextEntry = target.copy(pinned = pinned, inCandidateBuffer = false)
+        val nextList = prev.entries.toMutableList().apply { set(idx, nextEntry) }
+        saveWithSnapshot(prev, nextList, clock())
+        PortraitMutationResult.Applied(nextEntry)
     }
 
     fun deleteEntry(id: String): PortraitMutationResult = synchronized(lock) {
@@ -355,7 +367,7 @@ class UserPortraitStore(
                             totalEvicted += evictedIds.size
                             mutated = true
                         }
-                    } else if (op.explicit) {
+                    } else if (op.explicit || op.highConfidence) {
                         val fresh = PortraitEntry(
                             id = ids(),
                             category = op.category,
@@ -364,7 +376,7 @@ class UserPortraitStore(
                             createdAtMs = now,
                             lastConfirmedAtMs = now,
                             pinned = false,
-                            explicitInstruction = true,
+                            explicitInstruction = op.explicit,
                             inCandidateBuffer = false,
                         )
                         val trial = (working + fresh).toMutableList()
@@ -391,7 +403,7 @@ class UserPortraitStore(
                             inCandidateBuffer = true,
                         )
                         working += freshCandidate
-                        pruneCandidateOverflow(working)
+                        pruneCandidateOverflow(working, now)
                         addedCandidate++
                         mutated = true
                     }
@@ -480,7 +492,7 @@ class UserPortraitStore(
         nowMs: Long,
         protectPinned: Boolean,
     ): Pair<MutableList<PortraitEntry>?, List<String>> {
-        pruneCandidateOverflow(list)
+        pruneCandidateOverflow(list, nowMs)
         val evicted = mutableListOf<String>()
         if (renderCorePortrait(list).length <= maxCoreChars) {
             return list to evicted
@@ -541,7 +553,9 @@ class UserPortraitStore(
         return base + explicitBonus
     }
 
-    private fun pruneCandidateOverflow(list: MutableList<PortraitEntry>) {
+    private fun pruneCandidateOverflow(list: MutableList<PortraitEntry>, nowMs: Long = clock()) {
+        val ttlCutoff = nowMs - CANDIDATE_TTL_MS
+        list.removeAll { it.isCandidate && it.lastConfirmedAtMs in 1 until ttlCutoff }
         val candidates = list.filter { it.isCandidate }
         if (candidates.size <= maxCandidates) return
         val toDrop = candidates
@@ -573,7 +587,7 @@ class UserPortraitStore(
         if (biA.isEmpty() || biB.isEmpty()) return false
         val inter = biA.count { it in biB }
         val union = biA.size + biB.size - inter
-        return union > 0 && inter.toDouble() / union >= 0.65
+        return union > 0 && inter.toDouble() / union >= 0.52
     }
 
     private fun bigrams(s: String): Set<String> {
@@ -588,6 +602,7 @@ class UserPortraitStore(
         const val MAX_CANDIDATES = 40
         const val MAX_SNAPSHOTS = 5
         const val MAX_SINGLE_ENTRY_CHARS = 120
+        const val CANDIDATE_TTL_MS = 30L * 86_400_000L
         private val MULTI_SPACE = Regex("[ \\t]+")
         private val PUNCT_AND_SPACE = Regex("[\\s\\p{Punct}，。；：！？、“”‘’（）【】]+")
     }

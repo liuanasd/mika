@@ -275,4 +275,20 @@ class BatchRunnerTest {
         val with = runner(toolDispatcher(BatchScreen(home))).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c2").content
         assertTrue("request_confirmation" in with.s("message"))
     }
+
+    @Test fun steerWaitingBeforeFirstStepSkipsEntireBatchImmediately() = runTest {
+        val s = BatchScreen(home)
+        val d = toolDispatcher(s)
+        val r = BatchRunner(
+            d,
+            OperationGuards(),
+            ActionExecutor(d, OperationGuards(), ConfirmationGate(), gate = { gates++ }, recorder = ActionRecorder(sink)),
+            steerWaiting = { true },
+        ).run(steps(st("phone_back"), st("phone_back")), "c1").content
+        assertTrue(s.calls.isEmpty())
+        assertEquals("false", r.s("ok"))
+        assertEquals(BatchRunner.NEW_MESSAGE, r.s("reason"))
+        assertEquals(0, r["completed"]!!.jsonPrimitive.int)
+        assertEquals(listOf(BatchRunner.NEW_MESSAGE, BatchRunner.NEW_MESSAGE), r["steps"]!!.jsonArray.map { it.jsonObject.s("error") })
+    }
 }

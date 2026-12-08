@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.agent
 
 import com.wangzan101.mika.core.tool.fail
+import com.wangzan101.mika.core.tool.failCode
 import com.wangzan101.mika.core.run.trace.RunTrace
 import com.wangzan101.mika.core.safety.guard.OperationGuards
 import com.wangzan101.mika.core.safety.guard.GuardVerdict
@@ -43,6 +44,7 @@ import com.wangzan101.mika.core.run.record.RunSink
 import com.wangzan101.mika.core.run.RunEventBus
 import com.wangzan101.mika.core.run.RunInbox
 import com.wangzan101.mika.core.run.RunSpec
+import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
 import com.wangzan101.mika.core.run.RunProvenance
 import com.wangzan101.mika.core.run.RunOrigin
 import com.wangzan101.mika.core.run.Interaction
@@ -518,6 +520,22 @@ class AgentLoop(
         }
         private fun acceptProgress(parsed: CompletionPlanBlock.Extracted, step: Int) = progress.acceptParsed(parsed, step)
 
+        private fun onSteersConsumed(step: Int) {
+            progress.onUserSteer(step)
+            intentAssessed = false
+            intent = null
+            gapsNudged = false
+            followUpNudged = false
+            resultReadNudged = false
+            languageNudged = false
+            stuck = StuckState()
+            newData.reset()
+            if (latestWords.isNotBlank()) {
+                tools.preload(latestWords, emptySet()).forEach { emit(RunEvent.State(now(), "tools_preloaded", it)) }
+                offer.refresh()
+            }
+        }
+
         suspend fun run(): TaskState {
             replayOpening()
             openingMark("replay")
@@ -543,7 +561,7 @@ class AgentLoop(
         }
 
         private suspend fun runStep(step: Int): TaskState? {
-            appendSteers(history, inbox)
+            if (appendSteers(history, inbox)) onSteersConsumed(step)
             if (maxSteps != Int.MAX_VALUE) TurnPolicy.beforeStep(TurnSnapshot(step, maxSteps))?.let { history += ctx.notice(it.source, it.text) }
             appendRuntimeState(history, place, labels, step, progress.pending(step, afterFirstTool = firstToolStep == step - 1))
             _state.value = TaskState.Running(step, note, progress = progress.state(step))
@@ -561,10 +579,14 @@ class AgentLoop(
                 return StopRules.modelFailed(e)
             }
             if (routed == null) {
-                keepInterrupted(history, inbox, step)
+                if (keepInterrupted(history, inbox, step)) onSteersConsumed(step)
                 return null
             }
             tools.manualControl?.awaitAutomatic()
+            if (inbox?.hasSteers() == true) {
+                if (keepInterrupted(history, inbox, step)) onSteersConsumed(step)
+                return null
+            }
             if (controlVersion != tools.manualControl?.version) {
                 history += ctx.notice("manual_control", "The screen changed. Read the current screen and reconsider the next step; the earlier proposed action was not executed.")
                 return null
@@ -658,7 +680,10 @@ class AgentLoop(
             track.after(null, ok = false, guard = false, changed = null, recovery = false, app = null)
             recordReply(null)
             // 模型给出最终回答时,先收下在途的用户插话,再决定是否交出回答。
-            if (keepFinished(history, inbox)) return null
+            if (keepFinished(history, inbox)) {
+                onSteersConsumed(step)
+                return null
+            }
             // 空回复、被输出上限截断的半截话不是回答:提醒一次,再这样就结束
             if (text.isEmpty() || stopReason == StopReason.MaxTokens) {
                 val n = TurnPolicy.afterEmpty(emptyNudged, truncated = text.isNotEmpty() || stopReason == StopReason.MaxTokens)
@@ -709,7 +734,10 @@ class AgentLoop(
             val result = conclude(task, text, step, currentFacts, history)
             if (result != null) {
                 // 交出之前还有插话(核对、整理来源时到的):不收尾,带着它接着做;没有就关上收件箱,之后的话才是下一件事
-                if (inbox?.closeUnlessSteered() == false) { keepFinished(history, inbox); return null }
+                if (inbox?.closeUnlessSteered() == false) {
+                    if (keepFinished(history, inbox)) onSteersConsumed(step)
+                    return null
+                }
                 return result
             }
             return null
@@ -727,6 +755,14 @@ class AgentLoop(
             emptyNudged = false
             leakNudged = false
             progressOnlyTurns = 0
+            if (inbox?.hasSteers() == true) {
+                val skipped = JsonObject(failCode(SKIPPED_FOR_NEW_MESSAGE).content + ("counts_as_failure" to JsonPrimitive(false)))
+                history += calls.results(Part.ToolResult(first.id, skipped.toString(), isError = true))
+                recordReply(Redactor.args(tools.verb(first.name), first.argsJson, secretField = true))
+                recorder.result(step, first.name, tools.verb(first.name), skipped, JsonObject(emptyMap()), null, null, 0, "model", first.id)
+                emit(RunEvent.State(now(), "steer_skipped_stale_tool", first.name))
+                return null
+            }
             acted = true
             if (firstToolStep == null) firstToolStep = step
             // 回答之后又做了别的:那个回答算有了下文
@@ -756,7 +792,7 @@ class AgentLoop(
                         stuckAdvice(v, typed)
                     })
                 if (end != null) return end
-                if (progress.plan.complete) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
+                if (progress.plan.complete && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
                 return null
             }
 
@@ -851,7 +887,7 @@ class AgentLoop(
             }
             noteResultEvents(verb, exec.content)
             exec.place?.let { place = it }
-            val confirmHold = errCode == "confirmation_required" || (exec.content["reason"] as? JsonPrimitive)?.contentOrNull == BatchRunner.NEW_MESSAGE
+            val confirmHold = errCode == "confirmation_required" || errCode == SKIPPED_FOR_NEW_MESSAGE || (exec.content["reason"] as? JsonPrimitive)?.contentOrNull == BatchRunner.NEW_MESSAGE
             if (!confirmHold) {
                 outcomeHealth.recordToolOutcome(
                     verb = verb,
@@ -882,7 +918,7 @@ class AgentLoop(
             if (end != null) {
                 // 模型自己说做不成(end_not_done)时用户刚补了话:不收尾,带着这句话接着做;守卫叫停照样结束
                 if (stopNow == null && exec.outcome is Outcome.Failure && inbox?.closeUnlessSteered() == false) {
-                    appendSteers(history, inbox)
+                    if (appendSteers(history, inbox)) onSteersConsumed(step)
                     return null
                 }
                 return end
@@ -898,8 +934,8 @@ class AgentLoop(
                 // 同一份知识不会重复注入
                 is KnowledgeLookup.Site -> if (visitedSites.add(lookup.host)) injectKnowledge(history, knowledge?.byDomain(lookup.host), null)
             }
-            if (progress.plan.complete) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
-            if (noNewData) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.NoNewData)
+            if (progress.plan.complete && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
+            if (noNewData && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.NoNewData)
             return null
         }
     }

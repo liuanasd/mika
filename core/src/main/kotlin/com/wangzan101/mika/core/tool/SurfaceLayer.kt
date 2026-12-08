@@ -64,4 +64,7 @@ internal interface SurfaceLayer {
 
     /** 最近一次拿到的屏幕宽高(像素);未知或未读过为 null。 */
     fun viewportSize(): Pair<Int, Int>? = null
+
+    /** 用户手动操作后强制失效全部旧屏幕/UI 树快照与视觉定位缓存。 */
+    fun invalidateAll() {}
 }

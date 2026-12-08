@@ -104,11 +104,35 @@ internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone): RunMemo
     val portraitText = if (switches.useMemory && switches.portraitEnabled) withContext(Dispatchers.IO) {
         runCatching { memoryRuntime.portraitPromptText() }.onFailure { Log.w(TAG, "portrait unavailable", it) }.getOrNull()
     } else null
+    val appHints = apps
+        .filter { (pkg, label) ->
+            (label.isNotBlank() && goal.contains(label, ignoreCase = true)) ||
+                goal.contains(pkg, ignoreCase = true)
+        }
+        .map { it.first }
     val (mistakeIds, mistakePromptText) = if (switches.useMemory) withContext(Dispatchers.IO) {
-        runCatching { memoryRuntime.retrieveMistakesForTask(goal) }
+        runCatching { memoryRuntime.retrieveMistakesForTask(goal, appHints) }
             .onFailure { Log.w(TAG, "mistake ledger unavailable", it) }
             .getOrDefault(emptyList<String>() to null)
     } else (emptyList<String>() to null)
+    val reusedTaskMemoryText = if (taskMemory != null && goal.isNotBlank()) withContext(Dispatchers.IO) {
+        runCatching {
+            val allTasks = taskMemory.items.value
+            val hits = com.wangzan101.mika.core.learn.memory.TaskMemoryIndex(allTasks)
+                .search(goal, appHints.firstOrNull(), since = null, limit = 3)
+            if (hits.isEmpty()) {
+                null
+            } else {
+                buildString {
+                    hits.forEachIndexed { idx, t ->
+                        val appPart = t.apps.take(2).joinToString(",").takeIf { it.isNotEmpty() }?.let { " [$it]" }.orEmpty()
+                        val conc = t.conclusion.replace('\n', ' ').trim().take(90)
+                        append("${idx + 1}. ${t.goal.take(48)}$appPart → $conc\n")
+                    }
+                }.trimEnd().take(450)
+            }
+        }.onFailure { Log.w(TAG, "task memory recall failed", it) }.getOrNull()
+    } else null
     // 用户本次说的话:记忆的引文、按用户要求写下技能的引文都据此核对(只在内存里,任务开始清空)
     val utterances = UserUtterances()
     // 改名前沉淀的个人技能:里面的旧工具名载入时换成现在的
@@ -117,7 +141,7 @@ internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone): RunMemo
         skills, memoryRuntime.skills(), legacyNames()::rewrite,
         plugins = (service.application as MikaApp).plugins.skillsSnapshot(),
     )
-    return RunMemory(apps, speed, switches, memory, taskMemory, profileSnapshot, utterances, catalog, portraitText, mistakeIds, mistakePromptText)
+    return RunMemory(apps, speed, switches, memory, taskMemory, profileSnapshot, utterances, catalog, portraitText, mistakeIds, mistakePromptText, reusedTaskMemoryText)
 }
 
 internal suspend fun TaskRun.assembleWeb(a: RunAssembly, ph: RunPhone): LazyWebPort? {
@@ -191,6 +215,7 @@ internal suspend fun TaskRun.assemblePrompt(
     priorTurns: List<Turn>,
     portraitText: String? = null,
     mistakePromptText: String? = null,
+    reusedTaskMemoryText: String? = null,
 ): RunPrompt {
     val tokenBudget = a.tokenBudget
     // 这个对话里用户发来的屏幕(跟着对话存在工作区里)
@@ -234,13 +259,14 @@ internal suspend fun TaskRun.assemblePrompt(
             includeExplorationProtocol = true,
             behaviorDocText = behaviorText,
             computeSandboxSummary = computeSandboxSummary,
+            reusedTaskMemoryText = reusedTaskMemoryText,
         )
     }
     val basePrompt = when (executionMode) {
         com.wangzan101.mika.core.run.ExecutionMode.MainScreen ->
             "$base\n\n[Execution Mode: Physical Main Screen]\nYou are directly controlling the user's physical main screen (Display 0). Aura has automatically moved to the background. Note: a compact status banner floats at the very top of the screen and is excluded from touch/OCR targets; focus strictly on the app UI below it. For games or canvas screens lacking an accessibility tree, rely on `somElements`/`visibleText` and the SoM screenshot to tap directly via `somId` or 0–999 `x`/`y` coordinates. For multi-reward or open-ended sweep goals, explore across relevant tabs, red-dot entries, mailbox, tasks/missions, and events before concluding."
         com.wangzan101.mika.core.run.ExecutionMode.ComputeSandbox ->
-            "$base\n\n[Execution Mode: Compute Sandbox Only]\nThe user explicitly selected `/沙盒` mode. Solve computation, data processing, file generation, scripts, or web-fetch tasks directly using `sandbox_exec`, `sandbox_write_file`, and `sandbox_read_file` without launching phone UI apps."
+            "$base\n\n[Execution Mode: Compute Sandbox (CodeAct)]\nThe user selected `/沙盒` mode. Solve computation, data processing, chart/image plotting, file generation, scripts, or web-fetch tasks directly using `sandbox_run_python`, `sandbox_exec`, `sandbox_edit_file`, `sandbox_list_files`, `sandbox_search_files`, `sandbox_write_file`, and `sandbox_read_file` without launching phone UI apps. Newly created charts and documents are automatically pulled back into phone `/workspace/` — render them with Markdown `![desc](/workspace/...)` or `[file](/workspace/...)`."
         com.wangzan101.mika.core.run.ExecutionMode.VirtualDisplay -> base
     }
     // 这一轮用了人格:拼出了人格层,或者只改了称呼;两样都没有就不记

@@ -281,6 +281,7 @@ internal fun MemoryEntries(vm: MemoryViewModel, ui: MemoryUi, allowAdd: Boolean 
         GroupLabel("")
         GroupCard {
             ListRow(MikaIcons.Plus, stringResource(R.string.memory_add), first = true, titleColor = MikaTheme.colors.accent, tone = TileTone.Accent, onClick = { adding = true })
+            ListRow(MikaIcons.Spark, "整理压缩重复与过期记忆", first = false, onClick = { vm.compactMemories() })
         }
     }
 

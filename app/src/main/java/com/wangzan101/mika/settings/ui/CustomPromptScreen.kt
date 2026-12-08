@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -26,13 +27,13 @@ import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.settings.CustomPromptPreset
+import com.wangzan101.mika.settings.CustomPromptSaveResult
 import com.wangzan101.mika.settings.CustomPromptStore
 import com.wangzan101.mika.ui.components.ButtonKind
 import com.wangzan101.mika.ui.components.ButtonSize
 import com.wangzan101.mika.ui.components.FooterNote
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.GroupLabel
-import com.wangzan101.mika.ui.components.KeyboardDismissArea
 import com.wangzan101.mika.ui.components.ListRow
 import com.wangzan101.mika.ui.components.MikaButton
 import com.wangzan101.mika.ui.components.MikaTextField
@@ -57,11 +58,13 @@ fun CustomPromptScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val app = context.applicationContext as? MikaApp ?: return
     val store = remember { app.customPrompt }
+    val focusManager = LocalFocusManager.current
     val cfg by store.config.collectAsState()
     val c = MikaTheme.colors
 
-    var draftText by remember(cfg.customText) { mutableStateOf(cfg.customText) }
+    var draftText by remember { mutableStateOf(store.effectivePromptText()) }
     var feedback by remember { mutableStateOf<String?>(null) }
+    var feedbackIsError by remember { mutableStateOf(false) }
     val presets = CustomPromptPreset.entries
     val selectedPresetIdx = presets.indexOfFirst { it.text.trim() == draftText.trim() }.coerceAtLeast(-1)
 
@@ -75,7 +78,12 @@ fun CustomPromptScreen(onBack: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(msg, Modifier.weight(1f), style = MikaType.Caption, color = c.ink)
+                    Text(
+                        msg,
+                        Modifier.weight(1f).testTag("custom-prompt-feedback"),
+                        style = MikaType.Caption,
+                        color = if (feedbackIsError) c.bad else c.ink,
+                    )
                     Text(
                         "知道了",
                         Modifier
@@ -115,12 +123,15 @@ fun CustomPromptScreen(onBack: () -> Unit) {
                             CustomPromptPreset.StrictConservative -> "严谨保守"
                         }
                     },
-                    selected = selectedPresetIdx.coerceAtLeast(0),
+                    selected = selectedPresetIdx,
                     onSelect = { idx ->
+                        if (idx == selectedPresetIdx) return@SegmentedControl
                         val picked = presets[idx]
                         store.selectPreset(picked)
                         draftText = picked.text
+                        feedbackIsError = false
                         feedback = "已切换为「${picked.displayName}」，下一轮对话生效"
+                        focusManager.clearFocus()
                     },
                 )
                 val desc = if (selectedPresetIdx >= 0) presets[selectedPresetIdx].summary else "当前使用自定义探索与风格提示词"
@@ -128,50 +139,72 @@ fun CustomPromptScreen(onBack: () -> Unit) {
             }
         }
 
+        val overLimit = draftText.trim().length > CustomPromptStore.MAX_CUSTOM_PROMPT_CHARS
         GroupLabel("自定义行为风格与探索偏好（${draftText.length} / ${CustomPromptStore.MAX_CUSTOM_PROMPT_CHARS} 字）")
         GroupCard {
-            KeyboardDismissArea {
-                Column(
-                    Modifier
+            // 将整个编辑与按钮区标为 keepsKeyboard，避免点击「保存设置」时根级 KeyboardDismissArea 提前收起键盘触发列表位移误触预设
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .keepsKeyboard()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                MikaTextField(
+                    value = draftText,
+                    onValueChange = { draftText = it.take(CustomPromptStore.MAX_CUSTOM_PROMPT_CHARS * 2) },
+                    label = { Text("输入希望 AI 遵守的探索策略或回答偏好") },
+                    singleLine = false,
+                    minLines = 6,
+                    modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    MikaTextField(
-                        value = draftText,
-                        onValueChange = { draftText = it.take(CustomPromptStore.MAX_CUSTOM_PROMPT_CHARS) },
-                        label = { Text("输入希望 AI 遵守的探索策略或回答偏好") },
-                        singleLine = false,
-                        minLines = 6,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .keepsKeyboard()
-                            .testTag("custom-prompt-editor"),
+                        .testTag("custom-prompt-editor"),
+                )
+                if (overLimit) {
+                    Text(
+                        "已超出字数上限 ${draftText.trim().length - CustomPromptStore.MAX_CUSTOM_PROMPT_CHARS} 字，请精简后再保存",
+                        style = MikaType.Caption,
+                        color = c.bad,
                     )
-                    RowActions {
-                        MikaButton(
-                            "保存设置",
-                            onClick = {
-                                store.saveCustomText(draftText)
-                                draftText = store.effectivePromptText()
-                                feedback = "自定义提示词已保存，将在下一轮会话生效"
-                            },
-                            size = ButtonSize.Small,
-                        )
-                        MikaButton(
-                            "一键恢复默认",
-                            onClick = {
-                                store.resetToDefault()
-                                draftText = store.effectivePromptText()
-                                feedback = "已恢复默认「平衡通用」模板"
-                            },
-                            kind = ButtonKind.Tonal,
-                            size = ButtonSize.Small,
-                        )
-                    }
+                }
+                RowActions {
+                    MikaButton(
+                        "保存设置",
+                        onClick = {
+                            when (val res = store.saveCustomText(draftText)) {
+                                is CustomPromptSaveResult.Saved -> {
+                                    draftText = res.config.customText
+                                    feedbackIsError = false
+                                    feedback = "自定义提示词已保存，下一轮对话生效"
+                                    focusManager.clearFocus()
+                                }
+                                is CustomPromptSaveResult.Rejected -> {
+                                    feedbackIsError = true
+                                    feedback = res.reason
+                                }
+                            }
+                        },
+                        modifier = Modifier.testTag("custom-prompt-save"),
+                        size = ButtonSize.Small,
+                    )
+                    MikaButton(
+                        "一键恢复默认",
+                        onClick = {
+                            store.resetToDefault()
+                            draftText = store.effectivePromptText()
+                            feedbackIsError = false
+                            feedback = "已恢复默认「平衡通用」模板"
+                            focusManager.clearFocus()
+                        },
+                        modifier = Modifier.testTag("custom-prompt-reset"),
+                        kind = ButtonKind.Tonal,
+                        size = ButtonSize.Small,
+                    )
                 }
             }
         }
-        FooterNote("提示：自定义提示词独立保存在本机设置目录，位于系统提示词固定前缀之后，兼顾灵活性与 Prompt Cache 命中率。")
+        FooterNote(
+            "提示：当前已生效字数 ${cfg.customText.length} 字（${if (cfg.activePreset != null) cfg.activePreset!!.displayName else "自定义模式"}）；自定义提示词独立保存在本机设置目录，位于系统提示词固定前缀之后，兼顾灵活性与 Prompt Cache 命中率。",
+        )
     }
 }

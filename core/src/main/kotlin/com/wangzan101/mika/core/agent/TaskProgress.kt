@@ -47,6 +47,8 @@ internal data class CompletionPlan(
         RunProgress.Task("", confirmedIds.size, criteria.size, null, GoalChecklist(criteria, confirmedIds, stale && !complete))
     } else metric?.state()
 
+    fun resetForSteer(): CompletionPlan = CompletionPlan()
+
     fun apply(u: CompletionUpdate): CompletionPlan {
         val items = u.criteria ?: criteria
         require(items.take(criteria.size) == criteria) { "criteria IDs cannot be removed or reassigned" }
@@ -88,6 +90,12 @@ internal class TaskProgressTracker(private val now: () -> Long, private val emit
     private var lastChange = 0
 
     fun state(step: Int) = plan.state(step - lastChange >= REMINDER_INTERVAL)
+
+    fun onUserSteer(step: Int) {
+        if (plan == CompletionPlan()) return
+        plan = plan.resetForSteer()
+        lastChange = step
+    }
 
     fun pending(step: Int, afterFirstTool: Boolean = false): String? {
         if (afterFirstTool && plan.criteria.isEmpty() && !plan.complete) {
@@ -281,6 +289,11 @@ internal class NewDataTracker {
         }
         stale++
         return stale >= LIMIT
+    }
+
+    fun reset() {
+        stale = 0
+        seen.clear()
     }
 
     private fun fingerprint(o: Observation): Long {

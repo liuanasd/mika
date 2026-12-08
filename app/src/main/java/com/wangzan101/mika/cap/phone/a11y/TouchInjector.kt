@@ -131,6 +131,24 @@ internal suspend fun AndroidScreen.touch(at: Pair<Int, Int>): Boolean {
     return safeInjectTap(cx, cy)
 }
 
+/** 强制优先经内置助手注入真实触摸帧，失败才退回无障碍手势（用于 ACTION_CLICK/无障碍手势兜底通道切换）。 */
+internal suspend fun AndroidScreen.touchViaShellFirst(at: Pair<Int, Int>): Boolean {
+    if (screenWidth <= 0 || screenHeight <= 0) return false
+    val rawX = at.first.coerceIn(0, screenWidth - 1)
+    val rawY = at.second.coerceIn(0, screenHeight - 1)
+    val (cx, cy) = if (mainScreenMode) OverlayExclusion.sanitizeMainScreenPoint(a11y, rawX, rawY, screenWidth, screenHeight) else rawX to rawY
+    TouchRippleBus.emit(cx, cy, screenWidth, screenHeight, displayId)
+    val gp = currentGesturePacing()
+    delay(gp.approach())
+    val landscape = screenWidth > screenHeight && screenWidth > 0 && screenHeight > 0
+    val press = TouchRoutePolicy.effectivePressMs(gp.press(), landscape, isGameOrCanvasScreen())
+    if (isShellBinderAlive()) {
+        if (injectStroke(listOf(GesturePacing.Point(cx.toDouble(), cy.toDouble(), 0), GesturePacing.Point(cx.toDouble(), cy.toDouble(), press)))) return true
+        if (safeInjectTap(cx, cy)) return true
+    }
+    return a11y.gesture(displayId, Path().apply { moveTo(cx.toFloat(), cy.toFloat()) }, press)
+}
+
 /**
  * 一根手指沿 [points] 滑动。有节奏或处于横屏/游戏界面时优先由内置助手逐点注入(InputManager TOOL_TYPE_FINGER);
  * 助手断开或注不了时瞬间热降级回无障碍手势。

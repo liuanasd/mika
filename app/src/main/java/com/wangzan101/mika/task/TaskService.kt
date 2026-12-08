@@ -624,7 +624,10 @@ class TaskService : Service() {
 
         private fun activeOverlayRun(context: Context, conversationId: String?): TaskRun? {
             val state = (context.applicationContext as com.wangzan101.mika.MikaApp).taskState
-            return conversationId?.let(state::run) ?: state.runs.value.firstOrNull()
+            return conversationId?.let(state::run)?.takeIf { it.state.value !is TaskState.Terminal }
+                ?: state.runs.value.firstOrNull { it.state.value !is TaskState.Terminal }
+                ?: conversationId?.let(state::run)
+                ?: state.runs.value.firstOrNull()
         }
 
         /** 顶部悬浮胶囊展开快捷输入时暂停对应任务的 AgentLoop。 */

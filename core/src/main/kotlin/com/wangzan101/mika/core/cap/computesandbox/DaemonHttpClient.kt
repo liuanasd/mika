@@ -94,9 +94,10 @@ class DaemonHttpClient(
         allowNetwork: Boolean,
         sync: Boolean = false,
     ): SandboxExecResult {
-        val clampedTimeout = timeoutSec.coerceIn(1, 300)
+        val clampedTimeout = timeoutSec.coerceIn(1, 600)
+        val safeSid = SandboxSessionIds.sanitize(sessionId)
         val payload = buildJsonObject {
-            put("session_id", sessionId)
+            put("session_id", safeSid)
             put("command", command)
             put("timeout_sec", clampedTimeout)
             put("allow_network", allowNetwork)
@@ -206,9 +207,10 @@ class DaemonHttpClient(
         bytes: ByteArray,
         recoverBaseUrl: (suspend () -> String)? = null,
     ): SandboxFileWriteResult = withContext(Dispatchers.IO) {
+        val safeSid = SandboxSessionIds.sanitize(sessionId)
         val b64 = Base64.getEncoder().encodeToString(bytes)
         val payload = buildJsonObject {
-            put("session_id", sessionId)
+            put("session_id", safeSid)
             put("path", path)
             put("content_base64", b64)
         }.toString()
@@ -265,7 +267,8 @@ class DaemonHttpClient(
         maxBytes: Int = 16 * 1024 * 1024,
         recoverBaseUrl: (suspend () -> String)? = null,
     ): SandboxBinaryReadResult = withContext(Dispatchers.IO) {
-        val qSid = URLEncoder.encode(sessionId, "UTF-8")
+        val safeSid = SandboxSessionIds.sanitize(sessionId)
+        val qSid = URLEncoder.encode(safeSid, "UTF-8")
         val qPath = URLEncoder.encode(path, "UTF-8")
         val (code, raw) = executeWithRecovery(resolveBaseUrl, recoverBaseUrl) { base ->
             Request.Builder()
@@ -314,7 +317,7 @@ class DaemonHttpClient(
         sessionId: String,
     ): SandboxResetResult = withContext(Dispatchers.IO) {
         val base = resolveBaseUrl().trimEnd('/')
-        val body = buildJsonObject { put("session_id", sessionId) }.toString()
+        val body = buildJsonObject { put("session_id", SandboxSessionIds.sanitize(sessionId)) }.toString()
         val (code, raw) = postJson(base, "/sandbox/reset", token, body)
         val obj = parseObj(raw)
         if (code !in 200..299 || obj == null) {

@@ -40,6 +40,7 @@ import com.wangzan101.mika.core.tool.SubActions
 import com.wangzan101.mika.core.safety.guard.OffScreenGuard
 import com.wangzan101.mika.core.run.RunProvenance
 import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
+import com.wangzan101.mika.core.run.isSteerPending
 import com.wangzan101.mika.core.run.waitOrSteer
 import com.wangzan101.mika.core.tool.failCode
 import com.wangzan101.mika.core.capability.Paced
@@ -123,6 +124,9 @@ class ActionExecutor(
     private suspend fun aimed(
         given: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?, givenArgs: JsonObject, offScreen: Boolean, verb: Verb?,
     ): ActionOutcome {
+        if (isSteerPending()) {
+            return ran(Step(given, givenArgs, origin, emptyList(), writing = false, offScreen, verb, null, followUp, reads, preset = failCode(SKIPPED_FOR_NEW_MESSAGE)))
+        }
         // 按描述指的目标先换成此刻那一屏里的编号:之后的判定、审批、执行和按编号的完全一样;找不到或不唯一就不做
         var call = given
         var args = givenArgs
@@ -158,6 +162,9 @@ class ActionExecutor(
                 put("package", e.packageName); put("executed", false); put("recoverable", true); put("counts_as_failure", false)
             })
             return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = failure))
+        }
+        if (isSteerPending()) {
+            return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = failCode(SKIPPED_FOR_NEW_MESSAGE)))
         }
         // 没有可用的同意就不执行,也不计入失败熔断
         var d = decision.judge(call.name, args, origin)

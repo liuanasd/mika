@@ -57,6 +57,7 @@ fun DuringWorkScreen(
     autonomous: Boolean = false, onAutonomous: (Boolean) -> Unit = {},
     animationsOff: Boolean = false, onAnimationsOff: (Boolean) -> Unit = {},
     operatingPace: OperatingPace = OperatingPace.DEFAULT, onOperatingPace: (OperatingPace) -> Unit = {},
+    antiBanProtection: Boolean = true, onAntiBanProtection: (Boolean) -> Unit = {},
     onOpenAppPace: () -> Unit = {},
     selfConfig: Boolean = false, onSelfConfig: (Boolean) -> Unit = {},
     selfOperate: Boolean = false, onSelfOperate: (Boolean) -> Unit = {},
@@ -242,6 +243,17 @@ fun DuringWorkScreen(
                 modifier = Modifier.focusHighlightTarget(SettingsFocusKey.EXTERNAL_SCHEDULE),
             ) {
                 MikaSwitch(externalSchedule, onExternalSchedule, Modifier.testTag("work-external-schedule"))
+            }
+        }
+        GroupLabel(stringResource(R.string.settings_anti_ban))
+        GroupCard {
+            ListRow(
+                MikaIcons.Shield, stringResource(R.string.settings_anti_ban),
+                note = stringResource(R.string.settings_anti_ban_sub),
+                first = true,
+                onClick = { onAntiBanProtection(!antiBanProtection) },
+            ) {
+                MikaSwitch(antiBanProtection, onAntiBanProtection, Modifier.testTag("work-anti-ban"))
             }
         }
         GroupLabel(stringResource(R.string.settings_pace))

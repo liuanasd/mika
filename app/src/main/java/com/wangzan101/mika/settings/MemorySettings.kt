@@ -35,6 +35,8 @@ data class MemorySwitches(
     /** Mem0 REST 服务地址（仅在选择 mem0_rest 时生效；API Key 另存 Keystore 加密文件）。 */
     val mem0Endpoint: String = "",
     val mem0UserId: String = "default",
+    /** 是否自动收录非高危学习成果为试用技能（默认开启，高危仍进待确认）。 */
+    val autoApproveSkills: Boolean = true,
 ) {
     val taskMemoryEnabled: Boolean get() = useMemory && rememberTasks
 }
@@ -54,6 +56,7 @@ class MemorySettings(private val file: File) {
             put("useMemory", next.useMemory); put("autoRemember", next.autoRemember); put("learnSkills", next.learnSkills)
             put("rememberTasks", next.rememberTasks); put("inferMemories", next.inferMemories)
             put("portraitEnabled", next.portraitEnabled); put("portraitAutoLearn", next.portraitAutoLearn)
+            put("autoApproveSkills", next.autoApproveSkills)
             put("memoryProviderKind", next.memoryProviderKind)
             put("mem0Endpoint", next.mem0Endpoint)
             put("mem0UserId", next.mem0UserId)
@@ -76,6 +79,7 @@ class MemorySettings(private val file: File) {
             inferMemories = b("inferMemories", def.inferMemories),
             portraitEnabled = b("portraitEnabled", def.portraitEnabled),
             portraitAutoLearn = b("portraitAutoLearn", def.portraitAutoLearn),
+            autoApproveSkills = b("autoApproveSkills", def.autoApproveSkills),
             memoryProviderKind = s("memoryProviderKind", def.memoryProviderKind),
             mem0Endpoint = s("mem0Endpoint", def.mem0Endpoint),
             mem0UserId = s("mem0UserId", def.mem0UserId),

@@ -134,6 +134,18 @@ func (f *fakeRuntime) ReadFile(sessionID, relPath string) ([]byte, error) {
 	return sbfs.ReadFile(dir, relPath)
 }
 
+func (f *fakeRuntime) ListFiles(sessionID, relPath string) ([]sbfs.FileEntry, error) {
+	sid, err := sbfs.SanitizeSessionID(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(f.wsRoot, sid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	return sbfs.ListFiles(dir, relPath, 200)
+}
+
 func (f *fakeRuntime) Reset(ctx context.Context, sessionID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

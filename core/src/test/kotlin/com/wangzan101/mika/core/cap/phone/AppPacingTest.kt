@@ -198,4 +198,13 @@ class AppPacingTest {
         assertEquals(AppTempo.CAREFUL, plan.of("com.tencent.mm").tempo)
         assertTrue(plan.appPacing().paced)
     }
+
+    @Test fun antiBanEnabledKeepsAllAppsSafeEvenUnderFastGlobalPace() {
+        val plan = AppPacePlan(OperatingPace.FAST, emptyMap(), antiBanEnabled = true)
+        assertFalse(plan.allFast)
+        assertTrue(plan.appPacing().paced)
+        assertTrue(plan.preferTouchGesture("com.other"))
+        assertEquals(OperatingPace.STANDARD, plan.typingPace("com.other"))
+        assertEquals(AppTempo.NORMAL, plan.effectiveTempo("com.other"))
+    }
 }

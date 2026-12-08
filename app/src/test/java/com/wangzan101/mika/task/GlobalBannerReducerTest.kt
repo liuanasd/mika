@@ -128,4 +128,42 @@ class GlobalBannerReducerTest {
         assertEquals("任务已暂停", banner.title)
         assertEquals("你在操作这个页面", banner.detail)
     }
+
+    @Test
+    fun takeoverFlowKeepsCompactContinueCapsuleWhenHandedOverThenResumes() {
+        val waitingState = TaskState.WaitingTakeover("login", "请在主屏完成登录验证")
+        val waitingBanner = GlobalBannerReducer.derive(
+            state = waitingState,
+            takeoverStage = Takeover.Stage.Waiting,
+            mode = ExecutionMode.MainScreen,
+            goal = "查看消息",
+            stepLabel = null,
+            startedAtMs = 10_000L,
+            conversationId = "c7",
+        ) as GlobalBannerState.Alert
+        assertEquals(AlertKind.TakeoverNeeded, waitingBanner.kind)
+
+        val handedOverBanner = GlobalBannerReducer.derive(
+            state = waitingState,
+            takeoverStage = Takeover.Stage.HandedOver,
+            mode = ExecutionMode.MainScreen,
+            goal = "查看消息",
+            stepLabel = null,
+            startedAtMs = 10_000L,
+            conversationId = "c7",
+        ) as GlobalBannerState.Alert
+        assertEquals(AlertKind.TakeoverActive, handedOverBanner.kind)
+        assertEquals("等待你处理", handedOverBanner.title)
+
+        val resumedBanner = GlobalBannerReducer.derive(
+            state = TaskState.Running(step = 5, note = "观察当前屏幕"),
+            takeoverStage = Takeover.Stage.None,
+            mode = ExecutionMode.MainScreen,
+            goal = "查看消息",
+            stepLabel = "观察当前屏幕",
+            startedAtMs = 10_000L,
+            conversationId = "c7",
+        )
+        assertTrue(resumedBanner is GlobalBannerState.Running)
+    }
 }

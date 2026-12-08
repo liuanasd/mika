@@ -46,7 +46,13 @@ object Eligibility {
     const val MIN_ACTIONS = 5
 
     /** null = 可以起草;否则是不起草的原因。[done]:这次运行算办成了([com.wangzan101.mika.core.agent.LearnGate])。 */
-    fun check(events: List<RunEvent>, followedPersonalSkill: String?, tools: ToolIndex, done: Boolean): String? {
+    fun check(
+        events: List<RunEvent>,
+        followedPersonalSkill: String?,
+        tools: ToolIndex,
+        done: Boolean,
+        minActions: Int = MIN_ACTIONS,
+    ): String? {
         val ended = events.filterIsInstance<RunEvent.TaskEnded>().lastOrNull()
         return when {
             ended?.outcome != "succeeded" -> "not_succeeded"
@@ -54,7 +60,7 @@ object Eligibility {
             // 这次用户已经让 Mika 照他的意思写下了技能,不再另起一份草稿
             events.any { it is RunEvent.ToolResult && tools.verb(it.tool) == Verb.SkillSave && it.resultJson.contains("\"ok\":true") } -> "skill_saved"
             // 出错的动作不算步数(结果可能被截短,按原文判)
-            events.count { it is RunEvent.ToolResult && tools.verb(it.tool) in ACTION_VERBS && !it.resultJson.contains("\"ok\":false") } < MIN_ACTIONS -> "too_few_actions"
+            events.count { it is RunEvent.ToolResult && tools.verb(it.tool) in ACTION_VERBS && !it.resultJson.contains("\"ok\":false") } < minActions -> "too_few_actions"
             else -> interrupted(events) ?: "followed_personal_skill".takeIf { followedPersonalSkill != null }
         }
     }
@@ -305,8 +311,12 @@ class SkillDrafter(private val model: ChatModel) {
             return null
         }
         val SECTIONS = listOf("入口", "步骤", "容易出错的地方", "怎样算办成", "什么时候停下交给用户")
-        /** 反引号里形如工具名的标识符。 */
-        private val TOOL_MENTION = Regex("`([a-z][a-z0-9_]*)`")
+        /** 仅校验反引号里含下划线的复合标识符（形如 `open_chat` / `phone_tap`），避免误伤 `csv`/`json` 等普通单词。 */
+        private val TOOL_MENTION = Regex("`([a-z][a-z0-9]*_[a-z0-9_]+)`")
+        private val HIGH_RISK_SKILL_RE = Regex("支付|付款|转账|下单|购买|充值|删除账号|注销账号|清空|发消息|发送短信|发朋友圈|发微博|发微信|发一条微信|微信消息|send-wechat|payment|transfer|purchase|delete account|send message", RegexOption.IGNORE_CASE)
+
+        fun isHighRisk(skill: PersonalSkill): Boolean = HIGH_RISK_SKILL_RE.containsMatchIn(skill.markdown) ||
+            HIGH_RISK_SKILL_RE.containsMatchIn(skill.name)
         /** 文中的技能脚本路径,如 `scripts/extract_pdf.py` 或 `skills/documents/scripts/extract_pdf.py`。 */
         private val SCRIPT_PATH = Regex("[A-Za-z0-9_./-]*scripts/[A-Za-z0-9_./-]+\\.(?:py|mjs|js|sh)(?![A-Za-z0-9_])")
 

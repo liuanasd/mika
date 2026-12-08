@@ -206,6 +206,13 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         prefs.edit().putBoolean(ANIMATIONS_OFF, on).commit()
     }
 
+    /** 通用防封保护开关:默认开启,禁止退化为纯无停顿极速并全应用保留拟人手势与外发冷却。 */
+    fun antiBanProtection(): Boolean = prefs.getBoolean(ANTI_BAN_PROTECTION, true)
+
+    fun setAntiBanProtection(on: Boolean) {
+        prefs.edit().putBoolean(ANTI_BAN_PROTECTION, on).commit()
+    }
+
     /** 在 App 里操作的节奏:快(默认)、标准、像人(见 [OperatingPace])。 */
     fun operatingPace(): OperatingPace = OperatingPace.parse(prefs.getString(OPERATING_PACE, null)) ?: OperatingPace.DEFAULT
 
@@ -602,6 +609,7 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         private const val MUTE_TARGET = "mute_target"
         private const val ANIMATIONS_OFF = "animations_off_in_tasks"
         private const val OPERATING_PACE = "operating_pace"
+        private const val ANTI_BAN_PROTECTION = "anti_ban_protection"
         private const val APP_PACE_OVERRIDES = "app_pace_overrides"
         private const val AUTO_ARCHIVE_DAYS = "auto_archive_days"
         private const val SCREEN_OFF_VIRTUAL_DISPLAY = "screen_off_virtual_display"

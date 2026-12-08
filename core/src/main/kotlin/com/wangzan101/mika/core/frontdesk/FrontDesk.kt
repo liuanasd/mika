@@ -115,6 +115,9 @@ class FrontDesk(
      */
     fun answer(taskId: String, words: String): Boolean = tracks(taskId) && tasks.answer(taskId, words)
 
+    /** 运行中对话追加补充或转向指令:直接把原话投递给当前跟进中的任务 [taskId]。 */
+    fun steer(taskId: String, words: String): Boolean = tracks(taskId) && tasks.steer(taskId, words)
+
     /** 用户在界面上点了停止这件任务;不归这个前台跟的任务不认。返回停下了没有。 */
     fun cancel(taskId: String): Boolean = tracks(taskId) && tasks.cancel(taskId)
 

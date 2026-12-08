@@ -39,6 +39,7 @@ object DeskTools {
         string("words", WORDS_DESCRIPTION)
         string("note", "Your own context for the task (what you understood, details agreed earlier). Kept apart from the user's words.")
         string("title", "A short label for the task, a few words, in the user's language.")
+        string("mode", "Optional execution mode: 'virtual' (default phone/web UI task) or 'sandbox' (remote Linux/Python compute sandbox when ready, best for math, data/Excel/PDF/Word analysis, charts, scripts).")
     }
 
     private fun add() = tool(

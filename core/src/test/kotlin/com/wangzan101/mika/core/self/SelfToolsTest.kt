@@ -243,4 +243,19 @@ class SelfToolsTest {
         assertEquals("true", out["ok"]!!.jsonPrimitive.content)
         assertTrue(port.confirmed)
     }
+
+    @Test fun statusExposesCustomPromptTextAndAntiBan() = runTest {
+        val port = FakeSelf()
+        port.status = port.status.copy(
+            customPromptEnabled = true,
+            customPromptMode = "自定义",
+            customPromptChars = 9,
+            customPromptText = "多步任务先给结论",
+            antiBanProtection = true,
+        )
+        val json = port.status().toJson()
+        val cp = json["customPrompt"]!!.jsonObject
+        assertEquals("多步任务先给结论", cp["text"]!!.jsonPrimitive.content)
+        assertEquals("true", json["phone"]!!.jsonObject["antiBanProtection"]!!.jsonPrimitive.content)
+    }
 }

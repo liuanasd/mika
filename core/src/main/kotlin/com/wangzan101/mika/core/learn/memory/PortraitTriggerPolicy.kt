@@ -20,13 +20,13 @@ data class PortraitTriggerPlan(
 )
 
 object PortraitTriggerPolicy {
-    const val DEFAULT_TURN_CADENCE = 4
+    const val DEFAULT_TURN_CADENCE = 3
     const val EXPLICIT_DEBOUNCE_MS = 150L
-    const val TURN_CADENCE_DEBOUNCE_MS = 600L
-    const val IDLE_DEBOUNCE_MS = 20_000L
+    const val TURN_CADENCE_DEBOUNCE_MS = 400L
+    const val IDLE_DEBOUNCE_MS = 2_500L
 
     internal val EXPLICIT_USER_RE = Regex(
-        "记住|以后都|以后每次|以后一律|以后不要|以后别|不要再|别再|切勿|千万别|永久|永远别|务必每次|remember\\s+that|from\\s+now\\s+on|always\\s+|never\\s+",
+        "记住|请记住|帮我记|以后都|以后每次|以后一律|以后不要|以后别|以后尽量|以后请|以后回答|以后回复|不要再|别再|别用|切勿|千万别|永久|永远别|务必每次|习惯用|偏好用|改为|换成|改成|其实我|我一般|我平时|我更喜欢|不用那么|不用只|不要只|取消之前|remember\\s+that|from\\s+now\\s+on|always\\s+|never\\s+",
         RegexOption.IGNORE_CASE,
     )
 
@@ -60,6 +60,7 @@ class PortraitSessionTriggerTracker(
         conversationId: String,
         newUtterances: List<String>,
         summary: String,
+        immediate: Boolean = false,
     ): PortraitTriggerPlan {
         val key = conversationId.ifBlank { "default" }
         val cleanNew = newUtterances.map { it.trim() }.filter { it.isNotEmpty() }
@@ -84,9 +85,11 @@ class PortraitSessionTriggerTracker(
                 return PortraitTriggerPlan(PortraitTriggerKind.None, 0L, emptyList(), "", fp)
             }
             st.turnsSinceDistill++
-            val explicit = cleanNew.any(PortraitTriggerPolicy::containsExplicitCommand)
+            val explicit = cleanNew.any(PortraitTriggerPolicy::containsExplicitCommand) ||
+                snapshotUtterances.any(PortraitTriggerPolicy::containsExplicitCommand)
             val (kind, delayMs) = when {
                 explicit -> PortraitTriggerKind.ExplicitImmediate to explicitDebounceMs
+                immediate -> PortraitTriggerKind.ExplicitImmediate to explicitDebounceMs
                 st.turnsSinceDistill >= turnCadence -> PortraitTriggerKind.TurnCadence to turnCadenceDebounceMs
                 else -> PortraitTriggerKind.IdleTimeout to idleDebounceMs
             }

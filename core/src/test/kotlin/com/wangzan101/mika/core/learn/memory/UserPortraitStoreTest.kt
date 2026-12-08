@@ -269,4 +269,107 @@ class UserPortraitStoreTest {
         assertTrue(injected.contains("Long-Term User Portrait"))
         assertTrue(injected.contains("[基础偏好] 喜欢简洁回复"))
     }
+
+    @Test
+    fun distillerParsesCodeFencedJsonAndFallsBackForExplicitCommands() = runBlocking {
+        val (store, _) = newStore()
+        val provider = LocalPortraitMemoryProvider(store)
+
+        val fencedModel = FakeModel(
+            ModelReply(
+                listOf(
+                    Part.Text(
+                        "好的，提取如下 {meta: ignored}:\n```json\n{\"ops\":[{\"op\":\"ADD\",\"category\":\"apps_and_habits\",\"content\":\"平时常用高德地图导航\",\"explicit\":true}]}\n```",
+                    ),
+                ),
+                StopReason.EndTurn,
+                null,
+            ),
+        )
+        val fencedSummary = PortraitDistiller(fencedModel).distill(
+            userUtterances = listOf("记住以后我常用高德地图导航"),
+            finalSummary = "完成",
+            provider = provider,
+        )
+        assertEquals(1, fencedSummary.addedCore)
+        assertTrue(store.renderCorePortrait().contains("平时常用高德地图导航"))
+
+        // Explicit command falls back locally when network fails or model returns NOOP
+        val report = PortraitDistiller(FakeModel(ModelError.Network())).distillDetailed(
+            userUtterances = listOf("记住我以后回答尽量控制在3行以内"),
+            finalSummary = "",
+            provider = provider,
+            fallbackOnError = true,
+        )
+        assertTrue(report.usedLocalFallback)
+        assertTrue(report.summary.addedCore > 0)
+        assertTrue(store.renderCorePortrait().contains("回答尽量控制在3行以内"))
+    }
+
+    @Test
+    fun portraitSessionTrackerTriggersEvery3TurnsAndImmediateOnSessionEnd() {
+        val tracker = PortraitSessionTriggerTracker()
+        val p1 = tracker.recordTurn("c1", listOf("第一句话"), "答1")
+        assertEquals(PortraitTriggerKind.IdleTimeout, p1.kind)
+        val p2 = tracker.recordTurn("c1", listOf("第二句话"), "答2")
+        assertEquals(PortraitTriggerKind.IdleTimeout, p2.kind)
+        val p3 = tracker.recordTurn("c1", listOf("第三句话"), "答3")
+        assertEquals(PortraitTriggerKind.TurnCadence, p3.kind)
+
+        val immediate = tracker.recordTurn("c2", listOf("帮我总结刚才的内容"), "已完成", immediate = true)
+        assertEquals(PortraitTriggerKind.ExplicitImmediate, immediate.kind)
+        assertEquals(PortraitTriggerPolicy.EXPLICIT_DEBOUNCE_MS, immediate.debounceMs)
+    }
+
+    @Test
+    fun highConfidenceNaturalPreferenceEntersCoreAndSetPinnedToggles() = runBlocking {
+        val (store, _) = newStore()
+        val provider = LocalPortraitMemoryProvider(store)
+        val model = FakeModel(
+            ModelReply(
+                listOf(
+                    Part.Text(
+                        """{"ops":[{"op":"ADD","category":"interaction_style","content":"喜欢先给结论再展开细节","explicit":false,"high_confidence":true}]}""",
+                    ),
+                ),
+                StopReason.EndTurn,
+                null,
+            ),
+        )
+        val summary = PortraitDistiller(model).distill(
+            userUtterances = listOf("我一般看回复习惯先看结论再看具体细节"),
+            finalSummary = "完成",
+            provider = provider,
+        )
+        assertEquals(1, summary.addedCore)
+        assertTrue(store.renderCorePortrait().contains("喜欢先给结论再展开细节"))
+
+        val added = store.addManual(PortraitCategory.BasicPreference, "平时喝美式", pinned = false)
+        assertTrue(added is PortraitMutationResult.Applied)
+        val entryId = store.currentState().coreEntries.first { it.content == "平时喝美式" }.id
+        assertFalse(store.currentState().coreEntries.first { it.id == entryId }.pinned)
+        assertTrue(store.setPinned(entryId, true) is PortraitMutationResult.Applied)
+        assertTrue(store.currentState().coreEntries.first { it.id == entryId }.pinned)
+        assertTrue(store.setPinned(entryId, false) is PortraitMutationResult.Applied)
+        assertFalse(store.currentState().coreEntries.first { it.id == entryId }.pinned)
+    }
+
+    @Test
+    fun reversalPhraseUpdatesConflictingUnpinnedEntry() = runBlocking {
+        val (store, _) = newStore()
+        val provider = LocalPortraitMemoryProvider(store)
+        store.addManual(PortraitCategory.InteractionStyle, "回答尽量控制在3行以内", pinned = false)
+
+        val report = PortraitDistiller(FakeModel(ModelError.Network())).distillDetailed(
+            userUtterances = listOf("以后不用只写3行了，回答尽量详细展开"),
+            finalSummary = "",
+            provider = provider,
+            fallbackOnError = true,
+        )
+        assertTrue(report.usedLocalFallback)
+        assertEquals(1, report.summary.updated)
+        val rendered = store.renderCorePortrait()
+        assertFalse(rendered.contains("控制在3行以内"))
+        assertTrue(rendered.contains("尽量详细展开"))
+    }
 }

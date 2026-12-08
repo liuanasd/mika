@@ -7,11 +7,14 @@ import com.wangzan101.mika.chat.SharedFile
 import com.wangzan101.mika.core.agent.DeskTurn
 import com.wangzan101.mika.core.agent.Turn
 import com.wangzan101.mika.core.agent.UserWords
+import com.wangzan101.mika.core.learn.memory.PortraitTriggerPolicy
 import com.wangzan101.mika.core.frontdesk.DESK_RESULT_MAX_CHARS
 import com.wangzan101.mika.core.frontdesk.DeskBrain
 import com.wangzan101.mika.core.frontdesk.DeskEvent
 import com.wangzan101.mika.core.frontdesk.DeskReport
+import com.wangzan101.mika.core.frontdesk.DeskSteerPolicy
 import com.wangzan101.mika.core.frontdesk.DeskSurface
+import com.wangzan101.mika.core.frontdesk.DeskTaskPhase
 import com.wangzan101.mika.core.frontdesk.DeskToolExecutor
 import com.wangzan101.mika.core.frontdesk.DeskTools
 import com.wangzan101.mika.core.frontdesk.DeskWords
@@ -23,6 +26,7 @@ import com.wangzan101.mika.settings.ModelChoice
 import com.wangzan101.mika.settings.Problem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -42,7 +46,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -66,6 +72,8 @@ class DeskChatDeps(
     val releaseWarmUp: () -> Unit = {},
     /** 旁路审计回调：记录前台回话命中的模型、耗时、输出 Token/TPS 与成败原因，永不阻塞主链路。 */
     val onAudit: (runId: String, model: String?, durationMs: Long, ok: Boolean, detail: String?, outputTokens: Int?, tps: Double?) -> Unit = { _, _, _, _, _, _, _ -> },
+    /** 前台对话肖像提炼通知（在独立 Application 级作用域中执行，不受页面退出影响）。 */
+    val onPortraitTurn: (conversationId: String, userText: String, replyText: String, immediate: Boolean) -> Unit = { _, _, _, _ -> },
 )
 
 /**
@@ -214,6 +222,8 @@ internal class DeskChatOps(
             val w = fragment.trim().ifEmpty { return null }
             return current?.takeIf { w in it }
         }
+
+        override fun currentUtterance(): String? = current
     }
 
     /**
@@ -228,7 +238,10 @@ internal class DeskChatOps(
         }
         // 在用户尚处前台时立刻预热 TaskService，避免思考数秒期间用户切出软件导致系统拦截后台启动前台服务。
         deps.warmUp()
-        remember(text)
+        val spokenByUser = remember(text).trim()
+        if (spokenByUser.isNotBlank() && PortraitTriggerPolicy.containsExplicitCommand(spokenByUser)) {
+            runCatching { deps.onPortraitTurn(conversationId, spokenByUser, "", true) }
+        }
         vm.flushPendingMainModel(conversationId)
         name(text)
         val runId = newRunId()
@@ -238,6 +251,20 @@ internal class DeskChatOps(
             if (it.conversationId != null && it.conversationId != conversationId) it
             else it.copy(conversationId = conversationId, exchanges = it.exchanges + row, blocked = null)
         }
+        // 运行中有单一后台任务时，直接快转进该任务收件箱，不等待前台 LLM 队列或思考延迟。
+        val fastSteerJob: Deferred<String?>? = if (spokenByUser.isNotBlank() && DeskSteerPolicy.shouldFastSteer(spokenByUser)) {
+            vm.scope.async(vm.io) {
+                val desk = runCatching { deps.desk(conversationId) }.getOrNull() ?: return@async null
+                val active = desk.active.value
+                val needsYou = active.any { it.state == DeskTaskPhase.NeedsYou }
+                val running = active.filter { it.state == DeskTaskPhase.Running }
+                if (needsYou || running.size != 1) return@async null
+                val target = running.single()
+                if (!desk.steer(target.taskId, spokenByUser)) return@async null
+                toolLabel(DeskTools.ADD, target.taskId)?.let { label -> update(runId) { it.copy(deskTool = label) } }
+                target.taskId
+            }
+        } else null
         val job = vm.scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val replyContext = currentCoroutineContext()
             // 先按发送顺序排上队;停止只取消回话,不取消等待落库的位置。
@@ -248,7 +275,7 @@ internal class DeskChatOps(
                         // 模型仍在原来的可取消上下文里运行。
                         withContext(replyContext) {
                             answering = true
-                            answer(brain, text, runId, startedAt)
+                            answer(brain, text, runId, startedAt, fastSteerJob)
                         }
                     } catch (e: CancellationException) {
                         if (!answering) {
@@ -435,7 +462,7 @@ internal class DeskChatOps(
         var lastTps: Double? = null
     }
 
-    private suspend fun answer(brain: DeskBrain, text: String, runId: String, startedAt: Long) {
+    private suspend fun answer(brain: DeskBrain, text: String, runId: String, startedAt: Long, fastSteerJob: Deferred<String?>? = null) {
         val reply = StringBuilder()
         val tasks = mutableListOf<String>()
         val metrics = StreamMetrics(System.nanoTime() / 1_000_000L)
@@ -449,7 +476,7 @@ internal class DeskChatOps(
         try {
             prepare(brain)
             current = UserWords.saidToDesk(text).ifBlank { null }
-            val ctx = context(runId, reply, tasks, executor(words), metrics)
+            val ctx = context(runId, reply, tasks, executor(words), metrics, fastSteerJob)
             withContext(vm.store.meter(conversationId)) {
                 brain.reply(text, ctx)
             }
@@ -498,6 +525,10 @@ internal class DeskChatOps(
         }
         val thinking = _ui.value.exchanges.firstOrNull { it.runId == runId }?.thinking
         persist(Turn(text, spoken, DeskTurn.STATUS, note = failure, runId = runId, atMs = startedAt, deskTasks = tasks, thinking = thinking))
+        val cleanUser = UserWords.saidToDesk(text).trim()
+        if (cleanUser.isNotBlank() && !PortraitTriggerPolicy.containsExplicitCommand(cleanUser)) {
+            runCatching { deps.onPortraitTurn(conversationId, cleanUser, spoken, false) }
+        }
     }
 
     private fun context(
@@ -506,6 +537,7 @@ internal class DeskChatOps(
         tasks: MutableList<String>,
         exec: DeskToolExecutor,
         metrics: StreamMetrics? = null,
+        fastSteerJob: Deferred<String?>? = null,
     ) = object : ReplyContext {
         private var lastEmitMs = 0L
         private var lastThinkingEmitMs = 0L
@@ -571,6 +603,17 @@ internal class DeskChatOps(
 
         override suspend fun callTool(name: String, arguments: JsonObject): JsonObject {
             flushNow()
+            if (name == DeskTools.ADD) {
+                val already = runCatching { fastSteerJob?.await() }.getOrNull()
+                val tid = arguments.string("task_id")
+                if (already != null && tid == already) {
+                    toolLabel(name, tid)?.let { label -> update(runId) { it.copy(deskTool = label) } }
+                    return buildJsonObject {
+                        put("status", "ok")
+                        put("already_steered", true)
+                    }
+                }
+            }
             val t0 = vm.clock()
             val result = exec.execute(name, arguments)
             val status = result.string("status")

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.settings
 
+import com.wangzan101.mika.core.learn.memory.SensitiveFilter
 import com.wangzan101.mika.core.workspace.AtomicFiles
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +47,17 @@ data class CustomPromptConfig(
 ) {
     val activePreset: CustomPromptPreset?
         get() = CustomPromptPreset.fromId(presetId)?.takeIf { it.text.trim() == customText.trim() }
+
+    val enabled: Boolean
+        get() = customText.isNotBlank()
+
+    val modeLabel: String
+        get() = activePreset?.id ?: if (customText.isNotBlank()) CustomPromptStore.CUSTOM_PRESET_ID else "off"
+}
+
+sealed interface CustomPromptSaveResult {
+    data class Saved(val config: CustomPromptConfig) : CustomPromptSaveResult
+    data class Rejected(val reason: String) : CustomPromptSaveResult
 }
 
 /**
@@ -63,15 +75,25 @@ class CustomPromptStore(private val file: File) {
     }
 
     @Synchronized
-    fun saveCustomText(rawText: String) {
-        val clipped = rawText.trim().take(MAX_CUSTOM_PROMPT_CHARS)
-        val matched = CustomPromptPreset.entries.firstOrNull { it.text.trim() == clipped }
-        save(
-            CustomPromptConfig(
-                presetId = matched?.id ?: CUSTOM_PRESET_ID,
-                customText = clipped,
-            ),
+    fun saveCustomText(rawText: String): CustomPromptSaveResult {
+        val trimmed = rawText.trim()
+        if (trimmed.length > MAX_CUSTOM_PROMPT_CHARS) {
+            return CustomPromptSaveResult.Rejected(
+                "自定义提示词超过上限（当前 ${trimmed.length} / $MAX_CUSTOM_PROMPT_CHARS 字），请精简后再保存",
+            )
+        }
+        if (trimmed.isNotEmpty() && SensitiveFilter.hitPortrait(trimmed) != null) {
+            return CustomPromptSaveResult.Rejected(
+                "检测到疑似敏感信息（如 API Key、密码、手机号或卡号），已拦截保存，请移除敏感内容后重试",
+            )
+        }
+        val matched = CustomPromptPreset.entries.firstOrNull { it.text.trim() == trimmed }
+        val next = CustomPromptConfig(
+            presetId = matched?.id ?: CUSTOM_PRESET_ID,
+            customText = trimmed,
         )
+        save(next)
+        return CustomPromptSaveResult.Saved(next)
     }
 
     @Synchronized

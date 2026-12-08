@@ -35,9 +35,11 @@ interface MemoryProvider {
     fun activePortraitText(): String
     fun portraitState(): PortraitState
     suspend fun applyOps(ops: List<PortraitOp>): PortraitBatchSummary
-    suspend fun addManual(category: PortraitCategory, content: String): PortraitMutationResult
-    suspend fun editManual(id: String, category: PortraitCategory, content: String): PortraitMutationResult
-    suspend fun promoteCandidate(id: String): PortraitMutationResult
+    suspend fun addManual(category: PortraitCategory, content: String, pinned: Boolean = true): PortraitMutationResult
+    suspend fun editManual(id: String, category: PortraitCategory, content: String, pinned: Boolean? = null): PortraitMutationResult
+    suspend fun promoteCandidate(id: String, pinned: Boolean = true): PortraitMutationResult
+    suspend fun setPinned(id: String, pinned: Boolean): PortraitMutationResult =
+        PortraitMutationResult.Rejected("unsupported", "当前提供方不支持锁定切换")
     suspend fun deleteEntry(id: String): PortraitMutationResult
     suspend fun rollback(): PortraitMutationResult
     suspend fun clearAll()
@@ -52,9 +54,10 @@ class LocalPortraitMemoryProvider(
     override fun activePortraitText(): String = store.renderCorePortrait()
     override fun portraitState(): PortraitState = store.currentState()
     override suspend fun applyOps(ops: List<PortraitOp>): PortraitBatchSummary = store.applyBackgroundOps(ops)
-    override suspend fun addManual(category: PortraitCategory, content: String): PortraitMutationResult = store.addManual(category, content)
-    override suspend fun editManual(id: String, category: PortraitCategory, content: String): PortraitMutationResult = store.editManual(id, category, content)
-    override suspend fun promoteCandidate(id: String): PortraitMutationResult = store.promoteCandidate(id)
+    override suspend fun addManual(category: PortraitCategory, content: String, pinned: Boolean): PortraitMutationResult = store.addManual(category, content, pinned)
+    override suspend fun editManual(id: String, category: PortraitCategory, content: String, pinned: Boolean?): PortraitMutationResult = store.editManual(id, category, content, pinned)
+    override suspend fun promoteCandidate(id: String, pinned: Boolean): PortraitMutationResult = store.promoteCandidate(id, pinned)
+    override suspend fun setPinned(id: String, pinned: Boolean): PortraitMutationResult = store.setPinned(id, pinned)
     override suspend fun deleteEntry(id: String): PortraitMutationResult = store.deleteEntry(id)
     override suspend fun rollback(): PortraitMutationResult = store.rollback()
     override suspend fun clearAll() = store.clearAll()
@@ -120,26 +123,29 @@ class Mem0RestMemoryProvider(
         return summary
     }
 
-    override suspend fun addManual(category: PortraitCategory, content: String): PortraitMutationResult {
-        val res = localCache.addManual(category, content)
+    override suspend fun addManual(category: PortraitCategory, content: String, pinned: Boolean): PortraitMutationResult {
+        val res = localCache.addManual(category, content, pinned = pinned)
         if (res is PortraitMutationResult.Applied && res.entry != null) {
-            runCatching { postRemoteMemory(res.entry.category, res.entry.content, pinned = true) }
+            runCatching { postRemoteMemory(res.entry.category, res.entry.content, pinned = pinned) }
         }
         return res
     }
 
-    override suspend fun editManual(id: String, category: PortraitCategory, content: String): PortraitMutationResult {
-        val res = localCache.editManual(id, category, content)
+    override suspend fun editManual(id: String, category: PortraitCategory, content: String, pinned: Boolean?): PortraitMutationResult {
+        val res = localCache.editManual(id, category, content, pinned = pinned)
         if (res is PortraitMutationResult.Applied && res.entry != null) {
             runCatching { putRemoteMemory(id, res.entry.category, res.entry.content) }
         }
         return res
     }
 
-    override suspend fun promoteCandidate(id: String): PortraitMutationResult {
-        val res = localCache.promoteCandidate(id)
+    override suspend fun setPinned(id: String, pinned: Boolean): PortraitMutationResult =
+        localCache.setPinned(id, pinned)
+
+    override suspend fun promoteCandidate(id: String, pinned: Boolean): PortraitMutationResult {
+        val res = localCache.promoteCandidate(id, pinned = pinned)
         if (res is PortraitMutationResult.Applied && res.entry != null) {
-            runCatching { postRemoteMemory(res.entry.category, res.entry.content, pinned = true) }
+            runCatching { postRemoteMemory(res.entry.category, res.entry.content, pinned = pinned) }
         }
         return res
     }

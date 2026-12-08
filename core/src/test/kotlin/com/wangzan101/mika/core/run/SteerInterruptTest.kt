@@ -252,5 +252,87 @@ class SteerInterruptTest {
         assertEquals(0, d.before())
     }
 
+    @Test fun steerDuringPauseDiscardsStaleReplyAndPivotsImmediately() = runTest {
+        val inbox = RunInbox()
+        val backGate = SlowBack()
+        val control = ManualControl()
+        val pauseModel = Scripted { n ->
+            if (n == 1) {
+                control.pauseForSteer()
+                launch {
+                    inbox.send(RunInput.Steer("m-pause", "改成看设置"))
+                    control.resumeAfterSteer()
+                }
+                call("c1", "phone_back")
+            } else {
+                answerReply("已改看设置")
+            }
+        }
+        val tools = toolDispatcher(backGate).also { it.manualControl = control }
+        val agent = AgentLoop(pauseModel, tools, "BASE")
+        val end = agent.run(spec(), inbox)
+        assertTrue(end is TaskState.Succeeded)
+        assertEquals(0, backGate.backs)
+        assertTrue(pauseModel.requests.last().steerIndex("改成看设置") >= 0)
+    }
+
+    @Test fun steerDuringGateSkipsPendingWriteActionImmediately() = runTest {
+        val inbox = RunInbox()
+        val screen = SlowBack()
+        val model = Scripted { n ->
+            if (n == 1) call("c1", "phone_back")
+            else answerReply("已改道")
+        }
+        val agent = AgentLoop(model, toolDispatcher(screen), "BASE", gate = {
+            inbox.send(RunInput.Steer("m-gate", "先别返回，换一页"))
+        })
+        val end = agent.run(spec(), inbox)
+        assertTrue(end is TaskState.Succeeded)
+        assertEquals(0, screen.backs)
+        val res = model.requests[1].results().single { it.callId == "c1" }
+        assertEquals(JsonPrimitive(SKIPPED_FOR_NEW_MESSAGE), Json.parseToJsonElement(res.content).jsonObject["error"])
+        assertTrue(model.requests[1].steerIndex("先别返回，换一页") >= 0)
+    }
+
+    @Test fun steerWhenChecklistMarkedCompletePivotsWithoutTaskProgressError() = runTest {
+        val inbox = RunInbox()
+        val screen = SlowBack()
+        val events = mutableListOf<RunEvent>()
+        val model = Scripted { n ->
+            when (n) {
+                1 -> ModelReply(
+                    listOf(
+                        Part.Text("""先回首页<task_progress>{"criteria":["回到首页"],"complete":true}</task_progress>"""),
+                        Part.ToolCall("c1", "phone_back", "{}"),
+                    ),
+                    StopReason.ToolUse,
+                    null,
+                )
+                2 -> ModelReply(
+                    listOf(
+                        Part.Text("""改成打开设置<task_progress>{"criteria":["打开设置"],"complete":true}</task_progress>"""),
+                        Part.ToolCall("c2", "phone_back", "{}"),
+                    ),
+                    StopReason.ToolUse,
+                    null,
+                )
+                else -> answerReply("已按新目标完成")
+            }
+        }
+        val agent = AgentLoop(model, toolDispatcher(screen), "BASE", sink = object : RunSink {
+            override fun event(e: RunEvent) { events += e }
+        })
+        val running = async { agent.run(spec(), inbox) }
+        screen.entered.await()
+        assertEquals(InputReceipt.Accepted, inbox.send(RunInput.Steer("m-pivot", "别回首页了，改打开设置")))
+        screen.release.complete(Unit)
+        val end = running.await()
+        assertTrue("$end", end is TaskState.Succeeded)
+        assertEquals("已按新目标完成", (end as TaskState.Succeeded).answer)
+        assertTrue(model.requests.size >= 3)
+        assertTrue(model.requests[1].steerIndex("别回首页了，改打开设置") >= 0)
+        assertFalse(events.filterIsInstance<RunEvent.State>().any { it.name == "task_progress_invalid" })
+    }
+
     private fun TestScope.dwell() = PageDwell(PagePacing.human(Random(11)), clock = { currentTime }, sleep = { delay(it) })
 }

@@ -85,6 +85,7 @@ class LlmBrain(
     override val modelName: String get() = model.name
     private val history = mutableListOf<Message>()
     private val opening = StringBuilder()
+    private val droppedSummary = StringBuilder()
     private val lock = Any()
 
     override suspend fun reply(userText: String, ctx: ReplyContext) {
@@ -181,7 +182,12 @@ class LlmBrain(
 
     private suspend fun complete(ctx: ReplyContext, step: Int): List<Part> {
         val (prompt, past) = synchronized(lock) {
-            val prompt = if (opening.isEmpty()) system else "$system\n\nYou opened the conversation by saying:\n$opening"
+            val basePrompt = if (opening.isEmpty()) system else "$system\n\nYou opened the conversation by saying:\n$opening"
+            val prompt = if (droppedSummary.isEmpty()) {
+                basePrompt
+            } else {
+                "$basePrompt\n\n[Earlier compacted dialogue summary]:\n$droppedSummary"
+            }
             prompt to history.toList()
         }
         val messages = background?.let { source ->
@@ -299,13 +305,29 @@ class LlmBrain(
 
     private fun trim() {
         synchronized(lock) {
-            // Keep the tail, starting at a user turn so tool calls never lose their request.
+            // Keep the tail, starting at a user turn so tool calls never lose their request, while folding dropped turns.
             while (history.size > maxMessages) {
-                history.removeAt(0)
+                foldDroppedMessage(history.removeAt(0))
                 while (history.isNotEmpty() && !(history.first().role == Role.User && history.first().author == Author.User)) {
-                    history.removeAt(0)
+                    foldDroppedMessage(history.removeAt(0))
                 }
             }
+        }
+    }
+
+    private fun foldDroppedMessage(m: Message) {
+        val text = m.parts.filterIsInstance<Part.Text>().joinToString(" ") { it.text }
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (text.isBlank()) return
+        val tag = if (m.role == Role.User) "U" else "A"
+        val line = "- $tag: ${text.take(90)}"
+        if (droppedSummary.isNotEmpty()) droppedSummary.append('\n')
+        droppedSummary.append(line)
+        if (droppedSummary.length > 620) {
+            val excess = droppedSummary.length - 560
+            val cut = droppedSummary.indexOf('\n', excess).let { if (it >= 0) it + 1 else excess }
+            droppedSummary.delete(0, cut)
         }
     }
 

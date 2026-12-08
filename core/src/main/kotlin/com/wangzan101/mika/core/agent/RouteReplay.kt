@@ -8,6 +8,7 @@ import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.prompt.Feedback
+import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.run.record.RunSink
 import com.wangzan101.mika.core.learn.replay.ReplayOutcome
@@ -85,9 +86,11 @@ internal class RouteReplay(
         replayed = choice.route to out
         update(choice.route.id) { r ->
             when (out) {
-                is ReplayOutcome.Diverged -> {
+                is ReplayOutcome.Diverged -> if (out.error != SKIPPED_FOR_NEW_MESSAGE) {
                     val misses = if (r.missStep == out.done) r.consecutiveMisses + 1 else 1
                     r.copy(consecutiveMisses = misses, missStep = out.done, disabled = r.disabled || misses >= ROUTE_MISSES_TO_DISABLE, lastUsedMs = clock())
+                } else {
+                    r.copy(lastUsedMs = clock())
                 }
                 else -> r.copy(lastUsedMs = clock())
             }

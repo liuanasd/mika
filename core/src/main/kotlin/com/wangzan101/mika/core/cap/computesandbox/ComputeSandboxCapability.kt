@@ -29,6 +29,8 @@ internal class ComputeSandboxCapability(
 
     fun available(): Boolean = provider?.isEnabledAndHealthy() == true
 
+    fun safeSessionId(): String = SandboxSessionIds.sanitize(sessionId())
+
     fun localWorkspaceAvailable(): Boolean =
         localSandbox != null && localSandbox.status() !is SandboxStatus.Unsupported
 

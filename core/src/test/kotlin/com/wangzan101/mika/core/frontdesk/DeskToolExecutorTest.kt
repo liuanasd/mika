@@ -62,9 +62,11 @@ class DeskToolExecutorTest {
     /** 核对用户原话:[said] 给派单、补话、回答,[saidNow] 给取消;默认认模型给的那段本身。 */
     private var said: (String) -> String? = { it }
     private var saidNow: (String) -> String? = { it }
+    private var currentUtterance: () -> String? = { null }
     private val words = object : DeskWords {
         override fun said(fragment: String) = this@DeskToolExecutorTest.said(fragment)
         override fun saidNow(fragment: String) = this@DeskToolExecutorTest.saidNow(fragment)
+        override fun currentUtterance() = this@DeskToolExecutorTest.currentUtterance()
     }
 
     private fun executor(words: DeskWords = this.words) = DeskToolExecutor(
@@ -351,5 +353,15 @@ class DeskToolExecutorTest {
         }
         assertEquals(1, port.dispatched.size)
         assertTrue(port.steered.isEmpty() && port.answered.isEmpty() && port.cancelled.isEmpty() && port.withFiles.isEmpty())
+    }
+
+    @Test
+    fun addToTaskFallsBackToCurrentUtteranceWhenFrontDeskParaphrases() {
+        dispatch()
+        said = { null }
+        currentUtterance = { "别看最贵的，优先按销量排序选评价高的" }
+        val result = run(DeskTools.ADD, "task_id" to "t1", "words" to "按销量排序且选评价高的")
+        assertEquals(buildJsonObject { put("status", "ok") }, result)
+        assertEquals(listOf("t1" to "别看最贵的，优先按销量排序选评价高的"), port.steered)
     }
 }

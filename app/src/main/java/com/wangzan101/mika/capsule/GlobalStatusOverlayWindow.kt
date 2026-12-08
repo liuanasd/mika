@@ -1,6 +1,7 @@
 package com.wangzan101.mika.capsule
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
@@ -23,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -45,6 +47,8 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.OverlayExclusion
 import com.wangzan101.mika.core.run.ExecutionMode
+import com.wangzan101.mika.settings.FeatureFlags
+import com.wangzan101.mika.task.AlertKind
 import com.wangzan101.mika.task.GlobalBannerState
 import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.ui.components.GlobalStatusBanner
@@ -57,6 +61,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 internal object GlobalOverlayLayoutMath {
@@ -138,9 +143,19 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 app.taskState.mainScreenActive,
                 auraForeground,
             ) { banner, mode, mainActive, inForeground ->
-                Triple(banner, mainActive || (mode == ExecutionMode.MainScreen && banner is GlobalBannerState.Running), inForeground)
-            }.collect { (banner, showEdge, inForeground) ->
+                val isTakeoverOrPaused = banner is GlobalBannerState.Alert && (
+                    banner.kind == AlertKind.TakeoverActive ||
+                        banner.kind == AlertKind.TakeoverNeeded ||
+                        banner.kind == AlertKind.Paused
+                    )
+                val showEdge = mainActive || (
+                    mode == ExecutionMode.MainScreen && (banner is GlobalBannerState.Running || isTakeoverOrPaused)
+                    )
+                Triple(banner, showEdge to isTakeoverOrPaused, inForeground)
+            }.collect { (banner, edgePair, inForeground) ->
+                val (showEdge, isTakeoverOrPaused) = edgePair
                 val canDraw = Settings.canDrawOverlays(app)
+                edgeGlow.setStyle(if (isTakeoverOrPaused) EdgeGlowStyle.Amber else EdgeGlowStyle.Aurora)
                 edgeGlow.setVisible(canDraw && showEdge && !inForeground)
                 val showOverlayBanner = canDraw && !inForeground && banner != GlobalBannerState.Hidden
                 if (showOverlayBanner) ensureBannerAttached() else removeBanner()
@@ -191,13 +206,29 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 val banner by app.taskState.globalBanner.collectAsState()
                 var quickSteerExpanded by remember { mutableStateOf(false) }
                 var orbDropdownExpanded by remember { mutableStateOf(false) }
-                val runningConvId = (banner as? GlobalBannerState.Running)?.conversationId
+                var virtualPreviewExpanded by remember { mutableStateOf(false) }
+                val runningBanner = banner as? GlobalBannerState.Running
+                val runningConvId = runningBanner?.conversationId
                 LaunchedEffect(banner) {
-                    if (banner !is GlobalBannerState.Running) {
+                    val current = banner
+                    if (current !is GlobalBannerState.Running) {
                         if (quickSteerExpanded) quickSteerExpanded = false
                         if (orbDropdownExpanded) orbDropdownExpanded = false
+                        if (virtualPreviewExpanded) virtualPreviewExpanded = false
+                    } else if (current.mode != ExecutionMode.VirtualDisplay && virtualPreviewExpanded) {
+                        virtualPreviewExpanded = false
                     }
                 }
+                val activeRun = remember(runningConvId) { runningConvId?.let { app.taskState.run(it) } }
+                val virtualPreviewFrame by produceState<Bitmap?>(null, virtualPreviewExpanded, activeRun) {
+                    if (!virtualPreviewExpanded || activeRun == null) {
+                        value = null
+                        return@produceState
+                    }
+                    activeRun.frames.filterNotNull().previewFrames(same = ::sameFrame).collect { value = it }
+                }
+                val pipOperate = remember(virtualPreviewExpanded) { FeatureFlags.get(app).pipOperate() }
+                val activePipInput = if (virtualPreviewExpanded) activeRun?.pipInput?.collectAsState()?.value else null
                 LaunchedEffect(quickSteerExpanded, runningConvId) {
                     val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -219,9 +250,11 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                         TaskService.resumeAfterOverlaySteer(app, null)
                     }
                 }
-                val activeMaxDp = if (quickSteerExpanded || orbDropdownExpanded) {
-                    minOf(screenWidthDp * 0.86f, 390f).dp
-                } else maxIslandDp
+                val activeMaxDp = when {
+                    quickSteerExpanded || orbDropdownExpanded -> minOf(screenWidthDp * 0.86f, 390f).dp
+                    virtualPreviewExpanded -> minOf(screenWidthDp * 0.80f, 350f).dp
+                    else -> maxIslandDp
+                }
                 val orbEntries = remember(banner) { app.capsule.dynamicIslandOrbEntries() }
                 val orbActions = remember(orbEntries, runningConvId) {
                     orbEntries.map { entry ->
@@ -272,7 +305,10 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                             maxWidth = activeMaxDp,
                             quickSteerExpanded = quickSteerExpanded,
                             onToggleQuickSteer = { expand ->
-                                if (expand) orbDropdownExpanded = false
+                                if (expand) {
+                                    orbDropdownExpanded = false
+                                    virtualPreviewExpanded = false
+                                }
                                 quickSteerExpanded = expand
                                 if (!expand) {
                                     TaskService.resumeAfterOverlaySteer(app, runningConvId)
@@ -289,8 +325,23 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                                     quickSteerExpanded = false
                                     TaskService.resumeAfterOverlaySteer(app, runningConvId)
                                 }
+                                if (expand) virtualPreviewExpanded = false
                                 orbDropdownExpanded = expand
                             },
+                            virtualPreviewFrame = virtualPreviewFrame,
+                            virtualPreviewExpanded = virtualPreviewExpanded,
+                            onToggleVirtualPreview = { expand ->
+                                if (expand) {
+                                    orbDropdownExpanded = false
+                                    if (quickSteerExpanded) {
+                                        quickSteerExpanded = false
+                                        TaskService.resumeAfterOverlaySteer(app, runningConvId)
+                                    }
+                                }
+                                virtualPreviewExpanded = expand
+                            },
+                            virtualPreviewPipInput = activePipInput,
+                            virtualPreviewTouchEnabled = pipOperate,
                             onStop = {
                                 quickSteerExpanded = false
                                 TaskService.resumeAfterOverlaySteer(app, runningConvId)
@@ -309,10 +360,13 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                                 TaskService.switchActiveRunToMainScreen(app, convId, goal)
                             },
                             onTakeover = {
-                                edgeGlow.hide()
-                                removeBanner()
-                                TaskService.takeOver(app)
-                                app.startActivity(TaskService.openAppIntent(app, null))
+                                val convId = (app.taskState.globalBanner.value as? GlobalBannerState.Alert)?.conversationId
+                                val runKey = convId?.let { app.taskState.run(it)?.key }
+                                TaskService.takeOver(app, runKey = runKey)
+                            },
+                            onHandBack = { convId ->
+                                val runKey = convId?.let { app.taskState.run(it)?.key }
+                                TaskService.handBack(app, runKey = runKey)
                             },
                             onResume = { convId ->
                                 val runKey = convId?.let { app.taskState.run(it)?.key }

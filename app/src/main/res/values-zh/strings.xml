@@ -14,7 +14,7 @@
     <string name="takeover_move_to_main_failed">没能把 App 挪到主屏,再点一次「我来处理」试试。</string>
     <string name="takeover_move_back_failed">没能把 App 挪回 Mika 的屏幕,再点一次试试。</string>
     <string name="action_take_over">我来处理</string>
-    <string name="action_hand_back">处理好了</string>
+    <string name="action_hand_back">我处理好了 · 继续</string>
     <string name="action_finished_myself">我自己做完了</string>
     <string name="action_skip">跳过</string>
     <string name="action_cancel_task">取消任务</string>

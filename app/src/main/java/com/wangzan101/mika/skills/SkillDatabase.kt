@@ -138,6 +138,24 @@ class SqliteSkillStore(
         }
     }
 
+    /** 仅当 SQLite 为空时，幂等迁移历史 FileRouteStore 中的路线技能。 */
+    fun migrateFromLegacyIfNeeded(routes: List<Route>): Int = synchronized(lock) {
+        if (routes.isEmpty() || count() > 0) return 0
+        var migrated = 0
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            for (r in routes) {
+                upsertLocked(r, failCount = r.consecutiveMisses)
+                migrated++
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        migrated
+    }
+
     /** 按意图关键词或包名快速检索可用技能（仅返回未停用条目）。 */
     fun searchActive(query: String, limit: Int = 10): List<Route> = synchronized(lock) {
         val q = query.trim()

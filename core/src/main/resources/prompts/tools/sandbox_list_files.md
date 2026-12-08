@@ -1,0 +1,1 @@
+List files and subdirectories in the remote compute sandbox's session /workspace (optional relative path and maxDepth 1-4). Skips internal `.pylib` and `.mika` folders automatically. Use to inspect available datasets, scripts, or generated artifacts before reading or pulling them.

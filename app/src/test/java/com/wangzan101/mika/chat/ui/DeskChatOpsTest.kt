@@ -104,6 +104,7 @@ class DeskChatOpsTest {
     private class FakePort : DeskTaskPort {
         val states = LinkedHashMap<String, MutableStateFlow<TaskState>>()
         val dispatched = mutableListOf<String>()
+        val steered = mutableListOf<Pair<String, String>>()
         val answered = mutableListOf<Pair<String, String>>()
         val cancelled = mutableListOf<String>()
 
@@ -124,7 +125,10 @@ class DeskChatOpsTest {
 
         override fun state(taskId: String): StateFlow<TaskState>? = states[taskId]
         override fun queuePosition(taskId: String): Int? = null
-        override fun steer(taskId: String, words: String) = true
+        override fun steer(taskId: String, words: String): Boolean {
+            steered += taskId to words
+            return true
+        }
         override fun answer(taskId: String, words: String): Boolean { answered += taskId to words; return true }
         override fun cancel(taskId: String): Boolean { cancelled += taskId; return true }
     }
@@ -1055,5 +1059,50 @@ class DeskChatOpsTest {
 
         assertEquals(listOf("started"), toolResults.map { it!!["status"].toString().trim('"') })
         assertEquals(listOf("继续投递"), h.port.dispatched)
+    }
+
+    @Test fun midRunRedirectFastSteersBeforeDeskLlmFinishesAndDeduplicatesAddToTask() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val toolResults = mutableListOf<JsonObject?>()
+        val brain = ScriptBrain({ text, ctx ->
+            when (text) {
+                "帮我在淘宝搜耳机" -> {
+                    ctx.callTool(DeskTools.DISPATCH, dispatch(text, "搜耳机"))
+                    ctx.say("好，我去搜。")
+                }
+                "不要入耳式，改搜头戴降噪耳机" -> {
+                    gate.await()
+                    toolResults += ctx.callTool(
+                        DeskTools.ADD,
+                        buildJsonObject { put("task_id", "child-1"); put("words", text) },
+                    )
+                    ctx.say("好的，已改成搜降噪耳机。")
+                }
+                else -> ctx.say("正在搜索中。")
+            }
+        })
+        val h = harness(brain)
+        h.vm.openConversation("c")
+        runCurrent()
+
+        assertTrue(h.vm.send("帮我在淘宝搜耳机", ok))
+        runCurrent()
+        assertEquals(1, h.port.states.size)
+
+        // 前台大脑还卡在 gate.await() 未返回时，快转已把用户新话直投给运行中的 child-1。
+        assertTrue(h.vm.send("不要入耳式，改搜头戴降噪耳机", ok))
+        runCurrent()
+        assertEquals(listOf("child-1" to "不要入耳式，改搜头戴降噪耳机"), h.port.steered)
+
+        // 纯取消与纯查进度不会触发快转。
+        assertTrue(h.vm.send("进度怎么样？", ok))
+        runCurrent()
+        assertEquals(1, h.port.steered.size)
+
+        // 前台模型稍后调 add_to_task 时应自动去重，不重复投递同一句插话。
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, h.port.steered.size)
+        assertEquals(listOf("ok"), toolResults.map { it!!["status"].toString().trim('"') })
     }
 }

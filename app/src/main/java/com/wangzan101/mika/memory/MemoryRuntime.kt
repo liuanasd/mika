@@ -36,10 +36,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+@Serializable
+data class DistillStatusRecord(
+    val atMs: Long = 0L,
+    val source: String = "",
+    val ok: Boolean = true,
+    val addedCore: Int = 0,
+    val addedCandidate: Int = 0,
+    val updated: Int = 0,
+    val deleted: Int = 0,
+    val fallback: Boolean = false,
+    val detail: String = "",
+)
 
 /** 一次运行结束后结果卡片下的提示;按运行编号挂到那一问一答上。 */
 data class RunNotes(
@@ -76,9 +91,39 @@ class MemoryRuntime(context: Context) {
     private var localProvider: LocalPortraitMemoryProvider? = null
     private val distillJobs = ConcurrentHashMap<String, Job>()
     private val portraitTracker = PortraitSessionTriggerTracker()
+    private val statusJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val portraitStatusFile = File(app.filesDir, "memory/portrait_distill_status.json")
+    private val mistakeStatusFile = File(app.filesDir, "memory/mistake_review_status.json")
 
     /** 任务收尾后的学习在这里跑:不随服务退出而取消。 */
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val _lastPortraitDistillStatus = MutableStateFlow(readStatusFile(portraitStatusFile))
+    val lastPortraitDistillStatus: StateFlow<DistillStatusRecord?> = _lastPortraitDistillStatus.asStateFlow()
+
+    private val _lastMistakeReviewStatus = MutableStateFlow(readStatusFile(mistakeStatusFile))
+    val lastMistakeReviewStatus: StateFlow<DistillStatusRecord?> = _lastMistakeReviewStatus.asStateFlow()
+
+    private fun readStatusFile(f: File): DistillStatusRecord? = runCatching {
+        if (!f.isFile) return null
+        statusJson.decodeFromString(DistillStatusRecord.serializer(), f.readText())
+    }.getOrNull()
+
+    private fun recordPortraitStatus(rec: DistillStatusRecord) {
+        _lastPortraitDistillStatus.value = rec
+        runCatching {
+            portraitStatusFile.parentFile?.mkdirs()
+            AtomicFiles.write(portraitStatusFile, statusJson.encodeToString(DistillStatusRecord.serializer(), rec).toByteArray(Charsets.UTF_8), durable = false)
+        }
+    }
+
+    private fun recordMistakeStatus(rec: DistillStatusRecord) {
+        _lastMistakeReviewStatus.value = rec
+        runCatching {
+            mistakeStatusFile.parentFile?.mkdirs()
+            AtomicFiles.write(mistakeStatusFile, statusJson.encodeToString(DistillStatusRecord.serializer(), rec).toByteArray(Charsets.UTF_8), durable = false)
+        }
+    }
 
     private val _notes = MutableStateFlow<Map<String, RunNotes>>(emptyMap())
     /** 运行编号 → 提示;界面据此在结果卡片下显示。 */
@@ -174,9 +219,33 @@ class MemoryRuntime(context: Context) {
         if (!settings().switches.value.useMemory) return
         scope.launch(Dispatchers.IO) {
             runCatching {
-                MistakeDistiller.reviewAndRecord(input, mistakeLedgerStore())
+                val res = MistakeDistiller.reviewAndRecord(input, mistakeLedgerStore())
+                val (added, detail) = when (res) {
+                    is com.wangzan101.mika.core.learn.memory.MistakeMutationResult.Applied -> 1 to "记录 1 条错题经验"
+                    is com.wangzan101.mika.core.learn.memory.MistakeMutationResult.Rejected -> 0 to res.detail
+                    null -> 0 to if (input.injectedMistakeIds.isNotEmpty() && input.succeeded) "已降权旧错题" else "本次无新错题"
+                }
+                android.util.Log.i("MikaMemory", "mistake async review: $detail")
+                recordMistakeStatus(
+                    DistillStatusRecord(
+                        atMs = System.currentTimeMillis(),
+                        source = "task",
+                        ok = res !is com.wangzan101.mika.core.learn.memory.MistakeMutationResult.Rejected,
+                        addedCore = added,
+                        detail = detail,
+                    ),
+                )
             }.onFailure { t ->
-                android.util.Log.w("MikaMemory", "mistake async review skipped: ${t.message}")
+                val msg = t.message ?: t::class.simpleName ?: "unknown_error"
+                android.util.Log.w("MikaMemory", "mistake async review skipped: $msg", t)
+                recordMistakeStatus(
+                    DistillStatusRecord(
+                        atMs = System.currentTimeMillis(),
+                        source = "task",
+                        ok = false,
+                        detail = msg,
+                    ),
+                )
             }
         }
     }
@@ -239,29 +308,88 @@ class MemoryRuntime(context: Context) {
     }
 
     /**
-     * 实时增量触发用户肖像提炼（零热路径延迟 + 显式指令立即提炼 + 每 4 轮或空闲 20s 增量触发 + 去重）。
+     * 实时增量触发用户肖像提炼（零热路径延迟 + 显式指令立即提炼 + 每 3 轮或空闲 4s 增量触发 + 去重）。
      */
     fun schedulePortraitDistill(
         conversationId: String,
         userUtterances: List<String>,
         finalSummary: String,
         model: ChatModel?,
+        immediate: Boolean = false,
+        source: String = "task",
     ) {
-        if (model == null || userUtterances.none { it.isNotBlank() }) return
+        if (userUtterances.none { it.isNotBlank() }) return
         val sw = settings().switches.value
         if (!sw.useMemory || !sw.portraitEnabled || !sw.portraitAutoLearn) return
         val key = conversationId.ifBlank { "default" }
-        val plan = portraitTracker.recordTurn(key, userUtterances, finalSummary)
+        val plan = portraitTracker.recordTurn(key, userUtterances, finalSummary, immediate = immediate)
         if (plan.kind == PortraitTriggerKind.None) return
         distillJobs.remove(key)?.cancel()
         val job = scope.launch(Dispatchers.IO) {
             delay(plan.debounceMs)
             runCatching {
                 val provider = activeMemoryProvider()
-                PortraitDistiller(model).distill(plan.utterances, plan.summary, provider)
-                portraitTracker.markDistilled(key, plan.fingerprint)
+                val report = if (model != null) {
+                    PortraitDistiller(model).distillDetailed(
+                        userUtterances = plan.utterances,
+                        finalSummary = plan.summary,
+                        provider = provider,
+                        fallbackOnError = true,
+                    )
+                } else {
+                    val fallbackOps = PortraitDistiller.extractExplicitFallbackOps(plan.utterances)
+                    if (fallbackOps.isNotEmpty()) {
+                        com.wangzan101.mika.core.learn.memory.PortraitDistillReport(
+                            summary = provider.applyOps(fallbackOps),
+                            usedLocalFallback = true,
+                            error = "未配置模型，已本地规则提取显式偏好",
+                            attempted = true,
+                        )
+                    } else {
+                        com.wangzan101.mika.core.learn.memory.PortraitDistillReport(
+                            error = "未配置可用模型",
+                            attempted = true,
+                        )
+                    }
+                }
+                val s = report.summary
+                val changed = s.addedCore + s.addedCandidate + s.promoted + s.updated + s.deleted
+                if (report.error == null || report.usedLocalFallback || changed > 0) {
+                    portraitTracker.markDistilled(key, plan.fingerprint)
+                }
+                val ok = report.error == null || report.usedLocalFallback
+                val detailText = when {
+                    changed > 0 && report.usedLocalFallback -> "规则兜底写入：核心+${s.addedCore} 候选+${s.addedCandidate} 晋升+${s.promoted}"
+                    changed > 0 -> "核心+${s.addedCore} 候选+${s.addedCandidate} 晋升+${s.promoted} 更新+${s.updated}"
+                    !ok -> report.error ?: "提炼失败"
+                    else -> "无新增（当前会话未发现新的长期偏好）"
+                }
+                android.util.Log.i("MikaMemory", "portrait distill ($source, kind=${plan.kind}): ok=$ok $detailText")
+                recordPortraitStatus(
+                    DistillStatusRecord(
+                        atMs = System.currentTimeMillis(),
+                        source = source,
+                        ok = ok,
+                        addedCore = s.addedCore + s.promoted,
+                        addedCandidate = s.addedCandidate,
+                        updated = s.updated,
+                        deleted = s.deleted,
+                        fallback = report.usedLocalFallback,
+                        detail = detailText,
+                    ),
+                )
             }.onFailure { t ->
-                android.util.Log.w("MikaMemory", "portrait async distill skipped: ${t.message}")
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                val msg = t.message ?: t::class.simpleName ?: "unknown_error"
+                android.util.Log.w("MikaMemory", "portrait async distill failed: $msg", t)
+                recordPortraitStatus(
+                    DistillStatusRecord(
+                        atMs = System.currentTimeMillis(),
+                        source = source,
+                        ok = false,
+                        detail = msg,
+                    ),
+                )
             }
         }
         distillJobs[key] = job
@@ -281,6 +409,8 @@ class MemoryRuntime(context: Context) {
             userUtterances = listOf(cleaned),
             finalSummary = "",
             model = model,
+            immediate = true,
+            source = "explicit",
         )
     }
 
@@ -294,6 +424,10 @@ class MemoryRuntime(context: Context) {
         portraitTracker.clearAll()
         mistakeLedgerStore().clearAll()
         mistakeBackend().wipe()
+        _lastPortraitDistillStatus.value = null
+        _lastMistakeReviewStatus.value = null
+        runCatching { portraitStatusFile.delete() }
+        runCatching { mistakeStatusFile.delete() }
         runCatching { mem0KeyFile().delete() }
         runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS) }
         File(app.filesDir, "skills").deleteRecursively()

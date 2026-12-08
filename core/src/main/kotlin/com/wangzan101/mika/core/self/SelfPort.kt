@@ -159,6 +159,11 @@ data class SelfStatus(
     /** 外部 MCP server 的名字;不写地址、Token。 */
     val mcpServers: List<String> = emptyList(),
     val relayEnabled: Boolean = false,
+    val customPromptEnabled: Boolean = false,
+    val customPromptMode: String? = null,
+    val customPromptChars: Int = 0,
+    val customPromptText: String? = null,
+    val antiBanProtection: Boolean = true,
 )
 
 fun SelfStatus.toJson(): JsonObject = buildJsonObject {
@@ -182,6 +187,7 @@ fun SelfStatus.toJson(): JsonObject = buildJsonObject {
         put("builtinShell", builtinShell)
         put("notifications", notificationsAllowed)
         batteryUnrestricted?.let { put("batteryUnrestricted", it) }
+        put("antiBanProtection", antiBanProtection)
     }
     putJsonObject("web") {
         put("browser", browserAvailable)
@@ -206,5 +212,11 @@ fun SelfStatus.toJson(): JsonObject = buildJsonObject {
         put("otherConversations", otherRuns)
     }
     putJsonObject("plans") { put("thisConversation", plans) }
+    putJsonObject("customPrompt") {
+        put("enabled", customPromptEnabled)
+        customPromptMode?.let { put("mode", it) }
+        put("chars", customPromptChars)
+        customPromptText?.let { put("text", it) }
+    }
     updateVersion?.let { putJsonObject("update") { put("available", it) } }
 }

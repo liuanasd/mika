@@ -129,6 +129,20 @@ internal class ScreenSession(
         lastSomDelivered = false
     }
 
+    /** 用户接管交回控制权后清空旧屏幕快照、定位编号与滞后链路，强制下次动作前先观测最新屏幕。 */
+    fun invalidateAfterTakeover() {
+        clearLocated()
+        tapBlacklist.clear()
+        lastSomBoxes = emptyList()
+        clearPrimed()
+        lastSnapshot = null
+        recentSnapshots.clear()
+        readAt.clear()
+        shown = null
+        chain.clear()
+        stale = true
+    }
+
     private var accessRevision = screen.appAccess.current().revision
 
     suspend fun checkAppAccess(current: Boolean = true) {

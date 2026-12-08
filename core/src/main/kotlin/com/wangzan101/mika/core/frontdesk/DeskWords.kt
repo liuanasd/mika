@@ -12,11 +12,15 @@ interface DeskWords {
     /** 只认用户这一轮说的:[fragment] 落在这一轮的话里时返回那整句,否则为 null。取消用:停一件任务得是用户此刻要停。 */
     fun saidNow(fragment: String): String?
 
+    /** 用户此刻正在回复的那一整句原话(仅在用户本轮主动开口时非空,汇报轮为 null);用于前台改写 add_to_task 参数时兜底交出本轮原话。 */
+    fun currentUtterance(): String? = null
+
     companion object {
         /** 这一轮不是用户开的口(前台说汇报):什么话都不认,用户的旧话不能拿来派单、补话、回答或取消。 */
         val None: DeskWords = object : DeskWords {
             override fun said(fragment: String): String? = null
             override fun saidNow(fragment: String): String? = null
+            override fun currentUtterance(): String? = null
         }
     }
 }

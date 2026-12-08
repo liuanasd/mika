@@ -109,6 +109,10 @@ internal class Interfaces(
 
     override fun leave(succeeded: Boolean) = focus.leave(succeeded)
 
+    override fun invalidateAll() {
+        sessions.values.forEach { it.invalidateAfterTakeover() }
+    }
+
     /** 开着时写操作执行前取目标元素与锚点(回放开关打开时由循环设置)。 */
     override var captureTargets: Boolean = false
 

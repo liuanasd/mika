@@ -33,7 +33,7 @@ class DeskToolExecutor(
 
     suspend fun execute(name: String, args: JsonObject): JsonObject = when (name) {
         DeskTools.DISPATCH -> dispatch(args)
-        DeskTools.ADD -> withVerifiedTask(args) { id, words -> accepted(tasks.steer(id, words)) }
+        DeskTools.ADD -> steerTask(args)
         DeskTools.ANSWER -> withVerifiedTask(args) { id, words -> accepted(tasks.answer(id, words)) }
         DeskTools.CANCEL -> cancel(args)
         else -> status("unsupported")
@@ -51,6 +51,7 @@ class DeskToolExecutor(
             else -> ""
         }
         val title = args.scalar("title")?.ifBlank { null } ?: fragment.take(DESK_LINE_MAX_CHARS)
+        val mode = args.scalar("mode")?.trim()?.lowercase()?.takeIf { it == "sandbox" || it == "virtual" }
         // 查重看前台要的是哪件(摘的那段、备注、标题):一句话可以派几件,各件带的整句相同
         val asked = listOf(fragment.trim(), note.trim(), title.trim()).joinToString("\n")
         return dispatching.withLock {
@@ -60,7 +61,11 @@ class DeskToolExecutor(
                 return@withLock buildJsonObject { put("status", "already_dispatched"); put("task_id", it.taskId) }
             }
             val outcome = try {
-                tasks.dispatch(words, note, conversationId)
+                if (mode == null) {
+                    tasks.dispatch(words, note, conversationId)
+                } else {
+                    tasks.dispatch(words, note, conversationId, mode)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -119,6 +124,12 @@ class DeskToolExecutor(
         val id = knownTask(args) ?: return status("unknown_task")
         val words = verifiedWords(args) ?: return wordsRejected()
         return action(id, words)
+    }
+
+    private fun steerTask(args: JsonObject): JsonObject {
+        val id = knownTask(args) ?: return status("unknown_task")
+        val spoken = verifiedWords(args) ?: words.currentUtterance()?.takeIf { it.isNotBlank() } ?: return wordsRejected()
+        return accepted(tasks.steer(id, spoken))
     }
 
     /** 停一件任务:编号得是派过的,原话得是用户这一轮说的(汇报、任务板上的话都不能让它停)。 */

@@ -141,8 +141,8 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         streamReplies = true,
         stages = chipStages.takeIf { Build.VERSION.SDK_INT >= 36 && provenance.origin == RunOrigin.Ui },
         userScreens = userScreens,
-        // 同一网站、App 里连着联系别人、提交:两次之间隔一段随机的时间
-        outwardPacing = OutwardPacing.human(),
+        // 防封开启时对同一网站/App 里连续联系别人、提交做拟人随机冷却
+        outwardPacing = if (ph.pace.antiBanEnabled) OutwardPacing.human() else OutwardPacing.Off,
         personaLabel = personaLabel,
     )
     loop = agent
@@ -171,15 +171,21 @@ internal suspend fun TaskRun.assembleTakeover(a: RunAssembly, agent: AgentLoop, 
     var counter: HandoverActivityCounter? = null
     var counting: Job? = null
     val handover = Takeover(object : TakeoverPort {
-        override suspend fun agentTopTask() = phone?.let { p -> p.display.current?.let { d -> io(-1) { p.shell.topTaskId(d.displayId) } } } ?: -1
+        private fun inMainMode() = phone?.screen?.mainScreenMode == true
+        override suspend fun agentTopTask() = if (inMainMode()) {
+            io(-1) { phone?.shell?.topTaskId(Display.DEFAULT_DISPLAY) ?: -1 }
+        } else {
+            phone?.let { p -> p.display.current?.let { d -> io(-1) { p.shell.topTaskId(d.displayId) } } } ?: -1
+        }
         override suspend fun targetTask() = phone?.screen?.target?.value?.taskId ?: -1
         override fun targetPackage() = phone?.screen?.target?.value?.packageName
         override suspend fun packageOf(taskId: Int) = phone?.let { p -> io(null) { p.shell.packageOfTask(taskId) } }
         override suspend fun displayOf(taskId: Int) = phone?.let { p -> io(-1) { p.shell.displayOfTask(taskId) } } ?: -1
-        override suspend fun moveToMain(taskId: Int) = moveTask(taskId, Display.DEFAULT_DISPLAY)
-        override suspend fun moveBack(taskId: Int) = moveBackToAgent(taskId)
-        override suspend fun restoreTarget() = moveBackTarget(ph, fromMainOnly = true)
+        override suspend fun moveToMain(taskId: Int) = if (inMainMode()) true else moveTask(taskId, Display.DEFAULT_DISPLAY)
+        override suspend fun moveBack(taskId: Int) = if (inMainMode()) true else moveBackToAgent(taskId)
+        override suspend fun restoreTarget() = if (inMainMode()) true else moveBackTarget(ph, fromMainOnly = true)
         override fun setSound(packageName: String, on: Boolean) {
+            if (inMainMode()) return
             val p = phone ?: return
             // 交出去的若是目标 App,按目标所属的那份算;别的按本来那份
             val user = p.screen.target.value?.takeIf { it.packageName == packageName }?.let { phoneRuntime.copyUser(it.userId) }
@@ -221,7 +227,13 @@ internal suspend fun TaskRun.assembleTakeover(a: RunAssembly, agent: AgentLoop, 
             counting = null
             counter = null
         }
-        override suspend fun resume(result: HandBack) { inbox.send(RunInput.HandBack(result)) }
+        override suspend fun resume(result: HandBack) {
+            if (result.outcome == com.wangzan101.mika.core.tool.HandBackOutcome.complete) {
+                phone?.screen?.invalidateAfterUserTakeover()
+                kit?.dispatcher?.invalidateScreenCaches()
+            }
+            inbox.send(RunInput.HandBack(result))
+        }
         override fun cancel() { inbox.cancel() }
 
         // 网页界面:把当前标签(同一个页面)拿到主屏的接管界面;手机界面返回 null,走挪任务
@@ -264,7 +276,7 @@ internal suspend fun TaskRun.assembleTakeover(a: RunAssembly, agent: AgentLoop, 
     side.launch { service.takeoverQueue.changes.collect { service.refreshNotifications(this@assembleTakeover) } }
     side.launch {
         combine(handover.stage, handover.problem) { stage, _ -> stage }.collect {
-            runState._takeoverStage.value = it
+            runState.setTakeoverStage(it)
             service.refreshNotifications(this@assembleTakeover)
         }
     }
