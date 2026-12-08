@@ -58,6 +58,20 @@ internal class SteerCoordinator(
         }
     }
 
+    /** 获授权强模型单任务监督直投（同时支持手机本地任务与远程任务），绝不新建任务。 */
+    fun steerSupervised(text: String, messageId: String): Boolean = synchronized(state.publishLock) delivery@{
+        if (state.ended || stopPressed() || state._state.value !is TaskState.Running) return@delivery false
+        if (loop()?.state?.value?.let { it !is TaskState.Running } == true) return@delivery false
+        synchronized(service.taskState.shownLock) {
+            state._steers.value = state._steers.value + SteerNote(messageId, text, SteerState.Received, remote = true)
+            if (inbox.steerCurrent(messageId, text) != InputReceipt.Accepted) {
+                state._steers.value = state._steers.value.filterNot { it.id == messageId }
+                return@delivery false
+            }
+            true
+        }
+    }
+
     /** 撤回手机上插的、模型还没取走的那句;已取走、已收尾或是电脑追加的(收件箱拒绝)返回 false,去向不变。 */
     fun withdrawSteer(messageId: String): Boolean = synchronized(service.taskState.shownLock) {
         if (!inbox.withdrawSteer(messageId)) return@synchronized false

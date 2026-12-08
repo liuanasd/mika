@@ -246,7 +246,16 @@ class TaskRun(
     /** App 给的手机服务(共用的 shell 连接、「去设置」提示)、记忆、经验路线、异常退出后的恢复。 */
     internal val phoneServices = PhoneServices.of(service)
     internal val memoryRuntime = MemoryRuntime.of(service)
-    internal val routeStore = FileRouteStore.shared(service)
+    internal val routeStore by lazy {
+        com.wangzan101.mika.skills.SqliteSkillStore.shared(service).also { store ->
+            runCatching {
+                if (store.count() == 0) {
+                    val legacy = FileRouteStore.shared(service).all()
+                    if (legacy.isNotEmpty()) store.migrateFromLegacyIfNeeded(legacy)
+                }
+            }
+        }
+    }
     internal val recovery = TaskRecovery.of(service)
 
     /** 本任务的界面可见状态(14 个 Mirrored 状态流 + 发布锁 + 结束标志)。 */
@@ -357,6 +366,8 @@ class TaskRun(
     }
 
     fun resume() {
+        phone?.screen?.invalidateAfterUserTakeover()
+        kit?.dispatcher?.invalidateScreenCaches()
         manualControl.resumeAfterSteer()
         if (manualControl.state.value in setOf(
                 com.wangzan101.mika.core.run.ManualControl.State.Requesting,
@@ -417,6 +428,9 @@ class TaskRun(
     /** 远程追加只归当前任务;与状态发布互斥,收件箱再原子核对是否已经结束/取消。 */
     fun steerRemote(text: String): String? = steerCoordinator.steerRemote(text)
 
+    /** 获授权强模型单任务监督直投（兼容手机本地与远程任务），不会新建任务。 */
+    fun steerSupervised(text: String, messageId: String): Boolean = steerCoordinator.steerSupervised(text, messageId)
+
     /** 撤回手机上插的、模型还没取走的那句;已取走、已收尾或是电脑追加的(收件箱拒绝)返回 false,去向不变。 */
     fun withdrawSteer(messageId: String): Boolean = steerCoordinator.withdrawSteer(messageId)
 
@@ -435,6 +449,12 @@ class TaskRun(
     /** 和 [joinedSteers] 一一对应:每句插话交给模型之前已经说完的那段回复,没有的是空串。 */
     fun joinedFinished(): List<String> = steerCoordinator.joinedFinished()
 
+    private val supervisionTracker by lazy {
+        com.wangzan101.mika.core.supervise.SupervisionTracker(
+            (service.application as MikaApp).supervisionStore,
+        ) { listOfNotNull(conversationId, mcpExternalId) }
+    }
+
     /** 运行事件里界面要跟的两样:实际做过的事,和插话已交给模型。 */
     internal val liveEvents = object : RunSink {
         override fun event(e: RunEvent) {
@@ -447,6 +467,7 @@ class TaskRun(
                 e is RunEvent.State && e.name == "reply_finished_before_steer" -> steerCoordinator.onFinished(e.detail)
                 e is RunEvent.State && e.name == "steer_received" -> steerCoordinator.onSteerReceived(e.detail)
             }
+            runCatching { supervisionTracker.event(e) }
         }
     }
 
@@ -457,7 +478,16 @@ class TaskRun(
      * 任务的终态:[execute] 收尾之后才写,不经 [publish]。不论显示的是不是自己,都先把本次的运行编号记到
      * 自己对话名下([TaskService.endedRunIds]),界面收到结束状态时按对话取;显示中时也写 [TaskService.endedRunId]。
      */
-    fun end(end: TaskState) = runControl.end(end)
+    fun end(end: TaskState) {
+        runControl.end(end)
+        runCatching {
+            val store = (service.application as MikaApp).supervisionStore
+            val answer = (end as? TaskState.Succeeded)?.answer
+            listOfNotNull(conversationId, mcpExternalId).distinct().forEach { id ->
+                store.markEnded(id, answer, end is TaskState.Succeeded)
+            }
+        }
+    }
 
     /** 超出并行上限在排队;放出来开跑时 [dequeue]。 */
     fun queue(position: Int) = runControl.queue(position)
@@ -756,6 +786,11 @@ class TaskRun(
             }
             val snapshot = env.modelSnapshot(service, session, choice, effort).also { modelSnapshot = it }
             val m = assembleModels(snapshot) ?: return TaskState.Failed(tr(R.string.fail_no_main_model), FailKind.Environment)
+            if (!conditionCheck && !noticeTainted &&
+                com.wangzan101.mika.core.learn.memory.PortraitTriggerPolicy.containsExplicitCommand(goal)
+            ) {
+                memoryRuntime.onExplicitUtteranceObserved(conversationId, goal, m.light ?: m.model)
+            }
             val ph = assemblePhone(a)
             val taskGate = assembleGate(ph)
             val rec = assembleRecord(a)
@@ -764,7 +799,7 @@ class TaskRun(
             val web = assembleWeb(a, ph)
             if (conditionCheck && web == null) return TaskState.Failed(tr(R.string.fail_no_web), FailKind.Environment)
             lendPage(a, m, ph, web)
-            val pr = assemblePrompt(a, priorTurns, mem.portraitText, mem.mistakePromptText)
+            val pr = assemblePrompt(a, priorTurns, mem.portraitText, mem.mistakePromptText, mem.reusedTaskMemoryText)
             injectedMistakeIds = mem.mistakeIds
             val t = assembleTools(a, m, ph, mem, rec, pr, web)
             val agent = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)

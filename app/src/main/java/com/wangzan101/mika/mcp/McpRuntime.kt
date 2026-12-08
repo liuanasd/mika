@@ -12,6 +12,9 @@ import com.wangzan101.mika.core.remote.RemoteEndpoints
 import com.wangzan101.mika.core.remote.RemoteTaskLog
 import com.wangzan101.mika.core.remote.RelayClient
 import com.wangzan101.mika.core.remote.RelayGateway
+import com.wangzan101.mika.core.supervise.RemoteControlApi
+import com.wangzan101.mika.core.supervise.SupervisionApi
+import com.wangzan101.mika.core.supervise.SupervisionStore
 import com.wangzan101.mika.core.workspace.AtomicFiles
 import com.wangzan101.mika.settings.RelaySettings
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +56,9 @@ class McpRuntime(
     private val history: com.wangzan101.mika.core.remote.RemoteHistory? = null,
     calls: com.wangzan101.mika.core.calls.PhoneCallPort? = null,
     companion: com.wangzan101.mika.core.remote.RemoteCompanion? = null,
+    val supervisionStore: SupervisionStore? = null,
+    private val supervisionApi: SupervisionApi? = null,
+    remoteControlApi: RemoteControlApi? = null,
 ) {
     private val _state = MutableStateFlow<McpServerState>(McpServerState.Off)
     val state: StateFlow<McpServerState> = _state.asStateFlow()
@@ -62,11 +68,12 @@ class McpRuntime(
     /** 远程任务记录:电脑开的每个任务一条,「电脑连接」页里看。 */
     val taskLog = RemoteTaskLog(File(context.filesDir, RemoteTaskLog.FILE))
     private val endpoints = RemoteEndpoints(tasks, BuildConfig.VERSION_NAME, device = device.access, history = history, records = records, calls = calls, companion = companion,
-        paused = com.wangzan101.mika.settings.MikaPause.get(context), log = taskLog)
+        paused = com.wangzan101.mika.settings.MikaPause.get(context), log = taskLog, control = remoteControlApi)
     private val relayAccess = RemoteAccess(token = { if (relaySettings.config.value.enabled) settings.token() else null })
     // 经网关来的请求要另开「允许经网关唤醒和解锁」才看得到屏幕能力;手机上的远程亮屏与解锁许可照样要开。
     private val relay = RelayClient(CoroutineScope(SupervisorJob() + Dispatchers.IO), { req ->
-        relayAccess.handle(req) { endpoints.handle(it, deviceAccess = relaySettings.config.value.deviceAccess, historyAccess = false) }
+        if (supervisionApi != null && SupervisionApi.owns(req.path)) supervisionApi.handle(req)
+        else relayAccess.handle(req) { endpoints.handle(it, deviceAccess = relaySettings.config.value.deviceAccess, historyAccess = true) }
     })
     private val relayNetwork = RelayNetwork(context, relay::networkChanged)
     val relayState get() = relay.state
@@ -172,7 +179,7 @@ class McpRuntime(
         val network = want == McpModes.Listen.PrivateNetworks
         val h = RemoteHost(tasks, { if (settings.enabled.value) settings.token() else null }, settings.port, allowAllInterfaces = network,
             serverVersion = BuildConfig.VERSION_NAME, onError = { Log.w(TAG, "computer access server error", it) },
-            loopbackToken = usb::token, device = device.access, endpoints = endpoints)
+            loopbackToken = usb::token, device = device.access, endpoints = endpoints, supervision = supervisionApi)
         return try {
             h.start()
             host = h
@@ -224,8 +231,38 @@ class McpRuntime(
     /** 换令牌:旧的当场失效。 */
     fun regenerateToken(): String = settings.regenerate()
 
+    /** 返回当前生效的远程 AI 控制网页地址；未单独改过时直接复用内置 UCloud HTTPS 网关。 */
+    fun remoteControlUrl(): String {
+        val base = (relaySettings.config.value.gateway ?: DEFAULT_RELAY_URL).trimEnd('/')
+        return "$base/supervise"
+    }
+
+    /** 一键撤销全部外部控制授权：重置手机端令牌，使所有已登录网页会话立刻失效。 */
+    fun revokeRemoteControlTokens(): String = settings.regenerate()
+
+    /** 一键复制给 Dot 的安全连接说明（绝不含明文长期令牌）。 */
+    fun buildDotConnectionGuide(): String {
+        val url = remoteControlUrl()
+        val connUrl = "$url/connectivity"
+        return """
+你是 Mika 的远程控制与监督 AI。请使用你的云端浏览器打开并操作下面这个 HTTPS 控制台（不要委派 ChatGPT Work、Codex 或 Excel，也不要猜测令牌）：
+
+远程控制入口：$url
+连通性探测页：$connUrl
+
+使用方式：
+1. 打开远程控制入口；若页面提示输入授权令牌，请停下来让我接管浏览器粘贴登录令牌（登录后网关会自动保存安全会话，后续手机重连无需重复登录）。
+2. 授权成功后，你可以在控制台直接完成全部操作：
+   - 查看所有对话、运行中任务、已配置模型与增量事件；
+   - 选择模型、创建对话或启动工作 AI 任务；
+   - 实时注入纠偏指导、暂停、从检查点续跑、停止或有限重启；
+   - 根据任务类型更新规划、检查点与验收条件，核对真实执行证据后判定验收结论。
+        """.trimIndent()
+    }
+
     companion object {
         private const val TAG = "MikaMcp"
+        const val DEFAULT_RELAY_URL = "https://api.152.32.201.122.sslip.io:8091"
 
         /** 主用户的外部存储在 shell 里也叫 /sdcard;给人看的命令用短写法(和「用电脑启动」的脚本一样)。 */
         private fun shortPath(path: String) = HelperHandoff.usbCommand(path).removePrefix("adb shell sh ")

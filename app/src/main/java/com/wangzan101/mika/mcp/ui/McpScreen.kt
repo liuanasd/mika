@@ -129,6 +129,8 @@ fun McpScreen(runtime: McpRuntime, onBack: () -> Unit, onOpenRun: ((String) -> U
             DeviceAccessSection(runtime.device.settings)
         },
         relayGuide = { mcp -> RelaySection(runtime, mcp) { copy(context, it) } },
+        remoteControlSection = { RemoteControlSection(runtime) { copy(context, it) } },
+        supervisionSection = { SupervisionSection(runtime) { copy(context, it) } },
         onOpenLog = { showLog = true },
     )
     if (confirmRegenerate) MikaDialog(
@@ -165,6 +167,8 @@ internal fun ComputerAccessPage(
     onRegenerate: () -> Unit,
     deviceSettings: @Composable () -> Unit,
     relayGuide: (@Composable (Boolean) -> Unit)? = null,
+    remoteControlSection: (@Composable () -> Unit)? = null,
+    supervisionSection: (@Composable () -> Unit)? = null,
     onOpenLog: (() -> Unit)? = null,
 ) {
     var client by remember { mutableStateOf(0) }
@@ -176,35 +180,37 @@ internal fun ComputerAccessPage(
         }
     }
     var editingPort by remember { mutableStateOf(false) }
-    var transport by remember { mutableStateOf(0) }
-    PageScaffold(stringResource(R.string.mcp_title), onBack) {
+    var transport by remember { mutableStateOf(2) }
+    PageScaffold("远程 AI 控制", onBack) {
         ConnectionStatus(ui)
+        remoteControlSection?.invoke()
         if (onOpenLog != null) GroupCard {
             ListRow(MikaIcons.Clock, stringResource(R.string.mcp_task_log_title), stringResource(R.string.mcp_task_log_sub),
                 first = true, onClick = onOpenLog, modifier = Modifier.testTag("remote-task-log-open"))
-        }
-        GroupLabel(stringResource(R.string.mcp_choose_client))
-        SegmentedControl(listOf("CLI / Skill", "MCP"), client, { client = it },
-            Modifier.padding(bottom = 12.dp), tags = listOf("computer-cli", "computer-mcp"))
-        GroupLabel(stringResource(R.string.mcp_choose_transport))
-        val remoteChoice = relayGuide != null
-        SegmentedControl(listOf(stringResource(R.string.mcp_transport_usb), stringResource(R.string.mcp_transport_network)) +
-            if (remoteChoice) listOf(stringResource(R.string.relay_transport)) else emptyList(),
-            transport, { transport = it }, Modifier.padding(bottom = 12.dp),
-            tags = listOf("computer-usb", "computer-network") + if (remoteChoice) listOf("computer-remote") else emptyList())
-        if (client == 0) CliInstallGuide(onCopy)
-        when {
-            transport == 2 -> relayGuide?.invoke(client == 1)
-            transport == 1 -> NetworkGuide(ui, mcp = client == 1, onNetworkEnabled, onCopy)
-            client == 0 -> GuideStep(stringResource(R.string.mcp_cli_connect), stringResource(R.string.mcp_cli_connect_sub),
-                stringResource(R.string.mcp_copy_command), { onCopy("mika connect") }, command = "mika connect")
-            else -> McpUsbGuide(ui, onCopy)
         }
 
         GroupCard {
             ListRow(MikaIcons.Gear, stringResource(if (advanced) R.string.mcp_advanced_hide else R.string.mcp_advanced), first = true, onClick = { advanced = !advanced })
         }
         if (advanced) {
+            GroupLabel(stringResource(R.string.mcp_choose_client))
+            SegmentedControl(listOf("CLI / Skill", "MCP"), client, { client = it },
+                Modifier.padding(bottom = 12.dp), tags = listOf("computer-cli", "computer-mcp"))
+            GroupLabel(stringResource(R.string.mcp_choose_transport))
+            val remoteChoice = relayGuide != null
+            SegmentedControl(listOf(stringResource(R.string.mcp_transport_usb), stringResource(R.string.mcp_transport_network)) +
+                if (remoteChoice) listOf(stringResource(R.string.relay_transport)) else emptyList(),
+                transport, { transport = it }, Modifier.padding(bottom = 12.dp),
+                tags = listOf("computer-usb", "computer-network") + if (remoteChoice) listOf("computer-remote") else emptyList())
+            if (client == 0) CliInstallGuide(onCopy)
+            when {
+                transport == 2 -> relayGuide?.invoke(client == 1)
+                transport == 1 -> NetworkGuide(ui, mcp = client == 1, onNetworkEnabled, onCopy)
+                client == 0 -> GuideStep(stringResource(R.string.mcp_cli_connect), stringResource(R.string.mcp_cli_connect_sub),
+                    stringResource(R.string.mcp_copy_command), { onCopy("mika connect") }, command = "mika connect")
+                else -> McpUsbGuide(ui, onCopy)
+            }
+            supervisionSection?.invoke()
             GroupCard {
                 ListRow(MikaIcons.Link, stringResource(R.string.mcp_usb_title),
                     stringResource(if (ui.usbEnabled) R.string.mcp_usb_on else R.string.mcp_usb_off_sub), first = true,
@@ -279,6 +285,7 @@ private fun ConnectionStatus(ui: ComputerAccessUi) {
     val received = enabled && reachable && ui.activity.lastRequestAtMs != null
     val onlyRelay = ui.relayEnabled && !ui.networkEnabled && !ui.usbEnabled
     val failure = (ui.server as? McpServerState.Failed)?.takeIf { !onlyRelay || ui.relayState == RelayState.Off }
+    val relayOnline = ui.relayEnabled && ui.relayState == RelayState.Online
     val title = when {
         !enabled -> stringResource(R.string.mcp_access_off)
         failure != null -> stringResource(R.string.mcp_failed, failure.message)
@@ -288,11 +295,13 @@ private fun ConnectionStatus(ui: ComputerAccessUi) {
         onlyRelay && ui.relayState != RelayState.Online -> stringResource(R.string.relay_connecting)
         ui.server is McpServerState.Off && !onlyRelay -> stringResource(R.string.mcp_starting)
         received -> stringResource(R.string.mcp_request_received)
+        relayOnline -> "已连接 VPS · 等待外部 AI 接入"
         else -> stringResource(R.string.mcp_waiting)
     }
     val detail = if (received) stringResource(R.string.mcp_last_request, clock(ui.activity.lastRequestAtMs!!))
+        else if (relayOnline) "请复制下方 Dot 连接说明与授权令牌完成首次登录"
         else stringResource(R.string.mcp_follow_steps)
-    val tone = when { failure != null && enabled -> TileTone.Bad; received -> TileTone.Ok; else -> TileTone.Neutral }
+    val tone = when { failure != null && enabled -> TileTone.Bad; received || relayOnline -> TileTone.Ok; else -> TileTone.Neutral }
     GroupCard(Modifier.testTag("computer-status")) {
         ListRow(if (received) MikaIcons.Check else MikaIcons.Desktop, title, detail, first = true, tone = tone)
     }

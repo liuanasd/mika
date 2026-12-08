@@ -157,6 +157,30 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         com.wangzan101.mika.chat.RemoteConversationReader(conversations) { taskState.runs.value }
     }
 
+    /** 强 AI 单任务监督授权账本与隔离端口（仅限机主显式授权的那一个 task_id）。 */
+    val supervisionStore by lazy {
+        com.wangzan101.mika.core.supervise.SupervisionStore(java.io.File(filesDir, "settings/supervision-grants.json"))
+    }
+    val supervisionPort by lazy {
+        com.wangzan101.mika.supervise.AndroidSupervisionPort(this)
+    }
+    val remoteControlEventBus by lazy { com.wangzan101.mika.core.supervise.ControlEventBus() }
+    val remoteControlCheckpoints by lazy { com.wangzan101.mika.core.supervise.CheckpointManager() }
+    val remoteControlAcceptance by lazy { com.wangzan101.mika.core.supervise.AcceptanceEngine() }
+    val remoteControlPort by lazy {
+        com.wangzan101.mika.supervise.AndroidRemoteControlPort(this, supervisionPort)
+    }
+    val remoteControlApi by lazy {
+        com.wangzan101.mika.core.supervise.RemoteControlApi(
+            port = remoteControlPort,
+            store = supervisionStore,
+            events = remoteControlEventBus,
+            checkpoints = remoteControlCheckpoints,
+            acceptance = remoteControlAcceptance,
+            serverVersion = BuildConfig.VERSION_NAME,
+        )
+    }
+
     /** 微信渠道：凭证、监听和渠道适配器整个进程一份；任务仍由 TaskService 执行。 */
     val wechat by lazy {
         com.wangzan101.mika.wechat.WechatRuntime(this,
@@ -183,7 +207,10 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
                 migrateTaskOwner = remoteTasks::migrateUsbOwner),
             remoteTasks, deviceAccess,
             com.wangzan101.mika.settings.RelaySettings(settingsDir, com.wangzan101.mika.settings.KeystoreKeyCipher("mika-remote-relay")),
-            history, callPort, remoteCompanion)
+            history, callPort, remoteCompanion,
+            supervisionStore = supervisionStore,
+            supervisionApi = com.wangzan101.mika.core.supervise.SupervisionApi(supervisionStore, supervisionPort),
+            remoteControlApi = remoteControlApi)
     }
     val childRuns by lazy { FileChildRunStore(java.io.File(filesDir, "children-v3.json")) }
 
@@ -728,6 +755,27 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
                 releaseWarmUp = { com.wangzan101.mika.task.TaskService.releaseWarmUp(app) },
                 onAudit = { runId, model, durationMs, ok, detail, outputTokens, tps ->
                     telemetry.audit.recordDeskCall(runId, model, durationMs, ok, detail, outputTokens, tps)
+                },
+                onPortraitTurn = { convId, userText, replyText, immediate ->
+                    memory.scope.launch(Dispatchers.IO) {
+                        val session = com.wangzan101.mika.core.model.ModelSession.of(convId)
+                        val snap = runCatching {
+                            tasks.modelSnapshot(
+                                session = session,
+                                context = this@MikaApp,
+                                mainOverride = conversations.settings(convId).main,
+                            )
+                        }.getOrNull()
+                        val model = snap?.light ?: snap?.main
+                        memory.schedulePortraitDistill(
+                            conversationId = convId,
+                            userUtterances = listOf(userText),
+                            finalSummary = replyText,
+                            model = model,
+                            immediate = immediate,
+                            source = if (immediate) "desk_explicit" else "desk_chat",
+                        )
+                    }
                 },
             ),
         )

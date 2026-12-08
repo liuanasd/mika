@@ -129,6 +129,9 @@ fun SettingsScreen(
     onOpenFiles: () -> Unit = {},
     onOpenPersonal: () -> Unit = {},
     onOpenPlans: () -> Unit = {},
+    remoteControlValue: String = "未开启",
+    remoteControlOnline: Boolean = false,
+    onOpenRemoteControl: (() -> Unit)? = null,
     /** 任务运行里的「自主模式」:当前值和换它的办法。 */
     autonomous: Boolean = false,
     onAutonomous: (Boolean) -> Unit = {},
@@ -207,6 +210,7 @@ fun SettingsScreen(
     val wechatState by wechat.state.collectAsState()
     val mikaPaused by com.wangzan101.mika.settings.MikaPause.get(context).state.collectAsState()
     val flags = remember { FeatureFlags.get(context) }
+    var antiBanProtection by remember { mutableStateOf(flags.antiBanProtection()) }
     var personalStart by remember { mutableStateOf(flags.personalStart()) }
     var splashSkip by remember { mutableStateOf(flags.splashSkip()) }
     var parallelMax by remember { mutableIntStateOf(flags.parallelMax()) }
@@ -256,7 +260,9 @@ fun SettingsScreen(
     val mcpServerList = mcpServers?.servers?.collectAsState()?.value
     val mcpNetworkOn by mcp.settings.enabled.collectAsState()
     val mcpUsbOn by mcp.usb.enabled.collectAsState()
-    val mcpOn = mcpNetworkOn || mcpUsbOn
+    val mcpRelayConfig by mcp.relaySettings.config.collectAsState()
+    val mcpRelayState by mcp.relayState.collectAsState()
+    val mcpOn = mcpNetworkOn || mcpUsbOn || mcpRelayConfig.enabled
     val pluginRegistry = remember { (context.applicationContext as com.wangzan101.mika.MikaApp).plugins }
     val pluginRecords by pluginRegistry.plugins.collectAsState()
     // 同时操作手机的任务数(手机座位):所有版本都有;设备能力按此刻算
@@ -340,6 +346,8 @@ fun SettingsScreen(
             language = language, onOpenLanguage = { page = SettingsPage.Language },
             personalStart = personalStart,
             onPersonalStart = { flags.setPersonalStart(it); personalStart = it },
+            antiBanProtection = antiBanProtection,
+            onAntiBanProtection = { flags.setAntiBanProtection(it); antiBanProtection = it },
             splashSkip = splashSkip,
             onSplashSkip = { flags.setSplashSkip(it); splashSkip = it },
             autoArchiveDays = autoArchiveDays,
@@ -357,6 +365,13 @@ fun SettingsScreen(
             onOpenFiles = onOpenFiles,
             onOpenPersonal = onOpenPersonal,
             onOpenPlans = onOpenPlans,
+            remoteControlValue = when {
+                mcpRelayConfig.enabled && mcpRelayState == com.wangzan101.mika.core.remote.RelayState.Online -> "已连接 VPS"
+                mcpRelayConfig.enabled -> "连接中"
+                else -> "未开启"
+            },
+            remoteControlOnline = mcpRelayConfig.enabled && mcpRelayState == com.wangzan101.mika.core.remote.RelayState.Online,
+            onOpenRemoteControl = { page = SettingsPage.ComputerAccess },
             versionName = BuildConfig.VERSION_NAME, updateVersion = updateVersion, onOpenAbout = onOpenAbout,
             onOpenMonitor = onOpenMonitor,
             searchQuery = searchQuery, onSearchQuery = { searchQuery = it },
@@ -412,6 +427,7 @@ fun SettingsScreen(
             autonomous = autonomous, onAutonomous = onAutonomous,
             animationsOff = animationsOff, onAnimationsOff = { flags.setAnimationsOffInTasks(it); animationsOff = it },
             operatingPace = operatingPace, onOperatingPace = { flags.setOperatingPace(it); operatingPace = it },
+            antiBanProtection = antiBanProtection, onAntiBanProtection = { flags.setAntiBanProtection(it); antiBanProtection = it },
             stepLimit = stepLimit, onStepLimit = { flags.setTaskStepLimit(it); stepLimit = it },
             triggerRunMinutes = triggerRunMinutes, onTriggerRunMinutes = { flags.setTriggerRunMinutes(it); triggerRunMinutes = it },
             sandboxBudgetMinutes = sandboxBudgetMinutes, onSandboxBudgetMinutes = { flags.setSandboxBudgetMinutes(it); sandboxBudgetMinutes = it },
@@ -603,12 +619,17 @@ internal fun SettingsContent(
     onOpenFiles: () -> Unit = {},
     onOpenPersonal: () -> Unit = {},
     onOpenPlans: () -> Unit = {},
+    remoteControlValue: String = "未开启",
+    remoteControlOnline: Boolean = false,
+    onOpenRemoteControl: (() -> Unit)? = null,
     versionName: String = "",
     updateVersion: String? = null,
     onOpenAbout: () -> Unit = {},
     onOpenMonitor: (() -> Unit)? = null,
     personalStart: Boolean = false,
     onPersonalStart: ((Boolean) -> Unit)? = null,
+    antiBanProtection: Boolean = true,
+    onAntiBanProtection: ((Boolean) -> Unit)? = null,
     splashSkip: Boolean = true,
     onSplashSkip: ((Boolean) -> Unit)? = null,
     /** 自动归档:多久没有新消息的对话自动归档;0 表示关闭。 */
@@ -663,6 +684,17 @@ internal fun SettingsContent(
                 }
             }
             ListRow(MikaIcons.Clock, stringResource(R.string.drawer_plans), onClick = onOpenPlans) { RowChevron() }
+            onOpenRemoteControl?.let { openRemote ->
+                ListRow(
+                    MikaIcons.Desktop,
+                    "远程 AI 控制",
+                    "一键开启并复制 Dot 连接说明",
+                    onClick = openRemote,
+                ) {
+                    RowValue(remoteControlValue, if (remoteControlOnline) ValueTone.Ok else ValueTone.Plain)
+                    RowChevron()
+                }
+            }
             ListRow(MikaIcons.Paperclip, stringResource(R.string.file_library_title), onClick = onOpenFiles) { RowChevron() }
             ListRow(MikaIcons.Chats, stringResource(R.string.wechat_title), onClick = onOpenWechat) {
                 WechatEntryStatus(wechatState, wechatBound)
@@ -677,6 +709,16 @@ internal fun SettingsContent(
         GroupLabel(stringResource(R.string.settings_preferences))
         GroupCard {
             ListRow(MikaIcons.Moon, stringResource(R.string.settings_during_work), first = true, onClick = onOpenDuringWork) { RowChevron() }
+            onAntiBanProtection?.let { change ->
+                val label = stringResource(R.string.settings_anti_ban)
+                ListRow(
+                    MikaIcons.Shield, label, stringResource(R.string.settings_anti_ban_sub),
+                    onClick = { change(!antiBanProtection) },
+                    modifier = Modifier.focusHighlightTarget(SettingsFocusKey.ANTI_BAN_PROTECTION),
+                ) {
+                    MikaSwitch(antiBanProtection, change, Modifier.semantics { contentDescription = label }.testTag("settings-anti-ban"))
+                }
+            }
             ListRow(MikaIcons.Message, CapsuleSettingsCopy.TITLE, onClick = onOpenCapsule) {
                 RowValue(CapsuleSettingsCopy.label(capsuleMode))
                 RowChevron()

@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.remote
 
 import com.wangzan101.mika.core.device.DeviceAccess
+import com.wangzan101.mika.core.supervise.SupervisionApi
 import java.net.InetAddress
 import java.net.InetSocketAddress
 
@@ -26,6 +27,7 @@ class RemoteHost(
     history: RemoteHistory? = null,
     records: RunExportSource? = null,
     private val endpoints: RemoteEndpoints = RemoteEndpoints(tasks, serverVersion, clock, device, history, records),
+    private val supervision: SupervisionApi? = null,
 ) {
     private val access = RemoteAccess(token, clock, loopbackToken = loopbackToken)
     val activity get() = endpoints.activity
@@ -33,7 +35,9 @@ class RemoteHost(
 
     val boundPort: Int get() = server?.port ?: -1
 
-    fun handle(req: HttpRequest): HttpResponse = access.handle(req, endpoints::handle)
+    fun handle(req: HttpRequest): HttpResponse =
+        if (supervision != null && SupervisionApi.owns(req.path)) supervision.handle(req)
+        else access.handle(req, endpoints::handle)
 
     /** 开始监听;端口被占等绑定失败时抛出异常。 */
     fun start() {

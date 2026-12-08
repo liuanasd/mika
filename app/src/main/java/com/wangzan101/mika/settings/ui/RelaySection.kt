@@ -74,7 +74,7 @@ internal fun RelayControls(config: RelayConfig, state: RelayState, busy: Boolean
     onPair: (String, String) -> Unit, onEnabled: (Boolean) -> Unit, onUnpair: () -> Unit,
     onCopyAddress: () -> Unit, onCopyConfig: () -> Unit, mcp: Boolean = true, onCopyToken: () -> Unit = {},
     onDeviceAccess: (Boolean) -> Unit = {}) {
-    var gateway by remember { mutableStateOf("") }
+    var gateway by remember { mutableStateOf(McpRuntime.DEFAULT_RELAY_URL) }
     var code by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf(false) }
     if (!config.paired) {

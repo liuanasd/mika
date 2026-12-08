@@ -1,8 +1,10 @@
 package com.wangzan101.mika.core.remote
 
+import com.wangzan101.mika.core.calls.PhoneCallPort
 import com.wangzan101.mika.core.device.DeviceAccess
 import com.wangzan101.mika.core.mcp.McpRpc
 import com.wangzan101.mika.core.mcp.McpTaskTools
+import com.wangzan101.mika.core.supervise.RemoteControlApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.InetAddress
@@ -24,6 +26,8 @@ class RemoteEndpoints(
     private val paused: com.wangzan101.mika.core.run.PauseFlag = com.wangzan101.mika.core.run.PauseFlag.Never,
     /** 远程任务记录:电脑开的每个任务记一条(经哪条路、从哪来、要做什么)。 */
     private val log: RemoteTaskLog? = null,
+    /** 完整远程控制接口（通过既有承载鉴权暴露完整任务/模型/暂停恢复/验收控制）。 */
+    private val control: RemoteControlApi? = null,
 ) {
     private val companionApi = companion?.let(::CompanionApi)
     private val clients = LinkedHashMap<String, Long>()
@@ -40,6 +44,10 @@ class RemoteEndpoints(
         val service = RemoteTaskService(scopedTasks, records = records?.scope(owner), paused = paused)
         val rpc = McpRpc(McpTaskTools(service, device.takeIf { deviceAccess }, calls.takeIf { deviceAccess }), serverVersion) { remote, name -> seen(remote, name) }
         if (req.path == McpRpc.PATH) return rpc.handle(req)
+        if (control != null && RemoteControlApi.owns(req.path)) {
+            seen(req.remote, req.header("x-mika-client")?.take(64))
+            return control.handle(req)
+        }
         if (req.path == RemoteTaskApi.ROOT || req.path.startsWith("${RemoteTaskApi.ROOT}/")) {
             seen(req.remote, req.header("x-mika-client")?.take(64))
             if (companionApi != null && CompanionApi.owns(req.path)) return companionApi.handle(req)
