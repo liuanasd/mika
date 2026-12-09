@@ -3,6 +3,10 @@ package com.wangzan101.mika.core.supervise
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.run.record.RunSink
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * 将 `AgentLoop` 的真实运行事件实时映射进 [SupervisionStore] 的三态生命周期：
@@ -26,7 +30,10 @@ class SupervisionTracker(
             }
             is RunEvent.ToolResult -> {
                 val isErr = "\"ok\":false" in e.resultJson
-                val summary = if (isErr) "${e.tool} failed" else "${e.tool} ok"
+                val summary = if (isErr) {
+                    if (e.tool == "phone_tap") tapArgumentFailure(e.resultJson) ?: "${e.tool} failed"
+                    else "${e.tool} failed"
+                } else "${e.tool} ok"
                 ids.forEach { id -> store.markActed(id, e.step, e.tool, summary, e.atMs) }
             }
             is RunEvent.ModelReply -> if (e.tool == null && e.text.isNotBlank()) {
@@ -35,6 +42,16 @@ class SupervisionTracker(
             else -> Unit
         }
     }
+}
+
+private fun tapArgumentFailure(result: String): String? {
+    val obj = runCatching { Json.parseToJsonElement(result) as? JsonObject }.getOrNull() ?: return null
+    val error = (obj["error"] as? JsonPrimitive)?.content
+    if (error != "invalid_arguments") return null
+    val field = (obj["field"] as? JsonPrimitive)?.content?.take(48) ?: "arguments"
+    val reason = (obj["reason"] as? JsonPrimitive)?.content?.take(145) ?: return "invalid_arguments: $field"
+    val keys = (obj["argumentKeys"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }
+    return "invalid_arguments: $reason; keys=${keys.joinToString(prefix = "[", postfix = "]")}".take(240)
 }
 
 /** 仅在卡住、需要手机审批或任务准备结束时建议唤起监督模型；正常执行返回 [WakeReason.NONE]。 */

@@ -6,6 +6,7 @@ import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.tool.ArgError
 import com.wangzan101.mika.core.tool.Args
+import com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT
 import com.wangzan101.mika.core.tool.Risk
 import com.wangzan101.mika.core.tool.ToolContext
 import com.wangzan101.mika.core.tool.ToolDef
@@ -30,6 +31,7 @@ import com.wangzan101.mika.core.screen.uistate.session
 
 /** 按界面实际内容推进，直到找到目标或内容停止变化。 */
 internal object PhoneFind : PhoneTool {
+    private const val SCROLL_SLICE = 3
     override val verb = Verb.PhoneFind
     override val risk = Risk.Write
     override val composite = true
@@ -48,7 +50,9 @@ internal object PhoneFind : PhoneTool {
         val direction = a.str("direction")!!
         if (direction !in setOf("up", "down")) throw ArgError("direction", "must be up or down")
         val sub = ctx.sub ?: return@textOnly fail("actions_unavailable")
-        val limit = a.int("maxScrolls", 1, 200) ?: 30
+        val requested = a.int("maxScrolls", 1, 200) ?: 30
+        // Yield to the model after a short scan instead of scrolling out of sight for an entire turn.
+        val limit = minOf(requested, SCROLL_SLICE)
         var app: String? = null
         var previous: Int? = null
         var unchanged = 0
@@ -69,10 +73,14 @@ internal object PhoneFind : PhoneTool {
             unchanged = if (fingerprint == previous) unchanged + 1 else 0
             if (unchanged >= 2) { reason = "content_unchanged"; break }
             previous = fingerprint
-            if (i == limit) break
+            if (i == limit) {
+                if (requested > limit) reason = "review_after_scrolls"
+                break
+            }
             val action = sub.run(Part.ToolCall("${ctx.callId}.scroll${i + 1}", "phone_scroll", buildJsonObject {
                 put("direction", direction); put("amount", 3)
             }.toString()))
+            if (action.content["error"] == JsonPrimitive(PHONE_ACTION_TIMEOUT)) return@textOnly action
             if (action.content["ok"] != JsonPrimitive(true)) {
                 reason = (action.content["error"] as? JsonPrimitive)?.contentOrNull ?: "scroll_failed"
                 break
@@ -173,11 +181,17 @@ internal object PhoneExtract : PhoneTool {
             }
             node.children.forEach { addAll(text(it)) }
         }
-        fun walk(node: UiTreeNode, parents: List<String>) {
+        fun walk(node: UiTreeNode, parents: List<String>, parentActionRef: String? = null) {
             if (records.size >= max) return
+            val actionRef = node.ref?.takeIf { node.enabled && node.clickable && !node.secret } ?: parentActionRef
             when (mode) {
                 "text" -> if (!node.secret) listOfNotNull(node.text, node.description).distinct().filter(String::isNotBlank).forEach { value ->
-                    if (records.size < max) records += buildJsonObject { put("text", value.take(2_000)); node.ref?.let { put("ref", it) }; put("parents", JsonArray(parents.map(::JsonPrimitive))) }
+                    if (records.size < max) records += buildJsonObject {
+                        put("text", value.take(2_000))
+                        node.ref?.let { put("ref", it) }
+                        actionRef?.let { put("actionRef", it) }
+                        put("parents", JsonArray(parents.map(::JsonPrimitive)))
+                    }
                 }
                 "form" -> if (node.editable) records += buildJsonObject {
                     put("role", node.role); put("secret", node.secret); node.ref?.let { put("ref", it) }
@@ -201,7 +215,7 @@ internal object PhoneExtract : PhoneTool {
                 }
             }
             val next = (parents + listOfNotNull(node.text, node.description).firstOrNull { it.isNotBlank() }.orEmpty()).filter(String::isNotBlank).takeLast(6)
-            node.children.forEach { walk(it, next) }
+            node.children.forEach { walk(it, next, actionRef) }
         }
         screen.windows.forEach { window -> window.nodes.forEach { walk(it, listOfNotNull(window.title)) } }
         ToolExecution(buildJsonObject {

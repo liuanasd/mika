@@ -193,6 +193,8 @@ class AgentLoop(
     /** 这一轮用的人格(名字 · 修订号);只写进运行记录,不参与提示词拼装。没有人格为 null。 */
     internal val personaLabel: String? = null,
     internal val stages: TaskStages? = null,
+    private val pauseForUiFuse: (suspend (String, (TaskState?) -> Unit) -> Unit)? = null,
+    private val enablePhoneUiFuse: Boolean = pauseForUiFuse != null,
 ) {
     init {
         require(maxSteps > 0) { "maxSteps must be positive" }
@@ -449,7 +451,8 @@ class AgentLoop(
         val recorder = ActionRecorder(sink, clock, saveScreen = { id, png -> sink.media(id, png) })
         val executor = ActionExecutor(tools, guards, confirmations, gate = ::awaitGate, recorder = recorder, offScreen = tools.offScreenGuard(), approvals = approvals,
             provenance = provenance,
-            selfPackage = selfPackage, autonomous = autonomous, pacing = outwardPacing, onScreenAction = stages?.let { it::action })
+            selfPackage = selfPackage, autonomous = autonomous, pacing = outwardPacing, onScreenAction = stages?.let { it::action },
+            enablePhoneUiFuse = enablePhoneUiFuse)
         media.clear()
         gapsNudged = false
         outcomeHealth.reset()
@@ -504,6 +507,13 @@ class AgentLoop(
         }
         private val track = StepTrack()
         private val eachLoop = EachLoopDetector()
+        private val scrollLoop = ScrollLoopDetector()
+
+        private fun noteScrollLoop() {
+            emit(RunEvent.State(now(), ScrollLoopDetector.SOURCE, "scrolls=" + ScrollLoopDetector.LIMIT))
+            history += ctx.notice(ScrollLoopDetector.SOURCE, Feedback["loop.scroll_without_navigation"])
+            track.markRecovery()
+        }
         private val progress = TaskProgressTracker(::now, ::emit)
         private var firstToolStep: Int? = null
         private val newData = NewDataTracker()
@@ -539,13 +549,33 @@ class AgentLoop(
         suspend fun run(): TaskState {
             replayOpening()
             openingMark("replay")
+            if (executor.uiFuseTripped) pauseUiFuse(0)?.let { return it }
             for (step in 1..maxSteps) {
                 val end = runStep(step)
+                if (executor.uiFuseTripped && end != TaskState.Cancelled) {
+                    pauseUiFuse(step)?.let { return it }
+                    continue // Never replay the action or the rest of a batch after resume.
+                }
                 if (end != null) return end
             }
             appendSteers(history, inbox)
             offer.refresh()
             return finalTurn(task, history, offer.current, maxSteps + 1, labels, place, recorder, facts(), inbox, progress)
+        }
+
+        private suspend fun pauseUiFuse(step: Int): TaskState? {
+            val message = com.wangzan101.mika.core.safety.guard.PhoneUiFuse.REASON
+            val pause = pauseForUiFuse ?: return TaskState.Failed(message, FailKind.Guard)
+            pause(message) { waiting ->
+                _state.value = waiting ?: TaskState.Running(step, note, progress = progress.state(step))
+                if (waiting != null) emit(waitingEvent(waiting))
+            }
+            if (guards.stop != null) return StopRules.guard(requireNotNull(guards.stop))
+            executor.resetUiFuse()
+            _state.value = TaskState.Running(step, note, progress = progress.state(step))
+            history += ctx.notice(com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE,
+                "The user resumed after three unchanged phone actions. Read the current UI before choosing a different action; never replay the stopped batch.")
+            return null
         }
 
         private suspend fun replayOpening() {
@@ -799,14 +829,18 @@ class AgentLoop(
                 return null
             }
             if (flags.batchSteps && first.name == DO_STEPS_TOOL) {
+                var scrollAdvice = false
                 val end = batch(first, calls, history, offer.current, guards, executor, track, eachLoop, step, note, first.name, reason, narration, recordReply = recordReply,
                     app = { place = it }, steerWaiting = { inbox?.hasSteers() == true },
                     noteVerdicts = { s, sub, v ->
                         // 和单步一样计卡住提醒与同一段字的重复输入
                         val typed = StuckAdvice.typedText(tools.verb(s.tool), parseArgs(s.argsJson), sub?.content)
+                        if (sub != null && scrollLoop.feed(tools.verb(s.tool), sub)) scrollAdvice = true
                         stuckAdvice(v, typed)
                     })
                 if (end != null) return end
+                if (executor.uiFuseTripped) return null
+                if (scrollAdvice) noteScrollLoop()
                 if (progress.plan.complete && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
                 return null
             }
@@ -881,6 +915,7 @@ class AgentLoop(
                 is ActionOutcome.Ran -> action
             }
             val exec = ran.exec
+            if (scrollLoop.feed(verb, exec)) noteScrollLoop()
             val noNewData = newData.after(verb, exec)
             if (noNewData) emit(RunEvent.State(now(), "no_new_data", NewDataTracker.LIMIT.toString()))
             if (verb == Verb.HandToUser && (args["reason"] as? JsonPrimitive)?.contentOrNull == PAYMENT) paymentHandedOver = true
@@ -931,6 +966,11 @@ class AgentLoop(
                 emit(RunEvent.Media(now(), shotId, step, RunEvent.placeLabel(place)))
             }
 
+            // An overrun may have left a partially executed action. Never replay it automatically.
+            if (errCode == com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT) {
+                return TaskState.Failed(Feedback["action_dispatch_timeout"], FailKind.Guard)
+            }
+            if (executor.uiFuseTripped) return null
             val stopNow = guards.stop ?: executor.offScreenStop
             val end = StopRules.afterAction(exec.outcome, stopNow)
             if (end != null) {

@@ -273,7 +273,7 @@ class TaskRun(
     private val runControl = TaskRunControl(
         service, conversationId, scope, runState, inbox,
         loop = { loop }, gate = { gate }, takeover = { takeover },
-        children = { children }, job = { job },
+        children = { children }, job = { executionJob },
         cancelRequested = { cancelRequested }, setCancelRequested = { cancelRequested = it },
         shownRef = { service.taskState.shownRun === this },
         publish = ::publish,
@@ -330,9 +330,13 @@ class TaskRun(
         runState.copyOut()
     }
 
-    /** 跑 [execute] 的协程,由服务启动后填上。 */
+    /** Service lifecycle, including persistent terminal state and unregistering the run. */
     @Volatile var job: Job? = null
-        internal set(v) {
+        internal set
+
+    /** The execution child can be cancelled before the agent has bound the inbox. */
+    @Volatile internal var executionJob: Job? = null
+        set(v) {
             field = v
             if (cancelRequested) v?.cancel()
         }

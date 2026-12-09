@@ -1,6 +1,7 @@
 package com.wangzan101.mika.supervise
 
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.ModelRole
 import com.wangzan101.mika.core.remote.RemoteCompanion
@@ -21,6 +22,9 @@ import com.wangzan101.mika.task.MikaPauseControl
 import com.wangzan101.mika.task.TaskRun
 import com.wangzan101.mika.task.TaskService
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -235,11 +239,43 @@ class AndroidRemoteControlPort(
     }
 
     override fun cancelTask(taskId: String): ControlActionResult {
-        val run = findRun(taskId) ?: return ControlActionResult.Rejected("task_not_running", "任务当前未在运行", 409)
-        val ext = run.mcpExternalId
-        if (!ext.isNullOrBlank()) TaskService.cancelMcp(app, ext)
-        else TaskService.cancel(app, run.conversationId)
-        return ControlActionResult.Ok("已发送停止任务指令", taskId)
+        val id = taskId.trim()
+        val runs = app.taskState.runs
+        val run = findRun(id) ?: run {
+            // A relay retry is safe after the original request was disconnected mid-cancel.
+            val snapshot = taskSnapshot(id)
+            val current = runs.value
+            return if (snapshot?.status == "cancelled" && current.none { it.matchesTask(id) }) {
+                ControlActionResult.Ok("任务已取消，已从运行列表移除", id,
+                    taskStatus = "cancelled", runningCount = current.size)
+            } else ControlActionResult.Rejected("task_not_running", "任务当前未在运行", 409)
+        }
+        if (run.state.value !is TaskState.Terminal) {
+            // Service cancellation is serialized with queued starts. A conversation ID is not a run key.
+            try {
+                TaskService.cancel(app, run.key)
+            } catch (_: IllegalStateException) {
+                return ControlActionResult.Rejected("cancel_dispatch_failed", "系统未接收取消请求", 503)
+            }
+        }
+        // The HTTP route is synchronous, but runs on a cancellable relay worker (not the UI or
+        // WebSocket reader). Wait for the authoritative state and registry, not an intent ack.
+        val result = runBlocking {
+            withTimeoutOrNull(CANCEL_ACK_MS) {
+                combine(run.state, runs) { state, current -> state to current }.first { (state, current) ->
+                    state is TaskState.Terminal && current.none { it === run }
+                }
+            }
+        } ?: return ControlActionResult.Rejected("cancel_unconfirmed", "取消请求已发送，尚未确认任务结束", 504)
+        if (result.first != TaskState.Cancelled) {
+            return ControlActionResult.Rejected("cancel_lost_race", "任务已先行结束，未被取消", 409)
+        }
+        val current = runs.value
+        if (current.any { it.matchesTask(id) }) {
+            return ControlActionResult.Rejected("cancel_superseded", "原运行已取消，但同一任务标识下有新运行", 409)
+        }
+        return ControlActionResult.Ok("任务已取消，已从运行列表移除", id,
+            taskStatus = "cancelled", runningCount = current.size)
     }
 
     override fun restartTask(taskId: String, prompt: String): ControlStartResult {
@@ -267,12 +303,17 @@ class AndroidRemoteControlPort(
         else ControlActionResult.Rejected("invalid_argument", err, 400)
     }
 
+    private fun TaskRun.matchesTask(taskId: String): Boolean =
+        conversationId == taskId || mcpExternalId == taskId
+
     private fun findRun(taskId: String): TaskRun? {
         val clean = taskId.trim()
-        return app.taskState.runs.value.firstOrNull { it.conversationId == clean || it.mcpExternalId == clean }
+        return app.taskState.runs.value.firstOrNull { it.matchesTask(clean) }
     }
 
     companion object {
         private const val PROVIDER_PREFIX = "provider:"
+        // Leave time for the gateway to return the explicit error before its 10-second deadline.
+        private const val CANCEL_ACK_MS = 8_000L
     }
 }

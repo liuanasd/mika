@@ -141,6 +141,7 @@ class BatchRunner(
             val screen = c["screen"] as? JsonObject
             val failed = c["ok"] != JsonPrimitive(true)
             val hard = when {
+                executor.uiFuseTripped -> com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE
                 failed -> (c["error"] as? JsonPrimitive)?.contentOrNull ?: "failed"
                 c["verification"] == JsonPrimitive("mismatch") -> "action_not_applied"
                 c["app_switched"] != null -> "app_switched"

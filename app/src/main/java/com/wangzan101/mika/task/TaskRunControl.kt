@@ -46,15 +46,16 @@ internal class TaskRunControl(
         children()?.cancelAll(RunId(key))
         val running = loop()
         val t = takeover()
-        when {
-            t != null -> scope.launch { t.cancel() }
-            running != null -> inbox.cancel()
-            else -> {
-                // 刚从队里放出来、协程还没挂上时点的取消:挂上时立即取消
-                setCancelRequested(true)
-                job()?.cancel()
-            }
+        // Cancel the agent immediately, including an active model or tool await. Do not
+        // let a takeover mutex or returning a browser page delay cancellation.
+        inbox.cancel()
+        if (running == null) {
+            // Setup may not have bound the inbox yet; cancel only its execution child,
+            // never the parent service job that must persist the end and remove the slot.
+            setCancelRequested(true)
+            job()?.cancel()
         }
+        if (t != null) scope.launch { t.cancel() }
     }
 
     fun resume() {

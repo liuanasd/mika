@@ -277,13 +277,19 @@ class ToolDispatcher internal constructor(
 
     private suspend fun dispatchTool(tool: AgentTool, call: Part.ToolCall, step: Int?, sub: SubActions?): ToolExecution {
         val vp = surfaces.viewportSize()
-        val args = try {
+        val phoneTap = call.name == "phone_tap"
+        val obj = try {
             val el = if (call.argsJson.isBlank()) JsonObject(emptyMap()) else Json.parseToJsonElement(call.argsJson)
-            Args(tool.def(ctx), el as? JsonObject ?: throw ArgError("arguments", "must be a JSON object"))
+            el as? JsonObject ?: throw ArgError("arguments", "must be a JSON object")
         } catch (e: ArgError) {
-            return invalid(e, vp)
+            return invalid(e, vp) // No parseable object: there are no trustworthy keys to report.
         } catch (e: kotlinx.serialization.SerializationException) {
             return invalid(ArgError("arguments", "not valid JSON"), vp)
+        }
+        val args = try {
+            Args(tool.def(ctx), obj)
+        } catch (e: ArgError) {
+            return invalid(e, vp, obj.keys.takeIf { phoneTap })
         }
         shots.idAsSnapshot(args.o)?.let { return it }
         misaimed(call.name, args.o)?.let { return it }
@@ -320,7 +326,7 @@ class ToolDispatcher internal constructor(
             } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
                 throw e
             } catch (e: ArgError) {
-                invalid(e, surfaces.viewportSize())
+                invalid(e, surfaces.viewportSize(), args.o.keys.takeIf { call.name == "phone_tap" })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

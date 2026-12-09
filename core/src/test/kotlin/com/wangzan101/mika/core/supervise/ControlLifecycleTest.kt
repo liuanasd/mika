@@ -164,6 +164,27 @@ class ControlLifecycleTest {
         assertFalse(fake.pausedGlobal)
     }
 
+    @Test
+    fun cancelReportsTerminalAndRegistryReadbackAndDoesNotClaimPendingSuccess() {
+        val fake = FakeControlPort()
+        val api = RemoteControlApi(fake, SupervisionStore())
+        val request = req("POST", "/api/v1/control/tasks/task-1/cancel")
+
+        fake.cancelPending = true
+        val pending = api.handle(request)
+        assertEquals(504, pending.status)
+        val pendingBody = Json.parseToJsonElement(pending.body.toString(Charsets.UTF_8)).jsonObject
+        assertEquals("cancel_unconfirmed", pendingBody["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
+        assertFalse(pendingBody.containsKey("running_count"))
+
+        fake.cancelPending = false
+        val cancelled = api.handle(request)
+        assertEquals(200, cancelled.status)
+        val confirmedBody = Json.parseToJsonElement(cancelled.body.toString(Charsets.UTF_8)).jsonObject
+        assertEquals("cancelled", confirmedBody["status"]!!.jsonPrimitive.content)
+        assertEquals(0, confirmedBody["running_count"]!!.jsonPrimitive.int)
+    }
+
     private fun req(method: String, path: String, json: String? = null, headers: Map<String, String> = emptyMap()): HttpRequest {
         val h = LinkedHashMap<String, String>(headers)
         val body = if (json != null) {
@@ -175,6 +196,7 @@ class ControlLifecycleTest {
 
     private class FakeControlPort : RemoteControlPort {
         var pausedGlobal = false
+        var cancelPending = false
         var defaultModel = "cfg-fast"
         val convModel = mutableMapOf<String, String>()
         var status = "running"
@@ -242,8 +264,9 @@ class ControlLifecycleTest {
         }
 
         override fun cancelTask(taskId: String): ControlActionResult {
+            if (cancelPending) return ControlActionResult.Rejected("cancel_unconfirmed", "pending", 504)
             status = "cancelled"
-            return ControlActionResult.Ok("已停止", taskId)
+            return ControlActionResult.Ok("已停止", taskId, taskStatus = "cancelled", runningCount = 0)
         }
 
         override fun restartTask(taskId: String, prompt: String): ControlStartResult {

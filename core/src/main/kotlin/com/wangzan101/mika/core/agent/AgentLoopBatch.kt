@@ -55,7 +55,8 @@ internal suspend fun AgentLoop.batch(
     val isError = exec.content["ok"] != JsonPrimitive(true)
     history += calls.results(Part.ToolResult(first.id, ScreenElementTable.text(exec.content, flags.tablesAtBirth && !isError, lean = flags.leanContext && !isError), isError, exec.observations.map { it.tag }))
     // 批做完(或停下)后再给模型一份当前元素表；只有元素信息不足才附画面。
-    if (steps != null && ranAnyStep(exec.content)) {
+    val dispatchTimedOut = exec.content["reason"] == JsonPrimitive(com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT)
+    if (!dispatchTimedOut && !executor.uiFuseTripped && steps != null && ranAnyStep(exec.content)) {
         tools.lookNow()?.let { v ->
             history += Message(Role.User, listOfNotNull(Part.Text(batchViewNote(ScreenElementTable.text(v.content, flags.tablesAtBirth, lean = flags.leanContext))), v.image?.let { tools.modelImage(it, v.imageId) }), Author.Mika)
         }
@@ -80,6 +81,9 @@ internal suspend fun AgentLoop.batch(
         record { sink.media(shotId, picture) }
         media.getOrPut(step) { mutableListOf() } += shotId
         emit(RunEvent.Media(now(), shotId, step, RunEvent.placeLabel(currentPlace)))
+    }
+    if (dispatchTimedOut) {
+        return TaskState.Failed(com.wangzan101.mika.core.prompt.Feedback["action_dispatch_timeout"], FailKind.Guard)
     }
     return guards.stop?.let(StopRules::guard)
 }

@@ -48,7 +48,15 @@ class AgentLoopRecordTest {
             com.wangzan101.mika.core.testing.answerReply("好了"),
         )
         val all = run(m).events
-        val traces = setOf("model_wait_started", "model_first_progress", "model_wait_completed", "tool_result_in_history")
+        val dispatchTraces = listOf("phone_dispatch_started", "phone_dispatch_completed")
+        val dispatch = all.filterIsInstance<RunEvent.State>().filter { it.name in dispatchTraces }
+        assertEquals(dispatchTraces, dispatch.map { it.name })
+        assertTrue(dispatch.all { it.detail.startsWith("step=2 tool=phone_tap callId=") })
+        assertEquals(dispatch.first().detail, dispatch.last().detail)
+        val tapResult = all.indexOfFirst { it is RunEvent.ToolResult && it.tool == "phone_tap" }
+        assertTrue(all.indexOf(dispatch.first()) < all.indexOf(dispatch.last()))
+        assertTrue(tapResult > all.indexOf(dispatch.last()))
+        val traces = setOf("model_wait_started", "model_first_progress", "model_wait_completed", "tool_result_in_history") + dispatchTraces
         // The diagnostic trace is separate, but must not displace a tool's observations.
         val ev = all.filterNot { it is RunEvent.State &&
             (it.name == com.wangzan101.mika.core.agent.AgentLoop.OPENING_STATE || it.name in traces) }

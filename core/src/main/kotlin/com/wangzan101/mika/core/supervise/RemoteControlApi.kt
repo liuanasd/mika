@@ -107,7 +107,12 @@ sealed interface ControlStartResult {
 }
 
 sealed interface ControlActionResult {
-    data class Ok(val message: String, val taskId: String? = null) : ControlActionResult
+    data class Ok(
+        val message: String,
+        val taskId: String? = null,
+        val taskStatus: String? = null,
+        val runningCount: Int? = null,
+    ) : ControlActionResult
     data class Rejected(val code: String, val message: String, val status: Int = 409) : ControlActionResult
 }
 
@@ -538,6 +543,8 @@ class RemoteControlApi(
             put("ok", true)
             put("message", r.message)
             r.taskId?.let { put("task_id", it) }
+            r.taskStatus?.let { put("status", it) }
+            r.runningCount?.let { put("running_count", it) }
         })
         is ControlActionResult.Rejected -> throw ApiError(r.status, r.code, r.message)
     }

@@ -1,6 +1,8 @@
 package com.wangzan101.mika.core.cap.phone
 
 import com.wangzan101.mika.core.model.Part
+import kotlin.time.TimeSource
+import com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT
 import com.wangzan101.mika.core.screen.observation.Untrusted
 import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.tool.Args
@@ -74,9 +76,16 @@ internal object PhoneCollect : PhoneTool {
         var noNewPages = 0
         var stopped = "page_limit"
         var finalScreen: JsonObject? = null
+        val collectId = ctx.callId
+        val started = TimeSource.Monotonic.markNow()
         for (page in 0 until pages) {
-            val read = sub.run(Part.ToolCall("${ctx.callId}.read${page + 1}", "phone_list_elements", "{}"))
+            if (page > 0 && started.elapsedNow().inWholeMilliseconds >= COLLECT_SOFT_LIMIT_MS) {
+                stopped = "time_limit"
+                break
+            }
+            val read = sub.run(Part.ToolCall("${collectId}.read${page + 1}", "phone_list_elements", "{}"))
             val content = read.content
+            if (content["error"] == JsonPrimitive(PHONE_ACTION_TIMEOUT)) return read
             if (content["ok"] != JsonPrimitive(true)) {
                 stopped = (content["error"] as? JsonPrimitive)?.contentOrNull ?: "read_failed"
                 break
@@ -103,9 +112,14 @@ internal object PhoneCollect : PhoneTool {
             if (collected.size >= maxItems) { stopped = "item_limit"; break }
             if (noNewPages >= 2) { stopped = "no_new_content"; break }
             if (page == pages - 1) break
-            val scroll = sub.run(Part.ToolCall("${ctx.callId}.scroll${page + 1}", "phone_scroll", buildJsonObject {
+            if (started.elapsedNow().inWholeMilliseconds >= COLLECT_SOFT_LIMIT_MS) {
+                stopped = "time_limit"
+                break
+            }
+            val scroll = sub.run(Part.ToolCall("${collectId}.scroll${page + 1}", "phone_scroll", buildJsonObject {
                 put("direction", direction); put("amount", 3)
             }.toString()))
+            if (scroll.content["error"] == JsonPrimitive(PHONE_ACTION_TIMEOUT)) return scroll
             if (scroll.content["ok"] != JsonPrimitive(true)) {
                 stopped = (scroll.content["error"] as? JsonPrimitive)?.contentOrNull ?: "scroll_failed"
                 break
@@ -127,6 +141,8 @@ internal object PhoneCollect : PhoneTool {
             finalScreen?.get("snapshotId")?.let { put("snapshotId", it) }
         })
     }
+
+    private const val COLLECT_SOFT_LIMIT_MS = 25_000L
 
     private fun pageLines(content: JsonObject, fromY: Int, toY: Int): List<String> {
         data class Line(val text: String, val top: Int, val bottom: Int, val left: Int)

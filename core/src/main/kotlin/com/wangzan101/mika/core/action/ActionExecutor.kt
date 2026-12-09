@@ -1,6 +1,9 @@
 package com.wangzan101.mika.core.action
 
 import com.wangzan101.mika.core.tool.StepTimer
+import com.wangzan101.mika.core.prompt.Feedback
+import com.wangzan101.mika.core.tool.Outcome
+import com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT
 import com.wangzan101.mika.core.run.record.StepTiming
 import com.wangzan101.mika.core.tool.Risk
 import com.wangzan101.mika.core.safety.gate.ConfirmationGate
@@ -45,6 +48,16 @@ import com.wangzan101.mika.core.run.waitOrSteer
 import com.wangzan101.mika.core.tool.failCode
 import com.wangzan101.mika.core.capability.Paced
 
+internal const val PHONE_ACTION_CAP_MS = 50_000L
+private const val PHONE_CHILD_ACTION_CAP_MS = 15_000L
+
+private val BOUNDED_PHONE_VERBS = setOf(
+    Verb.Collect, Verb.PhoneFind, Verb.Scroll, Verb.Swipe, Verb.Tap, Verb.TypeText, Verb.Query, Verb.ListElements,
+)
+
+internal suspend fun <T : Any> boundedPhoneAction(capMs: Long = PHONE_ACTION_CAP_MS, run: suspend () -> T): T? =
+    withTimeoutOrNull(capMs) { run() }
+
 /**
  * 所有改变外部世界的动作唯一的执行入口:[ToolDispatcher.execute] 要一张 [ActionPass],只有这里有。
  * 每个来源都按同一顺序:操作守卫 → 锁屏/被拿走的关卡(写操作)→ 不可逆判定与同意核对(按过关卡之后此刻的屏幕)→
@@ -65,9 +78,13 @@ class ActionExecutor(
     /** 同一网站、App 里连着做对外动作(发送、提交)时两次之间的间隔(见 [OutwardPacing]);默认不等。 */
     private val pacing: OutwardPacing = OutwardPacing.Off,
     private val onScreenAction: ((Verb?, JsonObject, ToolExecution) -> Unit)? = null,
+    private val enablePhoneUiFuse: Boolean = false,
 ) {
     private val decision = ConfirmDecision(tools, confirmations, approvals, recorder = recorder, provenance = provenance, selfPackage = selfPackage, autonomous = autonomous)
     private val pass = ActionPass()
+    private val phoneUiFuse = com.wangzan101.mika.core.safety.guard.PhoneUiFuse()
+    internal val uiFuseTripped: Boolean get() = phoneUiFuse.tripped
+    internal fun resetUiFuse() = phoneUiFuse.reset()
 
     /** 配了确认关卡(付款能经用户同意后做)。 */
     val confirms: Boolean = confirmations != null
@@ -94,6 +111,15 @@ class ActionExecutor(
     }
 
     private suspend fun runAutomatic(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
+        if (uiFuseTripped && tools.writesScreen(call.name)) {
+            val content = buildJsonObject {
+                put("ok", false); put("error", "guard_stopped"); put("executed", false)
+                put("reason", com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE)
+            }
+            if (origin.policy.recordsRefusal) followUp.refused(content)
+            recorder.result(origin.step, call.name, tools.verb(call.name), content, content, null, null, 0, origin.policy.source, call.id)
+            return ActionOutcome.Refused("guard_stopped", content, emptyList())
+        }
         val args = parseArgs(call.argsJson)
         // 不动屏幕的工具(沙箱一类):不进屏幕守卫,由各自的守卫另管
         val offScreen = tools.offScreen(call.name)
@@ -300,6 +326,15 @@ class ActionExecutor(
                 guards.pageChanged()
             }
         }
+        if (enablePhoneUiFuse && s.writing && !s.offScreen && !tools.composite(call.name)) {
+            val signatures = resolved.phoneUiSignatures.takeIf {
+                tools.surfaceOf(call.name) == "phone" && resolved.content["ok"] == JsonPrimitive(true)
+            }
+            if (phoneUiFuse.action(signatures)) {
+                recorder.event(RunEvent.State(recorder.now(), com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE,
+                    "step=$n tool=${call.name} unchanged=${com.wangzan101.mika.core.safety.guard.PhoneUiFuse.LIMIT}"))
+            }
+        }
         val (exec, content) = s.followUp.present(resolved, s.before + after)
 
         if (!s.offScreen) onScreenAction?.invoke(s.verb, s.args, exec)
@@ -332,7 +367,26 @@ class ActionExecutor(
 
     private suspend fun execute(s: Step, sub: SubActions?): ToolExecution {
         val call = if (s.offScreen && offScreen != null) offScreen.capTimeout(s.call, s.args) else s.call
-        val cap = s.origin.policy.actionCapMs ?: return tools.execute(call, pass, s.origin.step, sub)
+        val policyCap = s.origin.policy.actionCapMs
+        if (call.name.startsWith("phone_") && s.verb in BOUNDED_PHONE_VERBS) {
+            // A compound phone action must not wait up to a second full step budget
+            // for a protected child to finish after the outer deadline.
+            val stepCap = if (s.origin is Origin.Script) PHONE_CHILD_ACTION_CAP_MS else PHONE_ACTION_CAP_MS
+            val cap = minOf(policyCap ?: stepCap, stepCap)
+            val started = recorder.now()
+            recorder.event(RunEvent.State(started, "phone_dispatch_started", "step=${s.origin.step} tool=${call.name} callId=${call.id}"))
+            val finished = boundedPhoneAction(cap) { tools.execute(call, pass, s.origin.step, sub) }
+            if (finished != null) {
+                recorder.event(RunEvent.State(recorder.now(), "phone_dispatch_completed", "step=${s.origin.step} tool=${call.name} callId=${call.id}"))
+                return finished
+            }
+            val message = Feedback["action_dispatch_timeout"]
+            recorder.event(RunEvent.State(recorder.now(), PHONE_ACTION_TIMEOUT, "step=${s.origin.step} tool=${call.name} callId=${call.id} capMs=$cap"))
+            return ToolExecution(buildJsonObject {
+                put("ok", false); put("error", PHONE_ACTION_TIMEOUT); put("message", message); put("recoverable", false)
+            }, outcome = Outcome.Failure(message, recoverable = false))
+        }
+        val cap = policyCap ?: return tools.execute(call, pass, s.origin.step, sub)
         // 动作自己有上限
         return withTimeoutOrNull(cap) { tools.execute(call, pass, s.origin.step, sub) } ?: ToolExecution(buildJsonObject {
             put("ok", false); put("error", "action_timeout"); put("message", "the action did not finish within ${cap / 1000} s; read the screen before going on")

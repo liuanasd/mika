@@ -32,6 +32,11 @@ internal fun CapsuleController.render(s: Snapshot) {
     )
     val shown = model.update(inputs, System.currentTimeMillis()) as? CapsuleView.Shown
     schedule(model.nextChangeAt)
+    // Remove the windows, not merely their alpha: even an invisible window can intercept touches.
+    if (capsuleHiddenForAutomation(s.automationPaused, s.runs.asSequence().map(CapsuleRun::state))) {
+        hide()
+        return
+    }
     if (shown == null || service == null) {
         val suppressed = s.mode == CapsuleMode.Off || service == null || service === failedOn ||
             s.fullscreen || s.mikaInForeground || s.locked

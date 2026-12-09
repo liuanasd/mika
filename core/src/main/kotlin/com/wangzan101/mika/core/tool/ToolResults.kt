@@ -1,11 +1,14 @@
 package com.wangzan101.mika.core.tool
 
 import com.wangzan101.mika.core.prompt.Feedback
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+internal const val PHONE_ACTION_TIMEOUT = "action_dispatch_timeout"
 
 internal fun okObj(b: JsonObjectBuilder.() -> Unit) = buildJsonObject { put("ok", true); b() }
 internal fun ok(b: JsonObjectBuilder.() -> Unit) = ToolExecution(okObj(b))
@@ -21,13 +24,23 @@ internal fun fail(error: String, message: String, recoverable: Boolean = true) =
 internal fun refExpired(message: String, cause: String) =
     ToolExecution(JsonObject(fail("ref_expired", message).content + ("cause" to JsonPrimitive(cause))))
 
-internal fun invalid(e: ArgError, viewport: Pair<Int, Int>? = null): ToolExecution = ToolExecution(buildJsonObject {
+internal fun invalid(e: ArgError, viewport: Pair<Int, Int>? = null, suppliedKeys: Set<String>? = null): ToolExecution = ToolExecution(buildJsonObject {
     val sizeNote = viewport?.takeIf { it.first > 0 && it.second > 0 }?.let { "；当前屏幕宽高为 ${it.first}×${it.second}px（归一化坐标 0–999）" }.orEmpty()
     val detail = e.message ?: "invalid arguments"
     put("ok", false)
     put("error", "invalid_arguments")
     put("field", e.field)
-    put("message", "参数有误（字段 ${e.field}：$detail$sizeNote）。请核对必填项或范围后重发调用。")
+    val keys = suppliedKeys?.sorted()?.take(30)?.map { k ->
+        k.takeIf { it.length in 1..48 && it.all { ch -> ch.isLetterOrDigit() || ch == '_' || ch == '-' } }
+            ?: "<invalid-key>"
+    }
+    if (keys == null) {
+        put("message", "参数有误（字段 ${e.field}：$detail$sizeNote）。请核对必填项或范围后重发调用。")
+    } else {
+        put("reason", detail)
+        put("argumentKeys", JsonArray(keys.map { JsonPrimitive(it) }))
+        put("message", "invalid_arguments: $detail; got keys=${keys.joinToString(prefix = "[", postfix = "]")}$sizeNote")
+    }
     put("recoverable", true)
 })
 
