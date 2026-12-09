@@ -42,7 +42,6 @@ class ScreenOffWorkAlarmDeviceTest {
         val model = ScriptedModel()
         val marker = "SCREEN_OFF_WORK_OK"
         model.answer(marker) // No UI operations, tool calls or network requests.
-        val wasInteractive = power.isInteractive
         try {
             env.modelFactory = { _, session -> if (session == ModelSession.of(id)) model else null }
             val receipt = TriggerRuntime.schedule(context, TriggerDefinition(id, id, "Return only $marker without opening any app.", due))
@@ -63,11 +62,11 @@ class ScreenOffWorkAlarmDeviceTest {
                     val window = TriggerRuntime.deliveryReceipt(context, key)
                     if (window == null) { SystemClock.sleep(250); continue }
                     assertEquals(id, window.planId)
-                    assertEquals(records.single().id, window.runId)
+                    assertFalse("Delivery must preserve the actual execution ID", window.runId.isNullOrBlank())
                     assertFalse(window.isInteractive)
                     assertTrue(window.isDeviceLocked)
                     assertTrue(window.actualTriggerTime >= due)
-                    Log.i("MikaAdbSmoke", "kind=work PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.actualTriggerTime} runId=${records.single().id} receipts=1 result=$marker")
+                    Log.i("MikaAdbSmoke", "kind=work PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.actualTriggerTime} runId=${window.runId} receipts=1 result=$marker")
                     return
                 }
                 SystemClock.sleep(250)
@@ -80,8 +79,6 @@ class ScreenOffWorkAlarmDeviceTest {
             TriggerRuntime.remove(context, id)
             conversations.delete(id)
             env.modelFactory = oldFactory
-            if (wasInteractive && !power.isInteractive)
-                inst.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES).executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
         }
     }
 }

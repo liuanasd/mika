@@ -30,7 +30,6 @@ class BossOneMinuteScheduleDeviceTest {
         val power = context.getSystemService(PowerManager::class.java)
         val lock = context.getSystemService(KeyguardManager::class.java)
         assertTrue("Secure lock not configured", lock.isDeviceSecure)
-        val wasInteractive = power.isInteractive
         val notices = context.getSystemService(NotificationManager::class.java)
         val target = "com.hpbr.bosszhipin"
         assertTrue("Mika is busy or paused", !app.taskState.busy.value && !MikaPause.get(context).paused())
@@ -80,8 +79,6 @@ class BossOneMinuteScheduleDeviceTest {
             notices.cancel(key.hashCode())
             TriggerRuntime.remove(context, id)
             conversations.delete(id)
-            if (wasInteractive && !power.isInteractive) inst.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
-                .executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
         }
     }
 }

@@ -37,7 +37,6 @@ class ScreenOffScheduleDeviceTest {
         assumeTrue("Avoid overlap with an existing schedule",
             TriggerRuntime.list(context).none { it.enabled && it.nextAtMs <= now + 100_000 })
         val id = "e2e-off-" + UUID.randomUUID()
-        val originalInteractive = power.isInteractive
         val due = now + 18_000
         val key = TriggerWindow(id, due, due).key
         val message = "Mika screen-off ADB test (local reminder)"
@@ -79,9 +78,6 @@ class ScreenOffScheduleDeviceTest {
             notices.cancel(key.hashCode())
             TriggerRuntime.remove(context, id)
             conversations.delete(id)
-            if (originalInteractive && !power.isInteractive) {
-                instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES).executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
-            }
         }
     }
 }
