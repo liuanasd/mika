@@ -23,7 +23,11 @@ async function start() {
   const timers = new Map();
   let nextTimer = 0;
   const tick = () => new Promise(resolve => setImmediate(resolve));
+  const notifications = [];
+  function Notification(title, options) { notifications.push({ title, ...options }); }
+  Notification.permission = "granted";
   const context = vm.createContext({
+    Notification,
     document: { getElementById: get, createElement: element },
     fetch: async (url, options) => {
       if (url === '/supervise/session') return { status: 200, json: async () => ({ connected: false }) };
@@ -40,7 +44,7 @@ async function start() {
   });
   vm.runInContext(source, context);
   await tick();
-  return { get, requests, timers, tick, run: script => vm.runInContext(script, context) };
+  return { get, requests, timers, tick, notifications, run: script => vm.runInContext(script, context) };
 }
 
 test('coalesces polls instead of applying two overview responses out of order', async () => {
@@ -115,4 +119,16 @@ test('locked phone is reported as waiting for its owner, not as running', async 
   const h = await start();
   h.run('renderTaskDetail({task_id:"lock-test",status:"waiting_on_phone",current_step:3,state_version:4,wake:{reason:"stuck",detail:"waiting_unlock"}})');
   assert.equal(h.get('wake-banner').textContent, '等待手机解锁');
+});
+
+test('replayed failed task event does not redisplay a dismissed alert or emit a second notification', async () => {
+  const h = await start();
+  h.run('firstOverview = false; appendEvents([{seq:42,type:"TEST_FAILED",task_id:"synthetic-local",summary:"controlled fixture"}])');
+  assert.equal(h.get('supervisor-alert').hidden, false);
+  assert.equal(h.get('supervisor-alert-detail').textContent, 'controlled fixture');
+  assert.equal(h.notifications.length, 1);
+  assert.ok(!JSON.stringify(h.notifications).includes('controlled fixture'));
+  h.run('dismissAlert(); appendEvents([{seq:42,type:"TEST_FAILED",task_id:"synthetic-local",summary:"controlled fixture"}])');
+  assert.equal(h.notifications.length, 1);
+  assert.equal(h.get('supervisor-alert').hidden, true);
 });
