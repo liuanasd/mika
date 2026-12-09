@@ -282,9 +282,9 @@ class ToolDispatcher internal constructor(
             val el = if (call.argsJson.isBlank()) JsonObject(emptyMap()) else Json.parseToJsonElement(call.argsJson)
             el as? JsonObject ?: throw ArgError("arguments", "must be a JSON object")
         } catch (e: ArgError) {
-            return invalid(e, vp, if (phoneTap) emptySet() else null)
+            return invalid(e, vp) // No parseable object: there are no trustworthy keys to report.
         } catch (e: kotlinx.serialization.SerializationException) {
-            return invalid(ArgError("arguments", "not valid JSON"), vp, if (phoneTap) emptySet() else null)
+            return invalid(ArgError("arguments", "not valid JSON"), vp)
         }
         val args = try {
             Args(tool.def(ctx), obj)
