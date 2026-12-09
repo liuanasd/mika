@@ -2,7 +2,7 @@
 """Lightweight real-device ADB smoke check and audit scanner for Mika (Aura).
 
 Stdlib-only script intended for quick Windows/Linux local verification:
-  1. Verifies ADB connection & installed package version, clears logcat, cold-launches
+  1. Verifies ADB connection & installed package version, clears logcat, launches
      MainActivity, waits 3s, and scans logcat for FATAL EXCEPTION / ANR / process death.
   2. Captures a PNG screenshot to `build/e2e-smoke/screen.png` for visual inspection.
   3. Pulls `files/monitor/audit.jsonl` via `run-as`, summarizes the latest task's
@@ -123,7 +123,7 @@ def check_cold_start(adb: str, serial: str, pkg: str, wait_sec: float = 3.0) -> 
     run_cmd([adb, "-s", serial, "logcat", "-c"], timeout=10)
     component = f"{pkg}/{MAIN_ACTIVITY}"
     launch = run_cmd(
-        [adb, "-s", serial, "shell", "am", "start", "-W", "-S", "-n", component],
+        [adb, "-s", serial, "shell", "am", "start", "-W", "-n", component],
         timeout=20,
     )
     launch_out = (launch.stdout + launch.stderr).decode("utf-8", errors="replace").strip()
@@ -339,7 +339,7 @@ def main() -> int:
     parser.add_argument("--package", default=DEFAULT_PACKAGE, help="Android application package")
     parser.add_argument("--output-dir", default=str(repo_root() / "build" / "e2e-smoke"), help="Artifact output directory")
     parser.add_argument("--wait-sec", type=float, default=3.0, help="Seconds to wait after cold launch before crash scan")
-    parser.add_argument("--skip-launch", action="store_true", help="Skip force-stop & cold start check")
+    parser.add_argument("--skip-launch", action="store_true", help="Skip foreground launch check (never force-stops Mika)")
     parser.add_argument("--capture-fixture", default=None, help="Save sanitized screen.png + audit excerpt under real-bugs/<name>/")
     parser.add_argument("--json", action="store_true", help="Print JSON report to stdout")
     args = parser.parse_args()

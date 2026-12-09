@@ -18,6 +18,27 @@ import java.net.InetAddress
 class ControlLifecycleTest {
 
     @Test
+    fun workflowRouteRequiresNetworkOwnerAuthenticationAndRejectsBrowserOrigin() {
+        var calls = 0
+        val api = RemoteControlApi(FakeControlPort(), SupervisionStore(), workflowTemplates = {
+            calls++
+            com.wangzan101.mika.core.remote.HttpResponse.empty(204)
+        })
+        val access = com.wangzan101.mika.core.remote.RemoteAccess({ "ownerToken" }, loopbackToken = { "usbToken" })
+        for (path in listOf("/api/v1/control/workflows", "/api/v1/control/workflow")) {
+            assertEquals(403, api.handle(req("GET", path)).status)
+            assertEquals(401, access.handle(req("GET", path, headers = mapOf("authorization" to "Bearer scopedToken")), api::handle).status)
+            assertEquals(403, access.handle(req("GET", path, headers = mapOf("authorization" to "Bearer usbToken")), api::handle).status)
+            assertEquals(403, access.handle(req("GET", path, headers = mapOf("authorization" to "Bearer ownerToken",
+                "origin" to "https://other.example")), api::handle).status)
+        }
+        assertEquals(0, calls)
+        assertEquals(204, access.handle(req("GET", "/api/v1/control/workflows",
+            headers = mapOf("authorization" to "Bearer ownerToken")), api::handle).status)
+        assertEquals(1, calls)
+    }
+
+    @Test
     fun lifecycleCoalescesErrorsEnforcesBoundedRetryAndBlocksUnverifiedPass() {
         val bus = ControlEventBus()
         val cps = CheckpointManager(maxRetries = 3)

@@ -275,3 +275,65 @@ func TestSuperviseFullControlLoginActionsAndRevocation(t *testing.T) {
 		t.Fatalf("expected session cleared after 401, got %d %s", sessStatus, sessBody)
 	}
 }
+
+func TestWorkflowRoutesRequireFullSessionAndForwardOnlyValidatedRequests(t *testing.T) {
+	f := newFixture(t)
+	token := "test-workflow-full-owner"
+	scoped := f.g.superviseStore().open("scoped", "scoped", "task-1", "test", "test")
+	full := f.g.superviseStore().open(token, "full", "", "test", "test")
+	response := func(method, path, session, origin, body string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, f.server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session != "" {
+			req.AddCookie(&http.Cookie{Name: superviseCookie, Value: session})
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		res, err := f.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+	for _, tc := range []struct {
+		method, path, session, origin, body string
+		want                               int
+	}{
+		{"GET", "/supervise/api/workflows", "", "", "", 401},
+		{"GET", "/supervise/api/workflows", scoped, "", "", 403},
+		{"POST", "/supervise/api/workflow", scoped, "", "{}", 403},
+		{"POST", "/supervise/api/workflow", full, "https://other.example", "{}", 403},
+		{"DELETE", "/supervise/api/workflow", full, "", "", 405},
+		{"GET", "/supervise/api/workflow?id=foo&id=bar", full, "", "", 400},
+		{"POST", "/supervise/api/workflow", full, "", "not json", 400},
+		{"POST", "/supervise/api/workflow", full, "", strings.Repeat("x", 128<<10+1), 413},
+	} {
+		if status := response(tc.method, tc.path, tc.session, tc.origin, tc.body); status != tc.want {
+			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, status, tc.want)
+		}
+	}
+
+	f.pair(t)
+	c := f.connect(t)
+	defer c.CloseNow()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r := readFrame(t, c)
+		if r.Method != "POST" || r.Path != "/api/v1/control/workflow" ||
+			r.Headers["authorization"] != "Bearer "+token || r.Headers["origin"] != "" ||
+			r.Headers["cookie"] != "" || string(r.Body) != "{}" {
+			t.Errorf("unexpected forwarded workflow request: %#v", r)
+		}
+		sendFrame(t, c, frame{Type: "response", ID: r.ID, Status: 201, Body: []byte("{}")})
+	}()
+	if status := response("POST", "/supervise/api/workflow", full, f.server.URL, "{}"); status != 201 {
+		t.Fatalf("expected forwarded response, got %d", status)
+	}
+	<-done
+}

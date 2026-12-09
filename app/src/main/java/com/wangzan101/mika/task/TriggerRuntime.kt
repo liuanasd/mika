@@ -45,13 +45,15 @@ object TriggerRuntime {
         val store = store(context)
         if (replaceExisting) check(store.edit(definition)) { tr(R.string.trigger_deleted) }
         else store.upsert(definition)
-        engine(context, store).rearm(System.currentTimeMillis())
-        val granted = canScheduleExactly(context)
+        var usedExactAlarm: Boolean? = null
+        engine(context, store) { at -> usedExactAlarm = arm(context, at) }.rearm(System.currentTimeMillis())
+        val suspended = FeatureFlags.get(context).schedulesSuspended()
+        val granted = usedExactAlarm ?: canScheduleExactly(context)
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // 只有通知真的发出去了才算提示过;没发出去下次再试
-        val notified = ExactAlarmGuide.shouldPrompt(granted, prefs.getBoolean(PROMPTED, false)) && promptExactAlarm(context)
+        val notified = !suspended && definition.enabled && ExactAlarmGuide.shouldPrompt(granted, prefs.getBoolean(PROMPTED, false)) && promptExactAlarm(context)
         if (notified) prefs.edit().putBoolean(PROMPTED, true).apply()
-        return Scheduled(granted, notified)
+        return Scheduled(granted, notified, suspended)
     }
 
     /** 模型编辑仍限本对话；在同一锁内复核后保存，不能把已删除或换了归属的计划写回来。 */
@@ -254,8 +256,9 @@ object TriggerRuntime {
         }
     }
 
-    private fun engine(context: Context, store: FileTriggerStore) = TriggerEngine(store,
-        { at -> arm(context, at) }, isIdle = { !((context.applicationContext as MikaApp).taskState.busy.value) },
+    private fun engine(context: Context, store: FileTriggerStore,
+        scheduleAlarm: (Long?) -> Unit = { at -> arm(context, at) }) = TriggerEngine(store,
+        scheduleAlarm, isIdle = { !((context.applicationContext as MikaApp).taskState.busy.value) },
         paused = MikaPause.get(context)) { trigger, window ->
             if (trigger.reminderText != null) deliverReminder(context, store, trigger, window.key)
             else try { TaskService.startTrigger(context, trigger.goal, trigger.threadId, window.key,
@@ -321,18 +324,18 @@ object TriggerRuntime {
         }
     }
 
-    private fun arm(context: Context, atMs: Long?) {
+    private fun arm(context: Context, atMs: Long?): Boolean? {
         val alarms = context.getSystemService(AlarmManager::class.java)
         val intent = Intent(context, TriggerAlarmReceiver::class.java).setAction(ACTION)
         val pending = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val at = atMs?.takeUnless { FeatureFlags.get(context).schedulesSuspended() }
         if (at == null) {
             alarms.cancel(pending)
-            return
+            return null
         }
         // Android replaces the previous alarm for the same PendingIntent. Don't cancel it first:
         // a scheduling failure must not silently remove an unrelated pending wake-up.
-        armWithExactFallback(canScheduleExactly(context),
+        return armWithExactFallback(canScheduleExactly(context),
             exact = { alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
             inexact = { alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
             onExactDenied = { Log.w("MikaTrigger", "exact alarm permission changed while scheduling", it) })

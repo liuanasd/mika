@@ -6,15 +6,17 @@ internal fun armWithExactFallback(
     exact: () -> Unit,
     inexact: () -> Unit,
     onExactDenied: (SecurityException) -> Unit,
-) {
+): Boolean {
     if (!exactAvailable) {
         inexact()
-        return
+        return false
     }
-    try {
+    return try {
         exact()
+        true
     } catch (denied: SecurityException) {
         onExactDenied(denied)
         inexact()
+        false
     }
 }

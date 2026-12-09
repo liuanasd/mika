@@ -118,7 +118,10 @@ internal object ScheduleTask : AgentTool {
                     put("changed", true); put("triggerId", id); put("enabled", updated.enabled)
                     put("nextAt", Instant.ofEpochMilli(updated.nextAtMs).toString())
                     put("upcoming", buildJsonArray { upcoming(updated, System.currentTimeMillis(), 3).forEach { add(JsonPrimitive(Instant.ofEpochMilli(it).toString())) } })
-                    if (!saved.onTime) { put("exactAlarm", false); put("userNotified", saved.userNotified)
+                    if (saved.suspended) {
+                        put("schedulesSuspended", true)
+                        put("message", "Saved, but Mika is not currently arming scheduled tasks. Do not say it will run on time.")
+                    } else if (!saved.onTime) { put("exactAlarm", false); put("userNotified", saved.userNotified)
                         put("message", "Saved, but the phone has not granted alarms & reminders permission; this plan may run late or not start. Tell the user plainly.") }
                 })
             }
@@ -197,7 +200,10 @@ internal object ScheduleTask : AgentTool {
         val saved = create(trigger)
         return ToolExecution(okObj {
             put("scheduled", true); put("triggerId", trigger.id); put("atMs", at)
-            if (!saved.onTime) {
+            if (saved.suspended) {
+                put("schedulesSuspended", true)
+                put("message", "Saved, but Mika is not currently arming scheduled tasks. Do not say it will run on time.")
+            } else if (!saved.onTime) {
                 put("exactAlarm", false)
                 put("userNotified", saved.userNotified)
                 put("message", "Saved, but the phone has not granted Mika the alarms & reminders permission, so this task may run late or not start at all. " +

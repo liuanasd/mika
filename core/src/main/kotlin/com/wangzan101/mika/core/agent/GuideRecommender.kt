@@ -35,7 +35,7 @@ internal object GuideRecommender {
             ?.joinToString("\n") { (header, items) -> header + "\n" + items.joinToString("\n", transform = ::line) }
     }
 
-    /** 任务匹配度最高的 1-2 份技能正文预注入（省去模型先调 skill_read 的开销，优先个人学成技能）。 */
+    /** 只预载匹配的内置技能；个人和插件技能正文须显式调用 skill_read。 */
     fun matchedSkillBodies(
         catalog: GuideCatalog,
         task: String,
@@ -43,8 +43,7 @@ internal object GuideRecommender {
         maxCharsPerSkill: Int = 1_400,
     ): String? {
         if (task.isBlank()) return null
-        val matched = catalog.find(task, limit = 6, minScore = 40, among = SKILL_KINDS)
-            .sortedByDescending { it.kind == PERSONAL_KIND }
+        val matched = catalog.find(task, limit = 6, minScore = 40, among = setOf(KnowledgeIndex.SKILL))
             .take(maxSkills)
         if (matched.isEmpty()) return null
         val rendered = matched.mapNotNull { info ->

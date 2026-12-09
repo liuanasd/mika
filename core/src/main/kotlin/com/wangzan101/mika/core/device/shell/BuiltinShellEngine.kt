@@ -115,6 +115,7 @@ class BuiltinShellEngine(
      * 每个异步交接点(起助手前后、看门狗重试、交接进来的 Binder)都重新读一次。
      */
     private val pausedFlag: () -> Boolean = { false },
+    private val wirelessLaunchTimeoutMs: Long = 45_000L,
 ) : BuiltinShellControl {
     private val _status = MutableStateFlow(initialStatus())
     override val status: StateFlow<BuiltinShellStatus> = _status.asStateFlow()
@@ -583,7 +584,14 @@ class BuiltinShellEngine(
     }
 
     private suspend fun attempt(): BuiltinShellFailure? = try {
-        withContext(io) { platform.launchHelper() }
+        val launched = withTimeoutOrNull(wirelessLaunchTimeoutMs) {
+            withContext(io) { platform.launchHelper() }
+            true
+        } == true
+        if (!launched) {
+            lastError = "wireless helper launch timed out"
+            BuiltinShellFailure.ConnectFailed
+        } else
         if (withTimeoutOrNull(handoffTimeoutMs) { helper.first { it != null } } != null) null
         else BuiltinShellFailure.HelperStartFailed.also { lastError = "helper handoff timed out" }
     } catch (e: CancellationException) {

@@ -52,11 +52,14 @@ class ToolDispatcherDiffTest {
     private fun JsonObject.s(k: String) = this[k]!!.jsonPrimitive.content
     private val ten = (1..10).map { "项$it" }
 
-    @Test fun phoneObserveDoesNotCutOffElementsAfterTwoHundred() = runTest {
+    @Test fun phoneObserveDisclosesWhenDenseScreenExceedsTheElementBudget() = runTest {
         val s = ListScreen((1..240).map { "项目$it" })
         val o = toolDispatcher(s).execute(call("phone_observe")).content
-        assertEquals(240, o["elements"]!!.jsonArray.size)
-        assertFalse(o["truncated"]!!.jsonPrimitive.boolean)
+        val elements = o["elements"]!!.jsonArray
+        assertTrue(elements.size in 1..45)
+        assertTrue(elements.toString().length <= 2400)
+        assertTrue(o["truncated"]!!.jsonPrimitive.boolean)
+        assertEquals("@e1", elements.first().jsonObject.s("ref"))
     }
 
     @Test fun tapResultCarriesScreenDiff() = runTest {
@@ -65,7 +68,7 @@ class ToolDispatcherDiffTest {
         val o = d.execute(call("phone_observe")).content
         assertEquals("p1", o.s("snapshotId"))
         val r = d.execute(call("phone_tap", """{"ref":"@e1","snapshotId":"p1"}""")).content
-        assertEquals(listOf("tapRef @e1 p1", "waitStable 1500"), s.calls)
+        assertEquals(listOf("tapRef @e1 p1", "waitStable 250"), s.calls)
         val screen = r["screen"]!!.jsonObject
         assertFalse(screen["full"]!!.jsonPrimitive.boolean)
         assertEquals("p2", screen.s("snapshotId")); assertEquals("p1", screen.s("base"))

@@ -176,3 +176,18 @@ dd { margin: 4px 0 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Conso
   .app.mobile-detail .detail { display: block; }
   .detail { margin-top: 6px; }
 }
+.supervisor-alert:not([hidden]) {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  padding: .75rem 1rem;
+  border: 2px solid #f68376;
+  background: #721f20;
+  color: #fff;
+}
+.supervisor-alert p { margin: .25rem 0 0; overflow-wrap: anywhere; }
+.supervisor-alert button { color: inherit; flex-shrink: 0; }

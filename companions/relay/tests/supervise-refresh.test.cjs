@@ -1,0 +1,118 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const test = require('node:test');
+const vm = require('node:vm');
+const path = require('node:path');
+
+const source = fs.readFileSync(path.join(__dirname, '../web/supervise.js'), 'utf8');
+
+async function start() {
+  const elements = new Map();
+  const element = () => ({
+    value: '', textContent: '', options: [], hidden: false,
+    children: [], classList: { add() {}, remove() {} },
+    replaceChildren() { this.children = []; },
+    appendChild(child) { this.children.push(child); },
+    addEventListener() {},
+  });
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  const requests = [];
+  const timers = new Map();
+  let nextTimer = 0;
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: element },
+    fetch: async (url, options) => {
+      if (url === '/supervise/session') return { status: 200, json: async () => ({ connected: false }) };
+      return new Promise((resolve, reject) => {
+        options.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        requests.push({ url, reply: data => resolve({ status: 200, json: async () => data }) });
+      });
+    },
+    AbortController,
+    setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer; },
+    clearTimeout: id => { timers.delete(id); },
+    setInterval: () => 1,
+    clearInterval() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  return { get, requests, timers, tick, run: script => vm.runInContext(script, context) };
+}
+
+test('coalesces polls instead of applying two overview responses out of order', async () => {
+  const h = await start();
+  h.run('showApp({mode:"full"}); refreshAll(); refreshAll()');
+  assert.equal(h.requests.length, 1);
+  h.requests[0].reply({ latest_event_seq: 7, events: [{ seq: 7, summary: 'unique' }] });
+  await h.tick();
+  assert.equal(h.requests.length, 2);
+  assert.match(h.requests[1].url, /since_seq=7$/);
+  h.requests[1].reply({ latest_event_seq: 7 });
+  await h.tick();
+  assert.equal(h.get('events-box').children.length, 1);
+});
+
+test('ignores a task detail received after switching to a different task', async () => {
+  const h = await start();
+  h.run('showApp({mode:"full"}); selectTarget("old", "old")');
+  h.requests[0].reply({});
+  await h.tick();
+  assert.match(h.requests[1].url, /id=old/);
+  h.run('selectTarget("new", "new")');
+  h.requests[1].reply({ task_id: 'old', goal: 'old task', status: 'running' });
+  await h.tick();
+  assert.notEqual(h.get('detail-title').textContent, 'old task');
+  h.requests[2].reply({});
+  await h.tick();
+  h.requests[3].reply({ task_id: 'new', goal: 'new task', status: 'failed' });
+  await h.tick();
+  h.requests[4].reply({ turns: [] });
+  await h.tick();
+  assert.equal(h.get('detail-title').textContent, 'new task');
+  assert.match(h.get('status-badge').textContent, /^failed/);
+});
+
+test('does not apply a response from the previous authorization session', async () => {
+  const h = await start();
+  h.run('showApp({mode:"full"}); showLogin(); showApp({mode:"scoped",task_id:"new"})');
+  h.requests[0].reply({ latest_event_seq: 9, events: [{ seq: 9, summary: 'old session' }] });
+  await h.tick();
+  assert.equal(h.get('events-box').children.length, 0);
+  assert.equal(h.requests[1].url, '/supervise/api/task');
+  h.requests[1].reply({ task_id: 'new', status: 'running' });
+  await h.tick();
+  assert.equal(h.get('detail-title').textContent, 'new');
+});
+
+test('a hung status read times out and the next refresh can recover', async () => {
+  const h = await start();
+  h.run('showApp({mode:"full"})');
+  assert.equal(h.timers.size, 1);
+  h.timers.values().next().value();
+  await h.tick();
+  assert.match(h.get('system-status').textContent, /刷新失败/);
+  h.run('refreshAll()');
+  assert.equal(h.requests.length, 2);
+  h.requests[1].reply({ server_version: 'test' });
+  await h.tick();
+  assert.match(h.get('system-status').textContent, /手机在线/);
+  assert.equal(h.timers.size, 0);
+});
+
+test('failed and awaiting-review tasks never show a running hint', async () => {
+  const h = await start();
+  h.run('renderTaskDetail({status:"failed"})');
+  assert.match(h.get('wake-banner').textContent, /任务失败，已停止/);
+  h.run('renderTaskDetail({status:"verifying"})');
+  assert.equal(h.get('wake-banner').textContent, '等待验收');
+});
+
+test('locked phone is reported as waiting for its owner, not as running', async () => {
+  const h = await start();
+  h.run('renderTaskDetail({task_id:"lock-test",status:"waiting_on_phone",current_step:3,state_version:4,wake:{reason:"stuck",detail:"waiting_unlock"}})');
+  assert.equal(h.get('wake-banner').textContent, '等待手机解锁');
+});

@@ -3,6 +3,7 @@ package com.wangzan101.mika.core.screen.uistate
 import com.wangzan101.mika.core.device.access.AppAccessDenied
 import com.wangzan101.mika.core.device.access.AppAccessPolicy
 import com.wangzan101.mika.core.device.access.AppAccessState
+import com.wangzan101.mika.core.screen.vision.SomBox
 import kotlinx.coroutines.delay
 
 /**
@@ -95,6 +96,9 @@ class AppAccessScreenPort(
     override suspend fun screenshotPng() = checked { inner.screenshotPng() }
     override suspend fun readVisibleText() = checked { inner.readVisibleText() }
     override suspend fun frameGrid() = checked { inner.frameGrid() }
+    override suspend fun detectIconBoxes(png: ByteArray?) = checked { inner.detectIconBoxes(png) }
+    override suspend fun annotateSomImage(png: ByteArray, boxes: List<SomBox>) =
+        checked { inner.annotateSomImage(png, boxes) }
     override suspend fun skipScan(thorough: Boolean, ids: List<String>) = checked { inner.skipScan(thorough, ids) }
     override val splashMemory get() = inner.splashMemory
     override suspend fun pageContent(cap: Int) = checked { inner.pageContent(cap) }
@@ -196,7 +200,7 @@ class AppAccessScreenPort(
     override suspend fun presentToUser() = inner.presentToUser()
     override val screenMode: String? get() = inner.screenMode
     override suspend fun switchScreen(toMainScreen: Boolean, carryCurrentApp: Boolean) =
-        inner.switchScreen(toMainScreen, carryCurrentApp)
+        checked { inner.switchScreen(toMainScreen, carryCurrentApp) }
 
     companion object {
         /** 有认不出归属的窗口时,隔多久再问一次(刚开的窗口要一会儿才读得到)。 */

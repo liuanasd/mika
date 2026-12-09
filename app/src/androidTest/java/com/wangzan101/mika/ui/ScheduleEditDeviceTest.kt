@@ -17,7 +17,7 @@ import com.wangzan101.mika.settings.ui.models.edit
 /** 模型管理宿主 → 本机归属校验 → 持久化和重排期；工具解析另由 core 契约测试覆盖。 */
 @RunWith(AndroidJUnit4::class)
 class ScheduleEditDeviceTest {
-    @Test fun adminEditsTheSamePersistedPlanAndCannotEditAnotherConversation() = runBlocking {
+    @Test fun adminEditsPlansAcrossConversationsWithoutChangingOwnership() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val id = UUID.randomUUID().toString()
         val owner = "schedule357-$id"
@@ -38,10 +38,16 @@ class ScheduleEditDeviceTest {
             assertEquals(listOf("08:00", "20:00"), saved.calendarClocks())
             val reopened = com.wangzan101.mika.task.FileTriggerStore(java.io.File(context.filesDir, "triggers-v3.json"))
             assertEquals(saved, reopened.get(id))
-            val foreign = admin.edit("other", id) { error("must not edit a foreign plan") }
-            assertNull(foreign)
+            val fromAnotherConversation = admin.edit("other", id) { it.copy(goal = "global edit") }
+            assertNotNull(fromAnotherConversation)
+            val globallyEdited = TriggerRuntime.list(context).single { it.id == id }
+            assertEquals(owner, globallyEdited.threadId)
+            assertEquals("global edit", globallyEdited.goal)
+            assertEquals(saved.id, globallyEdited.id)
+            assertFalse(globallyEdited.enabled)
+            assertEquals(saved.calendarClocks(), globallyEdited.calendarClocks())
             assertNull(TriggerRuntime.edit(context, owner, id) { it.copy(threadId = "other") })
-            assertEquals(saved, TriggerRuntime.list(context).single { it.id == id })
+            assertEquals(globallyEdited, TriggerRuntime.list(context).single { it.id == id })
         } finally {
             TriggerRuntime.remove(context, id)
         }

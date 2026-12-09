@@ -51,21 +51,18 @@ internal class Args(val tool: ToolDef, val o: JsonObject) {
         return d.toInt()
     }
 
-    /** 坐标容忍数字字符串、浮点与区间 [a,b](取中点)；对有限的轻微越界自动 Clamp 到 0..999，拒绝 NaN/Infinity。 */
+    /** 坐标允许数字字符串、浮点与区间 [a,b](取中点)；不把越界输入转成屏幕边缘点击。 */
     fun coord(k: String): Int? {
         val v = o[k] ?: return null
         if (v is JsonNull) return null
+        fun valid(d: Double?): Double =
+            d?.takeIf { it.isFinite() && it in 0.0..999.0 }
+                ?: throw ArgError(k, "must be between 0 and 999")
         if (v is JsonArray && v.size == 2) {
-            val a = (v[0] as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()
-            val b = (v[1] as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()
-            if (a != null && b != null) {
-                val mid = (a + b) / 2
-                if (!mid.isFinite()) throw ArgError(k, "must be a finite number")
-                return mid.roundToInt().coerceIn(0, 999)
-            }
+            fun endpoint(index: Int) = valid((v[index] as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull())
+            return ((endpoint(0) + endpoint(1)) / 2).roundToInt()
         }
-        val d = number(k) ?: return null
-        return d.roundToInt().coerceIn(0, 999)
+        return valid(number(k)).roundToInt()
     }
 
     fun strList(k: String, min: Int, max: Int, itemMax: Int = 200): List<String>? {
@@ -80,13 +77,14 @@ internal class Args(val tool: ToolDef, val o: JsonObject) {
         }
     }
 
-    fun intList(k: String, min: Int, max: Int): List<Int>? {
+    fun intList(k: String, min: Int, max: Int, allowNumericStrings: Boolean = true): List<Int>? {
         val v = o[k]
         if (v == null || v is JsonNull) return null
         if (v !is JsonArray) throw ArgError(k, "must be an array of integers")
         if (v.size < min || v.size > max) throw ArgError(k, "must have $min-$max items")
         return v.map { e ->
-            val d = (e as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() }
+            val d = (e as? JsonPrimitive)?.takeIf { allowNumericStrings || !it.isString }
+                ?.content?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() }
             if (d == null || d != Math.floor(d) || d < 1 || d > Int.MAX_VALUE) throw ArgError(k, "items must be positive integers")
             d.toInt()
         }

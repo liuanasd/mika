@@ -90,7 +90,10 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             { _transport.value = it },
             { lastConnectCandidates = it },
             { _scanningPorts.value = it },
-            { lastHelperLaunchStage = it },
+            { stage ->
+                lastHelperLaunchStage = stage
+                Log.i("MikaPhoneSetup", "helper stage: $stage")
+            },
         )
     }
 
@@ -358,9 +361,9 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             // 流开着 sh 就一直等;交接到了(或超时)再关,交接结果仍由引擎从 HelperHub 判断
             val before = hub.shell.value
             connection.use {
-                val stream = it.exec(command)
+                val stream = runInterruptible { it.exec(command) }
                 launchStage("exec_opened")
-                stream.write(HelperHandoff.stdinLine(hub.issueLaunchNonce()))
+                runInterruptible { stream.write(HelperHandoff.stdinLine(hub.issueLaunchNonce())) }
                 launchStage("launch_nonce_written")
                 val handedOff = withTimeoutOrNull(HANDOFF_WAIT_MS) { hub.shell.first { s -> s != null && s !== before } }
                 launchStage(if (handedOff != null) "handoff_received" else "handoff_timeout")

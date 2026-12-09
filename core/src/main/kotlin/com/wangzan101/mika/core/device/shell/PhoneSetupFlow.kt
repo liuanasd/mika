@@ -99,6 +99,7 @@ data class SetupView(
     val revisiting: Boolean = false,
     /** 在当前这一步给「改用电脑启动」的卡片:无线调试多半用不了,或者卡住了。正常走下去时不给。 */
     val usbFallback: Boolean = false,
+    val connectionStalled: Boolean = false,
     /** 助手停了以后靠什么再起来(照抄 [SetupInputs.restart]):成功页的提醒、「改用电脑启动」卡片怎么说看它。 */
     val restart: HelperRestart = HelperRestart.None,
     val canConfirmAccessibility: Boolean = false,
@@ -134,7 +135,8 @@ object PhoneSetupFlow {
 
     fun view(i: SetupInputs): SetupView {
         if (unavailable(i)) return SetupView(SetupPhase.Unavailable, SetupStep.entries.associateWith { StepMark.Todo }, null, restart = i.restart, order = order(i))
-        return steps(i).let { it.copy(usbFallback = usbFallback(it, i), restart = i.restart, order = order(i)) }
+        return steps(i).let { it.copy(usbFallback = usbFallback(it, i), restart = i.restart, order = order(i),
+            connectionStalled = it.phase == SetupPhase.Working && i.stalledMs >= STALL_MS) }
     }
 
     /** 清单的先后:[SetupInputs.accessibilityFirst] 时无障碍在最前面,其余照旧。 */

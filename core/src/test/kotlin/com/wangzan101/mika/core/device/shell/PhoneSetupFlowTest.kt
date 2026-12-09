@@ -378,7 +378,12 @@ class PhoneSetupFlowTest {
         // 一直在自动连接
         val connecting = switchesOn.copy(status = BuiltinShellStatus.Connecting)
         assertEquals(SetupStep.Connect, PhoneSetupFlow.stallPoint(PhoneSetupFlow.view(connecting)))
-        assertTrue(PhoneSetupFlow.view(connecting.copy(stalledMs = stalled)).usbFallback)
+        assertFalse(PhoneSetupFlow.view(connecting.copy(stalledMs = stalled - 1)).connectionStalled)
+        val slow = PhoneSetupFlow.view(connecting.copy(stalledMs = stalled))
+        assertTrue(slow.usbFallback)
+        assertTrue(slow.connectionStalled)
+        assertEquals(SetupStep.Connect, PhoneSetupFlow.stallPoint(slow))
+        assertFalse(PhoneSetupFlow.view(connecting.copy(status = BuiltinShellStatus.Running, stalledMs = stalled)).connectionStalled)
         // 前面几步要用户自己去找,花多久都不算
         assertNull(PhoneSetupFlow.stallPoint(PhoneSetupFlow.view(fresh)))
         assertFalse(PhoneSetupFlow.view(fresh.copy(stalledMs = stalled * 10)).usbFallback)

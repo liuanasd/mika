@@ -30,10 +30,17 @@
     </div>
     <div class="options" style="margin-top:0">
       <button id="refresh-now" class="ghost" type="button">立即刷新增量</button>
+      <button id="enable-alerts" class="ghost" type="button">开启浏览器提醒</button>
       <button id="global-pause-btn" class="ghost" type="button">全局暂停</button>
       <button id="logout" class="ghost" type="button">退出登录</button>
     </div>
   </header>
+
+  <section id="supervisor-alert" class="supervisor-alert" role="alert" hidden>
+    <div><strong id="supervisor-alert-title">需要关注</strong><p id="supervisor-alert-detail"></p></div>
+    <button id="ack-supervisor-alert" class="ghost" type="button">已查看</button>
+  </section>
+  <p id="notification-status" class="sub" role="status" hidden></p>
 
   <main class="layout has-detail">
     <section class="list" id="left-pane">
@@ -73,6 +80,37 @@
         <button type="submit" class="primary" id="start-task-btn">创建并启动任务</button>
         <p id="create-msg" class="note" hidden></p>
       </form>
+
+      <details id="workflow-panel" class="login-card" style="width:100%;padding:16px" hidden>
+        <summary>工作流模板</summary>
+        <p class="note">只编辑模板，不会启动任务或改变已运行任务。每步填写名称与说明。</p>
+        <div class="options">
+          <button id="workflow-refresh" type="button" class="ghost">读取模板列表</button>
+          <button id="workflow-new" type="button" class="ghost" disabled>新建模板</button>
+        </div>
+        <label class="label" for="workflow-pick">已有模板</label>
+        <select id="workflow-pick" disabled><option value="">请选择模板</option></select>
+        <form id="workflow-form" hidden>
+          <label class="label" for="workflow-revision">当前版本（新建为 0）</label>
+          <input id="workflow-revision" type="number" readonly>
+          <label class="label" for="workflow-title">模板标题</label>
+          <input id="workflow-title" type="text" maxlength="100" required>
+          <label class="label" for="workflow-steps">步骤（JSON，2–8 步；每步含 id、title、instruction）</label>
+          <textarea id="workflow-steps" rows="9" spellcheck="false" required></textarea>
+          <button id="workflow-save" type="submit" class="primary" disabled>只保存模板</button>
+        </form>
+        <p id="workflow-status" class="note" role="status">尚未读取模板。</p>
+      </details>
+
+      <div class="login-card" style="width:100%;padding:16px" id="job-watch-panel">
+        <strong>找岗自动续跑</strong>
+        <p class="note">只监视「三省实习海投」。选好免费 HY 模型和对话后开启。正常结束后自动续筛，不自动发招呼或简历。只在本页保持打开、连接正常时生效；重新加载后需重新开启。</p>
+        <div class="options">
+          <button type="button" class="primary" id="job-watch-start">开启续跑</button>
+          <button type="button" class="ghost" id="job-watch-stop">关闭续跑</button>
+        </div>
+        <p id="job-watch-status" class="note" role="status">未开启。</p>
+      </div>
 
       <h2 class="section-title"><span>运行中任务</span><span id="running-count" class="count"></span></h2>
       <div id="running-list" class="running"></div>

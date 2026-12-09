@@ -46,10 +46,7 @@ class WorkflowStore(private val file: File, private val cipher: KeyCipher, priva
 
     @Synchronized fun load() {
         if (_loaded.value) return
-        val saved = try {
-            if (!file.exists()) WorkflowData() else json.decodeFromString<WorkflowData>(cipher.decrypt(file.readBytes()).toString(Charsets.UTF_8))
-                .also(::validate)
-        } catch (_: Exception) { throw WorkflowException(WorkflowProblem.Read) }
+        val saved = readSaved()
         // A dead process cannot prove what a screen action did. Never replay its in-flight attempt.
         val recovered = saved.copy(runs = saved.runs.map { run ->
             if (run.phase !in listOf(WorkflowPhase.Active, WorkflowPhase.Pausing)) run
@@ -62,17 +59,36 @@ class WorkflowStore(private val file: File, private val cipher: KeyCipher, priva
         _loaded.value = true
     }
 
+    @Synchronized fun templateSnapshot(): List<WorkflowTemplate> =
+        (if (_loaded.value) _data.value else readSaved()).templates
+
     @Synchronized fun saveTemplate(id: String, expected: Int, title: String, steps: List<WorkflowStep>): WorkflowTemplate {
         load()
+        return writeTemplate(_data.value, id, expected, title, steps)
+    }
+
+    // Avoid startup run recovery on remote inspection or template edits. The runtime still
+    // performs its normal recovery at load time; an edit never replays or changes a run.
+    @Synchronized fun saveTemplateRemotely(id: String, expected: Int, title: String, steps: List<WorkflowStep>): WorkflowTemplate =
+        writeTemplate(if (_loaded.value) _data.value else readSaved(), id, expected, title, steps)
+
+    private fun writeTemplate(data: WorkflowData, id: String, expected: Int, title: String, steps: List<WorkflowStep>): WorkflowTemplate {
         val clean = steps.map { it.copy(title = it.title.trim(), instruction = it.instruction.trim()) }
         checkTemplate(title.trim(), clean)
-        val old = _data.value.templates.find { it.id == id }
+        requireProblem(expected in 0 until Int.MAX_VALUE, WorkflowProblem.Invalid)
+        val old = data.templates.find { it.id == id }
         requireProblem((old?.revision ?: 0) == expected, WorkflowProblem.Changed)
-        requireProblem(old != null || _data.value.templates.size < MAX_TEMPLATES, WorkflowProblem.Full)
+        requireProblem(old != null || data.templates.size < MAX_TEMPLATES, WorkflowProblem.Full)
         val item = WorkflowTemplate(id, expected + 1, title.trim(), clean)
-        commit(_data.value.copy(templates = listOf(item) + _data.value.templates.filterNot { it.id == id }))
+        val updated = data.copy(templates = listOf(item) + data.templates.filterNot { it.id == id })
+        if (_loaded.value) commit(updated) else persist(updated)
         return item
     }
+
+    private fun readSaved(): WorkflowData = try {
+            if (!file.exists()) WorkflowData() else json.decodeFromString<WorkflowData>(cipher.decrypt(file.readBytes()).toString(Charsets.UTF_8))
+                .also(::validate)
+        } catch (_: Exception) { throw WorkflowException(WorkflowProblem.Read) }
 
     @Synchronized fun deleteTemplate(id: String, expected: Int) {
         load()

@@ -32,7 +32,7 @@ internal object ViewPastScreens : AgentTool {
         }), listOf("ids"))
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
-        val ids = a.intList("ids", 1, RECALL_MAX_IDS)!!.distinct()
+        val ids = a.intList("ids", 1, RECALL_MAX_IDS, allowNumericStrings = false)!!.distinct()
         val images = mutableListOf<ByteArray>()
         val imageIds = mutableListOf<Int?>()
         val recalls = ctx.shots.recalls

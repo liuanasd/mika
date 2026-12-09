@@ -6,6 +6,7 @@ import com.wangzan101.mika.core.device.adb.AdbPairingException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -30,6 +31,7 @@ class BuiltinShellEngineTest {
         /** 每次起助手的结果:null = 成功并交接,其余抛对应异常;用完后一直成功。 */
         val launchResults = ArrayDeque<AdbConnectionException.Reason?>()
         var deliverOnLaunch = true
+        var launchDelayMs = 0L
         var keyUnreadable = false
         val calls = mutableListOf<String>()
 
@@ -45,6 +47,7 @@ class BuiltinShellEngineTest {
         }
         override suspend fun launchHelper() {
             calls += "launch"
+            delay(launchDelayMs)
             if (keyUnreadable) throw AdbKeyUnreadableException("cannot unwrap adbkey.bin")
             launchResults.removeFirstOrNull()?.let { throw AdbConnectionException(it, "x") }
             if (deliverOnLaunch) helper.value = "binder"
@@ -123,6 +126,26 @@ class BuiltinShellEngineTest {
         write = { switchWrites++; platform.wireless = true; true },
         now = { testScheduler.currentTime },
     )
+
+    @Test fun stalledWirelessLaunchFailsAndRetryKeepsThePairing() = runTest {
+        platform.pairedFlag = true
+        platform.launchDelayMs = 60_000
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val engine = BuiltinShellEngine(platform, helper, backgroundScope, dispatcher,
+            Backoff(maxAttempts = 0), wirelessLaunchTimeoutMs = 1_000)
+        val first = backgroundScope.launch { engine.retry() }
+        runCurrent()
+        assertEquals(BuiltinShellStatus.Connecting, engine.status.value)
+        advanceTimeBy(1_001)
+        runCurrent()
+        assertTrue(first.isCompleted)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), engine.status.value)
+        assertTrue(platform.pairedFlag)
+        platform.launchDelayMs = 0
+        engine.retry()
+        assertEquals(BuiltinShellStatus.Running, engine.status.value)
+        assertFalse(platform.calls.contains("forget"))
+    }
 
     private fun launches() = platform.calls.count { it == "launch" }
     private fun suCalls() = platform.calls.count { it == "su" }
