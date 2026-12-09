@@ -1,23 +1,23 @@
 ### unknown tool
-{"ok":false,"error":"unknown_tool","tool":"phone_fly","message":"Unknown tool 'phone_fly'. Use one of: wait, view_past_screens, ask_user, request_confirmation, hand_to_user, handle_obstacle, end_not_done, phone_observe, phone_list_elements, phone_tap, phone_scroll, phone_swipe, phone_type_text, phone_clear_text, phone_back, phone_press_key, phone_diagnose, phone_query, phone_find, phone_extract, phone_collect, phone_wait, phone_event, phone_dialog, phone_gesture, phone_set_wheel, phone_run, do_each, phone_list_apps, phone_launch_app, phone_take_user_app, phone_present_to_user, phone_app_after_task, phone_share_text, phone_set_alarm, phone_set_timer, phone_show_alarms, phone_add_calendar_event.","recoverable":true}
+{"ok":false,"error":"unknown_tool","tool":"phone_fly","message":"Unknown tool 'phone_fly'. Use one of: wait, view_past_screens, ask_user, request_confirmation, hand_to_user, handle_obstacle, end_not_done, phone_observe, phone_list_elements, phone_tap, phone_scroll, phone_swipe, phone_type_text, phone_clear_text, phone_back, phone_press_key, phone_diagnose, phone_query, phone_find, phone_extract, phone_collect, phone_wait, phone_event, phone_dialog, phone_gesture, phone_set_wheel, phone_run, do_each, phone_list_apps, phone_launch_app, phone_take_user_app, phone_present_to_user, phone_switch_screen, phone_app_after_task, phone_share_text, phone_set_alarm, phone_set_timer, phone_show_alarms, phone_add_calendar_event.","recoverable":true}
 ### invalid: unknown argument
-{"ok":false,"error":"invalid_arguments","message":"bogus: unknown argument for phone_tap; allowed: ref, snapshotId, x, y, target, element, role, clicks. To act on an element, use its ref and snapshotId from the elements of the latest screen read or of the screen in the last action result.","recoverable":true,"moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
+{"ok":false,"error":"invalid_arguments","field":"bogus","message":"参数有误（字段 bogus：bogus: unknown argument for phone_tap; allowed: ref, snapshotId, somId, x, y, target, element, role, clicks. To act on an element, use its ref and snapshotId from the elements of the latest screen read or of the screen in the last action result.）。请核对必填项或范围后重发调用。","recoverable":true,"moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### invalid: unknown argument (no refs)
-{"ok":false,"error":"invalid_arguments","message":"bogus: unknown argument for phone_launch_app; allowed: package, cold, user, wait.","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"bogus","message":"参数有误（字段 bogus：bogus: unknown argument for phone_launch_app; allowed: package, cold, user, wait.）。请核对必填项或范围后重发调用。","recoverable":true}
 ### invalid: not json
-{"ok":false,"error":"invalid_arguments","message":"arguments: not valid JSON","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"arguments","message":"参数有误（字段 arguments：arguments: not valid JSON）。请核对必填项或范围后重发调用。","recoverable":true}
 ### invalid: not an object
-{"ok":false,"error":"invalid_arguments","message":"arguments: must be a JSON object","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"arguments","message":"参数有误（字段 arguments：arguments: must be a JSON object）。请核对必填项或范围后重发调用。","recoverable":true}
 ### invalid: required
-{"ok":false,"error":"invalid_arguments","message":"text: required","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"text","message":"参数有误（字段 text：text: required）。请核对必填项或范围后重发调用。","recoverable":true}
 ### invalid: located ref elsewhere
 {"ok":false,"error":"ref_expired","message":"ref_expired: the screen has changed since it was located, or this located reference is unknown or expired. Locate it on the screen again.","recoverable":true,"cause":"located_stale"}
 ### finish without evidence
 {"ok":false,"error":"unknown_tool","tool":"finish","message":"There is no tool 'finish' any more. To do that now, reply to the user with your answer as text, without calling any tool. Nothing was done.","recoverable":true}
 ### pay via confirmation
-{"ok":false,"error":"invalid_arguments","message":"amount: required","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"amount","message":"参数有误（字段 amount：amount: required）。请核对必填项或范围后重发调用。","recoverable":true}
 ### order without amount
-{"ok":false,"error":"invalid_arguments","message":"amount: required","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"amount","message":"参数有误（字段 amount：amount: required）。请核对必填项或范围后重发调用。","recoverable":true}
 ### barrier popup
 {"ok":true,"kind":"popup","hint":"A promotion, guide or update dialog that can be closed is not a blocker. Close it with its own close control (×, 跳过, 以后再说, Skip, Later), then observe again. Do not call hand_to_user for it."}
 ### barrier login
@@ -33,7 +33,7 @@
 ### phone_open_link not listed
 {"ok":false,"error":"invalid_link","message":"Only links from the reference notes can be opened: a listed link exactly as listed (with the same package), or a web link on an app's own website with that app's package, as the notes say. Use phone_launch_app and navigate instead.","recoverable":true,"moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### phone_launch_app bad package
-{"ok":false,"error":"invalid_arguments","message":"package: must be an Android package name","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"package","message":"参数有误（字段 package：package: must be an Android package name）。请核对必填项或范围后重发调用。","recoverable":true}
 ### tap failed app_in_use_by_user
 {"ok":false,"error":"app_in_use_by_user","message":"The user is using this app on their own screen right now, so it was not opened here. Do not retry immediately: call hand_to_user with reason other to ask the user, or wait and try again later.","recoverable":true,"moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### tap failed app_in_use_by_other_task
@@ -105,13 +105,13 @@
 ### tap failed with port hint
 {"ok":false,"error":"obscured","message":"Not tapped: something else on the page is covering that element (often a dialog or cookie banner). Close or accept it first, then observe and tap again. 盖住它的是登录弹窗","recoverable":true,"moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### tap unchanged
-{"ok":true,"changed":false,"effect":{"kind":"no_effect"},"hint":"Nothing in the interface changed after this action, so it probably did not register. Do not repeat it unchanged: try another way, such as a different element, bringing the target into view first, or another route to the same place.","moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
+{"ok":true,"changed":false,"effect":{"kind":"no_effect"},"hint":"Nothing in the interface changed after this action, so it probably did not register. Do not repeat it unchanged: try another way, such as a different element, bringing the target into view first, or another route to the same place. 点击坐标 (1, 1) 后 350ms 界面无变化；建议优先检查 UI 树元素列表或文字识别结果后再点击，连续无响应将锁定该坐标。","moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### back unchanged
 {"ok":true,"changed":false,"effect":{"kind":"no_effect"},"hint":"Nothing in the interface changed after back; this page may ignore the system back. Do not repeat back: tap the page's own back or close control, or open the app or page again.","moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### scroll unchanged
 {"ok":true,"changed":true,"app_switched":"com.y","direction":"down","fingerMoved":"up","effect":{"kind":"place_changed","to":"com.y","app":{"package":"com.y"}},"interfaceStale":true,"hint":"The interface has changed since you last read it: earlier element ids and coordinates may no longer match. Read it again before acting on it. Now in com.y, not the app this task is working in. Go back or close this interruption, or phone_launch_app again to switch back.","moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### tap switched app
-{"ok":true,"changed":true,"app_switched":"com.y","effect":{"kind":"place_changed","to":"com.y","app":{"package":"com.y"}},"interfaceStale":true,"hint":"The interface has changed since you last read it: earlier element ids and coordinates may no longer match. Read it again before acting on it. Now in com.y, not the app this task is working in. Go back or close this interruption, or phone_launch_app again to switch back.","moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
+{"ok":true,"changed":true,"app_switched":"com.y","tapBlacklisted":true,"effect":{"kind":"place_changed","to":"com.y","app":{"package":"com.y"}},"interfaceStale":true,"hint":"The interface has changed since you last read it: earlier element ids and coordinates may no longer match. Read it again before acting on it. Now in com.y, not the app this task is working in. Go back or close this interruption, or phone_launch_app again to switch back. 检测到误跳入无关应用（com.y），该坐标 (1, 1) 已加入黑名单；若非预期页面请先执行 phone_back 返回，并改用 UI 树 ref 或 OCR 目标文本点击。","moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### tap switched by target
 {"ok":true,"changed":true,"app_switched":"com.y","opened_by_target":true,"effect":{"kind":"place_changed","to":"com.y","app":{"package":"com.y"}},"interfaceStale":true,"hint":"The interface has changed since you last read it: earlier element ids and coordinates may no longer match. Read it again before acting on it. Now in com.y, opened by the app this task is working in. If it is part of the task, continue there; otherwise go back.","moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### tap not settled

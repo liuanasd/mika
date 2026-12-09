@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">Sandbox komputasi</string>
+    <string name="compute_sandbox_sub">Eksekusi jarak jauh terisolasi melalui VPS Linux milik Anda</string>
+    <string name="compute_sandbox_disabled">Nonaktif</string>
+    <string name="compute_sandbox_ready_gvisor">Aktif · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Aktif · Docker</string>
+    <string name="compute_sandbox_unverified">Menunggu pemeriksaan</string>
+    <string name="phone_switch_wireless_action">Beralih ke mulai langsung di ponsel (tanpa USB)</string>
+    <string name="phone_switch_wireless_sub">Pasangkan sekali melalui Debugging Nirkabel agar Mika dapat dimulai langsung di ponsel setelah restart atau USB dicabut, tanpa komputer.</string>
+    <string name="settings_anti_ban">Kontrol tempo interaksi</string>
+    <string name="settings_anti_ban_sub">Aktif secara bawaan untuk membatasi gestur cepat yang berulang</string>
+    <string name="tool_sandbox_python">Jalankan Python di sandbox</string>
+    <string name="tool_sandbox_edit_file">Edit berkas sandbox</string>
+    <string name="tool_sandbox_list_files">Daftar berkas sandbox</string>
+    <string name="tool_sandbox_search_files">Cari berkas sandbox</string>
+    <string name="tool_sandbox_info">Lihat info sandbox</string>
+    <string name="tool_sandbox_reset">Reset sandbox</string>
+</resources>

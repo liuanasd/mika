@@ -76,7 +76,7 @@ class AgentLoopSkillTest {
         store.putPending("d1", personalSkill("draft-one"))
         val catalog = GuideCatalog.withPersonal(bundled, store)
         val lines = GuideRecommender.index(catalog, "随便")!!.lines()
-        assertTrue(lines.any { it.startsWith("- personal:zhihu-collections(查看知乎收藏夹列表):[unverified") })
+        assertTrue(lines.any { it.startsWith("- personal:zhihu-collections(查看知乎收藏夹列表):[试用] ") })
         assertTrue(lines.none { "old-one" in it || "draft-one" in it })
     }
 

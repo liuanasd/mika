@@ -177,6 +177,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
             events = remoteControlEventBus,
             checkpoints = remoteControlCheckpoints,
             acceptance = remoteControlAcceptance,
+            workflowTemplates = com.wangzan101.mika.workflow.WorkflowTemplateControl { workflows.store }::handle,
             serverVersion = BuildConfig.VERSION_NAME,
         )
     }

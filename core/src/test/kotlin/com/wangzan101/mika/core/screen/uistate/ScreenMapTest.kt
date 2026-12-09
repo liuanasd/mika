@@ -23,7 +23,7 @@ class ScreenMapTest {
 
     @Test fun observationAddsLinkWhileKeepingOriginalTreeAndOcr() = runTest {
         val tree = listOf(UiTreeNode("Button", listOf(100, 100, 300, 200), ref = "@e1", clickable = true,
-            children = listOf(UiTreeNode("TextView", listOf(140, 125, 260, 170)))))
+            children = listOf(UiTreeNode("TextView", listOf(140, 125, 260, 170), text = "搜索入口"))))
         val source = screen(tree)
         val port = object : ScreenPort by FakeScreen() {
             override suspend fun snapshot() = source

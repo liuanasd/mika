@@ -65,13 +65,14 @@ class OptimizationAndroidUnitTest {
         assertEquals(2, guard.healSuccesses.get())
     }
 
-    @Test fun fastChangeWaitPollsEvery100msAndCapsAt1000ms() = runTest {
+    @Test fun fastChangeWaitPollsEvery60msAndCapsAt650ms() = runTest {
         val before = IntArray(288) { 200 }
         val after = IntArray(288) { 20 }
         var now = 0L
+        val polls = mutableListOf<Long>()
         val unchanged = ChangeWait.awaitStableChange(
             now = { now },
-            sleep = { now += it },
+            sleep = { polls += it; now += it },
             frame = { before },
             quietForMs = { 1_000L },
             treeChanged = { false },
@@ -80,7 +81,8 @@ class OptimizationAndroidUnitTest {
             capMs = ChangeWait.FAST_CAP_MS,
         )
         assertFalse(unchanged)
-        assertTrue("Expected cap around 1000ms, got $now", now in 1_000L..1_200L)
+        assertEquals(650L, now)
+        assertEquals(List(10) { 60L } + 50L, polls)
 
         // Frame diff triggers fast return
         now = 0L
@@ -95,7 +97,7 @@ class OptimizationAndroidUnitTest {
             capMs = ChangeWait.FAST_CAP_MS,
         )
         assertTrue(changed)
-        assertTrue("Expected fast return <= 600ms, got $now", now <= 600L)
+        assertEquals(300L, now)
     }
 
     @Test fun layerBApkStrictVerificationRejectsMissingOrBadSha256() {

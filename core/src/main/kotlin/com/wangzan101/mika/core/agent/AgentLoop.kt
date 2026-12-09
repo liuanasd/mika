@@ -575,7 +575,21 @@ class AgentLoop(
                 routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step), thinkingFor(step))
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ModelWaitTimedOut) {
+                // A racing steer can recover this turn on the same history; nothing from
+                // the unfinished model request has been dispatched to tools.
+                if (inbox?.hasSteers() == true) {
+                    emit(RunEvent.State(now(), "model_wait_redirected", "step=$step after_timeout=true"))
+                    if (keepInterrupted(history, inbox, step)) onSteersConsumed(step)
+                    return null
+                }
+                emit(RunEvent.State(now(), "model_wait_timeout", "step=$step boundary=${e.boundary} tool_dispatched=false"))
+                return TaskState.Failed(
+                    "模型等待超时，未执行下一步。此前操作可能已完成；继续前请先核对当前界面与发送记录。",
+                    FailKind.Model,
+                )
             } catch (e: Exception) {
+                emit(RunEvent.State(now(), "model_wait_failed", "step=$step kind=${e::class.simpleName} tool_dispatched=false"))
                 return StopRules.modelFailed(e)
             }
             if (routed == null) {
@@ -670,7 +684,8 @@ class AgentLoop(
             if (!calls.isEmpty) {
                 recordReply(null)
                 history += calls.results()
-                if (++progressOnlyTurns >= 2) return StopRules.noAnswer(modelName, stopReason, thinkingChars)
+                // 第一次格式错误、第二次纠正清单时，仍给一次机会执行真正动作；第三次还只报进度则停止。
+                if (++progressOnlyTurns >= 3) return StopRules.noAnswer(modelName, stopReason, thinkingChars)
                 history += ctx.notice(
                     "progress_only",
                     "Progress noted. Emit the next concrete action tool call immediately without spending a turn on progress-only text.",
@@ -886,6 +901,9 @@ class AgentLoop(
                 consecutiveInvalidArgs = 0
             }
             noteResultEvents(verb, exec.content)
+            // Keep the result, its observations, and semantic barrier events together.
+            // The diagnostic still precedes any next model request.
+            emit(RunEvent.State(now(), "tool_result_in_history", "step=$step tool=${first.name} error=$isError"))
             exec.place?.let { place = it }
             val confirmHold = errCode == "confirmation_required" || errCode == SKIPPED_FOR_NEW_MESSAGE || (exec.content["reason"] as? JsonPrimitive)?.contentOrNull == BatchRunner.NEW_MESSAGE
             if (!confirmHold) {

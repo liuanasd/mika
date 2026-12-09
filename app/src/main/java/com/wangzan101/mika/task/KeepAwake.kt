@@ -31,14 +31,19 @@ class KeepAwake(
     private val scope: CoroutineScope,
     /** 到了终态(和开跑前的 Idle)也接着持有、直到 [close]:CPU 锁要撑到结果送达、定时账本记好;屏幕锁不用。 */
     private val keepThroughEnd: Boolean = false,
+    initiallyEnabled: Boolean = true,
 ) {
     private var held = false
     private var pendingRelease: Job? = null
     private var closed = false
+    private var enabled = initiallyEnabled
+    private var latestState: TaskState = TaskState.Idle
 
     @Synchronized
     fun onState(state: TaskState) {
         if (closed) return
+        latestState = state
+        if (!enabled) return
         when (state) {
             is TaskState.Running -> hold()
             // 排在别的任务后面等虚拟屏:还在干活、不用你处理,照样持有;
@@ -48,6 +53,13 @@ class KeepAwake(
             TaskState.Idle, is TaskState.Succeeded, is TaskState.Failed, TaskState.Cancelled -> if (keepThroughEnd) hold() else release()
             else -> releaseLater()
         }
+    }
+
+    @Synchronized
+    fun setEnabled(value: Boolean) {
+        if (closed || enabled == value) return
+        enabled = value
+        if (enabled) onState(latestState) else release()
     }
 
     private fun hold() {

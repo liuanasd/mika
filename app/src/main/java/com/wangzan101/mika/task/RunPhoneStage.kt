@@ -376,6 +376,7 @@ internal suspend fun TaskRun.assembleGate(ph: RunPhone): TaskGate {
         },
         // 本地授权(本机存着的授权)的任务解锁失败后不杀:转为等用户手动解锁
         recoverUnlockFailure = { unlockAuthorized != null },
+        waitForUserAtStart = provenance.origin == RunOrigin.Trigger,
         onRecoveryFailure = { status -> service.notifyUnlockRecoveryNeeded(conversationId, status) },
         unlockFailureMessage = {
             tr(when {

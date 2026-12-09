@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">İşlem korumalı alanı</string>
+    <string name="compute_sandbox_sub">Kendi Linux VPS sunucunuz üzerinden yalıtılmış uzaktan yürütme</string>
+    <string name="compute_sandbox_disabled">Kapalı</string>
+    <string name="compute_sandbox_ready_gvisor">Açık · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Açık · Docker</string>
+    <string name="compute_sandbox_unverified">Denetim bekleniyor</string>
+    <string name="phone_switch_wireless_action">Telefondan doğrudan başlatmaya geç (USB gerekmez)</string>
+    <string name="phone_switch_wireless_sub">Kablosuz hata ayıklamayla bir kez eşleştirin. Yeniden başlatma veya USB bağlantısını kesme sonrasında Mika bilgisayara gerek kalmadan doğrudan telefonda başlatılabilir.</string>
+    <string name="settings_anti_ban">Etkileşim hızını ayarla</string>
+    <string name="settings_anti_ban_sub">Varsayılan olarak açık ve hızlı tekrarlanan hareketleri sınırlar</string>
+    <string name="tool_sandbox_python">Korumalı alanda Python çalıştır</string>
+    <string name="tool_sandbox_edit_file">Korumalı alan dosyasını düzenle</string>
+    <string name="tool_sandbox_list_files">Korumalı alan dosyalarını listele</string>
+    <string name="tool_sandbox_search_files">Korumalı alan dosyalarını ara</string>
+    <string name="tool_sandbox_info">Korumalı alan bilgilerini göster</string>
+    <string name="tool_sandbox_reset">Korumalı alanı sıfırla</string>
+</resources>

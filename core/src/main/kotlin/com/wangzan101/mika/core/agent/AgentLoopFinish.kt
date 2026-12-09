@@ -19,6 +19,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.selects.select
 import com.wangzan101.mika.core.agent.AgentLoop.Companion.VERIFYING_NOTE
 import com.wangzan101.mika.core.agent.AgentLoop.Companion.UNCONFIRMED_NOTE
@@ -47,17 +49,72 @@ internal suspend fun AgentLoop.routedOrRedirect(
     onText: ((String) -> Unit)?,
     onThinking: ((String) -> Unit)? = null,
 ): Pair<ModelReply, ChatModel>? {
-    if (inbox == null) return caller.routed(history, specs, track, step, restarted, onText, onThinking)
-    return coroutineScope {
-        val pending = async { caller.routed(history, specs, track, step, restarted, onText, onThinking) }
-        select<Pair<ModelReply, ChatModel>?> {
-            pending.onAwait { it }
-            inbox.redirects.onReceive {
+    emit(RunEvent.State(now(), "model_wait_started", "step=$step"))
+    val started = now()
+    val result = awaitModelTurn(inbox, onText, onThinking, firstProgress = {
+        // First useful model callback, not a wire-level first event.
+        emit(RunEvent.State(now(), "model_first_progress", "step=$step elapsed_ms=${(now() - started).coerceAtLeast(0L)}"))
+    }) { text, thinking ->
+        caller.routed(history, specs, track, step, restarted,
+            text.takeIf { onText != null }, thinking.takeIf { onThinking != null })
+    }
+    emit(RunEvent.State(now(), if (result == null) "model_wait_redirected" else "model_wait_completed", "step=$step"))
+    return result
+}
+
+internal class ModelWaitTimedOut(val boundary: String) : Exception(boundary)
+
+private sealed interface ModelWaitSignal<out T> {
+    data class Reply<T>(val value: T) : ModelWaitSignal<T>
+    data object Progress : ModelWaitSignal<Nothing>
+    data object Redirect : ModelWaitSignal<Nothing>
+}
+
+/** Waits for the model only, never around a tool call. Cancellation cannot replay an action. */
+internal suspend fun <T : Any> awaitModelTurn(
+    inbox: RunInbox?,
+    onText: ((String) -> Unit)? = null,
+    onThinking: ((String) -> Unit)? = null,
+    idleMs: Long = 60_000L,
+    totalMs: Long = 180_000L,
+    firstProgress: () -> Unit = {},
+    request: suspend ((String) -> Unit, (String) -> Unit) -> T,
+): T? {
+    val final = withTimeoutOrNull(totalMs) {
+        coroutineScope {
+            val activity = Channel<Unit>(Channel.CONFLATED)
+            val text = java.util.concurrent.atomic.AtomicReference("")
+            val thinking = java.util.concurrent.atomic.AtomicReference("")
+            val publishing = java.util.concurrent.atomic.AtomicBoolean(true)
+            fun relay(value: String, previous: java.util.concurrent.atomic.AtomicReference<String>, publish: ((String) -> Unit)?) {
+                if (!publishing.get()) return
+                if (value.isNotBlank() && previous.getAndSet(value) != value) activity.trySend(Unit)
+                publish?.invoke(value)
+            }
+            val pending = async { request({ relay(it, text, onText) }, { relay(it, thinking, onThinking) }) }
+            try {
+                var signal: ModelWaitSignal<T>
+                var sawProgress = false
+                do {
+                    signal = withTimeoutOrNull(idleMs) {
+                        select<ModelWaitSignal<T>> {
+                            inbox?.redirects?.onReceive { ModelWaitSignal.Redirect }
+                            activity.onReceive {
+                                if (!sawProgress) { sawProgress = true; firstProgress() }
+                                ModelWaitSignal.Progress
+                            }
+                            pending.onAwait { ModelWaitSignal.Reply(it) }
+                        }
+                    } ?: throw ModelWaitTimedOut("inactivity")
+                } while (signal == ModelWaitSignal.Progress)
+                signal
+            } finally {
+                publishing.set(false)
                 pending.cancelAndJoin()
-                null
             }
         }
-    }
+    } ?: throw ModelWaitTimedOut("deadline")
+    return (final as? ModelWaitSignal.Reply)?.value
 }
 
 /**

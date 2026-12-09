@@ -9,6 +9,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.wangzan101.mika.core.testing.WEB_SCRIPT_TOOL
 import com.wangzan101.mika.core.assembly.toolDispatcher
@@ -39,7 +40,7 @@ class ToolRiskTest {
     /** 原来要过锁屏/暂停关卡的工具表。 */
     private val oldWriting = both("tap", "scroll", "swipe", "type_text", "clear_text", "back", "press_key", "diagnose") + setOf(
         "phone_launch_app", "phone_share_text", "phone_share_audio", "phone_share_image", "phone_share_video", "phone_gesture", "phone_sms_login", "hand_to_user",
-        "phone_take_user_app", "phone_present_to_user",
+        "phone_take_user_app", "phone_present_to_user", "phone_switch_screen",
         "phone_set_alarm", "phone_set_timer", "phone_show_alarms", "phone_add_calendar_event", "phone_set_wheel",
         "web_navigate", "web_tabs", "web_upload", "web_interact", "web_site_mode", "phone_open_link", "web_keep_open", "phone_app_after_task",
     )
@@ -54,6 +55,17 @@ class ToolRiskTest {
 
     @Test fun writingToolsDerivedFromRisk() {
         assertEquals(oldWriting, names.filter { isWritingTool(it, JsonObject(emptyMap())) }.toSet())
+    }
+
+    @Test fun switchingScreensAlwaysRequiresUserApproval() {
+        val switch = com.wangzan101.mika.core.cap.phone.SwitchScreen
+        for (mode in listOf("main", "virtual")) {
+            val args = JsonObject(mapOf("mode" to JsonPrimitive(mode)))
+            val approval = switch.approvalRisk(args)
+            assertTrue(mode, approval.alwaysAsk)
+            assertTrue(mode, approval.ask != null)
+            assertTrue(mode, isWritingTool(switch.def.name, args))
+        }
     }
 
     @Test fun groupsMatchOldNameSets() {
@@ -108,6 +120,7 @@ class ToolRiskTest {
                 "phone_call_state", "phone_call_dial", "phone_call_answer", "phone_call_hangup", "phone_call_takeover",
                 "list_device_files", "copy_device_file", "search_device_files", "list_device_directory_hints", "update_device_directory_description",
                 "sandbox_exec", "sandbox_write_file", "sandbox_read_file", "sandbox_sync_from_phone", "sandbox_pull_to_phone",
+                "sandbox_run_python", "sandbox_list_files", "sandbox_edit_file", "sandbox_search_files", "sandbox_workspace_info", "sandbox_reset_session",
                 "audio_generate", "audio_save", "audio_transcribe", "speak",
                 "image_generate", "image_edit", "image_save",
                 "video_frames", "video_info", "video_save", "video_generate", "wechat_send_owner",

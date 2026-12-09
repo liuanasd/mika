@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ArgsSelfHealTest {
@@ -27,18 +28,20 @@ class ArgsSelfHealTest {
     )
 
     @Test
-    fun parsesNumericStringsAndFloatsAndClampsFiniteOutOfRange() {
+    fun parsesNumericStringsAndFloatsWithoutClampingInvalidTargets() {
         val a = argsOf(
             "x" to JsonPrimitive("512"),
-            "y" to JsonPrimitive(1250.4),
+            "y" to JsonPrimitive(998.6),
             "confirm" to JsonPrimitive("true"),
         )
         assertEquals(512, a.coord("x"))
         assertEquals(999, a.coord("y"))
         assertEquals(true, a.bool("confirm", default = false))
 
-        val neg = argsOf("x" to JsonPrimitive("-15"), "y" to JsonPrimitive(0))
-        assertEquals(0, neg.coord("x"))
+        for (value in listOf(JsonPrimitive("-15"), JsonPrimitive(1250.4), JsonArray(listOf(JsonPrimitive(-20), JsonPrimitive(200))))) {
+            val args = argsOf("x" to value, "y" to JsonPrimitive(0))
+            assertEquals("x", assertThrows(ArgError::class.java) { args.coord("x") }.field)
+        }
     }
 
     @Test

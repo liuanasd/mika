@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">컴퓨팅 샌드박스</string>
+    <string name="compute_sandbox_sub">자체 Linux VPS를 통한 격리된 원격 실행</string>
+    <string name="compute_sandbox_disabled">꺼짐</string>
+    <string name="compute_sandbox_ready_gvisor">켜짐 · gVisor</string>
+    <string name="compute_sandbox_ready_docker">켜짐 · Docker</string>
+    <string name="compute_sandbox_unverified">확인 대기 중</string>
+    <string name="phone_switch_wireless_action">휴대전화에서 직접 시작으로 전환(USB 불필요)</string>
+    <string name="phone_switch_wireless_sub">무선 디버깅으로 한 번 페어링하면 재부팅하거나 USB를 분리한 뒤에도 PC 없이 휴대전화에서 Mika를 직접 시작할 수 있습니다.</string>
+    <string name="settings_anti_ban">상호작용 속도 조절</string>
+    <string name="settings_anti_ban_sub">기본으로 켜지며 빠르게 반복되는 제스처를 제한합니다</string>
+    <string name="tool_sandbox_python">샌드박스에서 Python 실행</string>
+    <string name="tool_sandbox_edit_file">샌드박스 파일 편집</string>
+    <string name="tool_sandbox_list_files">샌드박스 파일 목록</string>
+    <string name="tool_sandbox_search_files">샌드박스 파일 검색</string>
+    <string name="tool_sandbox_info">샌드박스 정보 보기</string>
+    <string name="tool_sandbox_reset">샌드박스 초기화</string>
+</resources>

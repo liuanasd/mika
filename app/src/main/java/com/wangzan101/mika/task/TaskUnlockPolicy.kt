@@ -15,7 +15,7 @@ internal fun taskUnlockAuthorization(
     remoteUnlockEnabled: () -> Boolean = { false },
     canUnlockWechat: (ChannelPeer?) -> Boolean,
 ): (() -> Boolean)? = when {
-    origin == RunOrigin.Trigger -> ({ true })
+    origin == RunOrigin.Trigger -> null // Background alarms must not wake or unlock the physical display.
     origin == RunOrigin.Channel && peer?.channelId == WechatChannel.ID && canUnlockWechat(peer) ->
         ({ canUnlockWechat(peer) })
     origin == RunOrigin.Ui && localUnlockEnabled() -> ({ localUnlockEnabled() })

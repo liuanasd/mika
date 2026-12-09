@@ -457,7 +457,15 @@ fun PhoneSetupContent(
                                         onAskUsb = if (usbCommand != null && !view.usbFallback) onAskUsb else null,
                                         onSwitchToWireless = onSwitchToWireless,
                                     )
-                                    if (connecting) WorkingLine(scanning)
+                                    if (connecting) {
+                                        if (view.connectionStalled) {
+                                            Text(PhoneSetupCopy.failure(BuiltinShellFailure.ConnectFailed).body,
+                                                Modifier.padding(top = 6.dp), style = MikaType.Caption, color = c.ink2)
+                                            PillButton(PhoneSetupCopy.fixLabel(BuiltinShellFix.Retry), primary = true, tag = "setup-connect-retry") {
+                                                onFailureFix(BuiltinShellFix.Retry)
+                                            }
+                                        } else WorkingLine(scanning)
+                                    }
                                     if (usbCommand != null && view.usbFallback && (step == view.current || connecting)) {
                                         UsbStartCard(view.restart, usbCommand, onCopyUsbCommand)
                                     }

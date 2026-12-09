@@ -148,10 +148,19 @@ class RemoteControlApi(
     private val checkpoints: CheckpointManager = CheckpointManager(),
     private val acceptance: AcceptanceEngine = AcceptanceEngine(),
     private val serverVersion: String = "0.4.6",
+    private val workflowTemplates: ((HttpRequest) -> HttpResponse)? = null,
 ) {
     fun handle(req: HttpRequest): HttpResponse {
         if (req.header("origin") != null) {
             return RemoteTaskApi.error(403, "access_denied", "Browser requests are not allowed")
+        }
+        if (req.path == "$PREFIX/workflows" || req.path == "$PREFIX/workflow") {
+            // Owner is assigned by RemoteAccess, not client-controlled request headers.
+            if (req.accessOwner?.matches(OWNER_HASH) != true) {
+                return RemoteTaskApi.error(403, "access_denied", "Full remote control authorization required")
+            }
+            return workflowTemplates?.invoke(req)
+                ?: RemoteTaskApi.error(404, "not_found", "Remote workflow editing is not available")
         }
         return try {
             route(req)
@@ -586,6 +595,7 @@ class RemoteControlApi(
 
     companion object {
         const val PREFIX = "/api/v1/control"
+        private val OWNER_HASH = Regex("[0-9a-f]{64}")
         private val ID = Regex("[A-Za-z0-9_-]{1,120}")
         private val GUIDANCE_ID = Regex("[A-Za-z0-9._-]{1,80}")
 

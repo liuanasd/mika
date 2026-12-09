@@ -59,10 +59,10 @@ class ToolDispatcherFrameTest {
         // 附的帧登记进回看,旧图被裁掉后还能找回
         val back = d.execute(call("view_past_screens", """{"ids":[$id]}"""))
         assertEquals(1, back.images.size)
-        // 发给模型时按统一编码:JPEG,长边 1280
+        // 发给模型时按统一编码:JPEG,长边 1024
         val part = d.modelImage(r.images.single(), r.imageIds.single())
         assertEquals("image/jpeg", part.mime)
-        assertEquals(1280, maxOf(part.width, part.height))
+        assertEquals(1024, maxOf(part.width, part.height))
         assertEquals(id.toInt(), part.screenshotId)
         assertEquals(part.width to part.height, JvmTestImageOps.size(Base64.getDecoder().decode(part.pngBase64)))
     }
@@ -107,7 +107,10 @@ class ToolDispatcherFrameTest {
     @Test fun unknownArgumentSaysWhatIsAllowed() = runTest {
         val r = toolDispatcher(FrameScreen()).execute(call("phone_tap", """{"text":"搜索"}""")).content
         assertEquals("invalid_arguments", r.s("error"))
-        assertTrue(r.s("message"), "allowed: ref, snapshotId, x, y" in r.s("message") && "ref and snapshotId from the elements" in r.s("message"))
+        val message = r.s("message")
+        val allowed = message.substringAfter("allowed: ").substringBefore('.').split(", ").toSet()
+        assertTrue(message, allowed.containsAll(setOf("ref", "snapshotId", "x", "y")))
+        assertTrue(message, "text" !in allowed && "ref and snapshotId from the elements" in message)
     }
 
     @Test fun everyScreenChangingToolAttaches() = runTest {
@@ -196,7 +199,7 @@ class ToolDispatcherFrameTest {
     }
 
     @Test fun adaptiveVisionEscalatesUnreadableControlsButExplicitElementReadStaysTextOnly() = runTest {
-        val s = FrameScreen(listOf("", "", "", ""))
+        val s = FrameScreen(listOf("Retry", "", "", ""))
         val d = toolDispatcher(s, visionEnabled = true, adaptiveVision = true, inlineScreen = true)
         val elements = d.execute(call("phone_list_elements"))
         assertTrue(elements.images.isEmpty())

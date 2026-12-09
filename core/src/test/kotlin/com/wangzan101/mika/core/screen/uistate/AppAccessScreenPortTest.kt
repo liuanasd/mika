@@ -153,6 +153,7 @@ class AppAccessScreenPortTest {
                 Double::class.javaPrimitiveType -> 0.0
                 Boolean::class.javaPrimitiveType -> false
                 String::class.java -> ""
+                ByteArray::class.java -> byteArrayOf()
                 Int::class.javaObjectType -> null
                 List::class.java -> emptyList<Any>()
                 SystemAction::class.java -> SystemAction.ShowAlarms
@@ -257,6 +258,8 @@ class AppAccessScreenPortTest {
         val PASS_THROUGH = setOf("systemAction", "systemCommand", "bulkCalendarInsert", "listApps", "otherProfiles", "appCopies", "getAfterTask", "getCanShareAudio", "getCanShareImage", "getCanShareVideo",
             // 只是「界面变了」的信号,不带内容
             "uiChanges",
+            // 路由模式不包含应用或屏幕内容。
+            "getScreenMode",
             // 只把已接手的 App 挪回用户屏,不读也不点
             "presentToUser",
             // 记住的跳过按钮 id,只是本机的小表,不碰界面

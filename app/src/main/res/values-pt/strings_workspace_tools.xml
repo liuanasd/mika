@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">Ambiente isolado de execução</string>
+    <string name="compute_sandbox_sub">Execução remota isolada através do seu próprio VPS com Linux</string>
+    <string name="compute_sandbox_disabled">Desativado</string>
+    <string name="compute_sandbox_ready_gvisor">Ativado · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Ativado · Docker</string>
+    <string name="compute_sandbox_unverified">Verificação pendente</string>
+    <string name="phone_switch_wireless_action">Mudar para início direto no telemóvel (sem USB)</string>
+    <string name="phone_switch_wireless_sub">Emparelhe uma vez através da depuração sem fios para iniciar o Mika diretamente no telemóvel após reiniciar ou desligar o USB, sem computador.</string>
+    <string name="settings_anti_ban">Controle do ritmo de interação</string>
+    <string name="settings_anti_ban_sub">Ativado por padrão para limitar gestos rápidos repetidos</string>
+    <string name="tool_sandbox_python">Executar Python na área isolada</string>
+    <string name="tool_sandbox_edit_file">Editar arquivo da área isolada</string>
+    <string name="tool_sandbox_list_files">Listar arquivos da área isolada</string>
+    <string name="tool_sandbox_search_files">Buscar arquivos da área isolada</string>
+    <string name="tool_sandbox_info">Ver informações da área isolada</string>
+    <string name="tool_sandbox_reset">Redefinir a área isolada</string>
+</resources>

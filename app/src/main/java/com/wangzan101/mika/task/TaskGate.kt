@@ -34,6 +34,8 @@ class TaskGate(
     private val recoverUnlockFailure: () -> Boolean = { false },
     /** 转为等用户手动解锁时告知一句(带不含凭据的状态码),好发提醒。 */
     private val onRecoveryFailure: (String) -> Unit = {},
+    /** 定时任务开跑时遇到锁屏故障，可以继续等本人解锁，不丢弃已经认领的时段。 */
+    private val waitForUserAtStart: Boolean = false,
     private val moveBack: suspend () -> Boolean,
 ) {
     private val movedAway = MutableStateFlow(false)
@@ -104,10 +106,12 @@ class TaskGate(
                         val status = try { unattendedUnlock.invoke() }
                         catch (e: CancellationException) { throw e }
                         catch (_: Exception) { refreshLocked?.invoke(); "internal_error" }
-                        // 无人值守时不能无限等用户来解锁；只认刷新后的系统状态，不认流程自称成功。
+                        // 只认刷新后的系统状态。允许恢复时留在原任务，等系统确认本人已解锁。
                         if (locked.value) {
                             // 已开始的本地授权任务不杀、也不重复注入凭据:转为等用户手动解锁
-                            if (!hasPassed || !recoverUnlockFailure()) throw UnattendedLockException(unlockFailureMessage(), status)
+                            if ((!hasPassed && !waitForUserAtStart) || !recoverUnlockFailure()) {
+                                throw UnattendedLockException(unlockFailureMessage(), status)
+                            }
                             onRecoveryFailure(status)
                             locked.first { !it }
                         }

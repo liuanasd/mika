@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">Вычислительная песочница</string>
+    <string name="compute_sandbox_sub">Изолированное удалённое выполнение на собственном VPS с Linux</string>
+    <string name="compute_sandbox_disabled">Выключено</string>
+    <string name="compute_sandbox_ready_gvisor">Включено · gVisor</string>
+    <string name="compute_sandbox_ready_docker">Включено · Docker</string>
+    <string name="compute_sandbox_unverified">Ожидает проверки</string>
+    <string name="phone_switch_wireless_action">Переключиться на запуск прямо на телефоне (без USB)</string>
+    <string name="phone_switch_wireless_sub">Выполните сопряжение через беспроводную отладку один раз, чтобы запускать Mika прямо на телефоне после перезагрузки или отключения USB, без компьютера.</string>
+    <string name="settings_anti_ban">Контроль темпа взаимодействия</string>
+    <string name="settings_anti_ban_sub">Включён по умолчанию и ограничивает быстрые повторяющиеся жесты</string>
+    <string name="tool_sandbox_python">Запустить Python в песочнице</string>
+    <string name="tool_sandbox_edit_file">Изменить файл песочницы</string>
+    <string name="tool_sandbox_list_files">Показать файлы песочницы</string>
+    <string name="tool_sandbox_search_files">Найти файлы в песочнице</string>
+    <string name="tool_sandbox_info">Показать сведения о песочнице</string>
+    <string name="tool_sandbox_reset">Сбросить песочницу</string>
+</resources>

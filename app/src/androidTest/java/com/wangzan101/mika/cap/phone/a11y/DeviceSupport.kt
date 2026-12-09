@@ -33,7 +33,6 @@ object DeviceSupport {
     fun shell(): IMikaShell {
         val c = connection ?: phone.sharedShell.acquire().also {
             connection = it
-            rebindAccessibility()
         }
         return awaitShell(c)
     }
@@ -48,7 +47,6 @@ object DeviceSupport {
 
     /** 服务掉线(前面的测试结束了本进程的绑定等)时先促使系统重绑,再等它连上。 */
     fun service(): ScreenAccessibility {
-        if (ScreenAccessibility.instance.value == null) rebindAccessibility()
         return runBlocking {
             withTimeoutOrNull(10_000) { ScreenAccessibility.instance.filterNotNull().first() }
         } ?: error("Mika accessibility service is not enabled")

@@ -522,6 +522,38 @@ func (g *gateway) superviseProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			targetMethod, targetPath = http.MethodPost, "/api/v1/control/global/"+reqObj.Action
 			forwardBody = []byte("{}")
+		case "/supervise/api/workflows":
+			targetMethod, targetPath = http.MethodGet, "/api/v1/control/workflows"
+		case "/supervise/api/workflow":
+			targetPath = "/api/v1/control/workflow"
+			switch r.Method {
+			case http.MethodGet:
+				values, err := url.ParseQuery(r.URL.RawQuery)
+				if err != nil || len(values) != 1 || len(values["id"]) != 1 || !validControlID(values.Get("id")) {
+					failure(w, 400, "invalid_workflow_id")
+					return
+				}
+				targetMethod, targetQuery = http.MethodGet, "id="+url.QueryEscape(values.Get("id"))
+			case http.MethodPost:
+				if r.URL.RawQuery != "" {
+					failure(w, 400, "invalid_workflow_query")
+					return
+				}
+				raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<10))
+				if err != nil {
+					failure(w, 413, "body_too_large")
+					return
+				}
+				if !json.Valid(raw) {
+					failure(w, 400, "invalid_json")
+					return
+				}
+				targetMethod, forwardBody = http.MethodPost, raw
+			default:
+				w.Header().Set("Allow", "GET, POST")
+				failure(w, 405, "method_not_allowed")
+				return
+			}
 		case "/supervise/api/tools":
 			if r.Method == http.MethodGet {
 				targetMethod, targetPath = http.MethodGet, "/api/v1/control/tools"

@@ -36,6 +36,7 @@ import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
 
 /** 安卓闹钟的薄壳；时间与去重由持久化 TriggerStore 决定，闹钟广播可以重复来。 */
 object TriggerRuntime {
@@ -45,13 +46,15 @@ object TriggerRuntime {
         val store = store(context)
         if (replaceExisting) check(store.edit(definition)) { tr(R.string.trigger_deleted) }
         else store.upsert(definition)
-        engine(context, store).rearm(System.currentTimeMillis())
-        val granted = canScheduleExactly(context)
+        var usedExactAlarm: Boolean? = null
+        engine(context, store) { at -> usedExactAlarm = arm(context, at) }.rearm(System.currentTimeMillis())
+        val suspended = FeatureFlags.get(context).schedulesSuspended()
+        val granted = usedExactAlarm ?: canScheduleExactly(context)
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // 只有通知真的发出去了才算提示过;没发出去下次再试
-        val notified = ExactAlarmGuide.shouldPrompt(granted, prefs.getBoolean(PROMPTED, false)) && promptExactAlarm(context)
+        val notified = !suspended && definition.enabled && ExactAlarmGuide.shouldPrompt(granted, prefs.getBoolean(PROMPTED, false)) && promptExactAlarm(context)
         if (notified) prefs.edit().putBoolean(PROMPTED, true).apply()
-        return Scheduled(granted, notified)
+        return Scheduled(granted, notified, suspended)
     }
 
     /** 模型编辑仍限本对话；在同一锁内复核后保存，不能把已删除或换了归属的计划写回来。 */
@@ -114,8 +117,9 @@ object TriggerRuntime {
         engine(context, store(context)).rezone(System.currentTimeMillis(), previous, ZoneId.of(current))
     }
 
-    @Synchronized fun delivered(context: Context, key: String) {
+    @Synchronized fun delivered(context: Context, key: String, runId: String? = null) {
         val store = store(context)
+        persistDelivery(context, store, key, runId)
         store.mark(key, TriggerWindowState.Delivered)
         store.retireDeliveredOneShots()
         engine(context, store).rearm(System.currentTimeMillis())
@@ -254,8 +258,9 @@ object TriggerRuntime {
         }
     }
 
-    private fun engine(context: Context, store: FileTriggerStore) = TriggerEngine(store,
-        { at -> arm(context, at) }, isIdle = { !((context.applicationContext as MikaApp).taskState.busy.value) },
+    private fun engine(context: Context, store: FileTriggerStore,
+        scheduleAlarm: (Long?) -> Unit = { at -> arm(context, at) }) = TriggerEngine(store,
+        scheduleAlarm, isIdle = { !((context.applicationContext as MikaApp).taskState.busy.value) },
         paused = MikaPause.get(context)) { trigger, window ->
             if (trigger.reminderText != null) deliverReminder(context, store, trigger, window.key)
             else try { TaskService.startTrigger(context, trigger.goal, trigger.threadId, window.key,
@@ -270,9 +275,33 @@ object TriggerRuntime {
         if (conversations.turns(trigger.threadId).none { it.runId == runId }) {
             conversations.append(trigger.threadId, Turn(trigger.goal, text, "succeeded", runId = runId))
         }
+        persistDelivery(context, store, key, runId)
         notifyLocal(context, trigger.threadId, key, tr(R.string.trigger_reminder), text)
         store.mark(key, TriggerWindowState.Delivered)
         store.retireDeliveredOneShots()
+    }
+
+    @Synchronized internal fun deliveryReceipt(context: Context, key: String): TriggerDeliveryReceipt? =
+        receiptHistory(context)[key]
+
+    private fun receiptHistory(context: Context): Map<String, TriggerDeliveryReceipt> {
+        val file = File(context.filesDir, "trigger-delivery-history-v1.json")
+        if (!file.exists()) return emptyMap()
+        return kotlinx.serialization.json.Json.decodeFromString(file.readText())
+    }
+
+    private fun persistDelivery(context: Context, store: FileTriggerStore, key: String, runId: String?) {
+        val window = store.windows().firstOrNull { it.key == key } ?: return
+        val history = receiptHistory(context)
+        if (key in history) return
+        val power = context.getSystemService(android.os.PowerManager::class.java)
+        val lock = context.getSystemService(android.app.KeyguardManager::class.java)
+        val receipt = TriggerDeliveryReceipt(window.triggerId, window.claimedAtMs, System.currentTimeMillis(),
+            runId, power.isInteractive, lock.isDeviceLocked)
+        val updated = (history + (key to receipt)).entries.toList().takeLast(512).associate { it.toPair() }
+        val file = File(context.filesDir, "trigger-delivery-history-v1.json")
+        check(com.wangzan101.mika.core.workspace.AtomicFiles.write(file, kotlinx.serialization.json.Json.encodeToString(updated),
+            durable = true, move = com.wangzan101.mika.core.workspace.AtomicFiles.Move.Atomic)) { "Could not persist trigger delivery history" }
     }
 
     private fun reportStartFailure(context: Context, store: FileTriggerStore, trigger: TriggerDefinition,
@@ -313,7 +342,7 @@ object TriggerRuntime {
                 .putExtra(MainActivity.EXTRA_OPEN_CONVERSATION, threadId),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         if (notifications.areNotificationsEnabled()) {
-            runCatching { notifications.notify(key.hashCode(), Notification.Builder(context, TaskService.CHANNEL_RESULT)
+            runCatching { notifications.notify(key.hashCode(), Notification.Builder(context, TaskService.resultChannel(context, scheduled = true))
                 .setSmallIcon(R.drawable.ic_notification).setContentTitle(title)
                 .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
                 .setContentIntent(open).setAutoCancel(true).applyScheduledQuietHours(context).build()) }
@@ -321,16 +350,21 @@ object TriggerRuntime {
         }
     }
 
-    private fun arm(context: Context, atMs: Long?) {
+    private fun arm(context: Context, atMs: Long?): Boolean? {
         val alarms = context.getSystemService(AlarmManager::class.java)
         val intent = Intent(context, TriggerAlarmReceiver::class.java).setAction(ACTION)
         val pending = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        alarms.cancel(pending)
         val at = atMs?.takeUnless { FeatureFlags.get(context).schedulesSuspended() }
-        if (at != null) {
-            if (canScheduleExactly(context)) alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
-            else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
+        if (at == null) {
+            alarms.cancel(pending)
+            return null
         }
+        // Android replaces the previous alarm for the same PendingIntent. Don't cancel it first:
+        // a scheduling failure must not silently remove an unrelated pending wake-up.
+        return armWithExactFallback(canScheduleExactly(context),
+            exact = { alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
+            inexact = { alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
+            onExactDenied = { Log.w("MikaTrigger", "exact alarm permission changed while scheduling", it) })
     }
 
     private const val ACTION = "com.wangzan101.mika.task.TRIGGER_ALARM"
@@ -338,6 +372,16 @@ object TriggerRuntime {
     private const val PROMPTED = "exact_alarm_prompted"
     private const val KEY_DEVICE_ZONE = "device_timezone"
 }
+
+@kotlinx.serialization.Serializable
+internal data class TriggerDeliveryReceipt(
+    val planId: String,
+    val actualTriggerTime: Long,
+    val deliveredAtMs: Long,
+    val runId: String?,
+    val isInteractive: Boolean,
+    val isDeviceLocked: Boolean,
+)
 
 /** 准时闹钟权限的引导:没开时只主动提醒一次,之后在定时任务页一直写明。 */
 object ExactAlarmGuide {

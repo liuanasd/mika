@@ -17,4 +17,4 @@ data class EditedSchedule(val plan: TriggerDefinition, val scheduled: Scheduled)
  * 存下一个定时任务之后的情况:[onTime] 为 false 表示系统没准许准时闹钟(到点可能不准时或起不来);
  * 这时 [userNotified] 说这次有没有真的给用户发出去开启的提示。
  */
-data class Scheduled(val onTime: Boolean, val userNotified: Boolean = false)
+data class Scheduled(val onTime: Boolean, val userNotified: Boolean = false, val suspended: Boolean = false)

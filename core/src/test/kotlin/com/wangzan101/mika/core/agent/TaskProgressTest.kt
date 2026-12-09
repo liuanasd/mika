@@ -69,6 +69,17 @@ class TaskProgressTest {
         assertEquals(setOf(1, 2), saved.confirmedIds)
     }
 
+    @Test fun completionFlagCannotVerifyUnconfirmedGoals() {
+        val tracker = TaskProgressTracker({ 0L }) {}
+        tracker.accept("""<task_progress>{"criteria":["A","B"]}</task_progress>""", 1)
+        tracker.accept("""<task_progress>{"confirmed":[{"id":1,"evidence":"observed A"}]}</task_progress>""", 2)
+        tracker.accept("""<task_progress>{"complete":true}</task_progress>""", 3)
+        assertEquals(setOf(1), tracker.plan.confirmedIds)
+        assertFalse(tracker.plan.complete)
+        tracker.accept("""<task_progress>{"confirmed":[{"id":2,"evidence":"observed B"}]}</task_progress>""", 4)
+        assertTrue(tracker.plan.complete)
+    }
+
     @Test fun subquantityForSingleGoalDoesNotFinishTheTask() {
         val tracker = TaskProgressTracker({ 0L }) {}
         tracker.accept("""<task_progress>{"criteria":["总结五篇笔记"],"metric":{"name":"已读","scope":"part","done":4,"total":5}}</task_progress>""", 1)

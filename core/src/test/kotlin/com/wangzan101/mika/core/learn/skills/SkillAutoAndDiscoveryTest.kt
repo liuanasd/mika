@@ -7,7 +7,7 @@ import com.wangzan101.mika.core.learn.knowledge.GuideCatalog
 import com.wangzan101.mika.core.run.record.RunEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -63,7 +63,7 @@ class SkillAutoAndDiscoveryTest {
     }
 
     @Test
-    fun guideRecommenderPreloadsMatchedPersonalSkillBodies() {
+    fun matchedPersonalSkillIsIndexedButNotPreloaded() {
         val personal = InMemoryPersonalSkills()
         personal.put(
             PersonalSkill(
@@ -78,8 +78,9 @@ class SkillAutoAndDiscoveryTest {
         )
         val catalog = GuideCatalog.withPersonal(GuideCatalog.loadBundled(), personal)
         val preloaded = GuideRecommender.matchedSkillBodies(catalog, "帮我用微信汇总表格数据")
-        assertNotNull(preloaded)
-        assertTrue(preloaded!!.contains("export-report"))
-        assertTrue(preloaded.contains("## 步骤"))
+        val info = catalog.items.single { it.name == "export-report" }
+        assertFalse(preloaded.orEmpty().contains(GuideRecommender.id(info)))
+        assertTrue(GuideRecommender.index(catalog, "帮我用微信汇总表格数据").orEmpty().contains(GuideRecommender.id(info)))
+        assertTrue(catalog.fullText(info).orEmpty().contains("## 步骤"))
     }
 }

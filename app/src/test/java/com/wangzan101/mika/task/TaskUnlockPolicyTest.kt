@@ -12,12 +12,12 @@ import org.junit.Test
 class TaskUnlockPolicyTest {
     private val peer = ChannelPeer(WechatChannel.ID, "owner", "thread")
 
-    @Test fun scheduledTasksKeepUnlockWithoutResolvingWechat() {
-        val authorized = taskUnlockAuthorization(RunOrigin.Trigger, null) {
+    @Test fun scheduledTasksNeverUnlockOrResolveWechat() {
+        val authorized = taskUnlockAuthorization(RunOrigin.Trigger, null, { true }, { true }) {
             error("A scheduled task must not initialize WeChat")
         }
 
-        assertTrue(requireNotNull(authorized).invoke())
+        assertNull(authorized)
     }
 
     @Test fun otherTaskOriginsCannotUseWechatPermission() {

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="compute_sandbox_title">محیط اجرای ایزوله</string>
+    <string name="compute_sandbox_sub">اجرای راه دور در محیط ایزوله از طریق سرور مجازی لینوکس خودتان</string>
+    <string name="compute_sandbox_disabled">غیرفعال</string>
+    <string name="compute_sandbox_ready_gvisor">فعال · gVisor</string>
+    <string name="compute_sandbox_ready_docker">فعال · Docker</string>
+    <string name="compute_sandbox_unverified">در انتظار بررسی</string>
+    <string name="phone_switch_wireless_action">تغییر به اجرای مستقیم روی تلفن (بدون USB)</string>
+    <string name="phone_switch_wireless_sub">یک بار با اشکال‌زدایی بی‌سیم جفت کنید تا Mika پس از راه‌اندازی مجدد یا قطع USB مستقیماً روی تلفن اجرا شود و به رایانه نیاز نباشد.</string>
+    <string name="settings_anti_ban">کنترل آهنگ تعامل</string>
+    <string name="settings_anti_ban_sub">به‌طور پیش‌فرض فعال است و حرکت‌های سریع و تکراری را محدود می‌کند</string>
+    <string name="tool_sandbox_python">اجرای پایتون در محیط ایزوله</string>
+    <string name="tool_sandbox_edit_file">ویرایش فایل محیط ایزوله</string>
+    <string name="tool_sandbox_list_files">فهرست فایل‌های محیط ایزوله</string>
+    <string name="tool_sandbox_search_files">جست‌وجوی فایل‌های محیط ایزوله</string>
+    <string name="tool_sandbox_info">نمایش اطلاعات محیط ایزوله</string>
+    <string name="tool_sandbox_reset">بازنشانی محیط ایزوله</string>
+</resources>

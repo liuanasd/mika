@@ -97,8 +97,12 @@ class SoftRefAndSomTest {
         assertEquals(setOf(1, 2), tracker.state(3)?.goals?.confirmed)
 
         tracker.accept("""<task_progress>{"complete":true}</task_progress>""", 4)
+        assertFalse(tracker.plan.complete)
+        assertEquals(setOf(1, 2), tracker.state(4)?.goals?.confirmed)
+
+        tracker.accept("""<task_progress>{"confirmed":[{"id":3,"evidence":"到账记录显示领取成功"}]}</task_progress>""", 5)
         assertTrue(tracker.plan.complete)
-        assertEquals(setOf(1, 2, 3), tracker.state(4)?.goals?.confirmed)
+        assertEquals(setOf(1, 2, 3), tracker.state(5)?.goals?.confirmed)
     }
 
     @Test fun softRefRematchesDynamicCountdownWithout1msRefExpired() = runTest {

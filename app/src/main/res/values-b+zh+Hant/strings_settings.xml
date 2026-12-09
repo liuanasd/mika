@@ -46,7 +46,7 @@
     <string name="settings_task_notifs">任務通知</string>
     <string name="settings_live_task_updates">即時任務通知</string>
     <string name="settings_live_task_updates_detail">在系統設定中選擇是否在狀態列顯示進行中的任務</string>
-    <string name="settings_keep_on">螢幕保持常亮</string>
+    <string name="settings_keep_on">工作時持續亮屏</string>
     <string name="settings_mute">被操作的 App 靜音</string>
     <string name="settings_animations_off">工作時關掉系統動畫</string>
     <string name="settings_animations_off_summary">切換頁面快一些，但任務進行時整支手機都沒有動畫，包括你正在用的 App；任務結束後還原你原來的設定</string>

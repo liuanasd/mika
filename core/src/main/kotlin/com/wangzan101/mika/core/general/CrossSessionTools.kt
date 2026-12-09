@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.general
 
+import com.wangzan101.mika.core.prompt.Prompts
 import com.wangzan101.mika.core.screen.observation.ObsKind
 import com.wangzan101.mika.core.screen.observation.Observation
 import com.wangzan101.mika.core.tool.AgentTool
@@ -38,7 +39,7 @@ internal object ConversationSearchTool : AgentTool {
     override val concurrency = Concurrency.ParallelSafe
     override val def = ToolDef(
         CONVERSATION_SEARCH,
-        "Search across other conversations (titles, messages, conclusions, and live running task status) when the user refers to work or context from another chat. Leave query empty to list recent conversations.",
+        Prompts.tool(CONVERSATION_SEARCH),
         mapOf(
             "query" to str("Keywords to search across other conversations, 0-120 characters. Empty returns recent conversations."),
             "limit" to int("Maximum number of conversations to return (1-10, default 6).", 1, 10),
@@ -91,7 +92,7 @@ internal object ConversationReadTool : AgentTool {
     override val concurrency = Concurrency.ParallelSafe
     override val def = ToolDef(
         CONVERSATION_READ,
-        "Read recent turns from another conversation using an exact conversation id returned by conversation_search.",
+        Prompts.tool(CONVERSATION_READ),
         mapOf(
             "conversation_id" to str("Exact conversation id returned by conversation_search. Never guess an id."),
             "last_n" to int("How many recent turns to read (1-20, default 8).", 1, 20),

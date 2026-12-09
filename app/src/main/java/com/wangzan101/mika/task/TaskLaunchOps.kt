@@ -365,7 +365,7 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
                     runCatching { TriggerRuntime.actionFailed(app, key, judged?.reason?.ifBlank { null } ?: describe(end).second) }
                         .onFailure { Log.w(TAG, "could not downgrade trigger result", it) }
                 } else if (delivered && end is TaskState.Succeeded) run.triggerWindowKey?.let { key ->
-                    runCatching { TriggerRuntime.delivered(app, key) }
+                    runCatching { TriggerRuntime.delivered(app, key, run.runId.value) }
                         .onFailure { Log.w(TAG, "could not record trigger result", it) }
                 }
                 if (run.provenance.origin == RunOrigin.Ui && run.workflowAttemptId == null) runCatching { run.learnAfter(end, judged?.outcome, store) }
