@@ -124,8 +124,8 @@ jobs:
             LABEL="${GITHUB_REF_NAME}"
             IS_TAG="true"
           else
-            VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' app/build.gradle.kts)
-            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?)"$/\1/p' app/build.gradle.kts)
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || exit 1
             LABEL="v$VERSION"
             IS_TAG="false"
           fi
@@ -184,7 +184,11 @@ jobs:
             echo "Release $TAG already exists; leaving its verified files and notes unchanged."
           else
             if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
-              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --latest
+              if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+                gh release create "$TAG" "${ASSETS[@]}" --verify-tag --title "Mika $TAG（内部测试）" --notes "$RELEASE_NOTES" --prerelease --latest=false
+              else
+                gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --latest
+              fi
             else
               gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --prerelease
             fi
@@ -197,16 +201,22 @@ jobs:
           TAG: ${{ steps.pkg.outputs.label }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::Release $TAG already exists; refusing to replace it."
             exit 1
           fi
           if ! gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref' | grep -Fx "refs/tags/$TAG" >/dev/null; then
             (cd dist && sha256sum -c SHA256SUMS.txt)
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG" --latest \
-              --notes "Signed APKs verified against the trusted release certificate; source commit: `$GITHUB_SHA`." \
-              dist/*.apk dist/SHA256SUMS.txt
+            if [[ "$TAG" =~ -rc\.[0-9]+$ ]]; then
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG（内部测试）" --prerelease --latest=false \
+                --notes "Internal test; signed APKs verified against the trusted Release certificate. Source commit: $GITHUB_SHA. Install over the existing Mika APK; do not uninstall." \
+                dist/*.apk dist/SHA256SUMS.txt
+            else
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG" --latest \
+                --notes "Signed APKs verified against the trusted release certificate; source commit: $GITHUB_SHA." \
+                dist/*.apk dist/SHA256SUMS.txt
+            fi
           else
             echo "::error::Tag $TAG already exists; release must use a fresh version tag."
             exit 1
