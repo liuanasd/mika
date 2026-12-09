@@ -47,6 +47,8 @@ class ToolExecution(
     val waitMs: Long = 0,
     val followUpTools: List<Verb> = emptyList(),
     val playback: com.wangzan101.mika.core.run.record.PlaybackCapture? = null,
+    // Local-only evidence from the existing action probes; never sent to the model or recorded.
+    val phoneUiSignatures: Pair<Long, Long>? = null,
 ) {
     val image: ByteArray? get() = images.firstOrNull()
 
@@ -57,8 +59,9 @@ class ToolExecution(
         observations: List<Observation> = this.observations, place: Place? = this.place, waitMs: Long = this.waitMs,
         followUpTools: List<Verb> = this.followUpTools,
         playback: com.wangzan101.mika.core.run.record.PlaybackCapture? = this.playback,
+        phoneUiSignatures: Pair<Long, Long>? = this.phoneUiSignatures,
     ) = ToolExecution(content, changed = changed, outcome = outcome, frame = frame, images = images, record = record,
-        screenElements = screenElements, imageIds = imageIds, observations = observations, place = place, waitMs = waitMs, followUpTools = followUpTools, playback = playback)
+        screenElements = screenElements, imageIds = imageIds, observations = observations, place = place, waitMs = waitMs, followUpTools = followUpTools, playback = playback, phoneUiSignatures = phoneUiSignatures)
 
     /** 另读到了 [more]。 */
     fun observing(vararg more: Observation?): ToolExecution = more.filterNotNull().let { if (it.isEmpty()) this else with(observations = observations + it) }
@@ -99,5 +102,3 @@ data class HandBack(
     /** 用户已交回操作权,目标 App 恢复失败时给模型的原因。 */
     val appReturnFailure: String? = null,
 )
-
-
