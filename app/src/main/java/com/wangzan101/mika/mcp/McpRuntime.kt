@@ -19,6 +19,7 @@ import com.wangzan101.mika.core.workspace.AtomicFiles
 import com.wangzan101.mika.settings.RelaySettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 import com.wangzan101.mika.core.mcp.McpUsb
 import com.wangzan101.mika.core.device.shell.HelperHandoff
@@ -77,6 +78,11 @@ class McpRuntime(
     })
     private val relayNetwork = RelayNetwork(context, relay::networkChanged)
     val relayState get() = relay.state
+    init {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            relay.state.collect { Log.i(TAG, "relay state=$it") }
+        }
+    }
     private val active get() = listen() != McpModes.Listen.Off || relaySettings.config.value.enabled
 
     /** 记录里那条任务对应的运行编号(有运行记录才有),用来打开运行过程。 */

@@ -69,9 +69,13 @@ class BossOneMinuteScheduleDeviceTest {
             assertEquals(1, conversations.turns(id).count { it.runId == "reminder:$key" })
             assertFalse("Display woke at receipt", power.isInteractive)
             assertTrue("Device unlocked at receipt", lock.isDeviceLocked)
-            val window = TriggerRuntime.snapshot(context).windows.single { it.key == key }
-            assertTrue("Alarm cannot fire before due", window.claimedAtMs >= due)
-            Log.i("MikaAdbSmoke", "kind=boss_schedule PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.claimedAtMs} runId=reminder:$key receipts=1 bossLaunchAttempted=false")
+            val window = requireNotNull(TriggerRuntime.deliveryReceipt(context, key))
+                    assertEquals(id, window.planId)
+                    assertEquals("reminder:$key", window.runId)
+                    assertFalse(window.isInteractive)
+                    assertTrue(window.isDeviceLocked)
+            assertTrue("Alarm cannot fire before due", window.actualTriggerTime >= due)
+            Log.i("MikaAdbSmoke", "kind=boss_schedule PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.actualTriggerTime} runId=reminder:$key receipts=1 bossLaunchAttempted=false")
         } finally {
             notices.cancel(key.hashCode())
             TriggerRuntime.remove(context, id)

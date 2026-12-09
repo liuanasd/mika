@@ -60,9 +60,14 @@ class ScreenOffWorkAlarmDeviceTest {
                 assertTrue("A scheduled window may only start one run", records.size <= 1)
                 if (records.singleOrNull()?.reply?.contains(marker) == true) {
                     assertTrue("Task result occurred before due", System.currentTimeMillis() >= due)
-                    val window = TriggerRuntime.snapshot(context).windows.single { it.key == key }
-                    assertTrue(window.claimedAtMs >= due)
-                    Log.i("MikaAdbSmoke", "kind=work PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.claimedAtMs} runId=${records.single().id} receipts=1 result=$marker")
+                    val window = TriggerRuntime.deliveryReceipt(context, key)
+                    if (window == null) { SystemClock.sleep(250); continue }
+                    assertEquals(id, window.planId)
+                    assertEquals(records.single().id, window.runId)
+                    assertFalse(window.isInteractive)
+                    assertTrue(window.isDeviceLocked)
+                    assertTrue(window.actualTriggerTime >= due)
+                    Log.i("MikaAdbSmoke", "kind=work PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.actualTriggerTime} runId=${records.single().id} receipts=1 result=$marker")
                     return
                 }
                 SystemClock.sleep(250)

@@ -62,9 +62,13 @@ class ScreenOffScheduleDeviceTest {
                     val notificationShown = notices.activeNotifications.any { it.id == key.hashCode() }
                     val delayMs = System.currentTimeMillis() - due
                     assertTrue("Reminder fired before due time", delayMs >= 0)
-                    val window = TriggerRuntime.snapshot(context).windows.single { it.key == key }
-                    assertTrue(window.claimedAtMs >= due)
-                    Log.i("MikaAdbSmoke", "kind=reminder PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.claimedAtMs} runId=reminder:$key receipts=$turns notificationShown=$notificationShown")
+                    val window = requireNotNull(TriggerRuntime.deliveryReceipt(context, key))
+                    assertEquals(id, window.planId)
+                    assertEquals("reminder:$key", window.runId)
+                    assertFalse(window.isInteractive)
+                    assertTrue(window.isDeviceLocked)
+                    assertTrue(window.actualTriggerTime >= due)
+                    Log.i("MikaAdbSmoke", "kind=reminder PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.actualTriggerTime} runId=reminder:$key receipts=$turns notificationShown=$notificationShown")
                     delivered = true
                     break
                 }
