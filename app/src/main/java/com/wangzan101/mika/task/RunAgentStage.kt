@@ -112,7 +112,8 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
                 challengedSites = withContext(Dispatchers.IO) { registry.challengedSites() },
             )
         },
-        maxSteps = env.evalHooks.maxSteps ?: runSpec.stepBudget ?: AgentLoop.UNLIMITED_STEPS,
+        pauseForUiFuse = { why, waiting -> taskGate.pauseForUser(why, waiting) },
+        maxSteps = env.evalHooks.maxSteps ?: runSpec.stepBudget ?: AgentLoop.DEFAULT_MAX_STEPS,
         reviewFinalAnswer = false,
         inputTimeoutMs = TaskService.INPUT_TIMEOUT_MS,
         // 询问 / 自主:询问时只有花钱的一步先问(有确认关卡和 request_confirmation);自主时连付款也不问。
