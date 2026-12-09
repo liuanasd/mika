@@ -54,6 +54,7 @@ internal suspend fun AgentLoop.batch(
     val durationMs = now() - started
     val isError = exec.content["ok"] != JsonPrimitive(true)
     history += calls.results(Part.ToolResult(first.id, ScreenElementTable.text(exec.content, flags.tablesAtBirth && !isError, lean = flags.leanContext && !isError), isError, exec.observations.map { it.tag }))
+    emit(RunEvent.State(now(), "tool_result_in_history", "step=$step tool=${first.name} error=$isError"))
     // 批做完(或停下)后再给模型一份当前元素表；只有元素信息不足才附画面。
     if (steps != null && ranAnyStep(exec.content)) {
         tools.lookNow()?.let { v ->

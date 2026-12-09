@@ -575,7 +575,21 @@ class AgentLoop(
                 routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step), thinkingFor(step))
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ModelWaitTimedOut) {
+                // A racing steer can recover this turn on the same history; nothing from
+                // the unfinished model request has been dispatched to tools.
+                if (inbox?.hasSteers() == true) {
+                    emit(RunEvent.State(now(), "model_wait_redirected", "step=$step after_timeout=true"))
+                    if (keepInterrupted(history, inbox, step)) onSteersConsumed(step)
+                    return null
+                }
+                emit(RunEvent.State(now(), "model_wait_timeout", "step=$step boundary=${e.boundary} tool_dispatched=false"))
+                return TaskState.Failed(
+                    "模型等待超时，未执行下一步。此前操作可能已完成；继续前请先核对当前界面与发送记录。",
+                    FailKind.Model,
+                )
             } catch (e: Exception) {
+                emit(RunEvent.State(now(), "model_wait_failed", "step=$step kind=${e::class.simpleName} tool_dispatched=false"))
                 return StopRules.modelFailed(e)
             }
             if (routed == null) {
@@ -829,6 +843,7 @@ class AgentLoop(
                         (advice?.let { mapOf("advice" to JsonPrimitive(it)) } ?: emptyMap()))
                     val isError = (e.content["ok"] as? JsonPrimitive)?.booleanOrNull == false
                     history += calls.results(Part.ToolResult(first.id, ScreenElementTable.text(content, flags.tablesAtBirth && !isError, lean = flags.leanContext && !isError), isError, e.observations.map { it.tag }))
+                    emit(RunEvent.State(now(), "tool_result_in_history", "step=$step tool=${first.name} error=$isError"))
                     // 只有端口明确说「不是密码框」才记原文
                     val secret = (e.content["secret"] as? JsonPrimitive)?.booleanOrNull != false
                     if (!waitsForUser) recordReply(Redactor.args(tools.verb(first.name), first.argsJson, secret))
