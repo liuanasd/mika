@@ -52,7 +52,7 @@ internal const val PHONE_ACTION_CAP_MS = 50_000L
 private const val PHONE_CHILD_ACTION_CAP_MS = 15_000L
 
 private val BOUNDED_PHONE_VERBS = setOf(
-    Verb.Collect, Verb.Scroll, Verb.Swipe, Verb.Tap, Verb.TypeText, Verb.Query, Verb.ListElements,
+    Verb.Collect, Verb.PhoneFind, Verb.Scroll, Verb.Swipe, Verb.Tap, Verb.TypeText, Verb.Query, Verb.ListElements,
 )
 
 internal suspend fun <T : Any> boundedPhoneAction(capMs: Long = PHONE_ACTION_CAP_MS, run: suspend () -> T): T? =

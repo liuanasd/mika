@@ -289,6 +289,26 @@ class PhoneAutomationToolsTest {
         assertEquals("@e1", result["matches"]!!.jsonArray.single().jsonObject["ref"]!!.jsonPrimitive.content)
     }
 
+    @Test fun findYieldsToModelAfterThreeUnproductiveScrolls() = runTest {
+        var page = 0
+        val screen = object : ScreenPort by FakeScreen() {
+            override suspend fun snapshot(): ScreenSnapshot {
+                val row = UiTreeNode("TextView", listOf(20, 200, 900, 300), ref = "@e1", text = "page $page")
+                return tree().copy(windows = listOf(UiWindowTree(1, "application", 0, null, "com.example.app", true, true, listOf(row))))
+            }
+        }
+        val dispatcher = toolDispatcher(screen)
+        dispatcher.ctx.sub = SubActions { call ->
+            if (call.name == "phone_scroll") page++
+            ToolExecution(buildJsonObject { put("ok", true) })
+        }
+        val args = Args(PhoneFind.def, Json.parseToJsonElement("""{"text":"missing","direction":"down","maxScrolls":30}""").jsonObject)
+        val result = PhoneFind.execute(args, dispatcher.ctx).content
+        assertEquals(3, page)
+        assertEquals("3", result["scrolls"]!!.jsonPrimitive.content)
+        assertEquals("review_after_scrolls", result["stoppedBecause"]!!.jsonPrimitive.content)
+    }
+
     @Test fun extractGroupsListRowsAndOmitsSecretValue() = runTest {
         val base = tree()
         val root = base.windows.single().nodes.single()

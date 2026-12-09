@@ -19,7 +19,7 @@ internal class ScrollLoopDetector {
         }
         val scrolls = when (verb) {
             Verb.Scroll, Verb.Swipe -> 1
-            Verb.Collect -> (result.content["scrolls"] as? JsonPrimitive)?.intOrNull?.coerceIn(0, LIMIT) ?: 0
+            Verb.Collect, Verb.PhoneFind -> (result.content["scrolls"] as? JsonPrimitive)?.intOrNull?.coerceIn(0, LIMIT) ?: 0
             else -> 0
         }
         count = (count + scrolls).coerceAtMost(LIMIT)
