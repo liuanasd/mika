@@ -72,6 +72,7 @@ class TaskEnvironment {
         }
         val captured = TaskModelSnapshot.capture(ProviderStore.get(context), session, mainOverride, mainEffort)
         return captured.copy(
+            onDemandVisionConfig = captured.onDemandVisionConfig.takeIf { visionModelFactory === defaultVisionModelFactory },
             light = if (lightModelFactory !== defaultLightModelFactory) lightModelFactory(context, session) else captured.light,
             vision = if (visionModelFactory !== defaultVisionModelFactory) visionModelFactory(context, session) else captured.vision,
             lightFallbacks = if (lightFallbackFactory !== defaultLightFallbackFactory) lightFallbackFactory(context, session).toList() else captured.lightFallbacks,

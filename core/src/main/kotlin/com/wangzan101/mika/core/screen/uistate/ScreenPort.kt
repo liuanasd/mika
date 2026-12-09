@@ -227,6 +227,10 @@ interface ScreenPort {
     /** 读一屏但不登记编号(模型手里的 ref 不受影响);不可逆判定用。 */
     suspend fun peek(): ScreenSnapshot = snapshot()
     suspend fun screenshotPng(): ByteArray?
+
+    /** A frame bound to exactly [expected], via an OS path that rejects secure windows.
+     * Never fall back to legacy, shell, display, or cached screenshot capture. */
+    suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? = null
     /** 可选的本机文字识别；null 表示当前画面不可读或端口没有 OCR。 */
     suspend fun readVisibleText(): List<VisibleTextLine>? = null
     suspend fun tapRef(ref: String, snapshotId: String): ActionResult

@@ -85,3 +85,9 @@ go test ./... && go vet ./...
 ```
 
 `console_test.go` covers the page/CSP, login/session/logout, the read-only path allowlist, Origin and cookie stripping before forwarding, and the foreign-Origin rejection. The proxy test uses a websocket device stub, so it does not need a phone.
+
+### Paused sensitive actions
+
+The full `/supervise` browser session can review a pending sensitive action. The task detail carries the reason and an opaque task/run/action identity. A preview is requested only by the operator, is rendered on the phone from its current task window, and is not stored in the relay or event timeline. Unsupported Android capture, protected/payment/credential screens, or a changed page can result in no preview.
+
+“Allow once” is bound to the displayed request. The phone must still confirm the same page signature and current action before dispatch; a changed page is observed instead. Human-only actions can be handled in person and then the task can continue observing, not execute the original action. A cancellation denies the current request; a timeout cannot authorize it. The read-only `/web` console and scoped supervision sessions do not receive these controls.

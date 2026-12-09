@@ -140,6 +140,8 @@ internal class RunTeardown(
         rememberTask()
         val k = kit() ?: return
         val runId = state._runId.value
+        val verified = com.wangzan101.mika.core.learn.memory.VerifiedTaskEvidence.mayLearn(end, outcome) &&
+            !noticeTainted() && !k.agent.carriedObserved
         val learning = RunLearning(
             k.switches, k.memory, memoryRuntime.skills(), k.catalog,
             extractor = k.memory?.let { MemoryExtractor(k.light ?: k.model) },
@@ -163,8 +165,7 @@ internal class RunTeardown(
             events = {
                 withContext(Dispatchers.IO) {
                     val events = runId?.let { k.runStore?.events(it) }.orEmpty()
-                    if (outcome != null && end is TaskState.Succeeded && end.reviewed && end.verified &&
-                        LearnGate.done(end, outcome)) {
+                    if (verified) {
                         runCatching { memoryRuntime.learnVerifiedSelectors(events) }
                             .onFailure { Log.w(TAG, "verified app map learning unavailable", it) }
                     }
@@ -177,6 +178,12 @@ internal class RunTeardown(
             noticeTainted = noticeTainted() || k.agent.carriedObserved,
             userSteers = state._steers.value.filter { it.state == SteerState.Joined }.map { it.text },
         ))
+        // Populate the encrypted runtime projection from authorized preferences only after the
+        // async learning stage; startup rechecks the authoritative store (edits/forget included).
+        if (verified) withContext(Dispatchers.IO) {
+            runCatching { memoryRuntime.refreshStartupPreferences(conversationId) }
+                .onFailure { Log.w(TAG, "startup preference projection unavailable", it) }
+        }
         val summaryText = when (end) {
             is TaskState.Succeeded -> end.answer
             is TaskState.Failed -> end.reason

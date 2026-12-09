@@ -302,7 +302,7 @@ func TestWorkflowRoutesRequireFullSessionAndForwardOnlyValidatedRequests(t *test
 	}
 	for _, tc := range []struct {
 		method, path, session, origin, body string
-		want                               int
+		want                                int
 	}{
 		{"GET", "/supervise/api/workflows", "", "", "", 401},
 		{"GET", "/supervise/api/workflows", scoped, "", "", 403},
@@ -336,4 +336,79 @@ func TestWorkflowRoutesRequireFullSessionAndForwardOnlyValidatedRequests(t *test
 		t.Fatalf("expected forwarded response, got %d", status)
 	}
 	<-done
+}
+
+func TestPendingApprovalRequiresExactFullSameOriginConsoleRoute(t *testing.T) {
+	f := newFixture(t)
+	f.pair(t)
+	c := f.connect(t)
+	const owner = "test-full-owner"
+	full := f.g.superviseStore().open(owner, "full", "", "test", "test")
+	scoped := f.g.superviseStore().open("test-scoped-owner", "scoped", "task-1", "test", "test")
+	request := func(action, session, origin, site string) *http.Response {
+		t.Helper()
+		payload := `{"pending_id":"00000000-0000-0000-0000-000000000001","run_id":"run-1","action_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
+		if action == "approval-decision" {
+			payload += `,"decision":"cancel"`
+		}
+		req, err := http.NewRequest(http.MethodPost, f.server.URL+"/supervise/api/task-action", strings.NewReader(
+			`{"task_id":"task-1","action":"`+action+`","payload":`+payload+`}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Sec-Fetch-Site", site)
+		req.Header.Set("Content-Type", "application/json")
+		if session != "" {
+			req.AddCookie(&http.Cookie{Name: superviseCookie, Value: session})
+		}
+		res, err := f.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	for _, test := range []struct {
+		session, origin, site string
+		want                  int
+	}{
+		{"", f.server.URL, "same-origin", 401},
+		{scoped, f.server.URL, "same-origin", 403},
+		{full, "https://foreign.example", "cross-site", 403},
+		{full, "", "same-origin", 403},
+		{full, f.server.URL, "", 403},
+	} {
+		res := request("approval-decision", test.session, test.origin, test.site)
+		res.Body.Close()
+		if res.StatusCode != test.want {
+			t.Errorf("status=%d, want %d for origin %q / site %q", res.StatusCode, test.want, test.origin, test.site)
+		}
+	}
+	for _, action := range []string{"approval-preview", "approval-decision"} {
+		rawStatus, _, _ := f.request(t, "POST", "/api/v1/control/tasks/task-1/"+action, owner, "{}", "application/json")
+		if rawStatus != http.StatusNotFound {
+			t.Fatalf("raw approval path returned %d without an authenticated browser session", rawStatus)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := readFrame(t, c)
+			if req.Path != "/api/v1/control/tasks/task-1/"+action || req.Method != http.MethodPost ||
+				req.Headers["authorization"] != "Bearer "+owner || req.Headers["cookie"] != "" || req.Headers["origin"] != "" ||
+				!strings.Contains(string(req.Body), `"run_id":"run-1"`) {
+				t.Errorf("unexpected forwarded approval request: %s %s", req.Method, req.Path)
+			}
+			sendFrame(t, c, frame{
+				Type: "response", ID: req.ID, Status: 200,
+				Headers: map[string]string{"content-type": "application/json"},
+				Body:    []byte(`{"ok":true}`),
+			})
+		}()
+		res := request(action, full, f.server.URL, "same-origin")
+		res.Body.Close()
+		<-done
+		if res.StatusCode != 200 || res.Header.Get("Cache-Control") != "no-store" {
+			t.Errorf("unexpected browser approval response: status=%d cache=%q", res.StatusCode, res.Header.Get("Cache-Control"))
+		}
+	}
 }

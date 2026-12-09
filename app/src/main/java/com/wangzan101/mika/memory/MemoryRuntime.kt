@@ -78,12 +78,49 @@ class MemoryRuntime(context: Context) {
     /** Generic task memory and action WAL. Instantiate lazily; SQLite I/O belongs on a worker. */
     internal val taskDatabase by lazy { TaskMemoryDatabase(app, KeystoreKeyCipher(KEY_ALIAS)) }
 
-    /** Freeze bounded task memory once before the first model request so cacheable bytes stay stable. */
-    internal fun startupTaskPrefix(scopes: List<String>): String? {
-        if (!settings().switches.value.useMemory) return null
+    /** Hash the conversation scope; SQLite never sees a conversation identifier or user text in row keys. */
+    private fun projectionScope(conversationId: String): String =
+        "derived:" + java.security.MessageDigest.getInstance("SHA-256")
+            .digest(conversationId.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+    @Synchronized
+    internal fun refreshStartupPreferences(conversationId: String): Boolean {
+        if (!settings().switches.value.useMemory) return false
+        val source = store()
+        if (!source.reloadIfNeeded()) return false
+        val preferences = com.wangzan101.mika.core.learn.memory.StartupPreferenceProjection
+            .select(source.items.value, conversationId).map { it.content }.distinct()
+        taskDatabase.replaceProjectedPreferences(projectionScope(conversationId), preferences)
+        return true
+    }
+
+    /** Freeze applicable rows once before the first model request so cacheable bytes stay stable. */
+    @Synchronized
+    internal fun startupTaskPrefix(conversationId: String, relevantApps: List<String>): String? {
+        if (!refreshStartupPreferences(conversationId)) return null
         val atMs = System.currentTimeMillis()
-        val preferences = scopes.distinct().flatMap { taskDatabase.scopedPreferences(it, atMs) }.distinct()
-        return com.wangzan101.mika.core.learn.memory.StartupMemoryPrefix.freeze(preferences)
+        val preferences = listOf(projectionScope(conversationId), "global").flatMap {
+            taskDatabase.scopedPreferences(it, atMs)
+        }.distinct().filter { com.wangzan101.mika.core.learn.memory.SensitiveFilter.hitPortrait(it) == null }
+        val suggestions = relevantApps.distinct().take(3).flatMap { pkg ->
+            val version = appVersion(pkg) ?: return@flatMap emptyList()
+            taskDatabase.startupSelectors(pkg, version)
+                .filter { it.startsWith("$pkg:id/") && it.length <= 100 && RESOURCE_ID.matches(it) }
+        }.distinct().take(4)
+        val sections = buildList {
+            fun addPreference(value: String) {
+                add("Preference: " + com.wangzan101.mika.core.learn.memory.StartupMemoryPrefix.clip(value, 90))
+            }
+            preferences.firstOrNull()?.let(::addPreference)
+            suggestions.firstOrNull()?.let { add("Historical UI selector (verify on screen): $it") }
+            preferences.drop(1).forEach(::addPreference)
+        }
+        return com.wangzan101.mika.core.learn.memory.StartupMemoryPrefix.freeze(sections)
+    }
+
+    private fun appVersion(pkg: String): String? {
+        @Suppress("DEPRECATION")
+        return runCatching { app.packageManager.getPackageInfo(pkg, 0).versionCode.toString() }.getOrNull()
     }
 
     /** Called by asynchronous teardown. Learn only verified, effective, non-sensitive navigations. */
@@ -91,17 +128,20 @@ class MemoryRuntime(context: Context) {
         if (!settings().switches.value.useMemory) return
         val versions = mutableMapOf<String, String?>()
         val seen = mutableSetOf<TaskMemoryDatabase.MapKey>()
+        val blocked = events.filterIsInstance<com.wangzan101.mika.core.run.record.RunEvent.Activity>()
+            .filter { it.outward || it.failed }.map { it.step }.toSet()
         for (event in events.filterIsInstance<com.wangzan101.mika.core.run.record.RunEvent.ActionTarget>()) {
-            if (event.protected || event.incomplete || !event.effective || event.tool != "phone_tap") continue
+            if (event.step in blocked || event.protected || event.incomplete || !event.effective || event.tool != "phone_tap") continue
             val pkg = event.before.packageName ?: continue
-            if (event.after.packageName != pkg || event.before.texts.isEmpty()) continue
-            val selector = event.target?.takeIf { it.uniqueAtRecord }?.resourceId ?: continue
+            if (event.after.packageName != pkg || event.before.texts.isEmpty() || event.before == event.after) continue
+            val target = event.target?.takeIf { it.uniqueAtRecord } ?: continue
+            val semantic = (listOf(target.name) + event.before.texts + event.after.texts).joinToString(" ")
+            if (com.wangzan101.mika.core.learn.memory.SensitiveFilter.hitPortrait(semantic) != null ||
+                com.wangzan101.mika.core.safety.gate.SensitiveActionRules.classify(null, null, null, semantic) != null) continue
+            val selector = target.resourceId ?: continue
             // Only stable resource IDs, never visible labels, freeform content, or action arguments.
             if (!selector.startsWith("$pkg:id/") || selector.length > 192 || !RESOURCE_ID.matches(selector)) continue
-            val version = versions.getOrPut(pkg) {
-                @Suppress("DEPRECATION")
-                runCatching { app.packageManager.getPackageInfo(pkg, 0).versionCode.toString() }.getOrNull()
-            } ?: continue
+            val version = versions.getOrPut(pkg) { appVersion(pkg) } ?: continue
             val signature = com.wangzan101.mika.core.screen.map.ScreenId.run { of(pkg, signature(event.before.texts)) }
             val key = TaskMemoryDatabase.MapKey(pkg, version, signature, selector)
             if (seen.add(key)) taskDatabase.recordSelectorSuccess(key, true, true, event.atMs)

@@ -65,6 +65,11 @@ sealed interface Origin {
         override val policy get() = MCP_TOOL
     }
 
+    /** Internal checkpoint recovery: dispatch a single verified Back key, never learn or retry it. */
+    data class Rollback internal constructor(override val step: Int, val expectedSignature: Long) : Origin {
+        override val policy get() = MCP_TOOL.copy(source = "phone_exploration_back", recordsRefusal = false)
+    }
+
     companion object {
         /** 一个页面脚本动作的上限:打开网址最多等 20 秒加载,再留余量等页面安静。 */
         const val SCRIPT_ACTION_CAP_MS = 40_000L

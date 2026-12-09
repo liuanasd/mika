@@ -809,7 +809,7 @@ class TaskRun(
             val web = assembleWeb(a, ph)
             if (conditionCheck && web == null) return TaskState.Failed(tr(R.string.fail_no_web), FailKind.Environment)
             lendPage(a, m, ph, web)
-            val pr = assemblePrompt(a, priorTurns, mem.portraitText, mem.mistakePromptText, mem.reusedTaskMemoryText)
+            val pr = assemblePrompt(a, priorTurns, mem.portraitText, mem.mistakePromptText, mem.reusedTaskMemoryText, mem.genericStartupMemory)
             injectedMistakeIds = mem.mistakeIds
             val t = assembleTools(a, m, ph, mem, rec, pr, web)
             val agent = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)

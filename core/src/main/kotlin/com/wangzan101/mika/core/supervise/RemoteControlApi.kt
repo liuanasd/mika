@@ -4,6 +4,8 @@ import com.wangzan101.mika.core.remote.HttpRequest
 import com.wangzan101.mika.core.remote.HttpResponse
 import com.wangzan101.mika.core.remote.RemoteTaskApi
 import com.wangzan101.mika.core.run.record.Redactor
+import com.wangzan101.mika.core.safety.gate.PendingAction
+import java.util.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -116,6 +118,26 @@ sealed interface ControlActionResult {
     data class Rejected(val code: String, val message: String, val status: Int = 409) : ControlActionResult
 }
 
+/** Opaque approval identity: no action arguments, page contents or page signature leave the device. */
+data class ControlApprovalKey(val pendingId: String, val runId: String, val actionDigest: String) {
+    fun matches(action: PendingAction): Boolean =
+        pendingId == action.id && runId == action.runId && actionDigest == action.actionDigest
+}
+
+data class ControlPendingApproval(val action: PendingAction, val canPreview: Boolean) {
+    fun toJson(): JsonObject = buildJsonObject {
+        put("pending_id", action.id)
+        put("run_id", action.runId)
+        put("action_digest", action.actionDigest)
+        put("reason", action.reason.name)
+        put("expires_at_ms", action.expiresAt)
+        put("can_preview", canPreview)
+        put("approve_original", !action.reason.humanOnly && action.beforeSig != null)
+    }
+}
+
+enum class ControlApprovalDecision { CONTINUE, CANCEL }
+
 /**
  * 远程 AI 完整控制宿主接口（由 `:app` [AndroidRemoteControlPort] 实现，统一复用手机原生业务层）：
  * - 不直接暴露 API Key、Android Root、系统密码或支付一键跳过。
@@ -137,6 +159,10 @@ interface RemoteControlPort {
     fun resumeTask(taskId: String, checkpointPrompt: String?): ControlActionResult
     fun cancelTask(taskId: String): ControlActionResult
     fun restartTask(taskId: String, prompt: String): ControlStartResult
+    fun pendingApproval(taskId: String): ControlPendingApproval? = null
+    fun approvalPreview(taskId: String, key: ControlApprovalKey): ByteArray? = null
+    fun decideApproval(taskId: String, key: ControlApprovalKey, decision: ControlApprovalDecision): ControlActionResult =
+        ControlActionResult.Rejected("approval_unavailable", "No matching pending approval")
     fun answerTask(taskId: String, text: String): ControlActionResult
     fun toolOptions(): List<ControlToolOption>
     fun setToolOption(key: String, value: String): ControlActionResult
@@ -181,7 +207,10 @@ class RemoteControlApi(
                 method(req, "GET")
                 val sinceSeq = query["since_seq"]?.toLongOrNull() ?: 0L
                 val running = port.runningSnapshots()
-                running.forEach { snap -> syncTaskLifecycle(snap) }
+                running.forEach { snap ->
+                    val pending = if (approvalRelayAuthorized(req)) port.pendingApproval(snap.taskId) else null
+                    syncTaskLifecycle(snap, pending?.action)
+                }
                 val models = port.models()
                 val convs = port.conversations(30)
                 val tools = port.toolOptions()
@@ -304,8 +333,13 @@ class RemoteControlApi(
                     method(req, "GET")
                     val sinceSeq = query["since_seq"]?.toLongOrNull() ?: 0L
                     val snap = port.taskSnapshot(taskId) ?: throw ApiError(404, "task_not_found", "Task $taskId was not found")
-                    syncTaskLifecycle(snap)
-                    ok(taskDetailJson(snap, sinceSeq))
+                    val pending = if (approvalRelayAuthorized(req)) port.pendingApproval(taskId) else null
+                    syncTaskLifecycle(snap, pending?.action)
+                    val detail = taskDetailJson(snap, sinceSeq)
+                    if (pending == null) ok(detail) else sensitiveJson(buildJsonObject {
+                        detail.forEach { (name, value) -> put(name, value) }
+                        put("pending_approval", pending.toJson())
+                    })
                 }
                 "steer" -> handleSteer(req, taskId)
                 "plan" -> handlePlan(req, taskId)
@@ -330,6 +364,30 @@ class RemoteControlApi(
                     method(req, "POST")
                     val body = parseBody(req, setOf("text"))
                     actionResponse(port.answerTask(taskId, reqString(body, "text", 1_000)))
+                }
+                "approval-preview" -> {
+                    method(req, "POST")
+                    requireApprovalRelay(req)
+                    val body = parseBody(req, APPROVAL_FIELDS)
+                    val key = approvalKey(body)
+                    val png = port.approvalPreview(taskId, key)
+                        ?.takeIf { it.size in 8..MAX_APPROVAL_PNG && it.copyOf(8).contentEquals(PNG_HEADER) }
+                        ?: throw ApiError(409, "preview_unavailable", "No safe preview is available for this exact approval")
+                    sensitiveJson(buildJsonObject {
+                        put("mime", "image/png")
+                        put("image_base64", Base64.getEncoder().encodeToString(png))
+                    })
+                }
+                "approval-decision" -> {
+                    method(req, "POST")
+                    requireApprovalRelay(req)
+                    val body = parseBody(req, APPROVAL_FIELDS + "decision")
+                    val decision = when (reqString(body, "decision", 12)) {
+                        "continue" -> ControlApprovalDecision.CONTINUE
+                        "cancel" -> ControlApprovalDecision.CANCEL
+                        else -> throw ApiError(400, "invalid_argument", "decision must be continue or cancel")
+                    }
+                    actionResponse(port.decideApproval(taskId, approvalKey(body), decision))
                 }
                 "accept" -> handleAccept(req, taskId)
                 else -> throw ApiError(404, "not_found", "No such task action")
@@ -473,7 +531,7 @@ class RemoteControlApi(
         })
     }
 
-    private fun syncTaskLifecycle(snap: SupervisedTaskSnapshot) {
+    private fun syncTaskLifecycle(snap: SupervisedTaskSnapshot, pending: PendingAction? = null) {
         val strat = checkpoints.strategyFor(snap.taskId, snap.goal)
         val plan = store.planOf(snap.taskId)
         val failedAct = snap.evidence.lastOrNull { it.kind == "activity_failed" || it.kind == "tool_failed" }
@@ -483,7 +541,12 @@ class RemoteControlApi(
         }
         when (snap.wakeReason) {
             WakeReason.STUCK -> events.emit(snap.taskId, ControlEventType.TASK_STUCK, snap.status, snap.wakeDetail ?: "任务停滞或重复异常", snap.runId, idempotencyKey = "stuck:${snap.currentStep}:${snap.status}")
-            WakeReason.APPROVAL_NEEDED -> events.emit(snap.taskId, ControlEventType.APPROVAL_REQUIRED, "waiting_approval", snap.wakeDetail ?: "需机主在手机审批", snap.runId, idempotencyKey = "approval:${snap.currentStep}:${snap.status}")
+            WakeReason.APPROVAL_NEEDED -> {
+                if (pending != null) events.emit(snap.taskId, ControlEventType.APPROVAL_REQUIRED, "awaiting_human",
+                    "敏感操作已挂起：${pending.reason.name}", snap.runId, idempotencyKey = "hard-gate:${pending.id}")
+                else events.emit(snap.taskId, ControlEventType.APPROVAL_REQUIRED, "waiting_approval",
+                    snap.wakeDetail ?: "需机主在手机审批", snap.runId, idempotencyKey = "approval:${snap.currentStep}:${snap.status}")
+            }
             WakeReason.READY_TO_FINISH -> {
                 acceptance.evaluateReadiness(snap.taskId, snap, plan)
                 events.emit(snap.taskId, ControlEventType.READY_TO_FINISH, "verifying", "工作 AI 已完成初步执行，待验收证据确认", snap.runId, idempotencyKey = "ready:${snap.runId ?: snap.currentStep}")
@@ -549,6 +612,28 @@ class RemoteControlApi(
         is ControlActionResult.Rejected -> throw ApiError(r.status, r.code, r.message)
     }
 
+    // RelayClient assigns the unspecified source, never a caller-supplied header. Do not
+    // send screenshots or accept these decisions over the mini HTTP server on local LAN.
+    private fun approvalRelayAuthorized(req: HttpRequest) =
+        req.remote.isAnyLocalAddress && req.accessOwner?.matches(OWNER_HASH) == true
+
+    private fun requireApprovalRelay(req: HttpRequest) {
+        if (!approvalRelayAuthorized(req))
+            throw ApiError(403, "access_denied", "Full authenticated supervision relay required")
+    }
+
+    private fun approvalKey(body: JsonObject): ControlApprovalKey {
+        val id = reqString(body, "pending_id", 36)
+        val run = reqString(body, "run_id", 120)
+        val digest = reqString(body, "action_digest", 64)
+        if (!APPROVAL_UUID.matches(id) || !OWNER_HASH.matches(digest))
+            throw ApiError(400, "invalid_argument", "Invalid approval identity")
+        return ControlApprovalKey(id, run, digest)
+    }
+
+    private fun sensitiveJson(body: JsonObject) =
+        HttpResponse.json(200, body.toString(), mapOf("Cache-Control" to "private, no-store"))
+
     private fun method(req: HttpRequest, expected: String) {
         if (req.method != expected) wrongMethod(expected)
     }
@@ -604,6 +689,10 @@ class RemoteControlApi(
         const val PREFIX = "/api/v1/control"
         private val OWNER_HASH = Regex("[0-9a-f]{64}")
         private val ID = Regex("[A-Za-z0-9_-]{1,120}")
+        const val MAX_APPROVAL_PNG = 384 * 1024
+        private val APPROVAL_FIELDS = setOf("pending_id", "run_id", "action_digest")
+        private val APPROVAL_UUID = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+        private val PNG_HEADER = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
         private val GUIDANCE_ID = Regex("[A-Za-z0-9._-]{1,80}")
 
         fun owns(path: String): Boolean = path == PREFIX || path.startsWith("$PREFIX/")

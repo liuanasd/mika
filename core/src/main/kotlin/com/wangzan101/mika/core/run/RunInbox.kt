@@ -55,11 +55,11 @@ class RunInbox {
         is RunInput.Steer -> steer(input.messageId, input.text)
         is RunInput.Redirect -> steer(input.messageId, input.text)
         RunInput.Cancel -> cancel()
-        is RunInput.Answer -> if (closed) InputReceipt.Closed else
+        is RunInput.Answer -> if (closed || stopRequested) InputReceipt.Closed else
             if (handler?.answer(input.text, input.askId) == true) InputReceipt.Accepted else InputReceipt.NoPendingInteraction
-        is RunInput.Confirm -> if (closed) InputReceipt.Closed else
+        is RunInput.Confirm -> if (closed || stopRequested) InputReceipt.Closed else
             if (handler?.confirm(input.choice, input.askId) == true) InputReceipt.Accepted else InputReceipt.NoPendingInteraction
-        is RunInput.HandBack -> if (closed) InputReceipt.Closed else
+        is RunInput.HandBack -> if (closed || stopRequested) InputReceipt.Closed else
             if (handler?.handBack(input.result, input.askId) == true) InputReceipt.Accepted else InputReceipt.NoPendingInteraction
     }
 

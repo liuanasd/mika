@@ -78,7 +78,8 @@ class AndroidSupervisionPort(
                 is TaskState.Running -> state.narration ?: state.reason ?: state.note
                 is TaskState.Held -> state.reason.why.ifBlank { state.reason.code }
                 is TaskState.WaitingInput -> "等待机主或监督回答：${state.prompt}"
-                is TaskState.WaitingConfirmation -> "等待机主在手机确认：${state.request.app}"
+                is TaskState.WaitingConfirmation -> state.request.hardPending?.let { "敏感操作已挂起：${it.reason.name}" }
+                    ?: "等待机主在手机确认：${state.request.app}"
                 is TaskState.WaitingTakeover -> "等待机主在手机接管：${state.message.ifBlank { state.reason }}"
                 is TaskState.Succeeded -> state.answer
                 is TaskState.Failed -> state.reason
@@ -104,7 +105,8 @@ class AndroidSupervisionPort(
                 when (state) {
                     is TaskState.Held -> add(state.reason.why.ifBlank { state.reason.code })
                     is TaskState.WaitingInput -> add(state.prompt)
-                    is TaskState.WaitingConfirmation -> add("需机主在手机审批：${state.request.app}")
+                    is TaskState.WaitingConfirmation -> add(state.request.hardPending?.let { "等待机主处理：${it.reason.name}" }
+                        ?: "需机主在手机审批：${state.request.app}")
                     is TaskState.WaitingTakeover -> add(state.message.ifBlank { state.reason })
                     is TaskState.Failed -> add(state.reason)
                     else -> Unit

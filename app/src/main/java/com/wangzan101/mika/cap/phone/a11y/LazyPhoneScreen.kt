@@ -99,6 +99,7 @@ class LazyPhoneScreen(
     override suspend fun snapshot(): ScreenSnapshot = port?.snapshot() ?: empty()
     override suspend fun peek(): ScreenSnapshot = port?.peek() ?: empty()
     override suspend fun screenshotPng(): ByteArray? = port?.screenshotPng()
+    override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? = port?.screenshotForExternalModel(expected)
     override suspend fun readVisibleText(): List<VisibleTextLine>? = port?.readVisibleText()
     override suspend fun tapRef(ref: String, snapshotId: String) = port?.tapRef(ref, snapshotId) ?: NO_APP_OPEN
     override suspend fun tapXY(x: Int, y: Int) = port?.tapXY(x, y) ?: NO_APP_OPEN

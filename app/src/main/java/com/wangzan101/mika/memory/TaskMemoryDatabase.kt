@@ -120,6 +120,36 @@ internal class TaskMemoryDatabase(
             "successes DESC, failures ASC, selector ASC", "16",
         ).use { rows -> buildList { while (rows.moveToNext()) add(AppHint(rows.getString(0), rows.getInt(1), rows.getInt(2))) } }
 
+    /** Historical verified selectors are advisory only; they must be resolved on the current page. */
+    fun startupSelectors(app: String, version: String): List<String> = readableDatabase.rawQuery(
+        "SELECT selector FROM app_map WHERE app = ? AND app_version = ? AND failures < 2 " +
+            "GROUP BY selector ORDER BY SUM(successes) DESC, SUM(failures) ASC, selector ASC LIMIT 3",
+        arrayOf(app, version),
+    ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+
+    /**
+     * Replace only the derived subset, including forgotten entries. Encrypt before the transaction;
+     * an unavailable key leaves the previous rows untouched and the caller skips their injection.
+     */
+    fun replaceProjectedPreferences(scope: String, ordered: List<String>) {
+        require(OPAQUE.matches(scope))
+        if (ordered == readPreferences(scope, 0L, PROJECTION_SOURCE)) return
+        val encrypted = ordered.map { cipher.encrypt(it.toByteArray(Charsets.UTF_8)) }
+        transaction {
+            delete("user_pref", "scope = ? AND source = ?", arrayOf(scope, PROJECTION_SOURCE))
+            encrypted.forEachIndexed { index, value ->
+                val row = ContentValues().apply {
+                    put("scope", scope)
+                    put("pref_key", "$PROJECTION_SOURCE:${index.toString().padStart(2, '0')}")
+                    put("value_cipher", value)
+                    put("source", PROJECTION_SOURCE)
+                    put("confidence", 1.0)
+                }
+                insertOrThrow("user_pref", null, row)
+            }
+        }
+    }
+
     /** The caller derives the opaque idempotency key from the logical action, not the individual retry. */
     fun prepareAction(key: String, runId: String, kind: String, targetDigest: String, now: Long): Boolean {
         require(DIGEST.matches(key) && DIGEST.matches(targetDigest))
@@ -180,10 +210,16 @@ internal class TaskMemoryDatabase(
         check(writableDatabase.insertWithOnConflict("user_pref", null, row, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
-    fun scopedPreferences(scope: String, now: Long): List<String> = readableDatabase.query(
-        "user_pref", arrayOf("value_cipher"), "scope = ? AND (expires_at IS NULL OR expires_at > ?)",
-        arrayOf(scope, now.toString()), null, null, "confidence DESC, pref_key ASC", "16",
-    ).use { rows -> buildList { while (rows.moveToNext()) add(cipher.decrypt(rows.getBlob(0)).toString(Charsets.UTF_8)) } }
+    fun scopedPreferences(scope: String, now: Long): List<String> = readPreferences(scope, now, null)
+
+    private fun readPreferences(scope: String, now: Long, source: String?): List<String> {
+        val filter = if (source == null) "" else " AND source = ?"
+        val args = listOfNotNull(scope, now.toString(), source).toTypedArray()
+        return readableDatabase.query(
+            "user_pref", arrayOf("value_cipher"), "scope = ? AND (expires_at IS NULL OR expires_at > ?)$filter",
+            args, null, null, "confidence DESC, pref_key ASC", "16",
+        ).use { rows -> buildList { while (rows.moveToNext()) add(cipher.decrypt(rows.getBlob(0)).toString(Charsets.UTF_8)) } }
+    }
 
     /** Clear learned data. Keep opaque safety ledger tombstones so clearing memory cannot cause a replay. */
     fun clearLearnedData() = transaction {
@@ -204,6 +240,7 @@ internal class TaskMemoryDatabase(
     }
 
     private companion object {
+        const val PROJECTION_SOURCE = "memory_projection"
         const val MAP_WHERE = "app = ? AND app_version = ? AND page_sig = ? AND selector = ?"
         val DIGEST = Regex("[0-9a-f]{64}")
         val OPAQUE = Regex("[A-Za-z0-9_.:-]{1,128}")

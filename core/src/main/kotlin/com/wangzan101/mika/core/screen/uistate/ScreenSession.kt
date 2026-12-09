@@ -18,6 +18,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.math.roundToInt
+import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
+import com.wangzan101.mika.core.screen.vision.OnDemandVision
+import com.wangzan101.mika.core.screen.vision.OnDemandVisionRuntime
+import com.wangzan101.mika.core.screen.vision.SomAnnotator
+import com.wangzan101.mika.core.screen.vision.VisionStatus
+import com.wangzan101.mika.core.screen.vision.visionTrigger
 import com.wangzan101.mika.core.screen.vision.LocateRegistry
 import com.wangzan101.mika.core.screen.vision.Locator
 import com.wangzan101.mika.core.screen.vision.VisionService
@@ -78,11 +84,106 @@ internal class ScreenSession(
     val shots: Shots,
     vision: VisionService? = null,
     private val adaptiveVision: Boolean = false,
+    onDemandVision: OnDemandVisionRuntime? = null,
 ) {
     /** 手机模型结果按精简预算截断(优先保留可交互控件);网页沿用原有预算。 */
     private val modelElementsLimit get() = if (surface.id == "phone") PHONE_MAX_ELEMENTS else MAX_ELEMENTS
     val screen: ScreenPort get() = surface.screen
     private var textOnlyDepth = 0
+    private val visionRuntime = onDemandVision?.takeIf { surface.id == "phone" }
+    private val visualRouter = visionRuntime?.let { OnDemandVision(it) }
+    val usesOnDemandVision get() = visualRouter != null
+
+    /**
+     * One advisory lookup on an already registered snapshot. A match never dispatches a gesture.
+     * Explicitly declared image-only goals can require sight even when a similarly named element exists.
+     */
+    suspend fun visionLookup(
+        target: String,
+        label: String? = null,
+        expected: ScreenSnapshot? = null,
+        candidateCount: Int? = null,
+        imageContent: Boolean = false,
+        textActionFailed: Boolean = false,
+    ): JsonObject? {
+        val router = visualRouter ?: return null
+        val s = expected ?: lastSnapshot?.takeUnless { stale } ?: screenAttempt { snapshot() } ?: return null
+        if (lastSnapshot !== s || s.protected) return null
+        val exact = (label ?: target).trim().takeIf(String::isNotEmpty)?.let { wanted ->
+            s.elements.filter { !it.secret && it.name.trim().equals(wanted, ignoreCase = true) &&
+                (it.clickable || it.editable) && UiStates.DISABLED !in it.states }
+        }.orEmpty()
+        val unique = exact.singleOrNull()
+        if (unique != null && candidateCount == null && !textActionFailed && !imageContent) {
+            // A cached match must still describe the live page; this check never uses pixels.
+            val expectedSig = SensitiveActionRules.signature(s) ?: return null
+            val live = withTimeoutOrNull(1_200L) { peek() } ?: return null
+            if (lastSnapshot !== s || SensitiveActionRules.signature(live) != expectedSig) return null
+            return buildJsonObject {
+                put("found", true)
+                put("source", "elements")
+                put("ref", unique.ref)
+                put("snapshotId", s.snapshotId)
+                put("seen", unique.name)
+                put("x", normalize(unique.centerX, s.width)); put("y", normalize(unique.centerY, s.height))
+            }
+        }
+        val trigger = visionTrigger(
+            uniqueText = unique != null && candidateCount == null,
+            candidateCount = candidateCount ?: exact.size,
+            unlabeledIcon = s.elements.any { it.clickable && it.name.isBlank() } || treeBlind(s),
+            imageContent = imageContent,
+            textActionFailed = textActionFailed,
+        ) ?: return null
+        val sig = SensitiveActionRules.signature(s) ?: return null
+        if (!SensitiveActionRules.cloudCaptureAllowed(s) || SensitiveActionRules.classify(s, unique, null, target) != null) return null
+        suspend fun stillSafe(): Boolean {
+            if (lastSnapshot !== s || screen.isProtected()) return false
+            val beforeSend = peek() ?: return false
+            return lastSnapshot === s && SensitiveActionRules.signature(beforeSend) == sig &&
+                SensitiveActionRules.cloudCaptureAllowed(beforeSend)
+        }
+        var measured: JsonObject? = null
+        val answer = router.find(s.snapshotId, target, trigger, ::stillSafe,
+            capture = { screen.screenshotForExternalModel(s) },
+            candidates = { png ->
+                // Use the exact captured frame for visual icon detection, never fetch a second frame.
+                val icons = screenAttempt { screen.detectIconBoxes(png) }.orEmpty()
+                SomAnnotator.merge(s.elements, emptyList(), icons)
+            },
+            report = { capture, draw, api ->
+                measured = buildJsonObject {
+                    put("capture_ms", capture); put("som_draw_ms", draw); put("vlm_api_ms", api)
+                }
+            })
+        return buildJsonObject {
+            measured?.let { put("visionTiming", it) }
+            if (answer == null) {
+                put("found", false)
+                put("reason", "vision_unavailable_or_snapshot_used")
+                put("message", "Use the latest text tree or local OCR; do not immediately repeat the same visual request.")
+            } else {
+                val (match, boxes) = answer
+                val box = boxes.firstOrNull { it.id == match.id }
+                put("found", match.status == VisionStatus.MATCHED)
+                put("source", "som_vision")
+                put("snapshotId", s.snapshotId)
+                put("visionMatch", buildJsonObject {
+                    put("id", match.id?.let(::JsonPrimitive) ?: JsonNull)
+                    put("status", match.status.name); put("pageRelevance", match.pageRelevance); put("confidence", match.confidence)
+                })
+                if (box != null) {
+                    put("x", box.normCenterX); put("y", box.normCenterY)
+                    put("box", JsonArray(box.bounds.map(::JsonPrimitive)))
+                    box.ref?.takeIf { id -> s.elements.any { it.ref == id && (it.clickable || it.editable) } }?.let { put("ref", it) }
+                    put("unverified", true)
+                    put("note", "Advisory location only; verify the target and current page before acting.")
+                } else if (match.status == VisionStatus.NEED_SCROLL) {
+                    put("message", "No current element is available. Recheck the page and scroll only if that fits the task.")
+                }
+            }
+        }
+    }
 
     /** 复合手机命令内部只留文字与状态,图片需要时再由模型请求。 */
     suspend fun <T> textOnly(block: suspend () -> T): T {
@@ -112,7 +213,7 @@ internal class ScreenSession(
     val locatedInfo = mutableMapOf<String, Located>()
     /** 上次写操作之后看过 describe:这期间的坐标点击按看图得来的点对待。 */
     var described = false
-    val locator = vision?.let { Locator(screen, it, located, surface.family) }
+    val locator = vision?.takeUnless { usesOnDemandVision }?.let { Locator(screen, it, located, surface.family) }
     val tapBlacklist = TapBlacklist()
     var lastSomBoxes: List<com.wangzan101.mika.core.screen.vision.SomBox> = emptyList()
     private var lastVisualSnapshotId: String? = null
@@ -262,7 +363,7 @@ internal class ScreenSession(
     }
 
     suspend fun observe(withImage: Boolean, adaptiveImage: Boolean = false, recordFrame: Boolean = true): ToolExecution {
-        val wantPrefetchImage = textOnlyDepth == 0 && (withImage || adaptiveImage || (recordFrames && recordFrame))
+        val wantPrefetchImage = !usesOnDemandVision && textOnlyDepth == 0 && (withImage || adaptiveImage || (recordFrames && recordFrame))
         var captureDegraded = false
         var prefetchedImage: ByteArray? = null
         val s: ScreenSnapshot = if (wantPrefetchImage) {
@@ -305,7 +406,7 @@ internal class ScreenSession(
         val (tree, ocr, ocrStatus) = if (captureDegraded) TreeRead(TreeAdequacy.ofTree(s), null, null) else readTree(s)
         val surfaceOrPoor = surface.id == "phone" && !s.protected && s.captureError == null &&
             (tree.poor || com.wangzan101.mika.core.screen.vision.SomAnnotator.isSurfaceOrEmptyTree(s))
-        val icons = if (surfaceOrPoor) screenAttempt { screen.detectIconBoxes(prefetchedImage) }.orEmpty() else emptyList()
+        val icons = if (surfaceOrPoor && !usesOnDemandVision) screenAttempt { screen.detectIconBoxes(prefetchedImage) }.orEmpty() else emptyList()
         val somBoxes = if (surfaceOrPoor && (s.elements.isNotEmpty() || !ocr.isNullOrEmpty() || icons.isNotEmpty())) {
             com.wangzan101.mika.core.screen.vision.SomAnnotator.merge(s.elements, ocr.orEmpty(), icons)
         } else emptyList()
@@ -315,7 +416,7 @@ internal class ScreenSession(
             adaptiveImage && tree.poor -> tree.reason
             else -> null
         }
-        val sendImage = withImage || imageReason != null || captureDegraded
+        val sendImage = !usesOnDemandVision && (withImage || imageReason != null || captureDegraded)
         stabilizer?.latest?.let { shown = it; chain.clear(); chain += it.snapshotId }
         val seen = interfaceRead(s, ocr.orEmpty(), somBoxes)
         val (elements, hidden) = if (surface.id == "phone") {
@@ -365,11 +466,12 @@ internal class ScreenSession(
         }
         // 受保护或持续全黑的帧都不给视觉模型;后者仍保留可读控件供降级操作。
         val needFrame = (sendImage && textOnlyDepth == 0) || (recordFrames && recordFrame && textOnlyDepth == 0)
-        val png = if (needFrame && !s.protected && s.captureError == null) {
+        val png = if (needFrame && !s.protected && s.captureError == null &&
+            (!usesOnDemandVision || SensitiveActionRules.cloudCaptureAllowed(s))) {
             prefetchedImage ?: withTimeoutOrNull(CAPTURE_TIMEOUT_MS) { screenAttempt { screen.screenshotPng() } }
         } else null
         // 只有主模型能看图才留图；付款页和普通页面按同一规则处理
-        val kept = png?.takeIf { visionEnabled || captureDegraded }
+        val kept = png?.takeIf { !usesOnDemandVision && (visionEnabled || captureDegraded) }
         shots.remember(Recall(shotId, shots.step, s.packageName, kept, observationText(s, ocr.orEmpty(), somBoxes)))
         val rawImage = png.takeIf { sendImage }
         val image = if (rawImage != null && somBoxes.isNotEmpty()) {
@@ -392,12 +494,13 @@ internal class ScreenSession(
         screenAttempt {
             screen.checkAppAccess()
             val s = screen.peek()
-            if (s.protected || !s.hasWindow || screen.isProtected()) null else screen.screenshotPng()
+            if (s.protected || !s.hasWindow || screen.isProtected() ||
+                (usesOnDemandVision && !SensitiveActionRules.cloudCaptureAllowed(s))) null else screen.screenshotPng()
         }
     }
 
     suspend fun currentFrame(): Pair<ByteArray, Int>? {
-        if (!visionEnabled) return null
+        if (usesOnDemandVision || !visionEnabled) return null
         val s = screenAttempt { screen.peek() } ?: return null
         if (s.protected || s.captureError != null) return null
         if (s.packageName == null && s.elements.isEmpty() && !s.hasWindow) return null
@@ -415,7 +518,7 @@ internal class ScreenSession(
         if (!visionEnabled && !adaptiveVision) return null
         val peeked = screenAttempt { screen.peek() } ?: return null
         if (peeked.packageName == null && peeked.elements.isEmpty() && !peeked.hasWindow) return null
-        if (textOnlyDepth > 0) {
+        if (usesOnDemandVision || textOnlyDepth > 0) {
             val obs = screenAttempt { observe(withImage = false, recordFrame = false) } ?: return null
             val shotId = (obs.content["screenshotId"] as? JsonPrimitive)?.content?.toIntOrNull() ?: return null
             return ToolDispatcher.Glance(JsonObject(obs.content - "ok"), null, shotId, obs.observations)
@@ -504,11 +607,12 @@ internal class ScreenSession(
         val read = if (lastRead() != text) interfaceRead(s, ocr.orEmpty()) else null
         // 和 observe 同样的规则:不可用画面不截;只有主模型能看图才留图回看
         val imageReason = if (adaptiveVision && visionEnabled && tree.poor) tree.reason else null
-        val sendImage = visionEnabled && (!adaptiveVision || imageReason != null)
-        val png = if ((recordFrames || sendImage) && textOnlyDepth == 0 && !s.protected && s.captureError == null) {
+        val sendImage = !usesOnDemandVision && visionEnabled && (!adaptiveVision || imageReason != null)
+        val png = if ((recordFrames || sendImage) && textOnlyDepth == 0 && !s.protected && s.captureError == null &&
+            (!usesOnDemandVision || SensitiveActionRules.cloudCaptureAllowed(s))) {
             screenAttempt { screen.screenshotPng() }
         } else null
-        val kept = png?.takeIf { visionEnabled }
+        val kept = png?.takeIf { !usesOnDemandVision && visionEnabled }
         shots.remember(Recall(shotId, shots.step, s.packageName, kept, text))
         // 旧模式总附画面；分级模式只在元素明显不足时附画面。
         val attach = kept?.takeIf { sendImage && r.images.isEmpty() }
@@ -641,7 +745,19 @@ internal class ScreenSession(
                 com.wangzan101.mika.core.screen.PageDelta(it.added, it.removed, it.moved, it.edited, it.toggled, it.focusMoved)
             })
         }
-        return r.with(content = content, changed = changed, phoneUiSignatures = signatures.takeUnless { changed }, phoneStateDiff = stateDiff)
+        val visual = target?.name?.takeIf { it.isNotBlank() && usesOnDemandVision && !changed && verifiedAfter != null &&
+            verb == Verb.Tap && !target.secret }?.let { label ->
+            val latest = lastSnapshot?.takeIf { SensitiveActionRules.signature(it) == SensitiveActionRules.signature(verifiedAfter) }
+                ?: screenAttempt { snapshot(internal = true) }
+            if (latest != null && SensitiveActionRules.signature(latest) == SensitiveActionRules.signature(verifiedAfter))
+                visionLookup(label, label, expected = latest, textActionFailed = true)
+            else null
+        }
+        val enriched = visual?.let { sight ->
+            JsonObject(content + ("visionFallback" to JsonObject(sight - "visionTiming")))
+        } ?: content
+        val trace = visual?.get("visionTiming")?.let { JsonObject(r.record + ("visionTiming" to it)) } ?: r.record
+        return r.with(content = enriched, record = trace, changed = changed, phoneUiSignatures = signatures.takeUnless { changed }, phoneStateDiff = stateDiff)
     }
 
     /** 最近一次读屏判的树够不够用;判效果时据此说「看不出变化」还是「没点上」。 */
@@ -711,7 +827,8 @@ internal class ScreenSession(
      */
     private suspend fun visibleText(s: ScreenSnapshot, waitMs: Long): Pair<List<VisibleTextLine>?, String?> {
         val canReadGameOrAppFrame = s.hasWindow || s.unreadableApp != null || s.packageName != null
-        if (surface.id != "phone" || s.protected || s.captureError != null || !canReadGameOrAppFrame) return null to null
+        if (surface.id != "phone" || s.protected || s.captureError != null || !canReadGameOrAppFrame ||
+            (usesOnDemandVision && !SensitiveActionRules.cloudCaptureAllowed(s))) return null to null
         var timedOut = true
         val raw = try {
             withTimeoutOrNull(waitMs) { screen.readVisibleText().also { timedOut = false } }
@@ -735,9 +852,9 @@ internal class ScreenSession(
         somBoxes.isNotEmpty() && tree.reason == "surface_or_empty_tree" ->
             "SurfaceView UI tree supplemented by on-device OCR + SoM (${somBoxes.size} clickable boxes in somElements/somText). Tap directly via phone_tap(x=..., y=...) or phone_tap(somId=ID); follow the normal confirmation and safety rules."
         quality(tree) == null -> null
-        ocrStatus != null && locator != null -> Feedback.format("tree_poor.no_text.visual", "ocr" to ocrStatus)
+        ocrStatus != null && (locator != null || usesOnDemandVision) -> Feedback.format("tree_poor.no_text.visual", "ocr" to ocrStatus)
         ocrStatus != null -> Feedback.format("tree_poor.no_text", "ocr" to ocrStatus)
-        locator != null -> Feedback.format("tree_poor.visual", "tree_poor" to Feedback["tree_poor"])
+        (locator != null || usesOnDemandVision) -> Feedback.format("tree_poor.visual", "tree_poor" to Feedback["tree_poor"])
         else -> Feedback["tree_poor"]
     }
 
@@ -747,7 +864,7 @@ internal class ScreenSession(
      */
     suspend fun freshLook(withImage: Boolean, extra: (suspend () -> Observation?)? = null): Look {
         val s = screenAttempt { screen.snapshot() }
-        val png = if (withImage && s != null && !s.protected && s.captureError == null) {
+        val png = if (withImage && !usesOnDemandVision && s != null && !s.protected && s.captureError == null) {
             screenAttempt { screen.screenshotPng() }
         } else null
         // 树不够用时照样读屏上文字:核查要看的是屏上写着什么

@@ -94,6 +94,7 @@ class AppAccessScreenPort(
     override suspend fun snapshot() = observed { inner.snapshot() }
     override suspend fun peek() = observed { inner.peek() }
     override suspend fun screenshotPng() = checked { inner.screenshotPng() }
+    override suspend fun screenshotForExternalModel(expected: ScreenSnapshot) = checked { inner.screenshotForExternalModel(expected) }
     override suspend fun readVisibleText() = checked { inner.readVisibleText() }
     override suspend fun frameGrid() = checked { inner.frameGrid() }
     override suspend fun detectIconBoxes(png: ByteArray?) = checked { inner.detectIconBoxes(png) }

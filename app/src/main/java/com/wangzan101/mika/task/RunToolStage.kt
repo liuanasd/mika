@@ -64,6 +64,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
     val runSpec = pr.runSpec
     val pendingActionsDir = File(service.noBackupFilesDir, "pending-actions")
     val taskGate = requireNotNull(gate)
+    if (!conditionCheck) taskGate.attachApprovalPreview(privatePhone)
     val sensitiveJournal = object : com.wangzan101.mika.core.safety.gate.SensitiveActionJournal {
         override suspend fun claim(runId: String, kind: com.wangzan101.mika.core.safety.gate.SensitiveReason,
             targetDigest: String): String? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -162,6 +163,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
                 sink.event(RunEvent.State(System.currentTimeMillis(), "vision_fallback", "${from.name} -> ${to.name}"))
             })
         },
+        onDemandVision = runtimeOnDemandVision(sink).takeUnless { conditionCheck },
         smsLogin = if (provenance.origin == RunOrigin.Ui && !conditionCheck && !runSpec.readOnly) {
             com.wangzan101.mika.cap.phone.sms.AndroidSmsLogin(service, phoneServices.smsLogin, appAccess,
                 accessedPhone, privatePhone) { phone?.screen }.also { smsLogin = it }

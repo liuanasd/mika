@@ -53,6 +53,39 @@ class ContextCompressorTest {
         assertTrue(uncalibrated(sent(16_000)) < uncalibrated(history))
     }
 
+    @Test fun androidEpochReachesTheModelWithoutRewritingItsSystemPrefix() = runTest {
+        val all = head + taps(20)
+        fun h(n: Int) = all.take(head.size + 2 * n)
+        val prefix = "stable startup memory marker"
+        val transport = FakeModel(answerReply("before"), answerReply("after"), answerReply("following"), contextTokens = 128_000)
+        val caller = ModelCaller(
+            transport, toolDispatcher(FakeScreen()), null, SpeedFlags(epochCompaction = true),
+            RetryPolicy.NONE, {}, { 0 },
+        )
+        caller.reset(prefix)
+        caller.ask(h(17), emptyList(), step = 18)
+        caller.ask(h(18), emptyList(), step = 19)
+        caller.ask(h(19), emptyList(), step = 20)
+        val before = transport.requests[0]
+        val boundary = transport.requests[1]
+        val following = transport.requests[2]
+        assertEquals(h(17), before)
+        assertEquals(head, boundary.take(head.size))
+        assertEquals(12, toolRounds(boundary))
+        assertEquals(boundary + h(19).takeLast(2), following)
+        assertEquals(prefix, caller.systemPrompt)
+    }
+
+    @Test fun epochCadenceReopensAfterResetAndFoldsOnlyAtBoundaries() {
+        val all = head + taps(40)
+        fun h(n: Int) = all.take(head.size + 2 * n)
+        val c = ContextCompressor(TOOLS, epochSteps = 18)
+        val folded = (1..40).filter { n -> c.compress(h(n), 1_000_000, completedSteps = n).rewritten }
+        assertEquals(listOf(18, 36), folded)
+        c.forget()
+        assertTrue(c.compress(h(18), 1_000_000, completedSteps = 18).rewritten)
+    }
+
     @Test fun overflowUsesTheTargetForTheSameModelOverride() {
         // 32K 窗口，自动目标 12K；手填 16K 触发时目标为 10K。
         val user = Message(Role.User, listOf(Part.Text("x".repeat(26_000))), Author.User)

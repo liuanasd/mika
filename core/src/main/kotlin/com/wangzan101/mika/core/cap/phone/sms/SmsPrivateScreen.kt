@@ -57,6 +57,11 @@ class SmsPrivateScreen(private val inner: ScreenPort) : ScreenPort by inner, Aut
     override suspend fun snapshot() = if (privateLogin) hidden() else sanitize(inner.snapshot())
     override suspend fun peek() = if (privateLogin) hidden() else sanitize(inner.peek())
     override suspend fun screenshotPng() = if (imagesPrivate) null else inner.screenshotPng()
+    override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? {
+        if (imagesPrivate) return null
+        val frame = inner.screenshotForExternalModel(expected)
+        return frame.takeUnless { imagesPrivate }
+    }
     override suspend fun readVisibleText() = if (privateLogin) null else inner.readVisibleText()?.map { it.copy(text = redact(it.text)) }
     override suspend fun frameGrid() = if (imagesPrivate) null else inner.frameGrid()
     override suspend fun checkScreen() = if (imagesPrivate) null else inner.checkScreen()

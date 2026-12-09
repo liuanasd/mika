@@ -15,6 +15,7 @@ import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
 import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.safety.gate.Irreversible
 import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
+import com.wangzan101.mika.core.safety.guard.BranchStop
 import com.wangzan101.mika.core.safety.guard.DIAGNOSTIC_VERBS
 import com.wangzan101.mika.core.safety.guard.GuardVerdict
 import com.wangzan101.mika.core.safety.guard.OperationGuards
@@ -27,9 +28,11 @@ import com.wangzan101.mika.core.run.record.Redactor
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.learn.replay.Anchors
 import com.wangzan101.mika.core.learn.replay.effectiveWrite
+import com.wangzan101.mika.core.screen.uistate.BackAffordance
 import com.wangzan101.mika.core.screen.uistate.Described
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.screen.uistate.interfaces
+import com.wangzan101.mika.core.screen.uistate.fuseSignature
 import com.wangzan101.mika.core.tool.ActionPass
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.ToolExecution
@@ -56,6 +59,7 @@ import com.wangzan101.mika.core.capability.Paced
 
 internal const val PHONE_ACTION_CAP_MS = 50_000L
 private const val PHONE_CHILD_ACTION_CAP_MS = 15_000L
+private val ROLLBACK_ARGS = buildJsonObject { put("key", "KEYCODE_BACK") }
 
 private val BOUNDED_PHONE_VERBS = setOf(
     Verb.Collect, Verb.PhoneFind, Verb.Scroll, Verb.Swipe, Verb.Tap, Verb.TypeText, Verb.Query, Verb.ListElements,
@@ -93,6 +97,55 @@ class ActionExecutor(
     private val exploration = explorationStepLimit?.let { com.wangzan101.mika.core.safety.guard.BranchExplorer(it) }
     internal val explorationStop get() = exploration?.stop
     internal fun resumeExploration() { exploration?.startAlternative() }
+    /** Recover through guarded, exact Back key dispatch, not the phone_back coordinate fallback. */
+    internal suspend fun returnToCheckpoint(step: Int): Boolean {
+        val path = exploration ?: return false
+        if (path.atCheckpoint) {
+            path.startAlternative()
+            return true
+        }
+        if (!path.canReturn) return false
+        while (true) {
+            val expected = path.currentSignature ?: return false
+            if (!path.reserveBack(expected, reversible = true)) return false
+            var diff: com.wangzan101.mika.core.screen.StateDiff? = null
+            try {
+                val outcome = withTimeoutOrNull(12_000L) {
+                    run(Part.ToolCall("checkpoint-back-$step-${path.remainingSteps}", "phone_press_key",
+                        ROLLBACK_ARGS.toString()), Origin.Rollback(step, expected))
+                }
+                diff = (outcome as? ActionOutcome.Ran)?.exec?.takeIf { it.content["ok"] == JsonPrimitive(true) }?.phoneStateDiff
+            } finally {
+                path.finishBack(diff)
+            }
+            if (path.stop == null) return true
+            if (path.stop == BranchStop.CheckpointLost || path.stop == BranchStop.GlobalBudget || sensitiveCancelled) return false
+        }
+    }
+
+    private suspend fun checkpointScreen(): ScreenSnapshot? =
+        withTimeoutOrNull(2_000L) { tools.interfaces.peek() }?.takeIf {
+            it.fuseSignature() != null && SensitiveActionRules.cloudCaptureAllowed(it) &&
+                it.elements.none { e -> e.editable || e.secret }
+        }
+
+    /** An explicit readable tree navigation target is required. Coordinate/vision-only or generic taps are not evidence. */
+    private suspend fun navigationStart(verb: Verb?, call: Part.ToolCall, args: JsonObject): ScreenSnapshot? {
+        if (verb != Verb.Tap || args["ref"] == null ||
+            (args["clicks"] as? JsonPrimitive)?.content.let { it != null && it != "1" }) return null
+        val target = tools.interfaces.actionTarget(tools.declared(call.name), args)
+        if (target.bySight) return null
+        val live = checkpointScreen() ?: return null
+        val saved = target.aimed ?: return null
+        if (live.fuseSignature() != saved.fuseSignature()) return null
+        val element = ClassifiedRisk.target(verb, target.args, saved) ?: return null
+        return live.takeIf {
+            element.clickable && !element.editable && element.role.lowercase() in setOf("link", "listitem", "menuitem") &&
+                IrreversibleDetector.classify(tools.gateTarget(call.name), target.args, saved, live) == null &&
+                SensitiveActionRules.classify(live, element, null, element.name) == null
+        }
+    }
+
     private val phoneUiFuse = com.wangzan101.mika.core.safety.guard.PhoneUiFuse()
     internal var sensitiveCancelled: Boolean = false
         private set
@@ -126,6 +179,10 @@ class ActionExecutor(
 
     private suspend fun runAutomatic(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
         if (sensitiveCancelled) return ActionOutcome.Cancelled(emptyList())
+        if (origin is Origin.Rollback &&
+            (call.name != "phone_press_key" || parseArgs(call.argsJson) != ROLLBACK_ARGS)) {
+            return ActionOutcome.Refused("checkpoint_command_invalid", failCode("checkpoint_command_invalid").content, emptyList())
+        }
         if (uiFuseTripped && tools.writesScreen(call.name)) {
             val content = buildJsonObject {
                 put("ok", false); put("error", "guard_stopped"); put("executed", false)
@@ -145,7 +202,7 @@ class ActionExecutor(
         }
         // 之后的关卡、判定都按这次调用的那块屏(到这次调用结束)
         val branch = exploration?.takeIf {
-            !offScreen && tools.writesScreen(call.name) && !tools.composite(call.name) && tools.surfaceOf(call.name) == "phone"
+            origin !is Origin.Rollback && !offScreen && tools.writesScreen(call.name) && !tools.composite(call.name) && tools.surfaceOf(call.name) == "phone"
         }
         if (branch != null && !branch.reserve()) {
             val content = buildJsonObject {
@@ -158,12 +215,26 @@ class ActionExecutor(
             recorder.result(origin.step, call.name, verb, content, content, null, null, 0, origin.policy.source, call.id)
             return ActionOutcome.Refused("exploration_stopped", content, emptyList())
         }
+        if (origin !is Origin.Rollback && branch == null && !tools.composite(call.name) &&
+            tools.declaredRisk(call.name).let { it == Risk.External || it == Risk.Write }) exploration?.invalidatePath()
         var diff: com.wangzan101.mika.core.screen.StateDiff? = null
+        var navigation: ScreenSnapshot? = null
+        var reversible = false
         tools.aim(call.name, args)
         try {
-            return aimed(call, origin, followUp, reads, args, offScreen, verb).also { result ->
+            return aimed(call, origin, followUp, reads, args, offScreen, verb,
+                navigation = if (branch == null || verb != Verb.Tap) null else { before -> navigation = before }).also { result ->
                 val execution = (result as? ActionOutcome.Ran)?.exec
                 diff = execution?.takeIf { it.content["ok"] == JsonPrimitive(true) }?.phoneStateDiff
+                val before = navigation
+                val edge = diff
+                if (before != null && edge != null && edge.stateChanged && edge.beforeSig == before.fuseSignature() &&
+                    execution?.content?.get("softRelocated") != JsonPrimitive(true) &&
+                    execution?.content?.get("relocated") != JsonPrimitive(true)) {
+                    val after = checkpointScreen()
+                    reversible = after != null && after.packageName == before.packageName && after.fuseSignature() == edge.afterSig &&
+                        BackAffordance.explicit(after.elements)
+                }
             }
         } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
             val content = buildJsonObject {
@@ -176,13 +247,14 @@ class ActionExecutor(
             return ActionOutcome.Refused(e.code, content, emptyList())
         } finally {
             // 成功与否由分发器记;这里只结束这一层
-            branch?.complete(diff)
+            branch?.complete(diff, reversible)
             tools.release(false)
         }
     }
 
     private suspend fun aimed(
         given: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?, givenArgs: JsonObject, offScreen: Boolean, verb: Verb?,
+        navigation: ((ScreenSnapshot?) -> Unit)? = null,
     ): ActionOutcome {
         if (isSteerPending()) {
             return ran(Step(given, givenArgs, origin, emptyList(), writing = false, offScreen, verb, null, followUp, reads, preset = failCode(SKIPPED_FOR_NEW_MESSAGE)))
@@ -308,7 +380,8 @@ class ActionExecutor(
         // 改动屏幕的动作:按这块屏的能力的节奏先停一会儿(App 里见 AppDwell),单步、一批里的每一步都在这里停;
         // 组合动作(脚本)本身不停,里面的每一步经这里各自停。到了屏数上限、停留中用户插了话就不做
         val screenPaced = writing && !offScreen && !tools.composite(call.name)
-        val dwelt = if (screenPaced) tools.beforeWrite(call.name, outward = site != null) else Paced.NONE
+        // The normal dwell policy may insert an idle scroll. Recovery must perform only the one reserved BACK.
+        val dwelt = if (screenPaced && origin !is Origin.Rollback) tools.beforeWrite(call.name, outward = site != null) else Paced.NONE
         dwelt.stop?.let { stop ->
             return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = stop, pacedMs = paced + dwelt.waitMs))
         }
@@ -353,6 +426,17 @@ class ActionExecutor(
         var done = false
         try {
             suspend fun runVerified(): ActionOutcome {
+                if (origin is Origin.Rollback) {
+                    val live = checkpointScreen()
+                    if (isSteerPending() || live == null || live.fuseSignature() != origin.expectedSignature ||
+                        !BackAffordance.explicit(live.elements)) {
+                        return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads,
+                            preset = failCode("checkpoint_changed")))
+                    }
+                }
+                if (navigation != null && hardReason == null && site == null && d == Decision.Clear) {
+                    navigation(navigationStart(verb, call, args))
+                }
                 // Persistence can suspend. Verify again after the WAL claim and with automatic screen
                 // control acquired, before dispatching anything. An abandoned claim stays non-replayable.
                 if (approvedSig != null &&
@@ -365,7 +449,7 @@ class ActionExecutor(
                 }
                 return ran(step)
             }
-            val outcome = if (policy.actionCapMs == null && approvedSig == null) ran(step) else {
+            val outcome = if (policy.actionCapMs == null && approvedSig == null && origin !is Origin.Rollback && navigation == null) ran(step) else {
                 // 先在可取消区取得执行权，再保护脚本动作与记录；不能在 NonCancellable 内等人工交回。
                 tools.withScreenControl(call.name, successful = {
                     it is ActionOutcome.Ran && it.exec.content["ok"] != JsonPrimitive(false)

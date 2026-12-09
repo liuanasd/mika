@@ -128,6 +128,7 @@ internal class RunMemory(
     val mistakeIds: List<String> = emptyList(),
     val mistakePromptText: String? = null,
     val reusedTaskMemoryText: String? = null,
+    val genericStartupMemory: String? = null,
 )
 
 internal class RunPrompt(val userScreens: UserScreenSource, val basePrompt: String, val personaLabel: String?, val runSpec: RunSpec)

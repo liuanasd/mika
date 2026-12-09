@@ -20,12 +20,14 @@ import com.wangzan101.mika.core.screen.vision.ScreenUnavailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import com.wangzan101.mika.core.screen.uistate.described
 import com.wangzan101.mika.core.screen.uistate.locatedInfo
 import com.wangzan101.mika.core.screen.uistate.locator
 import com.wangzan101.mika.core.screen.uistate.session
+import com.wangzan101.mika.core.screen.uistate.sessions
 
 /** 看图类工具:要设置里有看图模型(视觉角色)才提供,和主模型能不能看图无关。 */
 internal class Describe(f: ScreenFamily) : ScreenTool(f, "describe") {
@@ -40,11 +42,17 @@ internal class Describe(f: ScreenFamily) : ScreenTool(f, "describe") {
             "reason" to str("Why the element list is not enough, 1-300 characters."),
         ), listOf("task", "reason")) }
 
-    override fun usable(ctx: ToolContext) = ctx.config.vision != null
+    override fun usable(ctx: ToolContext) = ctx.sessions[family.id]?.usesOnDemandVision == true || ctx.config.vision != null
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val task = a.str("task", max = 1000)!!
         a.str("reason", max = 300)
+        if (ctx.session.usesOnDemandVision) {
+            val sight = ctx.session.visionLookup(task, imageContent = true) ?: return fail(
+                "vision_unavailable", "Use the current text tree or local OCR. This page could not be safely inspected visually.")
+            ctx.described = sight["found"] == JsonPrimitive(true)
+            return routedVision(sight)
+        }
         if (ctx.config.vision?.circuitOpen == true) {
             return fail(
                 "vision_circuit_open",
@@ -92,11 +100,21 @@ internal class FindVisually(f: ScreenFamily) : ScreenTool(f, "find_visually") {
             "text" to str("The element's exact on-screen label, if it has one. 1-60 characters."),
         ), listOf("target")) }
 
-    override fun usable(ctx: ToolContext) = ctx.config.vision != null
+    override fun usable(ctx: ToolContext) = ctx.sessions[family.id]?.usesOnDemandVision == true || ctx.config.vision != null
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val target = a.str("target", max = 120)!!
         val text = a.str("text", max = 60)
+        if (ctx.session.usesOnDemandVision) {
+            val sight = ctx.session.visionLookup(target, text)
+            if (sight?.get("source") == JsonPrimitive("som_vision") && sight["found"] == JsonPrimitive(true)) ctx.described = true
+            return if (sight != null) routedVision(sight)
+            else ok {
+                put("found", false)
+                put("reason", "vision_not_needed_or_not_safe")
+                put("message", "Use the current text tree/OCR. If resolving this task truly requires image content, request a visual description.")
+            }
+        }
         return when (val r = ctx.locator!!.locate(target, text?.trim(), allowRemoteVision = !ctx.session.hasFreshSomScreen())) {
             is LocateResult.NotFound -> ok { put("found", false); put("reason", r.reason); put("message", r.message) }
             is LocateResult.Found -> {
@@ -113,4 +131,10 @@ internal class FindVisually(f: ScreenFamily) : ScreenTool(f, "find_visually") {
             }
         }
     }
+}
+
+/** Stage timings go to the run record, not the model's next prompt. */
+private fun routedVision(sight: JsonObject): ToolExecution {
+    val record = sight["visionTiming"]?.let { JsonObject(mapOf("visionTiming" to it)) } ?: JsonObject(emptyMap())
+    return ToolExecution(JsonObject(mapOf("ok" to JsonPrimitive(true)) + (sight - "visionTiming")), record = record)
 }

@@ -194,6 +194,7 @@ class AndroidScreen(
     internal fun foregroundTaskPackage(): String? = capture.foregroundTaskPackage()
     fun foregroundApps(): Flow<TargetApp> = capture.foregroundApps()
     override suspend fun screenshotPng(): ByteArray? = StepTimer.measure(StepTimer.Part.Shot) { capture.screenshotPng() }
+    override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? = capture.externalSafeFrame(expected)
     internal fun frameServable(): Boolean = capture.frameServable()
     internal suspend fun awaitFrameAfter(startedAt: Long) = capture.awaitFrameAfter(startedAt)
     override suspend fun readVisibleText(): List<VisibleTextLine>? = StepTimer.measure(StepTimer.Part.Ocr) { capture.readVisibleText() }

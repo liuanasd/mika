@@ -147,6 +147,23 @@ class RunContractTest {
         assertTrue(events.any { it is RunEvent.TaskEnded && it.outcome == "cancelled" })
     }
 
+    @Test fun stopCancelsInFlightPhoneReadBeforeTheRunReportsCancelled() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val screen = object : com.wangzan101.mika.core.screen.uistate.ScreenPort by FakeScreen() {
+            override suspend fun snapshot(): com.wangzan101.mika.core.screen.uistate.ScreenSnapshot {
+                started.complete(Unit)
+                try { awaitCancellation() } finally { cancelled.complete(Unit) }
+            }
+        }
+        val observe = ModelReply(listOf(Part.ToolCall("read", "phone_observe", "{}")), StopReason.ToolUse, null)
+        val handle = AgentLoop(FakeModel(observe), toolDispatcher(screen), "BASE").start(this, spec())
+        started.await()
+        assertEquals(InputReceipt.Accepted, handle.cancel())
+        assertEquals(TaskState.Cancelled, handle.await())
+        assertTrue(cancelled.isCompleted)
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test fun channelAnswerMustNameTheQuestionItRepliesTo() = runTest {
         val asking = ModelReply(listOf(Part.ToolCall("ask", "ask_user", """{"prompt":"哪一个?"}""")), StopReason.ToolUse, null)

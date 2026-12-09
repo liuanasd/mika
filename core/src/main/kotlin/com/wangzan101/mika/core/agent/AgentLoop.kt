@@ -573,17 +573,26 @@ class AgentLoop(
             return finalTurn(task, history, offer.current, maxSteps + 1, labels, place, recorder, facts(), inbox, progress)
         }
 
-        private fun handleExplorationStop(step: Int): TaskState? {
+        private suspend fun handleExplorationStop(step: Int): TaskState? {
             val stop = executor.explorationStop ?: return null
             emit(RunEvent.State(now(), "phone_exploration_stop", "step=$step reason=${stop.name}"))
             val advice = when (stop) {
                 com.wangzan101.mika.core.safety.guard.BranchStop.GlobalBudget ->
                     return TaskState.Failed("Phone exploration reached the task action budget.", FailKind.Guard)
-                com.wangzan101.mika.core.safety.guard.BranchStop.Cycle ->
-                    "This branch returned to the page from two transitions ago. Read the current page and choose a different route; do not repeat this path."
-                else -> "This branch stopped at its safety limit. Verify the page before choosing a different route; do not replay prior actions."
+                com.wangzan101.mika.core.safety.guard.BranchStop.CheckpointLost ->
+                    return TaskState.Failed("The phone checkpoint could not be verified; no more Back actions were attempted.", FailKind.Guard)
+                com.wangzan101.mika.core.safety.guard.BranchStop.BranchBudget,
+                com.wangzan101.mika.core.safety.guard.BranchStop.Cycle -> {
+                    if (!executor.returnToCheckpoint(step)) {
+                        if (executor.sensitiveCancelled) return TaskState.Cancelled
+                        emit(RunEvent.State(now(), "phone_exploration_back_failed", "step=$step"))
+                        return TaskState.Failed("The phone branch could not safely return to its checkpoint. Inspect the current page before continuing.", FailKind.Guard)
+                    }
+                    "The phone is at the verified exploration checkpoint. Read the current page and choose a different route; do not repeat the stopped path."
+                }
+                com.wangzan101.mika.core.safety.guard.BranchStop.NoChange ->
+                    return pauseUiFuse(step)
             }
-            executor.resumeExploration()
             track.markRecovery()
             history += ctx.notice("phone_exploration_stop", advice)
             return null

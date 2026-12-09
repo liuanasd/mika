@@ -129,7 +129,12 @@ class HttpMcpEndpoint private constructor(
             put("method", method)
             put("params", params)
         }
-        val response = post(body.toString())
+        val response = try {
+            post(body.toString())
+        } catch (e: CancellationException) {
+            if (method == "tools/call") notifyCancelled(id)
+            throw e
+        }
         if (response.code !in 200..299) throw McpClientException("MCP server returned HTTP ${response.code} for $method")
         val message = parseMessages(response.body).firstOrNull { it.matchesId(id) }
             ?: throw McpClientException("MCP server returned no response for $method")
@@ -141,18 +146,37 @@ class HttpMcpEndpoint private constructor(
         return message["result"] as? JsonObject ?: throw McpClientException("MCP server returned no result for $method")
     }
 
-    private suspend fun post(body: String): RawResponse {
+    private fun notifyCancelled(id: Long) {
+        // The underlying HTTP call is already cancelled. Tell a cooperative remote server to
+        // stop its side too; never retry a tool or let an unresponsive server delay teardown.
+        val cancellation = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", "notifications/cancelled")
+            putJsonObject("params") { put("requestId", id); put("reason", "Task cancelled") }
+        }
+        runCatching {
+            val request = postRequest(cancellation.toString())
+            client.newCall(request).also { it.timeout().timeout(2, TimeUnit.SECONDS) }.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = Unit
+                override fun onResponse(call: Call, response: Response) = response.close()
+            })
+        }
+    }
+
+    private fun postRequest(body: String): Request {
         val builder = Request.Builder().url(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", protocolVersion)
         sessionId?.let { builder.header("MCP-Session-Id", it) }
         headers.forEach { (k, v) -> if (!k.equals("Content-Type", true) && !k.equals("Accept", true)) builder.header(k, v) }
-        val request = builder.post(body.toRequestBody(JSON_MEDIA)).build()
-        return client.newCall(request).awaitBody(timeoutSec) { response ->
+        return builder.post(body.toRequestBody(JSON_MEDIA)).build()
+    }
+
+    private suspend fun post(body: String): RawResponse =
+        client.newCall(postRequest(body)).awaitBody(timeoutSec) { response ->
             RawResponse(response.code, response.header("Mcp-Session-Id"), response.body?.string().orEmpty())
         }
-    }
 
     private fun sseMessages(body: String): List<JsonObject> {
         val out = mutableListOf<JsonObject>()

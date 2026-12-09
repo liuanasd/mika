@@ -27,6 +27,10 @@ object BackAffordance {
         return clickable.firstOrNull { it.name.isBlank() && isTopLeftIcon(it, screenWidth, screenHeight) }
     }
 
+    /** Positive evidence for automated checkpoint recovery; never infer Back from icon location. */
+    internal fun explicit(elements: List<UiElement>): Boolean =
+        elements.any { it.clickable && (isExact(it.name) || isBackResource(it.resourceId)) }
+
     private fun isExact(name: String): Boolean {
         val n = name.trim().lowercase()
         return n.isNotEmpty() && n in EXACT

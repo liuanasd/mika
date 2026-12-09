@@ -58,6 +58,7 @@ internal class ToolConfig(
     val notices: com.wangzan101.mika.core.proactive.NoticeSource? = null,
     /** 跨会话只读检索端口;给了才提供 conversation_search / conversation_read。 */
     val crossSession: com.wangzan101.mika.core.learn.memory.CrossSessionStore? = null,
+    val onDemandVision: com.wangzan101.mika.core.screen.vision.OnDemandVisionRuntime? = null,
 )
 
 /** 一个任务里按规矩不收的记忆写入,到这么多条为止不计入连续失败;再多就照常计(见 [ToolContext.noteMemoryRefusal])。 */

@@ -284,6 +284,12 @@ class RunTrace internal constructor(internal val archive: TraceArchive, private 
                     val span = e.callId?.let { toolSpans.remove(e.step to it) }
                         ?: tool(e.step, e.tool, e.callId, e.atMs - e.durationMs)
                     span.setAttribute("mika.tool.duration_ms", e.durationMs)
+                    runCatching {
+                        val vision = Json.parseToJsonElement(e.resultJson).jsonObject["visionTiming"]?.jsonObject
+                        for (stage in listOf("capture_ms", "som_draw_ms", "vlm_api_ms")) {
+                            vision?.get(stage)?.jsonPrimitive?.longOrNull?.takeIf { it >= 0 }?.let { span.setAttribute(stage, it) }
+                        }
+                    }
                     val failed = runCatching { Json.parseToJsonElement(e.resultJson).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull == false }
                         .getOrDefault(false) || Regex("""^\{\s*"ok"\s*:\s*false\b""").containsMatchIn(e.resultJson)
                     span.setAttribute("mika.status", if (failed) "error" else "ok")

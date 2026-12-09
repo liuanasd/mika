@@ -14,13 +14,15 @@ data class SpeedFlags(
     val tablesAtBirth: Boolean = false,
     /** 历史截图滑动窗口(仅留最新 1 帧) + 紧凑上下文裁剪 + 帧差分快轮询。 */
     val leanContext: Boolean = false,
+    /** Production task-loop epoch compaction; independent from adaptive size/overflow limits. */
+    val epochCompaction: Boolean = false,
 ) {
     private fun on(): Map<String, Boolean> = mapOf(
         "inlineScreen" to inlineScreen, "batchSteps" to batchSteps,
         "replay" to replay, "deepLinks" to deepLinks, "lightSteps" to lightSteps,
         "structuredCompaction" to structuredCompaction,
         "adaptiveVision" to adaptiveVision, "tablesAtBirth" to tablesAtBirth,
-        "leanContext" to leanContext,
+        "leanContext" to leanContext, "epochCompaction" to epochCompaction,
     )
 
     /** 打开的开关名按字母序用逗号连接;全关为 "none"。[parse] 可读回。 */
@@ -50,7 +52,7 @@ data class SpeedFlags(
                 }
             }
             fun f(k: String) = set[k] ?: false
-            return SpeedFlags(f("inlineScreen"), f("batchSteps"), f("replay"), f("deepLinks"), f("lightSteps"), f("structuredCompaction"), f("adaptiveVision"), f("tablesAtBirth"), f("leanContext"))
+            return SpeedFlags(f("inlineScreen"), f("batchSteps"), f("replay"), f("deepLinks"), f("lightSteps"), f("structuredCompaction"), f("adaptiveVision"), f("tablesAtBirth"), f("leanContext"), f("epochCompaction"))
         }
     }
 }

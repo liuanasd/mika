@@ -192,12 +192,53 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     }.distinctUntilChanged { a, b -> a.packageName == b.packageName && a.userId == b.userId }
 
     suspend fun screenshotPng(): ByteArray? = withContext(Dispatchers.IO) {
+        captureLegacyFrame()
+    }
+
+    internal suspend fun externalSafeFrame(expected: ScreenSnapshot): ByteArray? = withContext(Dispatchers.IO) {
+        val policy = com.wangzan101.mika.core.safety.gate.SensitiveActionRules
+        if (!screen.hasDisplay || !policy.cloudCaptureAllowed(expected)) return@withContext null
+        val signature = policy.signature(expected) ?: return@withContext null
+        val generation = ScreenAccessibility.windowGeneration()
+        fun window() = windows().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .singleOrNull()?.takeIf { it.root?.packageName?.toString() == expected.packageName }
+        val current = peek()
+        if (policy.signature(current) != signature || !policy.cloudCaptureAllowed(current)) return@withContext null
+        val target = window() ?: return@withContext null
+        val bounds = android.graphics.Rect().also(target::getBoundsInScreen)
+        if (bounds.isEmpty || bounds.left < 0 || bounds.top < 0 ||
+            bounds.right > expected.width || bounds.bottom > expected.height ||
+            expected.width.toLong() * expected.height > 9_000_000L ||
+            generation != ScreenAccessibility.windowGeneration()) return@withContext null
+        val shot = screen.a11y.takeBoundWindowScreenshot(target.id) as? ScreenAccessibility.MainShot.Ok ?: return@withContext null
+        val bitmap = shot.bitmap
+        try {
+            val after = peek()
+            if (generation != ScreenAccessibility.windowGeneration() || target.id != window()?.id ||
+                policy.signature(after) != signature || !policy.cloudCaptureAllowed(after) ||
+                bitmap.width != bounds.width() || bitmap.height != bounds.height() ||
+                com.wangzan101.mika.cap.phone.display.FrameMath.isBlankFrame(bitmap.width, bitmap.height, bitmap::getPixel))
+                return@withContext null
+            // Preserve display-coordinate alignment without collecting pixels from outside the app window.
+            val frame = android.graphics.Bitmap.createBitmap(expected.width, expected.height, android.graphics.Bitmap.Config.ARGB_8888)
+            try {
+                frame.eraseColor(android.graphics.Color.BLACK)
+                android.graphics.Canvas(frame).drawBitmap(bitmap, bounds.left.toFloat(), bounds.top.toFloat(), null)
+                java.io.ByteArrayOutputStream().use { out ->
+                    if (frame.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out) &&
+                        generation == ScreenAccessibility.windowGeneration()) out.toByteArray() else null
+                }
+            } finally { frame.recycle() }
+        } finally { bitmap.recycle() }
+    }
+
+    private suspend fun captureLegacyFrame(): ByteArray? {
         if (screen.mainScreenMode) {
-            return@withContext captureMainJpeg()
+            return captureMainJpeg()
         }
         // 黑/白单色无效帧不交给模型或 OCR
-        if (!frameServable() || screen.frameBlack() == true || screen.isBlankFrame() == true) return@withContext null
-        screen.display.current?.latestFrameJpeg()
+        if (!frameServable() || screen.frameBlack() == true || screen.isBlankFrame() == true) return null
+        return screen.display.current?.latestFrameJpeg()
     }
 
     private suspend fun captureMainBitmap(): android.graphics.Bitmap? {

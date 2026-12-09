@@ -66,13 +66,14 @@ internal class ModelCaller(
             ContextCompressor(
                 tools.index,
                 keepRecent = if (lean) ContextCompressor.LEAN_KEEP_RECENT else 12,
-                structured = flags.structuredCompaction || lean,
+                structured = flags.structuredCompaction || lean || flags.epochCompaction,
                 diffScreens = tools.inlineScreen,
                 triggerOverride = effectiveTrigger,
                 foldEvery = m.capabilities.compactionEveryRounds ?: if (lean) ContextCompressor.LEAN_FOLD_EVERY else null,
                 slidingWindowImages = if (lean) ContextCompressor.DEFAULT_SLIDING_WINDOW_IMAGES else Int.MAX_VALUE,
                 screenPruneWindow = if (lean) ContextCompressor.LEAN_SCREEN_PRUNE_WINDOW else null,
                 adaptiveOverflow = lean,
+                epochSteps = if (flags.epochCompaction) com.wangzan101.mika.core.learn.memory.EpochMemory.DEFAULT_STEPS_PER_EPOCH else null,
             )
         }
     private val compactions = java.util.IdentityHashMap<ChatModel, CompactionState>()
@@ -391,7 +392,10 @@ internal class ModelCaller(
             val overhead = TokenEstimate.of(effectivePrompt) + effectiveSpecs.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
             val current = ContextRecovery.ensure(history, compressor.current(history, contextTokens))
             val currentTokens = requestTokens(current, using, overhead, compressor.scale)
-            val raw = compressor.compress(history, contextTokens, currentTokens, compaction.aggressive, overhead, using.capabilities.maxImages)
+            val raw = compressor.compress(
+                history, contextTokens, currentTokens, compaction.aggressive, overhead, using.capabilities.maxImages,
+                completedSteps = (step - 1).coerceAtLeast(0),
+            )
             if (raw.rewritten) anchors.clear()
             val restored = ContextRecovery.ensure(history, raw.messages)
             val sent = if (restored === raw.messages) raw else raw.copy(messages = restored, estimate = TokenEstimate.of(restored))

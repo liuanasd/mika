@@ -59,6 +59,28 @@ class BranchExplorerTest {
         assertEquals(13, b.remainingSteps)
     }
 
+    @Test fun backBudgetIsSharedAcrossAlternatives() {
+        val b = BranchExplorer(30)
+        for (i in 2L..4L) {
+            b.step(1, i)
+            assertTrue(b.reserveBack(i, reversible = true))
+            assertTrue(b.finishBack(diff(i, 1)))
+        }
+        b.step(1, 5)
+        assertFalse(b.reserveBack(5, reversible = true))
+        assertEquals(BranchStop.CheckpointLost, b.stop)
+        assertEquals(23, b.remainingSteps)
+    }
+
+    @Test fun unknownTransitionPreventsAutomaticBackEvenIfPageDiffExists() {
+        val b = BranchExplorer(8)
+        assertTrue(b.reserve())
+        assertNull(b.complete(diff(1, 2), reversible = false))
+        assertNull(b.step(2, 3))
+        assertFalse(b.reserveBack(3, reversible = true))
+        assertEquals(BranchStop.CheckpointLost, b.stop)
+    }
+
     @Test fun unknownOrWrongRollbackResultDoesNotRetry() {
         val b = BranchExplorer(8)
         b.step(1, 2)

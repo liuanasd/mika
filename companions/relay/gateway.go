@@ -138,7 +138,21 @@ func (g *gateway) client(r *http.Request) string {
 	return ip.String()
 }
 
+// These mutations and preview bytes are available only to the authenticated browser
+// supervision route. Internal superviseProxy forwards to proxy directly after authorization.
+func approvalBrowserOnly(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/api/v1/control/tasks/")
+	if !ok {
+		return false
+	}
+	_, action, ok := strings.Cut(rest, "/")
+	return ok && (action == "approval-preview" || action == "approval-decision")
+}
+
 func relayPath(path string) bool {
+	if approvalBrowserOnly(path) {
+		return false
+	}
 	return path == "/mcp" || path == "/api/v1" || strings.HasPrefix(path, "/api/v1/")
 }
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {

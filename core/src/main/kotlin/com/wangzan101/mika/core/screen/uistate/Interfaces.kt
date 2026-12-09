@@ -91,7 +91,7 @@ internal class Interfaces(
 
     val focus = SurfaceFocus(surfaces)
     val sessions: Map<String, ScreenSession> = focus.surfaces.associate { s ->
-        s.id to ScreenSession(s, stableRefs, config.visionEnabled, config.recordFrames, lastRead, shots, config.vision, config.adaptiveVision)
+        s.id to ScreenSession(s, stableRefs, config.visionEnabled, config.recordFrames, lastRead, shots, config.vision, config.adaptiveVision, config.onDemandVision)
     }
     private val gateView = GateView()
 
@@ -279,7 +279,7 @@ internal class Interfaces(
                 if (m.exact) null else JsonObject(mapOf("resolvedFrom" to JsonPrimitive(shown), "matched" to JsonPrimitive(m.element.name.take(80)),
                     "matchedRef" to JsonPrimitive(m.element.ref), "snapshotId" to JsonPrimitive(snap.snapshotId))),
             )
-            is DescribedMatch.Ambiguous -> Described.Failed(fail("element_ambiguous", Feedback.format("described.ambiguous",
+            is DescribedMatch.Ambiguous -> visualAdvice(session, shown, snap, m.candidates.size) ?: Described.Failed(fail("element_ambiguous", Feedback.format("described.ambiguous",
                 "text" to shown, "count" to m.candidates.size, "snapshot" to snap.snapshotId,
                 "candidates" to m.candidates.take(DESCRIBED_LISTED).joinToString("; ") { e ->
                     val near = DescribedTarget.neighbour(e, snap.elements)?.let { " near 「${it.take(30)}」" }.orEmpty()
@@ -295,11 +295,29 @@ internal class Interfaces(
                     byOcr(session, args, shown, verb)
                 } else null
                 ocrResolved
+                    ?: visualAdvice(session, shown, snap, 0)
                     ?: if (verb == Verb.TypeText && locator != null && (session.treeBlind(snap) || unexposedField)) bySight(session, locator, args, shown)
                     else Described.Failed(fail("element_not_found", Feedback.format("described.none",
                         "text" to shown, "role" to (role?.let { " with role $it" } ?: ""), "observe" to observe)))
             }
         }
+    }
+
+    /** Vision is advisory; a fresh, separate tap still goes through normal target and risk validation. */
+    private suspend fun visualAdvice(session: ScreenSession, label: String, snapshot: ScreenSnapshot, count: Int): Described? {
+        if (!session.usesOnDemandVision) return null
+        val advice = session.visionLookup(label, label, snapshot, candidateCount = count) ?: return null
+        val found = advice["found"] == JsonPrimitive(true)
+        val result = fail(
+            if (count > 1) "element_ambiguous" else "element_not_found",
+            if (found) "A visual candidate is attached. Verify it on the current page before sending a separate action."
+            else "Vision did not establish a match. Use the current text tree/OCR, re-observe, or ask for help.",
+        )
+        val trace = advice["visionTiming"]?.let { mapOf("visionTiming" to it) }.orEmpty()
+        return Described.Failed(result.with(
+            content = JsonObject(result.content + ("visionFallback" to JsonObject(advice - "visionTiming"))),
+            record = JsonObject(result.record + trace),
+        ))
     }
 
     /** 端侧 OCR 兜底定位：在无障碍树缺损的页面上优先用本地识别文字中心坐标定位。 */

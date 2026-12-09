@@ -10,7 +10,7 @@ internal class Branch internal constructor(
     internal var remainingSteps: Int,
 ) {
     internal val seenSignatures = ArrayDeque<Long>().apply { add(checkpoint) }
-    internal var backSteps = 0
+    internal var rollbackSafe = true
 }
 
 /**
@@ -28,6 +28,7 @@ internal class BranchExplorer(
 
     private val fuse = PhoneUiFuse()
     private var usedSteps = 0
+    private var usedBackSteps = 0
     private var inFlight = false
     private var rollingBack = false
     var branch: Branch? = null
@@ -47,7 +48,7 @@ internal class BranchExplorer(
         return true
     }
 
-    fun complete(diff: StateDiff?): BranchStop? {
+    fun complete(diff: StateDiff?, reversible: Boolean = true): BranchStop? {
         if (!inFlight) return stop
         inFlight = false
         if (diff == null) {
@@ -58,6 +59,7 @@ internal class BranchExplorer(
 
         val active = branch?.takeIf { it.seenSignatures.lastOrNull() == diff.beforeSig }
             ?: Branch(diff.beforeSig, maxBranchSteps - 1).also { branch = it }
+        active.rollbackSafe = active.rollbackSafe && reversible
         val path = active.seenSignatures
         val changed = diff.stateChanged || diff.beforeSig != diff.afterSig
         val tripped = fuse.action(if (changed) null else diff.beforeSig to diff.afterSig)
@@ -71,6 +73,19 @@ internal class BranchExplorer(
         if (tripped) stop = BranchStop.NoChange
         return stop
     }
+
+    /** No checkpoint may span a write that was not part of the observed phone path. */
+    fun invalidatePath() {
+        branch = null
+        fuse.reset()
+    }
+
+    val currentSignature: Long? get() = branch?.seenSignatures?.lastOrNull()
+    val atCheckpoint: Boolean get() = branch?.let { it.seenSignatures.last() == it.checkpoint } == true
+    val canReturn: Boolean get() = branch?.let {
+        val distance = it.seenSignatures.size - 1
+        it.rollbackSafe && distance <= remainingSteps && distance <= maxBackSteps - usedBackSteps
+    } == true
 
     /** Start a fresh alternative from the current UI; the previous action is never replayed. */
     fun startAlternative() {
@@ -90,13 +105,13 @@ internal class BranchExplorer(
         if (inFlight || rollingBack || currentSig == active.checkpoint ||
             stop == BranchStop.CheckpointLost || stop == BranchStop.GlobalBudget) return false
         if (!reversible || currentSig == null || active.seenSignatures.lastOrNull() != currentSig ||
-            active.seenSignatures.size < 2 || active.backSteps >= maxBackSteps) {
+            active.seenSignatures.size < 2 || !active.rollbackSafe || usedBackSteps >= maxBackSteps) {
             stop = BranchStop.CheckpointLost
             return false
         }
         if (remainingSteps == 0) { stop = BranchStop.GlobalBudget; return false }
         usedSteps++
-        active.backSteps++
+        usedBackSteps++
         rollingBack = true
         return true
     }
@@ -116,7 +131,7 @@ internal class BranchExplorer(
             startAlternative()
             return true
         }
-        if (active.backSteps >= maxBackSteps) stop = BranchStop.CheckpointLost
+        if (usedBackSteps >= maxBackSteps) stop = BranchStop.CheckpointLost
         return false
     }
 }

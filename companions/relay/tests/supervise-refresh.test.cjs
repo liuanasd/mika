@@ -10,10 +10,13 @@ async function start() {
   const elements = new Map();
   const element = () => ({
     value: '', textContent: '', options: [], hidden: false,
-    children: [], classList: { add() {}, remove() {} },
+    children: [], handlers: {}, classList: { add() {}, remove() {} },
     replaceChildren() { this.children = []; },
     appendChild(child) { this.children.push(child); },
-    addEventListener() {},
+    append(...children) { this.children.push(...children); },
+    addEventListener(name, callback) { this.handlers[name] = callback; },
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
   });
   const get = id => {
     if (!elements.has(id)) elements.set(id, element());
@@ -33,9 +36,10 @@ async function start() {
       if (url === '/supervise/session') return { status: 200, json: async () => ({ connected: false }) };
       return new Promise((resolve, reject) => {
         options.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-        requests.push({ url, reply: data => resolve({ status: 200, json: async () => data }) });
+        requests.push({ url, options, reply: data => resolve({ status: 200, json: async () => data }) });
       });
     },
+    window: { confirm: () => true },
     AbortController,
     setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer; },
     clearTimeout: id => { timers.delete(id); },
@@ -143,4 +147,44 @@ test('terminal failure acknowledgement survives state updates but does not mute 
   h.run('renderTaskDetail({task_id:"different",status:"failed",state_version:8})');
   assert.equal(h.get('supervisor-alert').hidden, false);
   assert.equal(h.notifications.length, 2);
+});
+
+function approvalFixture(h, id) {
+  h.run(`mode = "full"; selectedTaskId = "task-1"; renderApproval({task_id:"task-1", pending_approval:{
+    pending_id:"${id}", run_id:"run-1", action_digest:"test-digest",
+    reason:"DESTRUCTIVE", expires_at_ms:Date.now() + 60000, can_preview:true, approve_original:true
+  }})`);
+  const card = h.get("pending-approval");
+  const buttons = card.children[3].children;
+  return { preview: buttons[0], approve: buttons[1], cancel: buttons[2], image: card.children[5] };
+}
+
+test("phase-two approval only sends a trusted explicit decision bound to one task, run, and action", async () => {
+  const h = await start();
+  const a = approvalFixture(h, "pending-1");
+  await a.approve.handlers.click({ isTrusted: false });
+  assert.equal(h.requests.length, 0);
+  const decision = a.approve.handlers.click({ isTrusted: true });
+  const post = JSON.parse(h.requests[0].options.body);
+  assert.deepEqual(post, {
+    task_id: "task-1", action: "approval-decision",
+    payload: { pending_id: "pending-1", run_id: "run-1", action_digest: "test-digest", decision: "continue" }
+  });
+  await a.cancel.handlers.click({ isTrusted: true });
+  assert.equal(h.requests.length, 1);
+  h.requests[0].reply({ ok: true });
+  await decision;
+});
+
+test("late redacted preview is discarded after selecting a new pending action", async () => {
+  const h = await start();
+  const a = approvalFixture(h, "pending-1");
+  const imageLoad = a.preview.handlers.click({ isTrusted: true });
+  assert.equal(JSON.parse(h.requests[0].options.body).action, "approval-preview");
+  const next = approvalFixture(h, "pending-2");
+  h.requests[0].reply({ mime: "image/png", image_base64: "AAAA" });
+  await imageLoad;
+  assert.equal(a.image.src, undefined);
+  assert.equal(next.image.src, undefined);
+  assert.equal(next.image.hidden, true);
 });

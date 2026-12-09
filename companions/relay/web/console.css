@@ -191,3 +191,8 @@ dd { margin: 4px 0 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Conso
 }
 .supervisor-alert p { margin: .25rem 0 0; overflow-wrap: anywhere; }
 .supervisor-alert button { color: inherit; flex-shrink: 0; }
+
+.supervise-approval { width: 100%; margin-block: 12px; }
+.supervise-approval-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.approval-preview-image { display: block; max-width: min(100%, 42rem); max-height: 65vh; object-fit: contain; }
+.supervise-approval[hidden], .approval-preview-image[hidden] { display: none; }

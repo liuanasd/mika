@@ -1,6 +1,6 @@
 package com.wangzan101.mika.core.screen.uistate.tools
 
-import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
+import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.screen.uistate.ScreenFamily
 import com.wangzan101.mika.core.tool.Args
@@ -65,11 +65,15 @@ internal class Screenshot(f: ScreenFamily) : ScreenTool(f, "screenshot") {
         if (savePath != null && ctx.config.saveScreenshot == null)
             return fail("screenshot_save_unavailable", "Saving screenshots is not available for this task.")
         val screen = ctx.screen
-        if (screen.isProtected()) return ToolExecution(buildJsonObject {
+        val onDemand = ctx.session.usesOnDemandVision
+        if (onDemand && savePath == null) return fail(
+            "screenshot_on_demand_only", "Use the text tree, or request visual inspection for a goal that actually needs it. A user-requested screenshot can be saved to a workspace path.")
+        val expected = if (onDemand) screen.peek() else null
+        if (screen.isProtected() || (expected != null && !SensitiveActionRules.cloudCaptureAllowed(expected))) return ToolExecution(buildJsonObject {
             put("ok", false); put("error", "protected_content"); put("protected", true)
             put("message", HINT_PROTECTED); put("recoverable", true)
         })
-        val png = screen.screenshotPng()
+        val png = if (expected != null) screen.screenshotForExternalModel(expected) else screen.screenshotPng()
         if (png == null) {
             val captureError = screen.peek().captureError
             if (captureError == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) {
@@ -85,11 +89,11 @@ internal class Screenshot(f: ScreenFamily) : ScreenTool(f, "screenshot") {
         val shots = ctx.shots
         // 和读屏一样登记进回看,旧图被裁掉后还能按 screenshotId 找回;付款页的图不留
         val shotId = shots.next()
-        shots.remember(Recall(shotId, ctx.currentStep, s?.packageName, png, s?.let(::screenText).orEmpty()))
+        shots.remember(Recall(shotId, ctx.currentStep, s?.packageName, png.takeUnless { onDemand }, s?.let(::screenText).orEmpty()))
         return ToolExecution(okObj {
             s?.let { put("width", it.width); put("height", it.height) }; put("screenshotId", shotId)
             saved?.let { put("path", it); put("size", png.size); put("hint", "Use share_file with this path to deliver the screenshot to the user.") }
-        }, image = png.takeIf { ctx.config.visionEnabled }, imageIds = if (ctx.config.visionEnabled) listOf(shotId) else emptyList(),
+        }, image = png.takeIf { ctx.config.visionEnabled && !onDemand }, imageIds = if (ctx.config.visionEnabled && !onDemand) listOf(shotId) else emptyList(),
             followUpTools = if (saved == null) emptyList() else listOf(Verb.ShareFile))
     }
 }

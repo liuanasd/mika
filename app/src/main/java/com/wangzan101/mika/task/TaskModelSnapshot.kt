@@ -3,6 +3,11 @@ package com.wangzan101.mika.task
 import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.ModelRole
 import com.wangzan101.mika.core.model.ModelSession
+import com.wangzan101.mika.core.screen.vision.VisionProviderConfig
+import com.wangzan101.mika.core.screen.vision.VisionProviderType
+import com.wangzan101.mika.settings.ProviderConfig
+import com.wangzan101.mika.settings.apiKey
+import com.wangzan101.mika.settings.configFor
 import com.wangzan101.mika.settings.ModelChoice
 import com.wangzan101.mika.settings.Provider
 import com.wangzan101.mika.settings.ProviderStore
@@ -27,6 +32,7 @@ data class TaskModelSnapshot(
     val retestProvider: Provider? = null,
     val routeLightSeparately: Boolean = true,
     val conversationChoice: ModelChoice? = null,
+    internal val onDemandVisionConfig: VisionProviderConfig? = null,
 ) {
     companion object {
         /** 在同一个 ProviderStore 锁内解析一次完整路由，避免设置写入拼出半新半旧的快照。 */
@@ -50,7 +56,20 @@ data class TaskModelSnapshot(
                     retestProvider = store.untestedMainProvider(mainOverride),
                     routeLightSeparately = !choices.sameModel(ModelRole.Main, ModelRole.Light),
                     conversationChoice = store.usableMainChoice(mainOverride),
+                    onDemandVisionConfig = store.onDemandVisionConfig(store.configFor(ModelRole.Vision, choices)),
                 )
             }
     }
+}
+
+private fun ProviderStore.onDemandVisionConfig(cfg: ProviderConfig?): VisionProviderConfig? {
+    cfg ?: return null
+    val type = when (cfg.kind) {
+        ProviderConfig.Kind.Gemini -> VisionProviderType.GEMINI_NATIVE
+        ProviderConfig.Kind.OpenAiCompat -> VisionProviderType.OPENAI_COMPATIBLE
+        else -> return null
+    }
+    val key = apiKey(cfg.id).orEmpty()
+    if (type == VisionProviderType.GEMINI_NATIVE && key.isBlank()) return null
+    return VisionProviderConfig(type, cfg.baseUrl, cfg.model, key)
 }

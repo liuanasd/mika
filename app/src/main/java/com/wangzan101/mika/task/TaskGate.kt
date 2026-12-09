@@ -5,6 +5,9 @@ import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.core.agent.GateReason
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
+import com.wangzan101.mika.core.safety.gate.PendingAction
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +54,27 @@ class TaskGate(
         directory: java.io.File,
         journal: com.wangzan101.mika.core.safety.gate.SensitiveActionJournal,
     ) = com.wangzan101.mika.core.safety.gate.SensitiveActionGate(runId, PendingActionFiles(directory), journal = journal)
+
+    @Volatile private var approvalPreview: ApprovalFrameCapture? = null
+    private val previewLock = Mutex()
+
+    internal fun attachApprovalPreview(screen: ScreenPort) {
+        approvalPreview = ApprovalFrameCapture(screen)
+    }
+
+    internal suspend fun captureApprovalPreview(action: PendingAction, stillWaiting: () -> Boolean): ByteArray? {
+        refreshLocked?.invoke()
+        if (locked.value || !shellAvailable.value || movedAway.value || userOnPage.value ||
+            !stillWaiting() || !previewLock.tryLock()) return null
+        return try {
+            approvalPreview?.capture(action) {
+                refreshLocked?.invoke()
+                !locked.value && shellAvailable.value && !movedAway.value && !userOnPage.value && stillWaiting()
+            }
+        } finally {
+            previewLock.unlock()
+        }
+    }
 
     fun onTaskMovedAway() {
         if (!movedAway.value) resumesAtMove = resumes.value

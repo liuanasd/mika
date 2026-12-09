@@ -489,6 +489,12 @@ func (g *gateway) superviseProxy(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			switch reqObj.Action {
+			case "approval-preview", "approval-decision":
+				// A verified full-control browser session must explicitly initiate each review.
+				if r.Header.Get("Origin") != g.base || r.Header.Get("Sec-Fetch-Site") != "same-origin" {
+					failure(w, 403, "invalid_origin")
+					return
+				}
 			case "steer", "plan", "pause", "resume", "cancel", "restart", "answer", "accept":
 			default:
 				failure(w, 400, "invalid_action")
@@ -616,5 +622,5 @@ type statusAwareWriter struct {
 }
 
 func (s *statusAwareWriter) Header() http.Header         { return s.header }
-func (s *statusAwareWriter) WriteHeader(code int)      { s.status = code }
+func (s *statusAwareWriter) WriteHeader(code int)        { s.status = code }
 func (s *statusAwareWriter) Write(p []byte) (int, error) { return s.body.Write(p) }

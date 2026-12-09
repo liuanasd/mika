@@ -91,7 +91,7 @@ internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone): RunMemo
     val phoneScreen = ph.phoneScreen
     // 装了哪些 App:每个任务读一次,读不到就当没有;参考资料用
     val apps = try { phoneScreen.listApps() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
-    val speed = FeatureFlags.get(service).speedFlags()
+    val speed = FeatureFlags.get(service).speedFlags().copy(epochCompaction = !conditionCheck)
     // 记忆与个人技能:进程内同一份;总开关关着就不给记忆(不检索、不注入、不提取、没有记忆工具)
     val switches = memoryRuntime.settings().switches.value.let { sw ->
         sw.copy(learnSkills = env.evalHooks.learnSkills ?: sw.learnSkills, autoRemember = env.evalHooks.rememberMemory ?: sw.autoRemember)
@@ -141,7 +141,12 @@ internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone): RunMemo
         skills, memoryRuntime.skills(), legacyNames()::rewrite,
         plugins = (service.application as MikaApp).plugins.skillsSnapshot(),
     )
-    return RunMemory(apps, speed, switches, memory, taskMemory, profileSnapshot, utterances, catalog, portraitText, mistakeIds, mistakePromptText, reusedTaskMemoryText)
+    val startupMemory = if (switches.useMemory && !conditionCheck) withContext(Dispatchers.IO) {
+        runCatching { memoryRuntime.startupTaskPrefix(conversationId, appHints) }
+            .onFailure { Log.w(TAG, "task memory prefix unavailable", it) }.getOrNull()
+    } else null
+    return RunMemory(apps, speed, switches, memory, taskMemory, profileSnapshot, utterances, catalog,
+        portraitText, mistakeIds, mistakePromptText, reusedTaskMemoryText, startupMemory)
 }
 
 internal suspend fun TaskRun.assembleWeb(a: RunAssembly, ph: RunPhone): LazyWebPort? {
@@ -216,6 +221,7 @@ internal suspend fun TaskRun.assemblePrompt(
     portraitText: String? = null,
     mistakePromptText: String? = null,
     reusedTaskMemoryText: String? = null,
+    genericStartupMemory: String? = null,
 ): RunPrompt {
     val tokenBudget = a.tokenBudget
     // 这个对话里用户发来的屏幕(跟着对话存在工作区里)
@@ -251,10 +257,6 @@ internal suspend fun TaskRun.assemblePrompt(
                 ?: "Python3, Shell"
             "状态：已就绪 | 联网：$networkMode | 预装工具：$tools"
         } else null
-        val genericStartupMemory = withContext(Dispatchers.IO) {
-            runCatching { memoryRuntime.startupTaskPrefix(listOf("conversation:$conversationId", "global")) }
-                .onFailure { Log.w(TAG, "task memory prefix unavailable", it) }.getOrNull()
-        }
         SystemPrompt.assemblePromptCacheFriendly(
             identityWithPersonaAndLang = baseWithLang,
             customPrompt = customPromptText,

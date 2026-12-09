@@ -53,7 +53,12 @@ class ContextCompressor(
     private val screenPruneWindow: Int? = null,
     /** 开启 OpenHands/JetBrains 分层自适应压缩：报 ContextTooLong 时动态收敛真实窗口上限、无损剥离控件树 `"tree"` 并递进裁剪超大结果。 */
     private val adaptiveOverflow: Boolean = false,
+    private val epochSteps: Int? = null,
 ) {
+    init { require(epochSteps == null || epochSteps in 15..20) }
+
+    // Track each context size separately, as each maintains its own compressed history view.
+    private val appliedEpochs = HashMap<Int, Int>()
     /** 「真实 / 粗估」比值:每次用量回来就平滑更新([TokenEstimate.calibrated]);只决定什么时候压缩、压到哪一级,不改发过的内容。 */
     private var observed: Double? = null
     /**
@@ -78,6 +83,7 @@ class ContextCompressor(
     /** 新任务:压缩状态清空(校准比值留着,同一个模型)。 */
     fun forget() {
         views.clear()
+        appliedEpochs.clear()
         learnedCaps.clear()
     }
 
@@ -104,6 +110,7 @@ class ContextCompressor(
         aggressive: Boolean = false,
         fixedOverhead: Int = 0,
         maxImages: Int = Int.MAX_VALUE,
+        completedSteps: Int = 0,
     ): Compressed {
         val effectiveContext = effectiveContextTokens(contextTokens)
         val limits = ContextLimits.of(effectiveContext, triggerOverride)
@@ -126,7 +133,9 @@ class ContextCompressor(
         val imagesOver = slidingWindowImages < Int.MAX_VALUE && sentImages > slidingWindowImages + IMAGE_CACHE_SLACK
         val compact = (last != null && view == null) || (aggressive && view?.aggressive != true) || size > trigger
         val roundOver = foldEvery != null && toolRounds(sent) > keepRecent + foldEvery
-        if (!compact && !roundOver) {
+        val epoch = epochSteps?.let { completedSteps.coerceAtLeast(0) / it } ?: 0
+        val epochDue = epoch > (appliedEpochs[contextTokens] ?: 0)
+        if (!compact && !roundOver && !epochDue) {
             // 仅截图数量超过滑动窗口时，只把最早的旧截图换成文本占位并持久化到 View，
             // 确保此后连续步保持只追加，绝不逐轮改写前缀打穿 Prompt Cache。
             val trimmed = when {
@@ -139,7 +148,9 @@ class ContextCompressor(
             }
             return Compressed(trimmed, view?.folded ?: 0)
         }
-        val rawNext = if (compact) compact(history, limits, fixedOverhead, aggressive) else foldToRecent(history)
+        val rawNext = if (compact) compact(history, limits, fixedOverhead, aggressive, forceFold = epochDue)
+            else foldToRecent(history)
+        if (epochDue) appliedEpochs[contextTokens] = epoch
         val prunedBase = if (screenPruneWindow != null) HistoryPruner.prune(rawNext.base, tools, HistoryPruner.Cut(screenPruneWindow)) else rawNext.base
         val trimmedBase = if (effectiveMaxImages < Int.MAX_VALUE) HistoryPruner.limitImages(prunedBase, effectiveMaxImages) else prunedBase
         val next = View(rawNext.covered, trimmedBase, rawNext.folded, rawNext.aggressive)
@@ -207,14 +218,16 @@ class ContextCompressor(
      * 仍放不下再从最新的开始缩短大结果,直到放得下。
      * 比较的是消息的估算:目标和可用窗口先扣掉固定开销(同一个比值),固定开销只算这一次。
      */
-    private fun compact(history: List<Message>, limits: ContextLimits, fixedOverhead: Int, aggressive: Boolean): View {
+    private fun compact(
+        history: List<Message>, limits: ContextLimits, fixedOverhead: Int, aggressive: Boolean, forceFold: Boolean = false,
+    ): View {
         val overhead = UsageMeter.estimate(fixedOverhead, scale)
         val target = limits.target - overhead
         val window = limits.usable - overhead
         val ladder = sequence {
             if (!aggressive) {
                 val pruned = HistoryPruner.prune(history, tools, HistoryPruner.Cut(keepRecent))
-                yield(Compressed(pruned, 0))
+                if (!forceFold) yield(Compressed(pruned, 0))
                 yield(fold(pruned, keepRecent, false))
             }
             val last = HistoryPruner.prune(history, tools, HistoryPruner.LAST)

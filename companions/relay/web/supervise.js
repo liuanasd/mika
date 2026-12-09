@@ -20,6 +20,9 @@ const convList = $("conv-list");
 const newConvSelect = $("new-conv-select");
 const detailTitle = $("detail-title");
 const taskSummary = $("task-summary");
+const approvalBox = $("pending-approval");
+let currentApproval = null;
+let approvalExpiry = null;
 const convTurns = $("conv-turns");
 const guidancesBox = $("guidances");
 const evidenceBox = $("evidence");
@@ -203,6 +206,7 @@ function apiRead(path) {
 }
 
 function showLogin(message) {
+  renderApproval(null);
   resetWorkflowEditor(false);
   stopJobWatch("未登录，续跑已关闭。");
   sessionEpoch += 1;
@@ -257,7 +261,99 @@ function renderLines(target, rows) {
   });
 }
 
+const approvalReasons = Object.freeze({
+  PAYMENT: "付款或转账", CREDENTIAL: "口令或验证码", PROTECTED_SCREEN: "系统防截屏",
+  DESTRUCTIVE: "删除或有损变更", ACCOUNT_SECURITY: "账号安全变更", OUTBOUND_BULK: "批量发送",
+});
+
+function renderApproval(task) {
+  const a = mode === "full" ? task?.pending_approval : null;
+  const target = a && task.task_id === selectedTaskId && a.expires_at_ms > Date.now() ? task.task_id : null;
+  const identity = target ? [target, a.run_id, a.pending_id, a.action_digest].join(":") : null;
+  if (currentApproval?.identity === identity) return;
+  clearTimeout(approvalExpiry);
+  currentApproval = null;
+  approvalBox.replaceChildren();
+  approvalBox.hidden = true;
+  if (!identity) return;
+  const active = { identity, target };
+  currentApproval = active;
+  approvalExpiry = setTimeout(() => {
+    if (currentApproval === active) renderApproval(null);
+  }, Math.min(300000, Math.max(0, a.expires_at_ms - Date.now())));
+  approvalBox.hidden = false;
+  approvalBox.appendChild(el("h3", "label", "敏感操作等待人工处理"));
+  approvalBox.appendChild(el("p", "note", approvalReasons[a.reason] || a.reason));
+  approvalBox.appendChild(el("p", "note", a.approve_original
+    ? "放行只授权这一操作。手机会重新核对页面；页面变了就重新观察，不重放。"
+    : "请在手机自行处理。继续只会观察当前页面，不会执行原操作。"));
+  const msg = el("p", "note", "");
+  msg.setAttribute("role", "status");
+  const img = document.createElement("img");
+  img.className = "approval-preview-image";
+  img.alt = "本次待审批操作的脱敏预览";
+  img.hidden = true;
+  const key = { pending_id: a.pending_id, run_id: a.run_id, action_digest: a.action_digest };
+  const approve = el("button", "primary", a.approve_original ? "放行本次操作" : "已自行处理，继续观察");
+  const cancel = el("button", "ghost", "取消本次任务");
+  approve.type = cancel.type = "button";
+  const buttons = el("div", "supervise-approval-actions");
+  if (a.can_preview) {
+    const preview = el("button", "ghost", "查看脱敏预览");
+    preview.type = "button";
+    preview.addEventListener("click", async event => {
+      if (!event.isTrusted || currentApproval !== active || preview.disabled || active.deciding) return;
+      preview.disabled = true;
+      msg.textContent = "正在读取手机端脱敏预览…";
+      try {
+        const { status, data } = await sendTaskAction("approval-preview", key, active.target);
+        if (currentApproval !== active || active.deciding) return;
+        const bytes = data.image_base64;
+        if (status !== 200 || data.mime !== "image/png" || typeof bytes !== "string" ||
+            !bytes.length || bytes.length > 524288 || !/^[A-Za-z0-9+/]+={0,2}$/.test(bytes)) {
+          msg.textContent = "当前无法安全提供预览。";
+          return;
+        }
+        img.src = "data:image/png;base64," + bytes;
+        img.hidden = false;
+        msg.textContent = "该预览仅用于此次决策，敏感控件已遮挡。";
+      } catch (_) {
+        if (currentApproval === active) msg.textContent = "预览请求失败。";
+      } finally {
+        if (currentApproval === active) preview.disabled = false;
+      }
+    });
+    buttons.appendChild(preview);
+  }
+  const decide = async (event, decision) => {
+    if (!event.isTrusted || currentApproval !== active || approve.disabled) return;
+    if (!window.confirm(decision === "cancel" ? "确认取消当前任务？" : a.approve_original
+        ? "确认仅放行这一次原操作？" : "确认自行处理后恢复观察？")) return;
+    if (currentApproval !== active) return;
+    active.deciding = true;
+    approve.disabled = cancel.disabled = true;
+    img.removeAttribute("src");
+    img.hidden = true;
+    msg.textContent = "正在提交…";
+    try {
+      const { status, data } = await sendTaskAction("approval-decision", { ...key, decision }, active.target);
+      if (currentApproval !== active) return;
+      msg.textContent = status === 200 && data.ok
+        ? "决定已提交，等待手机复核。"
+        : data.error?.message || "决定未确认，请先刷新核对，勿重复提交。";
+    } catch (_) {
+      if (currentApproval === active) msg.textContent = "结果未知，请刷新核对，勿重复提交。";
+    }
+    if (currentApproval === active) refreshAll();
+  };
+  approve.addEventListener("click", event => decide(event, "continue"));
+  cancel.addEventListener("click", event => decide(event, "cancel"));
+  buttons.append(approve, cancel);
+  approvalBox.append(buttons, msg, img);
+}
+
 function renderTaskDetail(t) {
+  renderApproval(t);
   if (!t) return;
   detailTitle.textContent = t.goal || t.task_id;
   statusBadge.textContent = `${t.status || "-"} (step ${t.current_step ?? 0}, v${t.state_version ?? 0})`;
@@ -493,6 +589,7 @@ async function refreshSnapshot(epoch) {
     const detail = await apiRead(`/supervise/api/task?id=${encodeURIComponent(taskId)}&since_seq=0`);
     if (epoch !== sessionEpoch || selectedTaskId !== taskId || selectedConvId !== convId) return;
     if (detail.status === 200) renderTaskDetail(detail.data);
+    else renderApproval(null);
   }
   if (convId) {
     const convRes = await apiRead(`/supervise/api/conversation?id=${encodeURIComponent(convId)}`);
@@ -514,13 +611,14 @@ async function refreshSnapshot(epoch) {
 }
 
 function selectTarget(taskId, convId) {
+  if (taskId !== selectedTaskId) renderApproval(null);
   selectedTaskId = taskId;
   selectedConvId = convId || taskId;
   refreshAll();
 }
 
-async function sendTaskAction(action, payload) {
-  if (!selectedTaskId) return alert("请先从左侧选择一个任务或对话");
+async function sendTaskAction(action, payload, taskId = selectedTaskId) {
+  if (!taskId) return alert("请先从左侧选择一个任务或对话");
   if (mode === "scoped") {
     if (action === "plan") {
       return apiJson("/supervise/api/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
@@ -533,7 +631,7 @@ async function sendTaskAction(action, payload) {
   return apiJson("/supervise/api/task-action", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ task_id: selectedTaskId, action, payload: payload || {} }),
+    body: JSON.stringify({ task_id: taskId, action, payload: payload || {} }),
   });
 }
 

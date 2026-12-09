@@ -280,12 +280,20 @@ class HttpMcpEndpointTest {
         server.enqueue(tools(2, "read"))
         val endpoint = HttpMcpEndpoint.connect("cancel-call", server.url("/mcp").toString(), client, timeoutSec = 5).getOrThrow()
         server.enqueue(json("""{"jsonrpc":"2.0","id":3,"result":{"content":[]}}""").setBodyDelay(3, TimeUnit.SECONDS))
+        server.enqueue(MockResponse().setResponseCode(202))
         tracking.set(true)
         val calling = async(Dispatchers.Default) { endpoint.call("read", buildJsonObject {}) }
         try {
             withTimeout(5_000) { reading.await() }
             calling.cancel()
             withTimeout(1_000) { calling.join(); closed.await() }
+            val notification = withContext(Dispatchers.IO) {
+                repeat(4) { checkNotNull(server.takeRequest(3, TimeUnit.SECONDS)) }
+                checkNotNull(server.takeRequest(3, TimeUnit.SECONDS))
+            }
+            val message = Json.parseToJsonElement(notification.body.readUtf8()).jsonObject
+            assertEquals("notifications/cancelled", message["method"]!!.jsonPrimitive.content)
+            assertEquals("3", message["params"]!!.jsonObject["requestId"]!!.jsonPrimitive.content)
         } finally {
             calling.cancelAndJoin()
         }

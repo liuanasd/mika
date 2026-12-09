@@ -1,8 +1,13 @@
 package com.wangzan101.mika.core.supervise
 
 import com.wangzan101.mika.core.remote.HttpRequest
+import com.wangzan101.mika.core.remote.RemoteAccess
+import com.wangzan101.mika.core.safety.gate.PendingAction
+import com.wangzan101.mika.core.safety.gate.SensitiveReason
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -185,16 +190,105 @@ class ControlLifecycleTest {
         assertEquals(0, confirmedBody["running_count"]!!.jsonPrimitive.int)
     }
 
-    private fun req(method: String, path: String, json: String? = null, headers: Map<String, String> = emptyMap()): HttpRequest {
+    @Test
+    fun approvalRoutesRequireAnAuthenticatedRelayAndDoNotTrustBrowserHeaders() {
+        val fake = FakeControlPort()
+        val api = RemoteControlApi(fake, SupervisionStore())
+        val access = RemoteAccess({ "ownerToken" }, loopbackToken = { "usbToken" })
+        val path = "/api/v1/control/tasks/${fake.taskId}/approval-decision"
+        val body = approvalBody("cancel")
+        assertEquals(403, api.handle(req("POST", path, body, relay = true)).status)
+        val lan = req("POST", path, body, mapOf("authorization" to "Bearer ownerToken"))
+        assertEquals(403, access.handle(lan, api::handle).status)
+        val relayBrowser = req("POST", path, body, mapOf("authorization" to "Bearer ownerToken",
+            "origin" to "https://relay.example"), relay = true)
+        assertEquals(403, access.handle(relayBrowser, api::handle).status)
+        assertEquals(0, fake.approvalCalls)
+    }
+
+    @Test
+    fun pendingDetailsDoNotExposeBeforeSignatureAndOnlyTheExactDecisionIsAcceptedOnce() {
+        val fake = FakeControlPort()
+        fake.activeApproval = pendingApproval()
+        val api = RemoteControlApi(fake, SupervisionStore())
+        val access = RemoteAccess({ "ownerToken" })
+        val base = "/api/v1/control/tasks/${fake.taskId}"
+        fun call(method: String, path: String, body: String? = null) = access.handle(req(method, path, body,
+            mapOf("authorization" to "Bearer ownerToken"), relay = true), api::handle)
+        val detail = call("GET", base)
+        assertEquals("private, no-store", detail.headers["Cache-Control"])
+        val json = detail.body.toString(Charsets.UTF_8)
+        assertTrue(json.contains("pending_approval"))
+        assertFalse(json.contains("secret-page-signature"))
+        assertEquals(409, call("POST", "$base/approval-decision", approvalBody("continue", "other-run")).status)
+        assertEquals(409, call("POST", "$base/approval-decision", approvalBody("continue", digest = "0".repeat(64))).status)
+        assertEquals(400, call("POST", "$base/approval-decision", approvalBody("always")).status)
+        assertEquals(200, call("POST", "$base/approval-decision", approvalBody("cancel")).status)
+        assertEquals(ControlApprovalDecision.CANCEL, fake.lastApproval)
+        assertEquals(409, call("POST", "$base/approval-decision", approvalBody("continue")).status)
+    }
+
+    @Test
+    fun previewIsNoStoreAndDoesNotAcceptNonPngOrMismatchedIdentity() {
+        val fake = FakeControlPort()
+        fake.activeApproval = pendingApproval()
+        val api = RemoteControlApi(fake, SupervisionStore())
+        val access = RemoteAccess({ "ownerToken" })
+        val path = "/api/v1/control/tasks/${fake.taskId}/approval-preview"
+        fun preview(body: String = approvalBody()): com.wangzan101.mika.core.remote.HttpResponse = access.handle(
+            req("POST", path, body, mapOf("authorization" to "Bearer ownerToken"), relay = true), api::handle)
+        fake.previewBytes = "not a valid preview".toByteArray()
+        assertEquals(409, preview().status)
+        fake.previewBytes = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ml1sAAAAASUVORK5CYII=")
+        assertEquals(409, preview(approvalBody(digest = "0".repeat(64))).status)
+        val preview = preview()
+        assertEquals(200, preview.status)
+        assertEquals("private, no-store", preview.headers["Cache-Control"])
+        val body = Json.parseToJsonElement(preview.body.toString(Charsets.UTF_8)).jsonObject
+        assertEquals("image/png", body["mime"]?.jsonPrimitive?.content)
+    }
+
+    private fun pendingApproval() = PendingAction(
+        "00000000-0000-0000-0000-000000000001", "run-1", 2, "a".repeat(64), "secret-page-signature",
+        SensitiveReason.DESTRUCTIVE, Long.MAX_VALUE,
+    )
+    private fun approvalBody(decision: String? = null, runId: String = "run-1", digest: String = "a".repeat(64)) =
+        buildJsonObject {
+            put("pending_id", "00000000-0000-0000-0000-000000000001")
+            put("run_id", runId)
+            put("action_digest", digest)
+            decision?.let { put("decision", it) }
+        }.toString()
+
+    private fun req(method: String, path: String, json: String? = null, headers: Map<String, String> = emptyMap(),
+        relay: Boolean = false,
+    ): HttpRequest {
         val h = LinkedHashMap<String, String>(headers)
         val body = if (json != null) {
             h.putIfAbsent("content-type", "application/json")
             json.toByteArray(Charsets.UTF_8)
         } else ByteArray(0)
-        return HttpRequest(method = method, path = path, headers = h, body = body, remote = InetAddress.getLoopbackAddress())
+        return HttpRequest(method = method, path = path, headers = h, body = body, remote = if (relay) InetAddress.getByName("0.0.0.0") else InetAddress.getLoopbackAddress())
     }
 
     private class FakeControlPort : RemoteControlPort {
+        var activeApproval: PendingAction? = null
+        var previewBytes: ByteArray? = null
+        var lastApproval: ControlApprovalDecision? = null
+        var approvalCalls = 0
+        override fun pendingApproval(taskId: String) = activeApproval?.let { ControlPendingApproval(it, true) }
+        override fun approvalPreview(taskId: String, key: ControlApprovalKey): ByteArray? =
+            previewBytes?.takeIf { taskId == this.taskId && activeApproval?.let(key::matches) == true }
+        override fun decideApproval(taskId: String, key: ControlApprovalKey, decision: ControlApprovalDecision): ControlActionResult {
+            approvalCalls++
+            if (taskId != this.taskId || activeApproval?.let(key::matches) != true)
+                return ControlActionResult.Rejected("approval_stale", "Stale approval")
+            activeApproval = null
+            lastApproval = decision
+            return ControlActionResult.Ok("Decision submitted", taskId)
+        }
+
         var pausedGlobal = false
         var cancelPending = false
         var defaultModel = "cfg-fast"

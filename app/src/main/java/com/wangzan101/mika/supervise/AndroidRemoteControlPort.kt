@@ -5,7 +5,15 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.ModelRole
 import com.wangzan101.mika.core.remote.RemoteCompanion
+import com.wangzan101.mika.core.supervise.CancellationBarrier
 import com.wangzan101.mika.core.supervise.ControlActionResult
+import com.wangzan101.mika.core.supervise.ControlApprovalDecision
+import com.wangzan101.mika.core.supervise.ControlApprovalKey
+import com.wangzan101.mika.core.supervise.ControlPendingApproval
+import com.wangzan101.mika.core.safety.gate.PendingAction
+import com.wangzan101.mika.core.action.ConfirmChoice
+import com.wangzan101.mika.core.run.InputReceipt
+import com.wangzan101.mika.core.run.RunInput
 import com.wangzan101.mika.core.supervise.ControlConversationDetail
 import com.wangzan101.mika.core.supervise.ControlConversationSummary
 import com.wangzan101.mika.core.supervise.ControlModelOption
@@ -22,8 +30,6 @@ import com.wangzan101.mika.task.MikaPauseControl
 import com.wangzan101.mika.task.TaskRun
 import com.wangzan101.mika.task.TaskService
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
@@ -247,7 +253,7 @@ class AndroidRemoteControlPort(
             val current = runs.value
             return if (snapshot?.status == "cancelled" && current.none { it.matchesTask(id) }) {
                 ControlActionResult.Ok("任务已取消，已从运行列表移除", id,
-                    taskStatus = "cancelled", runningCount = current.size)
+                    taskStatus = "cancelled", runningCount = 0)
             } else ControlActionResult.Rejected("task_not_running", "任务当前未在运行", 409)
         }
         if (run.state.value !is TaskState.Terminal) {
@@ -261,27 +267,66 @@ class AndroidRemoteControlPort(
         // The HTTP route is synchronous, but runs on a cancellable relay worker (not the UI or
         // WebSocket reader). Wait for the authoritative state and registry, not an intent ack.
         val result = runBlocking {
-            withTimeoutOrNull(CANCEL_ACK_MS) {
-                combine(run.state, runs) { state, current -> state to current }.first { (state, current) ->
-                    state is TaskState.Terminal && current.none { it === run }
-                }
-            }
-        } ?: return ControlActionResult.Rejected("cancel_unconfirmed", "取消请求已发送，尚未确认任务结束", 504)
-        if (result.first != TaskState.Cancelled) {
-            return ControlActionResult.Rejected("cancel_lost_race", "任务已先行结束，未被取消", 409)
+            CancellationBarrier.await(run, run.state, runs, { it.matchesTask(id) }, CANCEL_ACK_MS)
         }
-        val current = runs.value
-        if (current.any { it.matchesTask(id) }) {
-            return ControlActionResult.Rejected("cancel_superseded", "原运行已取消，但同一任务标识下有新运行", 409)
+        return when (result) {
+            CancellationBarrier.Result.CANCELLED -> ControlActionResult.Ok(
+                "任务已取消，已从运行列表移除", id, taskStatus = "cancelled", runningCount = 0,
+            )
+            CancellationBarrier.Result.UNCONFIRMED ->
+                ControlActionResult.Rejected("cancel_unconfirmed", "取消请求已发送，尚未确认任务结束", 504)
+            CancellationBarrier.Result.NOT_CANCELLED ->
+                ControlActionResult.Rejected("cancel_lost_race", "任务已先行结束，未被取消", 409)
+            CancellationBarrier.Result.SUPERSEDED ->
+                ControlActionResult.Rejected("cancel_superseded", "原运行已取消，但同一任务标识下有新运行", 409)
         }
-        return ControlActionResult.Ok("任务已取消，已从运行列表移除", id,
-            taskStatus = "cancelled", runningCount = current.size)
     }
 
     override fun restartTask(taskId: String, prompt: String): ControlStartResult {
         val snap = taskSnapshot(taskId)
         val convId = snap?.conversationId ?: app.conversations.takeIf { it.exists(taskId) }?.let { taskId } ?: app.conversations.newConversation()
         return startTask(prompt, convId, modelConfigId = null, requestId = null)
+    }
+
+    private fun TaskRun.currentApproval(): PendingAction? {
+        if (inbox.wasCancelled) return null
+        return (state.value as? TaskState.WaitingConfirmation)?.request?.hardPending
+            ?.takeIf { it.runId == key && it.expiresAt > System.currentTimeMillis() }
+    }
+
+    override fun pendingApproval(taskId: String): ControlPendingApproval? {
+        val run = findRun(taskId) ?: return null
+        val action = run.currentApproval() ?: return null
+        val eligible = action.beforeSig != null && !action.reason.humanOnly &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        return ControlPendingApproval(action, eligible)
+    }
+
+    override fun approvalPreview(taskId: String, key: ControlApprovalKey): ByteArray? {
+        val run = findRun(taskId) ?: return null
+        val action = run.currentApproval()?.takeIf(key::matches) ?: return null
+        return runBlocking {
+            withTimeoutOrNull(APPROVAL_PREVIEW_MS) {
+                run.gate?.captureApprovalPreview(action) {
+                    findRun(taskId) === run && run.currentApproval()?.let(key::matches) == true
+                }
+            }
+        }
+    }
+
+    override fun decideApproval(taskId: String, key: ControlApprovalKey, decision: ControlApprovalDecision): ControlActionResult {
+        val run = findRun(taskId) ?: return ControlActionResult.Rejected("approval_stale", "待审批操作已失效")
+        if (run.currentApproval()?.let(key::matches) != true)
+            return ControlActionResult.Rejected("approval_stale", "待审批操作已失效")
+        if (decision == ControlApprovalDecision.CONTINUE && globalPaused())
+            return ControlActionResult.Rejected("phone_paused", "手机已全局暂停，不能放行")
+        val choice = if (decision == ControlApprovalDecision.CANCEL) ConfirmChoice.Deny else ConfirmChoice.Once
+        val accepted = runBlocking {
+            // The inbox completes exactly one pending ID. It does not directly execute any UI action.
+            run.inbox.send(RunInput.Confirm(choice, key.pendingId)) == InputReceipt.Accepted
+        }
+        return if (accepted) ControlActionResult.Ok("已提交审批决定，手机将复核后处理", taskId)
+        else ControlActionResult.Rejected("approval_stale", "待审批操作已失效")
     }
 
     override fun answerTask(taskId: String, text: String): ControlActionResult {
@@ -312,6 +357,7 @@ class AndroidRemoteControlPort(
     }
 
     companion object {
+        private const val APPROVAL_PREVIEW_MS = 4_000L
         private const val PROVIDER_PREFIX = "provider:"
         // Leave time for the gateway to return the explicit error before its 10-second deadline.
         private const val CANCEL_ACK_MS = 8_000L

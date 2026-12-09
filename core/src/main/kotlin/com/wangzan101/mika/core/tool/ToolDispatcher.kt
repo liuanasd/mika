@@ -19,6 +19,8 @@ import com.wangzan101.mika.core.screen.vision.ImageOps
 import com.wangzan101.mika.core.screen.vision.ModelImage
 import com.wangzan101.mika.core.screen.vision.VisionService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -325,6 +327,7 @@ class ToolDispatcher internal constructor(
             ctx.mcpConnector = null
             ctx.reportsEffect = reportsEffect
             try {
+                currentCoroutineContext().ensureActive()
                 if (!tool.yieldsToSteer) tool.execute(args, ctx)
                 else waitOrSteer { tool.execute(args, ctx) } ?: failCode(SKIPPED_FOR_NEW_MESSAGE)
             } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {

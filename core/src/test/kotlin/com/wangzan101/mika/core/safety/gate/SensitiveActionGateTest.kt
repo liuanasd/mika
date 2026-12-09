@@ -90,4 +90,18 @@ class SensitiveActionGateTest {
         assertNull(SensitiveFrameRedaction.redact(screen(element("Password").copy(editable = true)), 4, 4, image, emptyList()))
         assertNull(SensitiveFrameRedaction.redact(screen(), 4, 4, image, listOf(RedactionRect(-1, 1, 3, 2))))
     }
+
+    @Test fun approvalGeometryMasksEditableAndPersonalControlsAndRejectsBadBounds() {
+        val input = element("Search text").copy(editable = true, bounds = listOf(0, 100, 200, 300))
+        val personal = element("private@example.org").copy(bounds = listOf(900, 900, 999, 999))
+        val visible = element("Delete item").copy(bounds = listOf(350, 350, 650, 650))
+        val page = screen().copy(elements = listOf(input, personal, visible))
+        val rectangles = SensitiveFrameRedaction.controlRegions(page, 100, 100)!!
+        assertEquals(2, rectangles.size)
+        assertEquals(RedactionRect(0, 6, 25, 35), rectangles[0])
+        assertEquals(100, rectangles[1].right)
+        assertEquals(100, rectangles[1].bottom)
+        assertNull(SensitiveFrameRedaction.controlRegions(page.copy(elements = listOf(input.copy(bounds = listOf(10, 10, 8, 9)))), 100, 100))
+        assertNull(SensitiveFrameRedaction.controlRegions(page.copy(protected = true), 100, 100))
+    }
 }

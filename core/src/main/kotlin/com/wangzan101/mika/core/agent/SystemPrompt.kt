@@ -223,7 +223,7 @@ $FREE_EXPLORATION_HEADER
             room -= StartupMemoryPrefix.bytes(rendered) + 2
         }
         appendMemory(genericStartupMemory?.replace("<", "‹")?.replace(">", "›")) {
-            "<task_memory>\nHistorical user preferences only; current user instructions and safety rules take precedence.\n$it\n</task_memory>"
+            "<task_memory>\nHistorical preferences and UI references only; current user instructions, screen and safety rules take precedence.\n$it\n</task_memory>"
         }
         appendMemory(portraitText, ::renderUserPortraitBlock)
         appendMemory(stripLegacyMistakeHeader(mistakeLedgerText?.trim().orEmpty())) {

@@ -194,12 +194,22 @@ open class ScreenAccessibility : AccessibilityService() {
     }
 
     private suspend fun screenshotOnce(): MainShot {
+        return screenshotOnceFor(displayId = Display.DEFAULT_DISPLAY, windowId = null)
+    }
+
+    /** The OS window-only API rejects FLAG_SECURE without entering any secondary capture path. */
+    internal suspend fun takeBoundWindowScreenshot(windowId: Int): MainShot =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            screenshotOnceFor(displayId = Display.INVALID_DISPLAY, windowId = windowId)
+        else MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
+
+    private suspend fun screenshotOnceFor(displayId: Int, windowId: Int?): MainShot {
         val service = instance.value ?: return MainShot.Failed(ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS)
         // takeScreenshot 是安卓 11 起才有的;更早的系统当作截不到,不让胶囊的截屏路径崩掉。
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
         // 系统不保证一定回音:过了余量就按截不到处理
         val shot = awaitSystemCallback(SYSTEM_CALLBACK_GRACE_MS) { done ->
-            service.takeScreenshot(Display.DEFAULT_DISPLAY, service.mainExecutor, object : TakeScreenshotCallback {
+            val callback = object : TakeScreenshotCallback {
                 override fun onSuccess(result: ScreenshotResult) {
                     val bitmap = runCatching {
                         result.hardwareBuffer.use { buffer ->
@@ -217,7 +227,14 @@ open class ScreenAccessibility : AccessibilityService() {
                     val secure = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
                     done(if (secure) MainShot.Secure else MainShot.Failed(errorCode))
                 }
-            })
+            }
+            if (windowId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                service.takeScreenshotOfWindow(windowId, service.mainExecutor, callback)
+            } else if (windowId == null) {
+                service.takeScreenshot(displayId, service.mainExecutor, callback)
+            } else {
+                done(MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
+            }
         }
         if (shot != null) return shot
         Log.w(TAG, "screenshot result not reported within $SYSTEM_CALLBACK_GRACE_MS ms")

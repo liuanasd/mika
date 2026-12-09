@@ -50,7 +50,7 @@ object StartupMemoryPrefix {
 /** Run-local record: compaction can only replace the mutable suffix, never the startup/cache prefix. */
 class EpochMemory<T>(
     val stablePrefix: String?,
-    private val stepsPerEpoch: Int = 18,
+    private val stepsPerEpoch: Int = DEFAULT_STEPS_PER_EPOCH,
     private val compress: (priorSummary: String?, completedSteps: List<T>) -> String,
 ) {
     init {
@@ -91,6 +91,7 @@ class EpochMemory<T>(
     fun view(): View<T> = View(stablePrefix, epochs, summary, recent.toList())
 
     companion object {
+        const val DEFAULT_STEPS_PER_EPOCH = 18
         const val MAX_SUMMARY_BYTES = 4096
     }
 }
