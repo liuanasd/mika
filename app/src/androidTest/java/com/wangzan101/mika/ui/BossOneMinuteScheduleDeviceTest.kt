@@ -3,7 +3,6 @@ package com.wangzan101.mika.ui
 import android.app.UiAutomation
 import android.app.KeyguardManager
 import android.app.NotificationManager
-import android.content.Intent
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -21,15 +20,17 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
 
-/** Real local alarm, deterministic launch-only test driver, no model or BOSS UI clicks. */
+/** Tests one-minute receipt under secure lock without redirecting to BOSS or sending. */
 @RunWith(AndroidJUnit4::class)
 class BossOneMinuteScheduleDeviceTest {
-    @Test fun localOneMinuteAlarmThenOpenBossWithoutSending() {
+    @Test fun localOneMinuteAlarmRecordsReceiptWhileLockedWithoutLaunchingBoss() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val context = inst.targetContext
         val app = context.applicationContext as MikaApp
         val power = context.getSystemService(PowerManager::class.java)
         val lock = context.getSystemService(KeyguardManager::class.java)
+        assertTrue("Secure lock not configured", lock.isDeviceSecure)
+        val wasInteractive = power.isInteractive
         val notices = context.getSystemService(NotificationManager::class.java)
         val target = "com.hpbr.bosszhipin"
         assertTrue("Mika is busy or paused", !app.taskState.busy.value && !MikaPause.get(context).paused())
@@ -52,35 +53,31 @@ class BossOneMinuteScheduleDeviceTest {
             assertTrue("Android did not arm the exact alarm", receipt.onTime && !receipt.suspended)
             assertEquals(due, TriggerRuntime.list(context).single { it.id == id }.nextAtMs)
             Log.i("MikaAdbSmoke", "bossAlarmSaved=$now due=$due delayMs=60000")
+            if (power.isInteractive) inst.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+                .executeShellCommand("input keyevent KEYCODE_SLEEP").close()
+            val lockedBy = SystemClock.elapsedRealtime() + 12_000L
+            while ((power.isInteractive || !lock.isDeviceLocked) && SystemClock.elapsedRealtime() < lockedBy) SystemClock.sleep(100)
+            assertFalse("Display did not sleep", power.isInteractive)
+            assertTrue("Device is not securely locked", lock.isDeviceLocked)
             val limit = SystemClock.elapsedRealtime() + 85_000L
             while (SystemClock.elapsedRealtime() < limit &&
-                conversations.turns(id).none { it.runId == "reminder:$key" }) SystemClock.sleep(200)
-            assertEquals(1, conversations.turns(id).count { it.runId == "reminder:$key" })
-            val triggeredAt = System.currentTimeMillis()
-            assertTrue("Alarm cannot fire before due", triggeredAt >= due)
-            Log.i("MikaAdbSmoke", "bossAlarmReceipt=$triggeredAt driftMs=" + (triggeredAt - due))
-            assertTrue("Receipt verified; phone locked, no BOSS launch attempted", power.isInteractive && !lock.isDeviceLocked)
-            inst.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES).executeShellCommand(
-                "am start -W -a " + Intent.ACTION_MAIN + " -c " + Intent.CATEGORY_LAUNCHER + " -n " + component.flattenToShortString()
-            ).use { fd ->
-                val out = android.os.ParcelFileDescriptor.AutoCloseInputStream(fd).bufferedReader().readText()
-                assertTrue("BOSS launch not confirmed: " + out.take(240), out.contains("Status: ok"))
-            }
-            val foregroundBy = SystemClock.elapsedRealtime() + 4_000L
-            var foreground = false
-            while (SystemClock.elapsedRealtime() < foregroundBy) {
-                if (inst.uiAutomation.rootInActiveWindow?.packageName?.toString() == target) {
-                    foreground = true
-                    break
-                }
+                conversations.turns(id).none { it.runId == "reminder:$key" }) {
+                assertFalse("Display woke before receipt", power.isInteractive)
+                assertTrue("Device unlocked before receipt", lock.isDeviceLocked)
                 SystemClock.sleep(200)
             }
-            assertTrue("BOSS did not appear in foreground", foreground)
-            Log.i("MikaAdbSmoke", "bossForeground=true externalActions=0")
+            assertEquals(1, conversations.turns(id).count { it.runId == "reminder:$key" })
+            assertFalse("Display woke at receipt", power.isInteractive)
+            assertTrue("Device unlocked at receipt", lock.isDeviceLocked)
+            val window = TriggerRuntime.snapshot(context).windows.single { it.key == key }
+            assertTrue("Alarm cannot fire before due", window.claimedAtMs >= due)
+            Log.i("MikaAdbSmoke", "kind=boss_schedule PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.claimedAtMs} runId=reminder:$key receipts=1 bossLaunchAttempted=false")
         } finally {
             notices.cancel(key.hashCode())
             TriggerRuntime.remove(context, id)
             conversations.delete(id)
+            if (wasInteractive && !power.isInteractive) inst.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
+                .executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
         }
     }
 }

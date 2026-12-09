@@ -1,5 +1,6 @@
 package com.wangzan101.mika.task
 
+import android.app.KeyguardManager
 import android.app.UiAutomation
 import android.os.PowerManager
 import android.os.SystemClock
@@ -26,6 +27,8 @@ class ScreenOffWorkAlarmDeviceTest {
         val context = inst.targetContext
         val app = context.applicationContext as MikaApp
         val power = context.getSystemService(PowerManager::class.java)
+        val lock = context.getSystemService(KeyguardManager::class.java)
+        assertTrue("Secure lock not configured", lock.isDeviceSecure)
         assertTrue("Mika is busy or paused", !app.taskState.busy.value && !MikaPause.get(context).paused())
         assertFalse("Schedules are suspended", FeatureFlags.get(context).schedulesSuspended())
         val due = System.currentTimeMillis() + 20_000L
@@ -45,17 +48,21 @@ class ScreenOffWorkAlarmDeviceTest {
             val receipt = TriggerRuntime.schedule(context, TriggerDefinition(id, id, "Return only $marker without opening any app.", due))
             assertTrue("System did not arm an exact alarm", receipt.onTime && !receipt.suspended)
             if (power.isInteractive) inst.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES).executeShellCommand("input keyevent KEYCODE_SLEEP").close()
-            val darkBy = SystemClock.elapsedRealtime() + 4_000L
-            while (power.isInteractive && SystemClock.elapsedRealtime() < darkBy) SystemClock.sleep(100)
+            val darkBy = SystemClock.elapsedRealtime() + 12_000L
+            while ((power.isInteractive || !lock.isDeviceLocked) && SystemClock.elapsedRealtime() < darkBy) SystemClock.sleep(100)
             assertFalse("Display did not sleep", power.isInteractive)
+            assertTrue("Device did not lock", lock.isDeviceLocked)
             val end = SystemClock.elapsedRealtime() + 70_000L
             while (SystemClock.elapsedRealtime() < end) {
                 assertFalse("Display woke during background work", power.isInteractive)
+                assertTrue("Device unlocked during background work", lock.isDeviceLocked)
                 val records = app.runStore.all().filter { it.triggerWindowKey == key }
                 assertTrue("A scheduled window may only start one run", records.size <= 1)
                 if (records.singleOrNull()?.reply?.contains(marker) == true) {
                     assertTrue("Task result occurred before due", System.currentTimeMillis() >= due)
-                    Log.i("MikaAdbSmoke", "screenOffWork=true taskCount=1 result=$marker")
+                    val window = TriggerRuntime.snapshot(context).windows.single { it.key == key }
+                    assertTrue(window.claimedAtMs >= due)
+                    Log.i("MikaAdbSmoke", "kind=work PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.claimedAtMs} runId=${records.single().id} receipts=1 result=$marker")
                     return
                 }
                 SystemClock.sleep(250)

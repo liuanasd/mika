@@ -1,5 +1,6 @@
 package com.wangzan101.mika.ui
 
+import android.app.KeyguardManager
 import android.app.UiAutomation
 import android.app.NotificationManager
 import android.os.PowerManager
@@ -27,6 +28,8 @@ class ScreenOffScheduleDeviceTest {
         val context = instrumentation.targetContext
         val app = context.applicationContext as MikaApp
         val power = context.getSystemService(PowerManager::class.java)
+        val lock = context.getSystemService(KeyguardManager::class.java)
+        assertTrue("Secure lock not configured", lock.isDeviceSecure)
         val notices = context.getSystemService(NotificationManager::class.java)
         val now = System.currentTimeMillis()
         assumeTrue("Mika is busy or paused", !app.taskState.busy.value && !MikaPause.get(context).paused())
@@ -43,13 +46,15 @@ class ScreenOffScheduleDeviceTest {
         try {
             TriggerRuntime.schedule(context, TriggerDefinition(id, id, message, due, reminderText = message))
             if (power.isInteractive) instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES).executeShellCommand("input keyevent KEYCODE_SLEEP").close()
-            val darkBy = SystemClock.elapsedRealtime() + 4_000
-            while (power.isInteractive && SystemClock.elapsedRealtime() < darkBy) SystemClock.sleep(150)
+            val darkBy = SystemClock.elapsedRealtime() + 12_000
+            while ((power.isInteractive || !lock.isDeviceLocked) && SystemClock.elapsedRealtime() < darkBy) SystemClock.sleep(150)
             assertFalse("Display did not enter sleep", power.isInteractive)
+            assertTrue("Device did not lock", lock.isDeviceLocked)
             val end = SystemClock.elapsedRealtime() + if (exact) 42_000 else 72_000
             var delivered = false
             while (SystemClock.elapsedRealtime() < end) {
                 assertFalse("Display woke before the reminder receipt", power.isInteractive)
+                assertTrue("Device unlocked before reminder receipt", lock.isDeviceLocked)
                 val turns = conversations.turns(id).count { it.runId == "reminder:" + key }
                 val retired = TriggerRuntime.list(context).none { it.id == id }
                 if (turns > 0 && retired) {
@@ -57,8 +62,9 @@ class ScreenOffScheduleDeviceTest {
                     val notificationShown = notices.activeNotifications.any { it.id == key.hashCode() }
                     val delayMs = System.currentTimeMillis() - due
                     assertTrue("Reminder fired before due time", delayMs >= 0)
-                    Log.i("MikaAdbSmoke", "screenOff=true exact=" + exact + " receiptCount=" + turns +
-                        " delayMs=" + delayMs + " notificationShown=" + notificationShown)
+                    val window = TriggerRuntime.snapshot(context).windows.single { it.key == key }
+                    assertTrue(window.claimedAtMs >= due)
+                    Log.i("MikaAdbSmoke", "kind=reminder PowerManager.isInteractive=${power.isInteractive} KeyguardManager.isDeviceLocked=${lock.isDeviceLocked} planId=$id triggeredAtMs=${window.claimedAtMs} runId=reminder:$key receipts=$turns notificationShown=$notificationShown")
                     delivered = true
                     break
                 }
