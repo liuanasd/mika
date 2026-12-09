@@ -58,6 +58,7 @@ jobs:
       - name: Assemble APK
         shell: bash
         env:
+          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
           MIKA_RELEASE_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
           MIKA_RELEASE_STORE_PASSWORD: ${{ secrets.MIKA_RELEASE_STORE_PASSWORD }}
           MIKA_RELEASE_KEY_ALIAS: ${{ secrets.MIKA_RELEASE_KEY_ALIAS }}
