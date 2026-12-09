@@ -588,6 +588,7 @@ class AgentLoop(
                         emit(RunEvent.State(now(), "phone_exploration_back_failed", "step=$step"))
                         return TaskState.Failed("The phone branch could not safely return to its checkpoint. Inspect the current page before continuing.", FailKind.Guard)
                     }
+                    guards.stop?.let { return StopRules.guard(it) }
                     "The phone is at the verified exploration checkpoint. Read the current page and choose a different route; do not repeat the stopped path."
                 }
                 com.wangzan101.mika.core.safety.guard.BranchStop.NoChange ->

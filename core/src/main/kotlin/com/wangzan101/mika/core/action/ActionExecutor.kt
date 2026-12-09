@@ -180,7 +180,8 @@ class ActionExecutor(
     private suspend fun runAutomatic(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
         if (sensitiveCancelled) return ActionOutcome.Cancelled(emptyList())
         if (origin is Origin.Rollback &&
-            (call.name != "phone_press_key" || parseArgs(call.argsJson) != ROLLBACK_ARGS)) {
+            (call.name != "phone_press_key" || tools.verb(call.name) != Verb.PressKey ||
+                tools.surfaceOf(call.name) != "phone" || parseArgs(call.argsJson) != ROLLBACK_ARGS)) {
             return ActionOutcome.Refused("checkpoint_command_invalid", failCode("checkpoint_command_invalid").content, emptyList())
         }
         if (uiFuseTripped && tools.writesScreen(call.name)) {
