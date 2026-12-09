@@ -64,23 +64,33 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
         )) }
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
-        val ref = ctx.actionRef(a, located = true)
-        val somId = a.int("somId", 1, 500)
-        val x = a.coord("x"); val y = a.coord("y")
-        val clicks = a.int("clicks", 1, 2) ?: 1
-        val target = a.str("target", max = 80)
-        // 执行入口已把描述换成编号;走到这里还带着描述说明没经执行入口,不猜
-        if (a.str(DESCRIBED_ELEMENT) != null) throw ArgError(DESCRIBED_ELEMENT, "could not be resolved to an element here; use ref+snapshotId")
-        if (ref == null && somId == null && ctx.described && target == null) {
-            throw ArgError("target", "required for a coordinate tap after ${family.tool("describe")}: say what you are tapping")
+        val phone = name == "phone_tap"
+        // Ref and coordinates can point at different controls. Reject the ambiguity;
+        // never turn an expired ref into a coordinate click.
+        val input = if (phone) Args(a.tool, JsonObject(a.o.mapValues { (key, value) ->
+            if (key !in setOf("ref", "snapshotId") || value !is JsonPrimitive || !value.isString) value
+            else if (key == "snapshotId" && value.content.isBlank()) kotlinx.serialization.json.JsonNull
+            else JsonPrimitive(value.content.trim())
+        })) else a
+        val somId = input.int("somId", 1, 500)
+        val x = input.coord("x"); val y = input.coord("y")
+        val clicks = input.int("clicks", 1, 2) ?: 1
+        val target = input.str("target", max = 80)
+        // The execution entrance resolves descriptions; do not guess when that didn't happen.
+        if (input.str(DESCRIBED_ELEMENT) != null) throw ArgError(DESCRIBED_ELEMENT, "could not be resolved to an element here; use ref+snapshotId")
+        if (phone && input.str("ref") != null && (somId != null || x != null || y != null)) {
+            throw ArgError("ref", "conflicts with somId or x/y; send exactly one target")
         }
+        val ref = ctx.actionRef(input, located = true)
         if (ref != null) {
             if (somId != null || x != null || y != null) throw ArgError("x", "give ref+snapshotId, somId, or x+y, not both")
         } else if (somId != null) {
             if (x != null || y != null) throw ArgError("x", "give either somId or x+y, not both")
         } else {
+            if (!phone && ctx.described && target == null) throw ArgError("target", "required for a coordinate tap after ${family.tool("describe")}: say what you are tapping")
             if (x == null) throw ArgError("x", "required with y when no ref or somId is given")
             if (y == null) throw ArgError("y", "required with x when no ref or somId is given")
+            if (phone && ctx.described && target == null) throw ArgError("target", "required for a coordinate tap after ${family.tool("describe")}: say what you are tapping")
         }
         val twice = clicks == 2
         if (somId != null) {
@@ -97,7 +107,7 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
         }
         if (ref != null) {
             if (LOCATED_REF.matches(ref.first)) return tapLocated(ref.first, ref.second, twice, ctx)
-            if (a.str("snapshotId") == null) return ctx.withPortRef(ref) { r ->
+            if (input.str("snapshotId") == null) return ctx.withPortRef(ref) { r ->
                 val (portRef, portSnapshot) = requireNotNull(r)
                 ctx.action(if (twice) ctx.screen.doubleTapRef(portRef, portSnapshot) else ctx.screen.tapRef(portRef, portSnapshot))
             }
