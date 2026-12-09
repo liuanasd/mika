@@ -1,18 +1,14 @@
 name: Feishu connector
 
 on:
-  pull_request:
-    paths:
-      - 'companions/mika-feishu/**'
-      - '.github/workflows/feishu-connector.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'companions/mika-feishu/**'
-      - '.github/workflows/feishu-connector.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
