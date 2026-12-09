@@ -54,7 +54,6 @@ internal suspend fun AgentLoop.batch(
     val durationMs = now() - started
     val isError = exec.content["ok"] != JsonPrimitive(true)
     history += calls.results(Part.ToolResult(first.id, ScreenElementTable.text(exec.content, flags.tablesAtBirth && !isError, lean = flags.leanContext && !isError), isError, exec.observations.map { it.tag }))
-    emit(RunEvent.State(now(), "tool_result_in_history", "step=$step tool=${first.name} error=$isError"))
     // 批做完(或停下)后再给模型一份当前元素表；只有元素信息不足才附画面。
     if (steps != null && ranAnyStep(exec.content)) {
         tools.lookNow()?.let { v ->
@@ -67,6 +66,7 @@ internal suspend fun AgentLoop.batch(
     // 子步之后按条件等界面的时间另记,小结里算等待
     emit(RunEvent.ToolResult(now(), step, first.name, RunEvent.clipResult(Redactor.text(exec.content.toString())), exec.changed, shotId, durationMs,
         waitMs = runner?.waitedMs ?: 0, callId = first.id))
+    emit(RunEvent.State(now(), "tool_result_in_history", "step=$step tool=${first.name} error=$isError"))
     val currentPlace = exec.place
     currentPlace?.let(app)
     // 要确认不算失败(和单步被拦一样不进失败熔断),但同样交给主模型

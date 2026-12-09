@@ -684,7 +684,8 @@ class AgentLoop(
             if (!calls.isEmpty) {
                 recordReply(null)
                 history += calls.results()
-                if (++progressOnlyTurns >= 2) return StopRules.noAnswer(modelName, stopReason, thinkingChars)
+                // 第一次格式错误、第二次纠正清单时，仍给一次机会执行真正动作；第三次还只报进度则停止。
+                if (++progressOnlyTurns >= 3) return StopRules.noAnswer(modelName, stopReason, thinkingChars)
                 history += ctx.notice(
                     "progress_only",
                     "Progress noted. Emit the next concrete action tool call immediately without spending a turn on progress-only text.",
@@ -843,7 +844,6 @@ class AgentLoop(
                         (advice?.let { mapOf("advice" to JsonPrimitive(it)) } ?: emptyMap()))
                     val isError = (e.content["ok"] as? JsonPrimitive)?.booleanOrNull == false
                     history += calls.results(Part.ToolResult(first.id, ScreenElementTable.text(content, flags.tablesAtBirth && !isError, lean = flags.leanContext && !isError), isError, e.observations.map { it.tag }))
-                    emit(RunEvent.State(now(), "tool_result_in_history", "step=$step tool=${first.name} error=$isError"))
                     // 只有端口明确说「不是密码框」才记原文
                     val secret = (e.content["secret"] as? JsonPrimitive)?.booleanOrNull != false
                     if (!waitsForUser) recordReply(Redactor.args(tools.verb(first.name), first.argsJson, secret))
@@ -901,6 +901,9 @@ class AgentLoop(
                 consecutiveInvalidArgs = 0
             }
             noteResultEvents(verb, exec.content)
+            // Keep the result, its observations, and semantic barrier events together.
+            // The diagnostic still precedes any next model request.
+            emit(RunEvent.State(now(), "tool_result_in_history", "step=$step tool=${first.name} error=$isError"))
             exec.place?.let { place = it }
             val confirmHold = errCode == "confirmation_required" || errCode == SKIPPED_FOR_NEW_MESSAGE || (exec.content["reason"] as? JsonPrimitive)?.contentOrNull == BatchRunner.NEW_MESSAGE
             if (!confirmHold) {

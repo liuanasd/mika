@@ -38,7 +38,7 @@ internal object TreeAdequacy {
         if (s.protected) return TreeCheck(TreeQuality.Protected)
         if (s.unreadableApp != null && s.elements.none { it.meaningful }) return TreeCheck(TreeQuality.Unusable, "unreadable_window")
         if (!s.hasWindow && s.web == null && s.unreadableApp == null) return TreeCheck(TreeQuality.Adequate)
-        if (SomAnnotator.isSurfaceOrEmptyTree(s)) return TreeCheck(TreeQuality.Unusable, "surface_or_empty_tree")
+        if (SomAnnotator.isSurfaceOnlyTree(s)) return TreeCheck(TreeQuality.Unusable, "surface_or_empty_tree")
         if (s.elements.isEmpty()) return TreeCheck(TreeQuality.Unusable, "empty_elements")
         val named = s.elements.filter { it.name.isNotBlank() }
         val controls = s.elements.filter { it.clickable || it.editable }

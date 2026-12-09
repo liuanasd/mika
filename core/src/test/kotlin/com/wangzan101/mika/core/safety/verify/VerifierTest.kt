@@ -322,6 +322,7 @@ class VerifierTest {
             .verify("查电量", CRITERIA, "电量 86%\n依据: 「86%」", evidence(shot = shot))
         val img = vision.requests.single().single().parts.filterIsInstance<Part.Image>().single()
         assertEquals("image/jpeg", img.mime)
-        assertEquals(1280, img.height)
+        assertEquals(464, img.width)
+        assertEquals(1024, img.height)
     }
 }

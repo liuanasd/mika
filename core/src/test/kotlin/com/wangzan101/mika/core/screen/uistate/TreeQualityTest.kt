@@ -41,6 +41,15 @@ class TreeQualityTest {
         assertEquals(TreeQuality.Adequate, TreeAdequacy.ofTree(ScreenSnapshot("p", null, emptyList(), 1080, 2400, hasWindow = false)).quality)
     }
 
+    @Test fun surfaceReasonRequiresAnActualSurfaceWithoutOrdinaryControls() {
+        val bounds = listOf(0, 0, 999, 999)
+        val surface = UiTreeNode("android.view.SurfaceView", bounds)
+        assertEquals(TreeCheck(TreeQuality.Unusable, "surface_or_empty_tree"), TreeAdequacy.ofTree(shot(emptyList(), listOf(surface))))
+        val button = el(1, "", listOf(80, 100, 160, 160), clickable = true).copy(role = "android.widget.Button")
+        assertEquals(TreeCheck(TreeQuality.Unusable, "unlabeled_controls"), TreeAdequacy.ofTree(shot(listOf(button), listOf(surface))))
+        assertEquals(TreeCheck(TreeQuality.Protected), TreeAdequacy.ofTree(shot(emptyList(), listOf(surface), protected = true)))
+    }
+
     @Test fun unlabeledControlsArePartialOrUnusable() {
         val blank = (1..4).map { el(it, "", listOf(0, it * 100, 100, it * 100 + 50), clickable = true) }
         assertEquals(TreeCheck(TreeQuality.Unusable, "unlabeled_controls"), TreeAdequacy.ofTree(shot(blank)))

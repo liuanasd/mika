@@ -705,7 +705,7 @@ internal class ScreenSession(
         somBoxes: List<com.wangzan101.mika.core.screen.vision.SomBox> = emptyList(),
     ): String? = when {
         somBoxes.isNotEmpty() && tree.reason == "surface_or_empty_tree" ->
-            "Empty/SurfaceView UI tree auto-switched to on-device OCR + SoM (${somBoxes.size} clickable boxes in somElements/somText). Tap directly via phone_tap(x=..., y=...) or phone_tap(somId=ID); do NOT give up or hand_to_user."
+            "SurfaceView UI tree supplemented by on-device OCR + SoM (${somBoxes.size} clickable boxes in somElements/somText). Tap directly via phone_tap(x=..., y=...) or phone_tap(somId=ID); follow the normal confirmation and safety rules."
         quality(tree) == null -> null
         ocrStatus != null && locator != null -> Feedback.format("tree_poor.no_text.visual", "ocr" to ocrStatus)
         ocrStatus != null -> Feedback.format("tree_poor.no_text", "ocr" to ocrStatus)

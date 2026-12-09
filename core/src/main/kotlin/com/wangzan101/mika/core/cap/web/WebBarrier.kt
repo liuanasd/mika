@@ -34,7 +34,7 @@ object WebBarrier {
      */
     private val INTERSTITIAL_WORDS = listOf(
         "访问异常", "异常访问", "访问行为异常", "访问存在异常", "环境异常", "环境存在异常", "存在安全风险", "当前访问存在风险",
-        "操作频繁", "操作过于频繁", "访问过于频繁", "请求过于频繁", "访问频繁",
+        "操作频繁", "操作过于频繁", "访问过于频繁", "请求过于频繁", "访问频繁", "安全检测", "行为异常",
         "unusualtraffic", "unusualactivity", "suspiciousactivity", "automatedqueries", "automatedrequests", "checkingyourbrowser",
         "accesstemporarilyrestricted", "requestwasblocked", "requesthasbeenblocked",
     )
@@ -60,7 +60,9 @@ object WebBarrier {
 
     fun classify(f: WebFacts): ScreenCheck {
         // 手机同一套规则已经判出要人处理(密码框、验证码字样、付款),以它为准
-        val base = ScreenDiagnosis.classify(f.base)
+        // Weak anomaly words also occur in articles. Explicit CAPTCHA, login
+        // and payment checks still use the shared detector unconditionally.
+        val base = ScreenDiagnosis.classify(f.base, includeGenericRiskText = false)
         if (base.state == ScreenState.NEEDS_HUMAN) return base
         val text = f.base.texts.joinToString("\n").lowercase()
         val compact = text.filterNot(Char::isWhitespace)

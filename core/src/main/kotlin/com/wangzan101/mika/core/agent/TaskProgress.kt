@@ -63,11 +63,8 @@ internal data class CompletionPlan(
                 change.part ?: old?.part ?: false,
             )
         } ?: metric
-        val mergedConfirmed = if (u.allCriteriaMet == true && items.size > 1) {
-            confirmedIds + u.confirmed + (1..items.size).toSet()
-        } else {
-            confirmedIds + u.confirmed
-        }
+        // 多目标只能凭逐项确认推进；整体完成标志不能替未核验的步骤作证。
+        val mergedConfirmed = confirmedIds + u.confirmed
         return CompletionPlan(items, metric, u.allCriteriaMet ?: allCriteriaMet, mergedConfirmed)
     }
 

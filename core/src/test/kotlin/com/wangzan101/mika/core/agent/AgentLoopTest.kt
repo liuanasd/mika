@@ -88,7 +88,7 @@ class AgentLoopTest {
     /** 只有手机、展开了手机一组之后的系统提示词:几组的入口、交给用户的规矩、手机一段(去掉没提供的工具那几行)。 */
     private fun phoneOpenedPrompt(base: String) = listOf(
         base, com.wangzan101.mika.core.capability.PromptEnv(setOf("phone_launch_app", "phone_set_alarm"), false).gate(SystemPrompt.read("groups")), SystemPrompt.read("handover"),
-        SystemPrompt.read("phone").lines().filterNot { "<!-- needs: phone_open_link -->" in it || "<!-- needs: phone_find_visually -->" in it || "<!-- needs: phone_sms_login -->" in it }.joinToString("\n"),
+        SystemPrompt.read("phone").lines().filterNot { "<!-- needs: phone_open_link -->" in it || "<!-- needs: phone_find_visually -->" in it || "<!-- needs: phone_sms_login -->" in it }.joinToString("\n").replace("<!-- needs: phone_switch_screen --> ", ""),
     ).joinToString("\n\n")
 
     private fun loop(
@@ -584,15 +584,26 @@ class AgentLoopTest {
     }
 
     @Test fun cancelDuringModelCall() = runTest {
+        val requested = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
         val hang = object : ChatModel {
             override val capabilities = Capabilities(true, false, 1000, false)
-            override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply = awaitCancellation()
+            override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
+                requested.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    cancelled.complete(Unit)
+                }
+            }
         }
         val l = loop(hang)
         val run = async { l.run("t") }
-        advanceUntilIdle()
+        // Do not advance virtual time through the model inactivity deadline.
+        requested.await()
         l.cancel()
         assertEquals(TaskState.Cancelled, run.await())
+        assertTrue(cancelled.isCompleted)
     }
 
     @Test fun gateIsCalledBeforeWritingTools() = runTest {
@@ -811,7 +822,9 @@ class AgentLoopTest {
         assertTrue("phone_observe" in m.offeredTools.last())
         fun runtime(i: Int) = m.requests[i].last().parts.filterIsInstance<Part.Text>().last().text
         assertTrue("2: " in runtime(4) && "1: " !in runtime(4))
-        assertTrue("report its ID and evidence" in runtime(4))
+        // The exact reminder wording can vary with step age, but the pending goal must still request evidence.
+        val report = """<task_progress>{"confirmed":[{"id":ID,"evidence":"..."}]}</task_progress>"""
+        assertTrue(runtime(4), report in runtime(4))
         assertTrue("report its ID and evidence" !in runtime(5))
         assertTrue("3: " in runtime(6) && "2: " !in runtime(6))
     }
@@ -919,13 +932,15 @@ class AgentLoopTest {
         com.wangzan101.mika.core.testing.assertAnswered(DONE, r)
         // 第 11 次调用报超长,压得更狠后重试一次:留最近 6 次往返,之前的 4 次折成摘要
         assertEquals(13, m.requests.size)
-        assertEquals(21, m.requests[10].withoutRuntime().size)
+        val rejected = m.requests[10].withoutRuntime()
+        assertEquals(10, rejected.count { it.role == Role.Tool })
+        assertTrue(rejected.none { it.plainText().startsWith(ContextCompressor.HEADER) })
         val retried = m.requests[11].withoutRuntime()
-        assertEquals(1 + 1 + 6 * 2, retried.size)
-        val summary = retried[1].plainText()
+        assertEquals(6, retried.count { it.role == Role.Tool })
+        val summary = retried.single { it.plainText().startsWith(ContextCompressor.HEADER) }.plainText()
         assertTrue(summary, summary.startsWith(ContextCompressor.HEADER) && "Step 4 wait(0.4) → applied" in summary && "Step 5 " !in summary)
         // 之后只追加:压缩的结果原样在前,多一次往返接在后面
-        assertEquals(1 + 1 + 7 * 2, m.requests[12].withoutRuntime().size)
+        assertEquals(7, m.requests[12].withoutRuntime().count { it.role == Role.Tool })
         assertEquals(retried, m.requests[12].withoutRuntime().take(retried.size))
         assertEquals(listOf(4), events.filterIsInstance<RunEvent.Compressed>().map { it.foldedSteps })
 

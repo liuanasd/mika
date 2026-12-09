@@ -1,0 +1,1 @@
+Search across other conversations (titles, messages, conclusions, and live running task status) when the user refers to work or context from another chat. Leave query empty to list recent conversations.

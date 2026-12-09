@@ -148,27 +148,30 @@ object SomAnnotator {
         }
     }
 
-    /** 当前 UI 树是否为空，或仅由游戏引擎/自绘 `SurfaceView` / `GLSurfaceView` / 空容器构成（无任何可读文字或有效交互控件）。 */
-    fun isSurfaceOrEmptyTree(s: ScreenSnapshot): Boolean {
-        if (s.protected) return false
-        if (s.elements.isEmpty()) return true
-        val hasNamedElement = s.elements.any { it.name.isNotBlank() }
-        if (hasNamedElement) return false
-        var hasSurfaceNode = false
-        var hasMeaningfulLeaf = false
+    /** 空树或只有自绘表面的树可用 SoM 补读，不影响普通控件树的分类。 */
+    fun isSurfaceOrEmptyTree(s: ScreenSnapshot): Boolean =
+        !s.protected && (s.elements.isEmpty() || isSurfaceOnlyTree(s))
+
+    /** 只有实际出现自绘表面且没有可读文字或普通可操作节点，才将树判为 Surface。 */
+    fun isSurfaceOnlyTree(s: ScreenSnapshot): Boolean {
+        if (s.protected || s.elements.any { it.name.isNotBlank() }) return false
+        fun isSurface(role: String): Boolean = role.substringAfterLast('.') in SURFACE_ROLES
+        var hasSurfaceNode = s.elements.any { isSurface(it.role) }
+        var hasMeaningfulLeaf = s.elements.any {
+            (it.clickable || it.editable) && !isSurface(it.role) && it.role.substringAfterLast('.') !in CONTAINER_ROLES
+        }
         fun scan(node: UiTreeNode) {
             val simpleRole = node.role.substringAfterLast('.')
-            if (simpleRole in SURFACE_ROLES || simpleRole.contains("Surface", ignoreCase = true)) {
-                hasSurfaceNode = true
-            }
+            val surface = isSurface(simpleRole)
+            if (surface) hasSurfaceNode = true
             if (!node.text.isNullOrBlank() || !node.description.isNullOrBlank() || !node.hintText.isNullOrBlank()) {
                 hasMeaningfulLeaf = true
-            } else if (simpleRole !in SURFACE_ROLES && simpleRole !in CONTAINER_ROLES && node.clickable) {
+            } else if (!surface && simpleRole !in CONTAINER_ROLES && node.clickable) {
                 hasMeaningfulLeaf = true
             }
             node.children.forEach(::scan)
         }
         s.windows.forEach { w -> w.nodes.forEach(::scan) }
-        return hasSurfaceNode || !hasMeaningfulLeaf
+        return hasSurfaceNode && !hasMeaningfulLeaf
     }
 }

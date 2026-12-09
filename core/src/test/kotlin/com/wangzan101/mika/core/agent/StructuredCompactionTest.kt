@@ -32,7 +32,7 @@ class StructuredCompactionTest {
     private fun taps(n: Int) = (1..n).flatMap { round("phone_tap", """{"target":"按钮$it"}""") }
     private fun summaries(ms: List<Message>) = ms.mapNotNull { m -> m.plainText().takeIf { it.startsWith(ContextCompressor.HEADER) } }
 
-    @Test fun fourSectionsFromResults() {
+    @Test fun summaryRetainsAttemptedTargetsWorkingMemoryAndProgress() {
         val h = head +
             round("phone_launch_app", """{"package":"com.weather"}""", """{"ok":true,"currentApp":"com.weather"}""", said = "先打开天气 App") +
             round("web_navigate", """{"url":"https://wttr.in/"}""", """{"ok":true,"url":"https://wttr.in/Shanghai"}""") +
@@ -47,6 +47,11 @@ class StructuredCompactionTest {
                 "Confirmed facts:",
                 "- apps visited: com.weather",
                 "- pages opened: https://wttr.in/Shanghai",
+                "Already visited / attempted targets (do NOT repeat unless explicitly needed):",
+                "- com.weather, " + (1..11).joinToString(", ") { "按钮$it" },
+                "Working memory (completed / noted):",
+                "- 先打开天气 App",
+                "- 刷新一下再读",
                 "Progress:",
                 "- Step 1 phone_launch_app(com.weather) → applied",
                 "- Step 2 web_navigate → applied",

@@ -67,7 +67,7 @@ The user approved this once. Do this one action right away, without tapping anyt
 ### no_answer_message
 No answer came within the time limit.
 ### handback_note
-Getting the phone back only means control was returned; it does not mean the step succeeded. Read the current screen first to check the result, then continue or report.
+用户已完成手动处理，请先观察当前最新屏幕再继续原任务。Getting the phone back only means control was returned; previous screen snapshots and refs have been invalidated. Read the current screen first (observe) to inspect the latest state before taking the next action or concluding.
 ### no_handback_note
 There was no handback. Do not say the user took care of it; report how the takeover ended as it is, and try another way or end if needed.
 ### user_finished_note
@@ -77,10 +77,10 @@ The user says they finished it themselves. Only observe to read the app's curren
 ### loop.repeating_items
 Your last steps repeat the same cycle — open an item, act on it, go back — 3 times in a row. If items remain, finish them in one do_each call instead of one item per turn: item says how to recognize one entry (role/text/resourceId), body is the steps for ONE item with "@item" as targetText, ending with back.
 ### loop result 1.o1
-{"ok":true,"currentApp":"com.x","snapshotId":"snap1","screenshotId":1,"screenChangedDuringRead":false,"viewport":{"width":1080,"height":2400},"elements":[{"ref":"@e1","role":"button","name":"搜索","center":{"x":500,"y":50},"size":[999,100],"resourceId":"a:id/s"}],"truncated":false,"moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
+{"ok":true,"currentApp":"com.x","snapshotId":"snap1","screenshotId":1,"screenChangedDuringRead":false,"viewport":{"width":1080,"height":2400},"elements":[{"ref":"@e1","role":"button","name":"搜索","center":{"x":500,"y":50},"size":[999,100]}],"truncated":false,"moreTools":"From your next call on you also have the full phone tools (phone_observe, phone_list_elements, phone_tap, phone_scroll and the rest), with their descriptions and how to use them."}
 ### loop result 1.o2
 {"ok":false,"error":"parallel_tool_call_skipped","message":"Phone actions run one at a time. Observe the result of the first action, then try again."}
 ### loop result 1.c
-{"ok":false,"error":"invalid_arguments","message":"amount: required","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"amount","message":"参数有误（字段 amount：amount: required；当前屏幕宽高为 1080×2400px（归一化坐标 0–999））。请核对必填项或范围后重发调用。","recoverable":true}
 ### loop result 2.c
-{"ok":false,"error":"invalid_arguments","message":"amount: required","recoverable":true}
+{"ok":false,"error":"invalid_arguments","field":"amount","message":"参数有误（字段 amount：amount: required）。请核对必填项或范围后重发调用。","recoverable":true}

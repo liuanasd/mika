@@ -193,10 +193,14 @@ class BatchWaitTest {
         assertEquals(1, out["completed"]!!.jsonPrimitive.int)
         // 最后一步的等待被打断:停在这一步,说清楚是等待被打断
         var steer2 = false
-        val last = runner(TimedScreen({ testScheduler.currentTime }, 0L to loading)) { steer2 || (testScheduler.currentTime >= 1_000).also { steer2 = it } }
+        val secondStartedAt = testScheduler.currentTime
+        val secondScreen = TimedScreen({ testScheduler.currentTime }, 0L to loading)
+        val last = runner(secondScreen) { steer2 || (testScheduler.currentTime - secondStartedAt >= 1_000).also { steer2 = it } }
             .run(listOf(back(Until(appears = "搜索结果"))), "c2").content
         assertEquals(BatchRunner.NEW_MESSAGE, last.s("reason"))
         assertTrue(last.s("message"), "waiting for its condition was cut short" in last.s("message"))
+        assertEquals(listOf("back"), secondScreen.calls)
+        assertEquals("true", last.entries().single().s("executed"))
         assertEquals("false", last.s("counts_as_failure"))
     }
 

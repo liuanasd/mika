@@ -37,7 +37,7 @@ class ToolGroupsTest {
     /** 只聊天时发给模型的:通用工具(接管、报障碍、回看画面不在内)加各能力的入口。 */
     private val chatOnly = listOf(
         "wait", "ask_user", "request_confirmation", "end_not_done",
-        "phone_list_apps", "phone_launch_app", "phone_take_user_app", "phone_set_alarm", "phone_set_timer", "phone_add_calendar_event",
+        "phone_list_apps", "phone_launch_app", "phone_take_user_app", "phone_switch_screen", "phone_set_alarm", "phone_set_timer", "phone_add_calendar_event",
         "phone_calendar_bulk_insert", "web_navigate", "web_read_page", "run_command",
     )
 
@@ -48,7 +48,7 @@ class ToolGroupsTest {
         // 入口收着时用短说明,参数和全文一样
         val now = d.offeredNow().associateBy { it.name }
         val full = d.definitions().associateBy { it.name }
-        for (e in listOf("phone_launch_app", "phone_list_apps", "phone_set_alarm", "phone_set_timer", "phone_add_calendar_event", "phone_calendar_bulk_insert", "web_navigate", "web_read_page", "run_command")) {
+        for (e in listOf("phone_launch_app", "phone_list_apps", "phone_switch_screen", "phone_set_alarm", "phone_set_timer", "phone_add_calendar_event", "phone_calendar_bulk_insert", "web_navigate", "web_read_page", "run_command")) {
             assertEquals(Prompts.entry(e), now.getValue(e).description)
             assertEquals(full.getValue(e).parametersJsonSchema, now.getValue(e).parametersJsonSchema)
             assertTrue(e, now.getValue(e).description.length < full.getValue(e).description.length)

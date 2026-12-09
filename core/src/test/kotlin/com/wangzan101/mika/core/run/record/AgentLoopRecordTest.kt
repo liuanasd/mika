@@ -47,8 +47,18 @@ class AgentLoopRecordTest {
             reply(call("phone_tap", """{"x":500,"y":500}""")),
             com.wangzan101.mika.core.testing.answerReply("好了"),
         )
-        // 开局各段耗时(opening_ms)另有测试,这里不看
-        val ev = run(m).events.filterNot { it is RunEvent.State && it.name == com.wangzan101.mika.core.agent.AgentLoop.OPENING_STATE }
+        val all = run(m).events
+        val traces = setOf("model_wait_started", "model_first_progress", "model_wait_completed", "tool_result_in_history")
+        // The diagnostic trace is separate, but must not displace a tool's observations.
+        val ev = all.filterNot { it is RunEvent.State &&
+            (it.name == com.wangzan101.mika.core.agent.AgentLoop.OPENING_STATE || it.name in traces) }
+        val observation = all.indexOfFirst { it is RunEvent.Observed }
+        val resultInHistory = all.indexOfFirst { it is RunEvent.State && it.name == "tool_result_in_history" }
+        assertTrue(observation >= 0 && resultInHistory > observation)
+        assertTrue(all.drop(resultInHistory + 1).any { it is RunEvent.State && it.name == "model_wait_started" && it.detail == "step=2" })
+        val wait = all.filterIsInstance<RunEvent.State>().filter { it.name == "model_wait_started" || it.name == "model_wait_completed" }
+        assertEquals((1..3).flatMap { step -> listOf("model_wait_started:step=$step", "model_wait_completed:step=$step") },
+            wait.map { "${it.name}:${it.detail}" })
         assertEquals(
             // 坐标处没有元素:不可逆判定无从判断,放行并记一条 gate_unresolved
             // 最后一条不带调用的回复是回答:先字面核对,再记下代码找到的来源
@@ -100,7 +110,12 @@ class AgentLoopRecordTest {
     }
 
     @Test fun largeResultsKeptWhole() {
-        val els = (1..150).map { UiElement("@e$it", "text", "第 $it 行很长很长的文字内容", 10, 10 * it, listOf(0, 0, 10, 10), null, false, false, false) }
+        val els = (1..150).map {
+            // The compact phone feed intentionally keeps only some of the 150
+            // labels. A late interactive control must keep its whole record.
+            UiElement("@e$it", if (it == 150) "button" else "text", "第 $it 行很长很长的文字内容",
+                10, 10 * it, listOf(0, 10 * it, 20, 10 * it + 8), null, it == 150, false, false)
+        }
         val screen = object : ScreenPort by FakeScreen() {
             override suspend fun snapshot() = ScreenSnapshot("s1", "com.x", els, 1080, 2400)
         }
@@ -109,6 +124,7 @@ class AgentLoopRecordTest {
         // 记录是回放和调试的依据:超过普通字段上限的工具结果也要整条留下
         assertTrue("length ${r.resultJson.length}", r.resultJson.length > RunEvent.MAX_FIELD)
         assertTrue(r.resultJson.contains("第 150 行很长很长的文字内容"))
+        kotlinx.serialization.json.Json.parseToJsonElement(r.resultJson)
         assertTrue(r.resultJson.startsWith("{\"ok\":true"))
     }
 

@@ -54,8 +54,8 @@ object ScreenDiagnosis {
 
     private val CAPTCHA = listOf(
         "captcha", "人机验证", "安全验证", "滑块验证", "拖动滑块", "向右滑动完成", "请完成验证", "verify you are human", "not a robot",
-        "访问频繁", "操作频繁", "环境存在异常", "环境异常", "安全检测", "行为异常", "请求过于频繁",
     )
+    private val RISK_TEXT = listOf("访问频繁", "操作频繁", "环境存在异常", "环境异常", "安全检测", "行为异常", "请求过于频繁")
     private val PAYMENT = listOf(
         "支付密码", "确认支付", "确认付款", "立即支付", "输入密码支付", "payment password", "confirm payment", "pay now",
     )
@@ -69,7 +69,7 @@ object ScreenDiagnosis {
     /** 屏上文字是否出现明确的登录墙或风控拦截提示;命中返回 (reason, hitWord),未命中为 null。 */
     fun loginOrRiskNotice(texts: List<String>): Pair<String, String>? {
         val text = Hant.fold(texts.joinToString("\n")).lowercase()
-        CAPTCHA.firstOrNull { it in text }?.let { return "captcha" to it }
+        (CAPTCHA + RISK_TEXT).firstOrNull { it in text }?.let { return "captcha" to it }
         SMS_CODE.firstOrNull { it in text }?.let { return "login" to it }
         LOGIN_WALL.firstOrNull { it in text }?.let { return "login" to it }
         return null
@@ -81,7 +81,7 @@ object ScreenDiagnosis {
         return PAYMENT.firstOrNull { it in text }
     }
 
-    fun classify(f: ScreenFacts): ScreenCheck {
+    fun classify(f: ScreenFacts, includeGenericRiskText: Boolean = true): ScreenCheck {
         val text = Hant.fold(f.texts.joinToString("\n")).lowercase()
         fun hit(words: List<String>) = words.firstOrNull { it in text }
         fun human(reason: String, cause: String) = ScreenCheck(ScreenState.NEEDS_HUMAN, f.currentApp, true, reason, cause)
@@ -92,6 +92,7 @@ object ScreenDiagnosis {
         }
         val human = when {
             hit(CAPTCHA) != null -> "captcha" to "captcha text: ${hit(CAPTCHA)}"
+            includeGenericRiskText && hit(RISK_TEXT) != null -> "captcha" to "captcha text: ${hit(RISK_TEXT)}"
             hit(PAYMENT) != null -> "payment" to "payment text: ${hit(PAYMENT)}"
             f.passwordField -> "login" to "password field"
             hit(SMS_CODE) != null -> "login" to "verification code text: ${hit(SMS_CODE)}"

@@ -26,12 +26,12 @@ class SingleEntryTest {
     private fun outsideAction(f: File) = !f.canonicalPath.startsWith(action)
 
     private fun offenders(pattern: Regex) = codeLines()
-        .filter { (f, _, line) -> outsideAction(f) && pattern.containsMatchIn(line) }
+        .filter { (f, _, line) -> pattern.containsMatchIn(line) && outsideAction(f) }
         .map { (f, n, line) -> "${f.path}:$n: ${line.trim()}" }
 
     @Test fun sourcesAreFound() {
         assertTrue("找不到源码目录(工作目录应为 core/)", roots.first().isDirectory)
-        assertTrue(codeLines().any { (f, _, line) -> !outsideAction(f) && "ActionPass()" in line })
+        assertTrue(codeLines().any { (f, _, line) -> "ActionPass()" in line && !outsideAction(f) })
     }
 
     @Test fun onlyTheExecutorHoldsThePass() {
