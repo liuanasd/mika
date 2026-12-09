@@ -37,6 +37,7 @@ import com.wangzan101.mika.core.screen.uistate.validScreenOrFail
 import com.wangzan101.mika.core.screen.uistate.lastSnapshot
 import com.wangzan101.mika.core.screen.uistate.screen
 import com.wangzan101.mika.core.screen.uistate.withPortRef
+import com.wangzan101.mika.core.screen.uistate.actionRef
 
 private const val KEYCODE_ENTER = 66
 
@@ -57,7 +58,7 @@ private sealed interface FieldAim {
  * 不能用的 @vN 返回给模型的失败结果。
  */
 private suspend fun aim(a: Args, ctx: ToolContext): Pair<FieldAim?, ToolExecution?> {
-    val ref = a.ref(located = true)
+    val ref = ctx.actionRef(a, located = true)
     val x = a.coord("x")
     val y = a.coord("y")
     if (ref != null && (x != null || y != null)) throw ArgError("x", "give either ref+snapshotId or x+y, not both")

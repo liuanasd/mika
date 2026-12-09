@@ -29,6 +29,7 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.assembly.knownTools
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.settings.FeatureFlags
+import com.wangzan101.mika.settings.MikaPause
 import com.wangzan101.mika.task.DeviceStateWatcher
 import com.wangzan101.mika.task.TaskCenterState
 import com.wangzan101.mika.task.TaskRun
@@ -274,7 +275,8 @@ class CapsuleController(
                 ) { r, settings, f, l, a ->
                     Snapshot(r, settings.mode, f, l, a,
                         opacity = settings.opacity, hideAtEdge = settings.hideAtEdge, cardScale = settings.cardScale)
-                }.combine(fullscreen) { s, full -> s.copy(fullscreen = full) },
+                }.combine(fullscreen) { s, full -> s.copy(fullscreen = full) }
+                    .combine(MikaPause.get(context).state) { s, paused -> s.copy(automationPaused = paused) },
                 ticks,
                 keeper.page,
                 // 主动能力判为值得提醒、还没看的条数(只要个数)
@@ -354,6 +356,7 @@ class CapsuleController(
         val cardScale: CapsuleCardScale = CapsuleCardScale.DEFAULT,
         val hideAtEdge: Boolean = false,
         val fullscreen: Boolean = false,
+        val automationPaused: Boolean = false,
     )
 
     /**

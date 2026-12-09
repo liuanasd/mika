@@ -1,6 +1,9 @@
 package com.wangzan101.mika.core.action
 
 import com.wangzan101.mika.core.tool.StepTimer
+import com.wangzan101.mika.core.prompt.Feedback
+import com.wangzan101.mika.core.tool.Outcome
+import com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT
 import com.wangzan101.mika.core.run.record.StepTiming
 import com.wangzan101.mika.core.tool.Risk
 import com.wangzan101.mika.core.safety.gate.ConfirmationGate
@@ -44,6 +47,16 @@ import com.wangzan101.mika.core.run.isSteerPending
 import com.wangzan101.mika.core.run.waitOrSteer
 import com.wangzan101.mika.core.tool.failCode
 import com.wangzan101.mika.core.capability.Paced
+
+internal const val PHONE_ACTION_CAP_MS = 50_000L
+private const val PHONE_CHILD_ACTION_CAP_MS = 15_000L
+
+private val BOUNDED_PHONE_VERBS = setOf(
+    Verb.Collect, Verb.Scroll, Verb.Swipe, Verb.Tap, Verb.TypeText, Verb.Query, Verb.ListElements,
+)
+
+internal suspend fun <T : Any> boundedPhoneAction(capMs: Long = PHONE_ACTION_CAP_MS, run: suspend () -> T): T? =
+    withTimeoutOrNull(capMs) { run() }
 
 /**
  * 所有改变外部世界的动作唯一的执行入口:[ToolDispatcher.execute] 要一张 [ActionPass],只有这里有。
@@ -332,7 +345,26 @@ class ActionExecutor(
 
     private suspend fun execute(s: Step, sub: SubActions?): ToolExecution {
         val call = if (s.offScreen && offScreen != null) offScreen.capTimeout(s.call, s.args) else s.call
-        val cap = s.origin.policy.actionCapMs ?: return tools.execute(call, pass, s.origin.step, sub)
+        val policyCap = s.origin.policy.actionCapMs
+        if (call.name.startsWith("phone_") && s.verb in BOUNDED_PHONE_VERBS) {
+            // A compound phone action must not wait up to a second full step budget
+            // for a protected child to finish after the outer deadline.
+            val stepCap = if (s.origin is Origin.Script) PHONE_CHILD_ACTION_CAP_MS else PHONE_ACTION_CAP_MS
+            val cap = minOf(policyCap ?: stepCap, stepCap)
+            val started = recorder.now()
+            recorder.event(RunEvent.State(started, "phone_dispatch_started", "step=${s.origin.step} tool=${call.name} callId=${call.id}"))
+            val finished = boundedPhoneAction(cap) { tools.execute(call, pass, s.origin.step, sub) }
+            if (finished != null) {
+                recorder.event(RunEvent.State(recorder.now(), "phone_dispatch_completed", "step=${s.origin.step} tool=${call.name} callId=${call.id}"))
+                return finished
+            }
+            val message = Feedback["action_dispatch_timeout"]
+            recorder.event(RunEvent.State(recorder.now(), PHONE_ACTION_TIMEOUT, "step=${s.origin.step} tool=${call.name} callId=${call.id} capMs=$cap"))
+            return ToolExecution(buildJsonObject {
+                put("ok", false); put("error", PHONE_ACTION_TIMEOUT); put("message", message); put("recoverable", false)
+            }, outcome = Outcome.Failure(message, recoverable = false))
+        }
+        val cap = policyCap ?: return tools.execute(call, pass, s.origin.step, sub)
         // 动作自己有上限
         return withTimeoutOrNull(cap) { tools.execute(call, pass, s.origin.step, sub) } ?: ToolExecution(buildJsonObject {
             put("ok", false); put("error", "action_timeout"); put("message", "the action did not finish within ${cap / 1000} s; read the screen before going on")

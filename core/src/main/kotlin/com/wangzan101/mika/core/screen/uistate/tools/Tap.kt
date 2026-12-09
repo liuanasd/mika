@@ -39,6 +39,8 @@ import com.wangzan101.mika.core.screen.uistate.locatedInfo
 import com.wangzan101.mika.core.screen.uistate.screen
 import com.wangzan101.mika.core.screen.uistate.session
 import com.wangzan101.mika.core.screen.uistate.withSoftPortTap
+import com.wangzan101.mika.core.screen.uistate.withPortRef
+import com.wangzan101.mika.core.screen.uistate.actionRef
 
 internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
     override val verb = Verb.Tap
@@ -62,7 +64,7 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
         )) }
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
-        val ref = a.ref(located = true)
+        val ref = ctx.actionRef(a, located = true)
         val somId = a.int("somId", 1, 500)
         val x = a.coord("x"); val y = a.coord("y")
         val clicks = a.int("clicks", 1, 2) ?: 1
@@ -95,6 +97,10 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
         }
         if (ref != null) {
             if (LOCATED_REF.matches(ref.first)) return tapLocated(ref.first, ref.second, twice, ctx)
+            if (a.str("snapshotId") == null) return ctx.withPortRef(ref) { r ->
+                val (portRef, portSnapshot) = requireNotNull(r)
+                ctx.action(if (twice) ctx.screen.doubleTapRef(portRef, portSnapshot) else ctx.screen.tapRef(portRef, portSnapshot))
+            }
             return ctx.withSoftPortTap(
                 ref = ref,
                 fallbackTap = { nx, ny, w, h, label ->

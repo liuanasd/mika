@@ -7,6 +7,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+internal const val PHONE_ACTION_TIMEOUT = "action_dispatch_timeout"
+
 internal fun okObj(b: JsonObjectBuilder.() -> Unit) = buildJsonObject { put("ok", true); b() }
 internal fun ok(b: JsonObjectBuilder.() -> Unit) = ToolExecution(okObj(b))
 

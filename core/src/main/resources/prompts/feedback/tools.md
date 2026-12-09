@@ -666,3 +666,9 @@ The command hit its time limit and was stopped. Use a larger timeoutSec (up to 3
 
 ## root.truncated
 The output was clipped to its head and tail. Narrow the command (grep, head, tail, a smaller query) to see the part you need.
+
+## loop.scroll_without_navigation
+Several scrolls have passed without navigation or a selection. Do not keep scrolling the same list. Use a freshly observed visible item, change the search or filters, or summarize what you found and stop.
+
+## action_dispatch_timeout
+A phone action exceeded its time limit and may have partially taken effect. I stopped without retrying. Inspect the current screen before resuming.

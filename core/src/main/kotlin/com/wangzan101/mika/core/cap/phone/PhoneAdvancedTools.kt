@@ -173,11 +173,17 @@ internal object PhoneExtract : PhoneTool {
             }
             node.children.forEach { addAll(text(it)) }
         }
-        fun walk(node: UiTreeNode, parents: List<String>) {
+        fun walk(node: UiTreeNode, parents: List<String>, parentActionRef: String? = null) {
             if (records.size >= max) return
+            val actionRef = node.ref?.takeIf { node.enabled && node.clickable && !node.secret } ?: parentActionRef
             when (mode) {
                 "text" -> if (!node.secret) listOfNotNull(node.text, node.description).distinct().filter(String::isNotBlank).forEach { value ->
-                    if (records.size < max) records += buildJsonObject { put("text", value.take(2_000)); node.ref?.let { put("ref", it) }; put("parents", JsonArray(parents.map(::JsonPrimitive))) }
+                    if (records.size < max) records += buildJsonObject {
+                        put("text", value.take(2_000))
+                        node.ref?.let { put("ref", it) }
+                        actionRef?.let { put("actionRef", it) }
+                        put("parents", JsonArray(parents.map(::JsonPrimitive)))
+                    }
                 }
                 "form" -> if (node.editable) records += buildJsonObject {
                     put("role", node.role); put("secret", node.secret); node.ref?.let { put("ref", it) }
@@ -201,7 +207,7 @@ internal object PhoneExtract : PhoneTool {
                 }
             }
             val next = (parents + listOfNotNull(node.text, node.description).firstOrNull { it.isNotBlank() }.orEmpty()).filter(String::isNotBlank).takeLast(6)
-            node.children.forEach { walk(it, next) }
+            node.children.forEach { walk(it, next, actionRef) }
         }
         screen.windows.forEach { window -> window.nodes.forEach { walk(it, listOfNotNull(window.title)) } }
         ToolExecution(buildJsonObject {

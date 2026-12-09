@@ -98,6 +98,8 @@ internal class ScreenSession(
     /** 模型此刻还看得到的读屏 snapshotId;null 表示循环还没告诉过(都看得到)。 */
     var visible: Set<String>? = null
     var lastSnapshot: ScreenSnapshot? = null
+    // Internal target lookups may replace the port snapshot without publishing a new ref.
+    private var refSource: ScreenSnapshot? = null
     val recentSnapshots = ArrayDeque<ScreenSnapshot>()
     val readAt = mutableMapOf<String, Long>()
     /** 这块屏发出过的 snapshotId(比 [RECENT_SNAPSHOTS] 长:模型可能拿很早的编号来用)。 */
@@ -195,7 +197,10 @@ internal class ScreenSession(
         }
     }.also {
         reads++
-        if (!internal) stale = false
+        if (!internal) {
+            stale = false
+            refSource = it
+        }
         lastSnapshot = it
         recentSnapshots.addLast(it)
         readAt[it.snapshotId] = System.currentTimeMillis()
@@ -243,6 +248,18 @@ internal class ScreenSession(
 
     /** 此刻重新读一屏,不登记编号、不改模型手里的读屏;读不到为 null。 */
     suspend fun peek(): ScreenSnapshot? = screenAttempt { screen.peek() }
+
+    /** Recover an omitted structural ref's snapshot only with direct proof of the same visible UI. */
+    suspend fun implicitRefSnapshot(ref: String): String? {
+        val before = refSource ?: return null
+        // Snapshot-local refs can collide after another read. Never infer without stable refs.
+        val stable = stabilizer ?: return null
+        val model = stable.latest ?: return null
+        if (stale || lastSnapshot !== before || model.snapshotId != before.snapshotId || ref !in model.toPort) return null
+        val now = withTimeoutOrNull(1_200L) { peek() } ?: return null
+        if (stale || lastSnapshot !== before || stable.latest !== model) return null
+        return before.snapshotId.takeIf { sameImplicitRefPage(model.port, now) }
+    }
 
     suspend fun observe(withImage: Boolean, adaptiveImage: Boolean = false, recordFrame: Boolean = true): ToolExecution {
         val wantPrefetchImage = textOnlyDepth == 0 && (withImage || adaptiveImage || (recordFrames && recordFrame))

@@ -504,6 +504,13 @@ class AgentLoop(
         }
         private val track = StepTrack()
         private val eachLoop = EachLoopDetector()
+        private val scrollLoop = ScrollLoopDetector()
+
+        private fun noteScrollLoop() {
+            emit(RunEvent.State(now(), ScrollLoopDetector.SOURCE, "scrolls=" + ScrollLoopDetector.LIMIT))
+            history += ctx.notice(ScrollLoopDetector.SOURCE, Feedback["loop.scroll_without_navigation"])
+            track.markRecovery()
+        }
         private val progress = TaskProgressTracker(::now, ::emit)
         private var firstToolStep: Int? = null
         private val newData = NewDataTracker()
@@ -799,14 +806,17 @@ class AgentLoop(
                 return null
             }
             if (flags.batchSteps && first.name == DO_STEPS_TOOL) {
+                var scrollAdvice = false
                 val end = batch(first, calls, history, offer.current, guards, executor, track, eachLoop, step, note, first.name, reason, narration, recordReply = recordReply,
                     app = { place = it }, steerWaiting = { inbox?.hasSteers() == true },
                     noteVerdicts = { s, sub, v ->
                         // 和单步一样计卡住提醒与同一段字的重复输入
                         val typed = StuckAdvice.typedText(tools.verb(s.tool), parseArgs(s.argsJson), sub?.content)
+                        if (sub != null && scrollLoop.feed(tools.verb(s.tool), sub)) scrollAdvice = true
                         stuckAdvice(v, typed)
                     })
                 if (end != null) return end
+                if (scrollAdvice) noteScrollLoop()
                 if (progress.plan.complete && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
                 return null
             }
@@ -881,6 +891,7 @@ class AgentLoop(
                 is ActionOutcome.Ran -> action
             }
             val exec = ran.exec
+            if (scrollLoop.feed(verb, exec)) noteScrollLoop()
             val noNewData = newData.after(verb, exec)
             if (noNewData) emit(RunEvent.State(now(), "no_new_data", NewDataTracker.LIMIT.toString()))
             if (verb == Verb.HandToUser && (args["reason"] as? JsonPrimitive)?.contentOrNull == PAYMENT) paymentHandedOver = true
@@ -931,6 +942,10 @@ class AgentLoop(
                 emit(RunEvent.Media(now(), shotId, step, RunEvent.placeLabel(place)))
             }
 
+            // An overrun may have left a partially executed action. Never replay it automatically.
+            if (errCode == com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT) {
+                return TaskState.Failed(Feedback["action_dispatch_timeout"], FailKind.Guard)
+            }
             val stopNow = guards.stop ?: executor.offScreenStop
             val end = StopRules.afterAction(exec.outcome, stopNow)
             if (end != null) {
