@@ -2,7 +2,6 @@ name: Build & Publish Mika APK
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -16,6 +15,7 @@ concurrency:
 jobs:
   build-apk:
     name: Build Mika APK
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -69,6 +69,26 @@ jobs:
           else
             ./gradlew :app:assembleDebug --stacktrace
           fi
+
+      - name: Verify both release APK signers
+        shell: bash
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.MIKA_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          EXPECTED=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set the repository variable MIKA_RELEASE_CERT_SHA256 to the trusted release certificate SHA-256."
+            exit 1
+          fi
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          for APK in app/build/outputs/apk/release/{app-arm64-v8a-release,app-universal-release}.apk; do
+            CERTS=$("$APKSIGNER" verify --print-certs "$APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' | tr '[:upper:]' '[:lower:]')
+            if [[ "$CERTS" != "$EXPECTED" ]]; then
+              echo "::error::Unexpected release signer for $(basename "$APK")."
+              exit 1
+            fi
+          done
 
       - name: Prepare APK and SHA256
         id: pkg
