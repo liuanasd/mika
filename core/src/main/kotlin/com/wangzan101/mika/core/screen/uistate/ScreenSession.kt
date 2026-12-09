@@ -598,6 +598,7 @@ internal class ScreenSession(
             pressedEnter = c["pressedEnter"] == JsonPrimitive(true), secret = c["secret"] == JsonPrimitive(true),
         )
         var effect: ActionEffect? = judge(null, null)
+        var verifiedAfter: ScreenSnapshot? = null
         // 动作之后看到的界面里新出现的「到上限了」的说法(看过两次时任一次有就算:提示条一会儿就消失)
         var limit: String? = null
         withTimeoutOrNull(EffectTuning.BUDGET_MS) {
@@ -605,12 +606,15 @@ internal class ScreenSession(
             val after = if (fresh) lastSnapshot else peek()
             limit = LimitNotice.find(probe.before, after)
             effect = judge(after, grid())
+            verifiedAfter = after
             if (effect?.kind == EffectKind.NoEffect) {
+                verifiedAfter = null // An incomplete recheck is not proof of a settled UI.
                 // 界面可能是异步更新的:再等一会儿重看一次,仍没变才算没效果
                 delay(EffectTuning.RECHECK_MS)
                 val again = peek()
                 limit = limit ?: LimitNotice.find(probe.before, again)
                 effect = judge(again, grid())
+                verifiedAfter = again
             }
         }
         // 树读不出点的那一处(只在手机上判:网页没有树够不够用这回事):看不出变化不等于没点上
@@ -630,7 +634,9 @@ internal class ScreenSession(
             (if (stale) mapOf("interfaceStale" to JsonPrimitive(true)) else emptyMap()) +
             (limit?.let { mapOf("limitReached" to JsonPrimitive(it.take(LIMIT_TEXT_MAX))) } ?: emptyMap()) +
             (if (hint.isNotEmpty()) mapOf("hint" to JsonPrimitive(hint.joinToString(" "))) else emptyMap()))
-        return r.with(content = content, changed = changed)
+        val beforeSignature = if (surface.id == "phone" && !changed && !e.treeBlind) probe.before?.fuseSignature() else null
+        val signatures = beforeSignature?.let { before -> verifiedAfter?.fuseSignature()?.let { after -> before to after } }
+        return r.with(content = content, changed = changed, phoneUiSignatures = signatures)
     }
 
     /** 最近一次读屏判的树够不够用;判效果时据此说「看不出变化」还是「没点上」。 */
