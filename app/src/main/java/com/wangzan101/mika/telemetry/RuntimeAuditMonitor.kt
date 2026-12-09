@@ -179,7 +179,7 @@ class RuntimeAuditMonitor(
                     tsMs = e.atMs,
                     kind = "op",
                     opName = "state:${e.name}",
-                    status = if (e.name.contains("fallback") || e.name.contains("truncated")) "warn" else "ok",
+                    status = if (e.name.contains("fallback") || e.name.contains("truncated") || e.name == "model_wait_timeout" || e.name == "model_wait_failed") "warn" else "ok",
                     runId = runId,
                     appPackage = appPackage,
                     detail = e.detail.take(120),
@@ -433,6 +433,8 @@ class RuntimeAuditMonitor(
         private val WATCHED_STATES = setOf(
             "vision_fallback", "screen_switch", "self_heal", "shizuku_reconnect",
             "model_switch", "truncated_call", "tool_call_as_text",
+            "tool_result_in_history", "model_wait_started", "model_first_progress", "model_wait_completed",
+            "model_wait_redirected", "model_wait_timeout", "model_wait_failed", "steer_received",
         )
         private val PERCEIVE_TOOLS = setOf(
             "observe", "list_elements", "read_screen", "diagnose", "view_past_screens",
