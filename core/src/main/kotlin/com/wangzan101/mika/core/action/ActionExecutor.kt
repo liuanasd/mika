@@ -78,9 +78,13 @@ class ActionExecutor(
     /** 同一网站、App 里连着做对外动作(发送、提交)时两次之间的间隔(见 [OutwardPacing]);默认不等。 */
     private val pacing: OutwardPacing = OutwardPacing.Off,
     private val onScreenAction: ((Verb?, JsonObject, ToolExecution) -> Unit)? = null,
+    private val enablePhoneUiFuse: Boolean = false,
 ) {
     private val decision = ConfirmDecision(tools, confirmations, approvals, recorder = recorder, provenance = provenance, selfPackage = selfPackage, autonomous = autonomous)
     private val pass = ActionPass()
+    private val phoneUiFuse = com.wangzan101.mika.core.safety.guard.PhoneUiFuse()
+    internal val uiFuseTripped: Boolean get() = phoneUiFuse.tripped
+    internal fun resetUiFuse() = phoneUiFuse.reset()
 
     /** 配了确认关卡(付款能经用户同意后做)。 */
     val confirms: Boolean = confirmations != null
@@ -107,6 +111,15 @@ class ActionExecutor(
     }
 
     private suspend fun runAutomatic(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
+        if (uiFuseTripped && tools.writesScreen(call.name)) {
+            val content = buildJsonObject {
+                put("ok", false); put("error", "guard_stopped"); put("executed", false)
+                put("reason", com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE)
+            }
+            if (origin.policy.recordsRefusal) followUp.refused(content)
+            recorder.result(origin.step, call.name, tools.verb(call.name), content, content, null, null, 0, origin.policy.source, call.id)
+            return ActionOutcome.Refused("guard_stopped", content, emptyList())
+        }
         val args = parseArgs(call.argsJson)
         // 不动屏幕的工具(沙箱一类):不进屏幕守卫,由各自的守卫另管
         val offScreen = tools.offScreen(call.name)
@@ -311,6 +324,15 @@ class ActionExecutor(
                 if (guards.progressVersion != beforeReadProgress) after.removeAll { it.code == "no_progress" }
             } else if (s.writing && resolved.changed != false && resolved.content["ok"] == JsonPrimitive(true)) {
                 guards.pageChanged()
+            }
+        }
+        if (enablePhoneUiFuse && s.writing && !s.offScreen && !tools.composite(call.name)) {
+            val signatures = resolved.phoneUiSignatures.takeIf {
+                tools.surfaceOf(call.name) == "phone" && resolved.content["ok"] == JsonPrimitive(true)
+            }
+            if (phoneUiFuse.action(signatures)) {
+                recorder.event(RunEvent.State(recorder.now(), com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE,
+                    "step=$n tool=${call.name} unchanged=${com.wangzan101.mika.core.safety.guard.PhoneUiFuse.LIMIT}"))
             }
         }
         val (exec, content) = s.followUp.present(resolved, s.before + after)
