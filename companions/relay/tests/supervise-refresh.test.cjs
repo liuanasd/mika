@@ -132,3 +132,15 @@ test('replayed failed task event does not redisplay a dismissed alert or emit a 
   assert.equal(h.notifications.length, 1);
   assert.equal(h.get('supervisor-alert').hidden, true);
 });
+
+test('terminal failure acknowledgement survives state updates but does not mute a new failed task', async () => {
+  const h = await start();
+  h.run('renderTaskDetail({task_id:"same",status:"failed",state_version:7})');
+  assert.equal(h.get('supervisor-alert').hidden, false);
+  h.run('dismissAlert(); renderTaskDetail({task_id:"same",status:"failed",state_version:8})');
+  assert.equal(h.get('supervisor-alert').hidden, true);
+  assert.equal(h.notifications.length, 1);
+  h.run('renderTaskDetail({task_id:"different",status:"failed",state_version:8})');
+  assert.equal(h.get('supervisor-alert').hidden, false);
+  assert.equal(h.notifications.length, 2);
+});

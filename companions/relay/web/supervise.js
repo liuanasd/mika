@@ -267,7 +267,7 @@ function renderTaskDetail(t) {
     const kind = t.status === "failed" ? "failed" : awaitingUnlock ? "waiting_unlock" : wake.reason;
     const label = kind === "waiting_unlock" ? "等待手机解锁" : kind === "failed" ? "任务失败，已停止" : kind === "stuck" ? "任务卡住" : "等待手机审批";
     const eventAlreadyShown = recentEvents.some(ev => ev.task_id === t.task_id && ev.state_version === t.state_version && alertLabels.get(ev.type) === label && seenAlerts.has(`event:${ev.seq}`));
-    if (!eventAlreadyShown) raiseAlert(`task:${t.task_id}:${kind}:${kind === "waiting_unlock" ? t.current_step ?? 0 : t.state_version ?? 0}`, label, awaitingUnlock ? "请通过手机系统解锁后继续" : wake.detail || t.current_activity);
+    if (!eventAlreadyShown) raiseAlert(`task:${t.task_id}:${kind}:${kind === "failed" ? "terminal" : kind === "waiting_unlock" ? t.current_step ?? 0 : t.state_version ?? 0}`, label, awaitingUnlock ? "请通过手机系统解锁后继续" : wake.detail || t.current_activity);
   }
   const stopped = { failed: "任务失败，已停止", cancelled: "任务已停止", done: "任务已结束" }[t.status];
   const waiting = { paused: "任务已暂停", verifying: "等待验收", queued: "任务排队中", waiting_for_answer: "等待回复", waiting_on_phone: "等待手机操作" }[t.status];
