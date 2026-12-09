@@ -44,7 +44,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = 68
-        versionName = "0.5.0"
+        versionName = "0.5.0-rc.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         buildConfigField("String", "VPS_UPDATE_BASE_URL", "\"${vpsUpdateBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
