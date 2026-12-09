@@ -72,6 +72,31 @@ class ImplicitRefSnapshotTest {
         }
     }
 
+    @Test fun phoneTapToleratesPaddedRefBlankSnapshotAndStringClickCount() = runTest {
+        val port = Port(page)
+        val d = toolDispatcher(port, stableRefs = true)
+        d.execute(call("phone_query", """{"resourceId":"search_entry"}"""))
+        val result = d.execute(call("phone_tap", """{"ref":" @e1 ","snapshotId":" ","clicks":"1"}"""))
+        assertEquals("true", result.content["ok"]?.jsonPrimitive?.content)
+        assertEquals(listOf("tapRef @e9 port-view"), port.delegated.calls)
+    }
+
+    @Test fun invalidTapReportsReasonAndKeysButNeverClicksOrEchoesValues() = runTest {
+        val port = Port(page)
+        val d = toolDispatcher(port, stableRefs = true)
+        d.execute(call("phone_query"))
+        val conflicting = d.execute(call("phone_tap", """{"ref":"@e1","x":"100","y":200}"""))
+        assertEquals("invalid_arguments", conflicting.content["error"]?.jsonPrimitive?.content)
+        assertEquals("ref", conflicting.content["field"]?.jsonPrimitive?.content)
+        assertTrue(conflicting.content["reason"]!!.jsonPrimitive.content.contains("conflicts"))
+        assertEquals("""["ref","x","y"]""", conflicting.content["argumentKeys"].toString())
+        val malformed = d.execute(call("phone_tap", """{"x":[],"y":100,"target":"not-telemetry-data"}"""))
+        assertEquals("x", malformed.content["field"]?.jsonPrimitive?.content)
+        assertEquals("""["target","x","y"]""", malformed.content["argumentKeys"].toString())
+        assertTrue(!malformed.content.toString().contains("not-telemetry-data"))
+        assertTrue(port.delegated.calls.isEmpty())
+    }
+
     @Test fun unobservedOrNonStructuralRefsAreNotReused() = runTest {
         val port = Port(page)
         val d = toolDispatcher(port, stableRefs = true)
