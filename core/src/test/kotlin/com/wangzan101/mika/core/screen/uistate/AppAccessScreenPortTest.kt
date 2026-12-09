@@ -156,6 +156,7 @@ class AppAccessScreenPortTest {
                 ByteArray::class.java -> byteArrayOf()
                 Int::class.javaObjectType -> null
                 List::class.java -> emptyList<Any>()
+                ScreenSnapshot::class.java -> ScreenSnapshot("s", "bank", emptyList(), 1, 1)
                 SystemAction::class.java -> SystemAction.ShowAlarms
                 Continuation::class.java -> Continuation<Any?>(EmptyCoroutineContext) {}
                 else -> error("no sample for ${t.name} in ${m.name}: add one")
