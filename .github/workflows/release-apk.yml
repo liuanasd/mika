@@ -3,6 +3,7 @@ name: Build & Publish Mika APK
 on:
   push:
     tags: ['v*']
+    branches: ['release/v0.5.0-ota-candidate']
   workflow_dispatch:
     inputs:
       approved_sha:
@@ -45,7 +46,7 @@ jobs:
   build-apk:
     needs: validate
     name: Build Mika APK
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/release/v0.5.0-ota-candidate' && github.event.head_commit.message == 'Release Mika 0.5.0 to the official update channel')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -136,6 +137,22 @@ jobs:
           cp app/build/outputs/apk/release/app-universal-release.apk "dist/Mika-${LABEL}.apk"
           (cd dist && sha256sum "Mika-${LABEL}-arm64.apk" "Mika-${LABEL}.apk" > SHA256SUMS.txt)
 
+      - name: Verify APK eligibility for the official OTA
+        if: steps.pkg.outputs.label == 'v0.5.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
+          for APK in dist/*.apk; do
+            BADGING=$("$TOOLS/aapt" dump badging "$APK")
+            identity=$(head -n 1 <<< "$BADGING")
+            [[ "$identity" == "package: name='com.wangzan101.mika' versionCode='68' versionName='0.5.0'"* ]]
+            signer=$("$TOOLS/apksigner" verify --print-certs "$APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p')
+            [[ "$signer" == 4f285a285f6a5e048ed4a5b39e36ed5b8ed17b1206c981aaeb8188ece10ac0ad ]]
+            printf '%s\n' "$identity" "Release certificate SHA-256: $signer"
+          done
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -191,7 +208,7 @@ jobs:
           fi
 
       - name: Publish pinned signed release on explicit request
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish) || ((github.event_name == 'push' && github.ref == 'refs/heads/release/v0.5.0-ota-candidate' && github.event.head_commit.message == 'Release Mika 0.5.0 to the official update channel') && steps.pkg.outputs.label == 'v0.5.0')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.pkg.outputs.label }}
@@ -205,7 +222,7 @@ jobs:
           if ! gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref' | grep -Fx "refs/tags/$TAG" >/dev/null; then
             (cd dist && sha256sum -c SHA256SUMS.txt)
             gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG" --latest \
-              --notes "Signed APKs verified against the trusted release certificate; source commit: `$GITHUB_SHA`." \
+              --notes "Signed APKs verified against the trusted release certificate; source commit: $GITHUB_SHA." \
               dist/*.apk dist/SHA256SUMS.txt
           else
             echo "::error::Tag $TAG already exists; release must use a fresh version tag."
