@@ -195,38 +195,58 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         captureLegacyFrame()
     }
 
+    private data class BoundCaptureTarget(val id: Int, val bounds: android.graphics.Rect, val source: GuardedCaptureSource)
+
     internal suspend fun externalSafeFrame(expected: ScreenSnapshot): ByteArray? = withContext(Dispatchers.IO) {
         val policy = com.wangzan101.mika.core.safety.gate.SensitiveActionRules
         if (!screen.hasDisplay || !policy.cloudCaptureAllowed(expected)) return@withContext null
         val signature = policy.signature(expected) ?: return@withContext null
         val generation = ScreenAccessibility.windowGeneration()
-        fun window() = windows().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            .singleOrNull()?.takeIf { it.root?.packageName?.toString() == expected.packageName }
+        val displayId = screen.displayId
+        val ownedDisplay = screen.display.current
+        val sdk = android.os.Build.VERSION.SDK_INT
+        val displayBounds = android.graphics.Rect(0, 0, expected.width, expected.height)
+        if (displayBounds.isEmpty || expected.width.toLong() * expected.height > 9_000_000L) return@withContext null
+
+        fun target(): BoundCaptureTarget? {
+            if (!screen.hasDisplay || screen.displayId != displayId ||
+                screen.screenWidth != expected.width || screen.screenHeight != expected.height) return null
+            val visible = screen.a11y.windowsOn(displayId)
+            val app = visible.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                ?.takeIf { it.root?.packageName?.toString() == expected.packageName } ?: return null
+            val bounds = android.graphics.Rect().also(app::getBoundsInScreen)
+            if (bounds.isEmpty || !displayBounds.contains(bounds)) return null
+            val isolated = !screen.mainScreenMode && displayId > 0 &&
+                ownedDisplay?.displayId == displayId && screen.display.current === ownedDisplay
+            val source = GuardedCaptureSource.choose(sdk, isolated, visible.size, bounds == displayBounds)
+                ?: return null
+            return BoundCaptureTarget(app.id, bounds, source)
+        }
+
         val current = peek()
         if (policy.signature(current) != signature || !policy.cloudCaptureAllowed(current)) return@withContext null
-        val target = window() ?: return@withContext null
-        val bounds = android.graphics.Rect().also(target::getBoundsInScreen)
-        if (bounds.isEmpty || bounds.left < 0 || bounds.top < 0 ||
-            bounds.right > expected.width || bounds.bottom > expected.height ||
-            expected.width.toLong() * expected.height > 9_000_000L ||
-            generation != ScreenAccessibility.windowGeneration()) return@withContext null
-        val shot = screen.a11y.takeBoundWindowScreenshot(target.id) as? ScreenAccessibility.MainShot.Ok ?: return@withContext null
+        val bound = target() ?: return@withContext null
+        if (generation != ScreenAccessibility.windowGeneration()) return@withContext null
+        val shot = when (bound.source) {
+            GuardedCaptureSource.WINDOW -> screen.a11y.takeBoundWindowScreenshot(bound.id)
+            GuardedCaptureSource.TASK_DISPLAY -> screen.a11y.takeBoundTaskDisplayScreenshot(displayId)
+        } as? ScreenAccessibility.MainShot.Ok ?: return@withContext null
         val bitmap = shot.bitmap
         try {
             val after = peek()
-            if (generation != ScreenAccessibility.windowGeneration() || target.id != window()?.id ||
+            if (target() != bound || generation != ScreenAccessibility.windowGeneration() ||
                 policy.signature(after) != signature || !policy.cloudCaptureAllowed(after) ||
-                bitmap.width != bounds.width() || bitmap.height != bounds.height() ||
+                bitmap.width != bound.bounds.width() || bitmap.height != bound.bounds.height() ||
                 com.wangzan101.mika.cap.phone.display.FrameMath.isBlankFrame(bitmap.width, bitmap.height, bitmap::getPixel))
                 return@withContext null
-            // Preserve display-coordinate alignment without collecting pixels from outside the app window.
+            // Preserve display coordinates. API 30–33 already require these pixels to fill the task display.
             val frame = android.graphics.Bitmap.createBitmap(expected.width, expected.height, android.graphics.Bitmap.Config.ARGB_8888)
             try {
                 frame.eraseColor(android.graphics.Color.BLACK)
-                android.graphics.Canvas(frame).drawBitmap(bitmap, bounds.left.toFloat(), bounds.top.toFloat(), null)
+                android.graphics.Canvas(frame).drawBitmap(bitmap, bound.bounds.left.toFloat(), bound.bounds.top.toFloat(), null)
                 java.io.ByteArrayOutputStream().use { out ->
                     if (frame.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out) &&
-                        generation == ScreenAccessibility.windowGeneration()) out.toByteArray() else null
+                        target() == bound && generation == ScreenAccessibility.windowGeneration()) out.toByteArray() else null
                 }
             } finally { frame.recycle() }
         } finally { bitmap.recycle() }

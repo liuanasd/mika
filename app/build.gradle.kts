@@ -223,6 +223,6 @@ androidComponents {
 
 // LicensesTest 读仓库的 licenses/THIRD_PARTY_NOTICES.md:让它参与测试的增量判断
 tasks.withType<Test>().configureEach {
-    maxParallelForks = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+    maxParallelForks = 2
     inputs.file(rootProject.file("licenses/THIRD_PARTY_NOTICES.md")).withPropertyName("thirdPartyNotices")
 }

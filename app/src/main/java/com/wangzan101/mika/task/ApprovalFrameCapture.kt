@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import kotlin.math.roundToInt
 
-/** Captures only the current task window, never a system/root fallback or a cached display frame. */
+/** Captures the current task window via the guarded screen port, never a root or cached-frame fallback. */
 internal class ApprovalFrameCapture(private val screen: ScreenPort) {
     suspend fun capture(action: PendingAction, stillWaiting: () -> Boolean): ByteArray? {
         val signature = action.beforeSig ?: return null

@@ -203,6 +203,21 @@ open class ScreenAccessibility : AccessibilityService() {
             screenshotOnceFor(displayId = Display.INVALID_DISPLAY, windowId = windowId)
         else MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
 
+    /**
+     * Android 11–13 have no window capture API. The caller must first bind a single
+     * full-screen app on the task's dedicated display. Never capture the physical screen here.
+     */
+    internal suspend fun takeBoundTaskDisplayScreenshot(displayId: Int): MainShot {
+        if (Build.VERSION.SDK_INT !in Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU ||
+            displayId <= Display.DEFAULT_DISPLAY) return MainShot.Failed(ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY)
+        return try {
+            screenshotOnceFor(displayId = displayId, windowId = null)
+        } catch (_: SecurityException) {
+            // A revoked capability or an OEM refusal is not permission to try another source.
+            MainShot.Failed(ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS)
+        }
+    }
+
     private suspend fun screenshotOnceFor(displayId: Int, windowId: Int?): MainShot {
         val service = instance.value ?: return MainShot.Failed(ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS)
         // takeScreenshot 是安卓 11 起才有的;更早的系统当作截不到,不让胶囊的截屏路径崩掉。

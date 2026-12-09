@@ -122,7 +122,7 @@ val repoTest by tasks.registering(Test::class) {
 }
 
 tasks.withType<Test>().configureEach {
-    maxParallelForks = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+    maxParallelForks = 2
 }
 
 tasks.test {
