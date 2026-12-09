@@ -43,8 +43,8 @@ android {
         applicationId = "com.wangzan101.mika"
         minSdk = 29
         targetSdk = 35
-        versionCode = 64
-        versionName = "0.4.6"
+        versionCode = 65
+        versionName = "0.4.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         buildConfigField("String", "VPS_UPDATE_BASE_URL", "\"${vpsUpdateBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
