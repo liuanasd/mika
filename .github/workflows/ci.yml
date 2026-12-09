@@ -1,19 +1,16 @@
 name: CI
 
-# 只做 CI：单元测试、Android 打包、CLI 契约和网关集成。发布（CD）仍是手工流程。
+# Complete CI runs only on request, or as a required gate of the release workflow.
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
-# 同一个 PR 推新提交时取消上一次还没跑完的，main 上的推送各自跑完。
-# 推送和手动触发按 run_id 各占一组，不会被后来的运行取消。
+# A newer run supersedes a stale run of the same workflow on the same ref.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  group: validation-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,7 +29,15 @@ jobs:
         with:
           cache-provider: basic
       - name: Unit tests
-        run: ./gradlew :core:test --stacktrace
+        run: ./gradlew :core:repoTest --rerun :core:test --rerun --stacktrace --profile
+      - name: Upload Gradle task timing profile
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: core-gradle-profile
+          path: build/reports/profile/
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v7
@@ -62,7 +67,7 @@ jobs:
           cache-provider: basic
       # cliTest 先跑 cliContractTest（经真实子进程调 Python CLI），再跑 companions/mika/tests 下的 unittest。
       - name: CLI tests
-        run: ./gradlew :core:cliTest -PmikaPython=python3 --stacktrace
+        run: ./gradlew :core:cliContractTest --rerun :core:cliTest -PmikaPython=python3 --stacktrace
       - name: Translation tool tests
         run: python3 -m unittest discover -s tools/i18n -v
       - name: Translation resource checks
@@ -99,10 +104,20 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: basic
+          # Runs are manual or called by a release; warm the ref-scoped cache here.
+          cache-read-only: false
       # assembleDebug 验证单测碰不到的打包路径：31MB 的 rootfs、jniLibs 旧式解压、AIDL、Compose。
       # 编译设备测试以检查设置交互等回归用例；这里没有连接设备，不执行 instrumentation。
       - name: Unit tests, debug build, and device test compilation
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:compileDebugAndroidTestKotlin --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --rerun :app:assembleDebug :app:compileDebugAndroidTestKotlin --stacktrace --profile
+      - name: Upload Gradle task timing profile
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-gradle-profile
+          path: build/reports/profile/
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v7
@@ -140,7 +155,7 @@ jobs:
         run: node --test tests/supervise-refresh.test.cjs
       # relayTest 会先 go build 出真实网关，再在回环上跑 Kotlin→网关→隧道全链路。
       - name: Relay integration test
-        run: ./gradlew :core:relayTest --stacktrace
+        run: ./gradlew :core:relayTest --rerun --stacktrace
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v7
