@@ -85,13 +85,8 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
     val agent = AgentLoop(
         model, tools,
         basePrompt,
-        promptTransform = { base ->
-            val live = if (conditionCheck) base else com.wangzan101.mika.core.agent.SystemPrompt.refreshUserPortrait(
-                base,
-                memoryRuntime.livePortraitPromptTextOrNull(),
-            )
-            promptHook.transform(live)
-        },
+        // Startup memory is bounded and frozen by assemblePrompt; don't mutate its cache prefix mid-run.
+        promptTransform = { base -> promptHook.transform(base) },
         // 助手断开、被挪走只在这一步用的是手机时才查
         gate = { w ->
             // 记下任务要动屏幕了:之后 Mika 屏上冒出来的 App 才算任务打开的(见 AndroidScreen.openedByUser)

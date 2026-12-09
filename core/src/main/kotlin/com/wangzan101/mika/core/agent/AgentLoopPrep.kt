@@ -9,6 +9,7 @@ import com.wangzan101.mika.core.learn.knowledge.ChannelAdvisor
 import com.wangzan101.mika.core.learn.knowledge.KnowledgeEntry
 import com.wangzan101.mika.core.learn.memory.MemoryContext
 import com.wangzan101.mika.core.learn.memory.ProfileContext
+import com.wangzan101.mika.core.learn.memory.StartupMemoryPrefix
 import com.wangzan101.mika.core.learn.knowledge.toolsNote
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.Part
@@ -56,17 +57,18 @@ internal suspend fun AgentLoop.prepareOpening(raw: String, rawPrior: List<Turn>)
     // 记忆块:对话上文之后、任务原文之前;用到的条目由代码记下
     usedMemory = emptyList()
     // 上次没读出记忆文件(密钥库一时不可用)就再读一次;还读不出就这次不带记忆
-    // 产品路径用 Auto:记忆总量装得下就全量注入(不漏检索),装不下才退回检索
+    val profile = ProfileContext.render(profileSnapshot)?.let { StartupMemoryPrefix.clip(it, 120) }
+    val memoryBytes = StartupMemoryPrefix.HISTORY_BYTES - (profile?.let { StartupMemoryPrefix.bytes(it) + 2 } ?: 0)
     val block = memory?.takeIf { it.reloadIfNeeded() }?.let {
         MemoryContext.build(it.items.value, task, priorTurns.lastOrNull()?.userText, tools.legacy::rewrite,
-            mode = MemoryContext.Mode.Auto, contextTokens = model.capabilities.contextTokens)
+            mode = MemoryContext.Mode.Auto, contextTokens = model.capabilities.contextTokens, maxBytes = memoryBytes)
     }
     if (block?.message != null) {
         usedMemory = block.usedIds
         memory?.markUsed(block.usedIds)
         emit(RunEvent.MemoryUsed(now(), block.usedIds))
     }
-    return LoopOpening(task, priorTurns, opening, context, block?.message)
+    return LoopOpening(task, priorTurns, opening, context, listOfNotNull(profile, block?.message).joinToString("\n\n").ifEmpty { null })
 }
 
 internal suspend fun AgentLoop.prepareHistory(opening: LoopOpening): LoopHistory {
@@ -95,7 +97,7 @@ internal suspend fun AgentLoop.prepareHistory(opening: LoopOpening): LoopHistory
             // 之前几轮读到的东西查得到时说一句(只在有记过运行的轮次、提供了 history_read 时)
             if (tools.definitions().any { it.name == HISTORY_READ }) Feedback.format("history_hint", "turns" to prior) else prior
         },
-        memory = listOfNotNull(ProfileContext.render(profileSnapshot), opening.memoryMessage).takeIf { it.isNotEmpty() }?.joinToString("\n\n"),
+        memory = opening.memoryMessage,
         observed = observed,
         deskNote = deskNote,
         channel = listOfNotNull(if (knowledge != null) channelLine(matched) else null, AppCandidates.line(candidates)).joinToString("\n").ifEmpty { null },

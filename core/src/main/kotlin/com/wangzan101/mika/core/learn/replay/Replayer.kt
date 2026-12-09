@@ -133,6 +133,9 @@ class Replayer(
                 is ActionOutcome.Cancelled -> return diverged("cancelled", seen)
             }
             val exec = out.exec
+            if (executor.explorationStop != null && !executor.uiFuseTripped) {
+                return diverged("phone exploration safety limit", seen, executed = true)
+            }
             if (executor.uiFuseTripped) return diverged("three unchanged phone actions", seen, executed = true,
                 error = com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE)
             // 动作后只读一屏:路线锚点和「有没有出现预期文字」都用它

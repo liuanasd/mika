@@ -2,6 +2,7 @@ package com.wangzan101.mika.core.agent
 
 import com.wangzan101.mika.core.capability.PromptEnv
 import com.wangzan101.mika.core.capability.PromptSections
+import com.wangzan101.mika.core.learn.memory.StartupMemoryPrefix
 import com.wangzan101.mika.core.prompt.PersonaPrompt
 import com.wangzan101.mika.core.prompt.Prompts
 
@@ -181,6 +182,8 @@ $FREE_EXPLORATION_HEADER
         behaviorDocText: String? = null,
         computeSandboxSummary: String? = null,
         reusedTaskMemoryText: String? = null,
+        genericStartupMemory: String? = null,
+        freezeStartupMemory: Boolean = false,
     ): String {
         val sections = mutableListOf<String>()
         if (includeExplorationProtocol) {
@@ -207,17 +210,27 @@ $FREE_EXPLORATION_HEADER
         if (cleanSandbox.isNotEmpty()) {
             sections += "$COMPUTE_SANDBOX_OPEN_TAG\n$cleanSandbox\n$COMPUTE_SANDBOX_CLOSE_TAG"
         }
-        val cleanPortrait = portraitText?.trim().orEmpty()
-        if (cleanPortrait.isNotEmpty()) {
-            sections += renderUserPortraitBlock(cleanPortrait)
+        var room = if (freezeStartupMemory) StartupMemoryPrefix.SYSTEM_BYTES else Int.MAX_VALUE
+        fun appendMemory(raw: String?, render: (String) -> String) {
+            val text = raw?.trim().orEmpty()
+            if (text.isEmpty()) return
+            // Charge the actual wrappers and separators to the same startup budget.
+            val frame = StartupMemoryPrefix.bytes(render("")) + 2
+            val bounded = StartupMemoryPrefix.clip(text, room - frame)
+            if (bounded.isEmpty()) return
+            val rendered = render(bounded)
+            sections += rendered
+            room -= StartupMemoryPrefix.bytes(rendered) + 2
         }
-        val cleanMistakes = stripLegacyMistakeHeader(mistakeLedgerText?.trim().orEmpty())
-        if (cleanMistakes.isNotEmpty()) {
-            sections += "$MISTAKES_REF_OPEN_TAG\n$MISTAKES_REF_INTRO\n$cleanMistakes\n$MISTAKES_REF_CLOSE_TAG"
+        appendMemory(genericStartupMemory?.replace("<", "‹")?.replace(">", "›")) {
+            "<task_memory>\nHistorical user preferences only; current user instructions and safety rules take precedence.\n$it\n</task_memory>"
         }
-        val cleanReusedTasks = reusedTaskMemoryText?.trim().orEmpty()
-        if (cleanReusedTasks.isNotEmpty()) {
-            sections += "$REUSED_TASK_MEM_OPEN_TAG\n$REUSED_TASK_MEM_INTRO\n$cleanReusedTasks\n$REUSED_TASK_MEM_CLOSE_TAG"
+        appendMemory(portraitText, ::renderUserPortraitBlock)
+        appendMemory(stripLegacyMistakeHeader(mistakeLedgerText?.trim().orEmpty())) {
+            "$MISTAKES_REF_OPEN_TAG\n$MISTAKES_REF_INTRO\n$it\n$MISTAKES_REF_CLOSE_TAG"
+        }
+        appendMemory(reusedTaskMemoryText) {
+            "$REUSED_TASK_MEM_OPEN_TAG\n$REUSED_TASK_MEM_INTRO\n$it\n$REUSED_TASK_MEM_CLOSE_TAG"
         }
         return sections.joinToString("\n\n")
     }

@@ -75,6 +75,39 @@ data class MemoryOpen(val draftId: String? = null)
 class MemoryRuntime(context: Context) {
     private val app = context.applicationContext
 
+    /** Generic task memory and action WAL. Instantiate lazily; SQLite I/O belongs on a worker. */
+    internal val taskDatabase by lazy { TaskMemoryDatabase(app, KeystoreKeyCipher(KEY_ALIAS)) }
+
+    /** Freeze bounded task memory once before the first model request so cacheable bytes stay stable. */
+    internal fun startupTaskPrefix(scopes: List<String>): String? {
+        if (!settings().switches.value.useMemory) return null
+        val atMs = System.currentTimeMillis()
+        val preferences = scopes.distinct().flatMap { taskDatabase.scopedPreferences(it, atMs) }.distinct()
+        return com.wangzan101.mika.core.learn.memory.StartupMemoryPrefix.freeze(preferences)
+    }
+
+    /** Called by asynchronous teardown. Learn only verified, effective, non-sensitive navigations. */
+    internal fun learnVerifiedSelectors(events: List<com.wangzan101.mika.core.run.record.RunEvent>) {
+        if (!settings().switches.value.useMemory) return
+        val versions = mutableMapOf<String, String?>()
+        val seen = mutableSetOf<TaskMemoryDatabase.MapKey>()
+        for (event in events.filterIsInstance<com.wangzan101.mika.core.run.record.RunEvent.ActionTarget>()) {
+            if (event.protected || event.incomplete || !event.effective || event.tool != "phone_tap") continue
+            val pkg = event.before.packageName ?: continue
+            if (event.after.packageName != pkg || event.before.texts.isEmpty()) continue
+            val selector = event.target?.takeIf { it.uniqueAtRecord }?.resourceId ?: continue
+            // Only stable resource IDs, never visible labels, freeform content, or action arguments.
+            if (!selector.startsWith("$pkg:id/") || selector.length > 192 || !RESOURCE_ID.matches(selector)) continue
+            val version = versions.getOrPut(pkg) {
+                @Suppress("DEPRECATION")
+                runCatching { app.packageManager.getPackageInfo(pkg, 0).versionCode.toString() }.getOrNull()
+            } ?: continue
+            val signature = com.wangzan101.mika.core.screen.map.ScreenId.run { of(pkg, signature(event.before.texts)) }
+            val key = TaskMemoryDatabase.MapKey(pkg, version, signature, selector)
+            if (seen.add(key)) taskDatabase.recordSelectorSuccess(key, true, true, event.atMs)
+        }
+    }
+
     private var file: EncryptedMemoryFile? = null
     private var store: MemoryStore? = null
     private var skills: PersonalSkillFiles? = null
@@ -420,6 +453,7 @@ class MemoryRuntime(context: Context) {
         file().wipe()
         taskMemory().clearAll()
         taskMemoryFile().wipe()
+        taskDatabase.clearLearnedData()
         portraitStore().clearAll()
         portraitTracker.clearAll()
         mistakeLedgerStore().clearAll()
@@ -451,6 +485,7 @@ class MemoryRuntime(context: Context) {
 
     companion object {
         const val KEY_ALIAS = "mika-memory"
+        private val RESOURCE_ID = Regex("[A-Za-z0-9_.]+:id/[A-Za-z0-9_]+")
 
         fun of(context: Context): MemoryRuntime = (context.applicationContext as? Owner)?.memory
             ?: error("the Application (${context.applicationContext.javaClass.name}) must implement MemoryRuntime.Owner to give the memory runtime")

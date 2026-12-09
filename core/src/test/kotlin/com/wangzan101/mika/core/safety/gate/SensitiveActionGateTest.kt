@@ -1,0 +1,93 @@
+package com.wangzan101.mika.core.safety.gate
+
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.UiElement
+import org.junit.Assert.*
+import org.junit.Test
+
+class SensitiveActionGateTest {
+    private class Store : PendingActionStore {
+        val rows = mutableMapOf<String, PendingAction>()
+        @Synchronized override fun putIf(id: String, expected: PendingActionStatus?, value: PendingAction): Boolean {
+            if (rows[id]?.status != expected) return false
+            rows[id] = value
+            return true
+        }
+    }
+    private val store = Store()
+    private var clock = 100L
+    private val gate = SensitiveActionGate("run1", store, { clock }, 50L)
+    private fun action(reason: SensitiveReason = SensitiveReason.DESTRUCTIVE) = gate.open(3, "pageA", reason)
+    private fun element(name: String = "Open item") = UiElement("@e1", "button", name, 1, 1,
+        listOf(0, 0, 2, 2), null, true, false, false)
+    private fun screen(element: UiElement = element()) = ScreenSnapshot("ephemeral", "test.example", listOf(element), 4, 4)
+
+    @Test fun onlyExplicitReleaseOnSamePageClaimsOriginalOnce() {
+        val p = action()
+        assertEquals(PendingActionStatus.AWAITING_HUMAN, store.rows[p.id]?.status)
+        assertEquals(GateResolution.EXECUTE_ONCE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+        assertEquals(GateResolution.UNAVAILABLE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+        assertEquals(PendingActionStatus.CLAIMED, store.rows[p.id]?.status)
+    }
+
+    @Test fun pageChangeNeverReplays() {
+        val p = action()
+        assertEquals(GateResolution.REOBSERVE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageB"))
+        assertEquals(GateResolution.UNAVAILABLE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+    }
+
+    @Test fun expiryCancelsWithDeadlineTakingPrecedenceOverExplicitApproval() {
+        val p = action()
+        clock = p.expiresAt
+        assertEquals(GateResolution.CANCELLED, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+        assertEquals(PendingActionStatus.CANCELLED, store.rows[p.id]?.status)
+    }
+
+    @Test fun humanOnlyAndManualHandbackDoNotReplay() {
+        val p = action(SensitiveReason.CREDENTIAL)
+        assertEquals(GateResolution.REOBSERVE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+        assertEquals(GateResolution.REOBSERVE, gate.resolve(action(), HumanRelease.HANDLED_OR_REOBSERVE, "pageA"))
+    }
+
+    @Test fun interruptionAndMissingChannelCannotBeUsedAsApproval() {
+        val p = action()
+        gate.cancel(p)
+        assertEquals(PendingActionStatus.CANCELLED, store.rows[p.id]?.status)
+        assertEquals(GateResolution.UNAVAILABLE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+        val q = action()
+        assertEquals(GateResolution.UNAVAILABLE, gate.resolve(q, HumanRelease.UNAVAILABLE, null))
+        assertEquals(PendingActionStatus.CANCELLED, store.rows[q.id]?.status)
+    }
+
+    @Test fun rulesUseUiSemanticsAndIgnoreOrdinaryNavigation() {
+        val protected = screen().copy(protected = true)
+        val password = element().copy(editable = true, secret = true)
+        assertEquals(SensitiveReason.PROTECTED_SCREEN, SensitiveActionRules.classify(protected, null, null))
+        assertEquals(SensitiveReason.CREDENTIAL, SensitiveActionRules.classify(screen(password), password, null))
+        assertEquals(SensitiveReason.PAYMENT, SensitiveActionRules.classify(screen(), null, IrrevAction.order))
+        assertEquals(SensitiveReason.PAYMENT, SensitiveActionRules.classify(screen(), null, null, "Confirm transfer"))
+        assertEquals(SensitiveReason.DESTRUCTIVE, SensitiveActionRules.classify(screen(), null, null, "Delete item"))
+        assertEquals(SensitiveReason.ACCOUNT_SECURITY, SensitiveActionRules.classify(screen(), null, null, "Change your email"))
+        assertEquals(SensitiveReason.OUTBOUND_BULK, SensitiveActionRules.classify(screen(), null, null, "Send to all"))
+        assertNull(SensitiveActionRules.classify(screen(), null, null, "Open item"))
+    }
+
+    @Test fun signatureIgnoresRefButChangesWithMeaningfulPageState() {
+        val s = screen()
+        assertEquals(SensitiveActionRules.signature(s), SensitiveActionRules.signature(
+            s.copy(snapshotId = "new", elements = listOf(element().copy(ref = "@e99")))))
+        assertNotEquals(SensitiveActionRules.signature(s), SensitiveActionRules.signature(screen(element("New page"))))
+        assertNull(SensitiveActionRules.signature(s.copy(changedDuringRead = true)))
+    }
+
+    @Test fun redactsRectanglesWithoutMutatingOriginalAndFailsClosed() {
+        val white = -1
+        val image = IntArray(16) { white }
+        val redacted = SensitiveFrameRedaction.redact(screen(), 4, 4, image, listOf(RedactionRect(1, 1, 3, 2)))!!
+        assertEquals(listOf(5, 6), redacted.indices.filter { redacted[it] == 0xff000000.toInt() })
+        assertTrue(image.all { it == white })
+        assertNull(SensitiveFrameRedaction.redact(screen().copy(protected = true), 4, 4, image, emptyList()))
+        assertNull(SensitiveFrameRedaction.redact(screen(element("Password").copy(editable = true)), 4, 4, image, emptyList()))
+        assertNull(SensitiveFrameRedaction.redact(screen(), 4, 4, image, listOf(RedactionRect(-1, 1, 3, 2))))
+    }
+}

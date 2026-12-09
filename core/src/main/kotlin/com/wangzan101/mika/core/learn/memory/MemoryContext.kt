@@ -52,13 +52,16 @@ object MemoryContext {
         mode: Mode = Mode.Relevant,
         /** 主模型上下文窗口(token);决定全量注入的上限,见 [fullBudget]。 */
         contextTokens: Int? = null,
+        /** Optional conservative startup byte budget; null preserves legacy standalone callers. */
+        maxBytes: Int? = null,
     ): MemoryBlock {
         val fullMax = fullBudget(contextTokens)
+        val fitsBytes: (String) -> Boolean = { maxBytes == null || StartupMemoryPrefix.bytes(it) <= maxBytes }
         val active = items.filter { it.status == MemoryStatus.active }
         if (active.isEmpty()) return MemoryBlock(null, emptyList())
-        if (mode == Mode.Full) full(active, rewrite, fullMax)?.let { return it }
+        if (mode == Mode.Full) full(active, rewrite, fullMax, fitsBytes)?.let { return it }
         // Auto:装得下就一条不落全给;装不下(记忆已经很多)退回检索,不硬塞几万字进上下文
-        if (mode == Mode.Auto) fullIfFits(active, rewrite, fullMax)?.let { return it }
+        if (mode == Mode.Auto) fullIfFits(active, rewrite, fullMax, fitsBytes)?.let { return it }
 
         val query = listOfNotNull(goal, lastUserTurn).joinToString("\n")
         val ranked = MemoryIndex(active).search(query, limit = active.size)
@@ -88,7 +91,7 @@ object MemoryContext {
         val keep = (pinned + relevant).toMutableList()
         while (keep.isNotEmpty()) {
             val (message, ids) = render(keep, rewrite)
-            if (TokenEstimate.of(message) <= MAX_TOKENS) return MemoryBlock(message, ids)
+            if (TokenEstimate.of(message) <= MAX_TOKENS && fitsBytes(message)) return MemoryBlock(message, ids)
             keep.removeAt(keep.lastIndex)
         }
         return MemoryBlock(null, emptyList())
@@ -98,13 +101,13 @@ object MemoryContext {
      * 全量:置顶的在前,其余按更新时间倒序;做法最多 [MAX_PROCEDURES] 条。
      * 超 [FULL_MAX_TOKENS] 时先丢最旧的普通条目,再丢做法;全丢光了还超就返回 null(交给检索)。
      */
-    private fun full(active: List<MemoryItem>, rewrite: (String) -> String, max: Int): MemoryBlock? {
+    private fun full(active: List<MemoryItem>, rewrite: (String) -> String, max: Int, fitsBytes: (String) -> Boolean): MemoryBlock? {
         val (allFacts, allProcedures) = ordered(active)
         val facts = allFacts.toMutableList()
         val procedures = allProcedures.toMutableList()
         while (facts.isNotEmpty() || procedures.isNotEmpty()) {
             val (message, ids) = render(facts + procedures, rewrite)
-            if (TokenEstimate.of(message) <= max) return MemoryBlock(message, ids)
+            if (TokenEstimate.of(message) <= max && fitsBytes(message)) return MemoryBlock(message, ids)
             if (facts.isNotEmpty()) facts.removeAt(facts.lastIndex) else procedures.removeAt(procedures.lastIndex)
         }
         return null
@@ -114,10 +117,10 @@ object MemoryContext {
      * 装得下才全量;装不下返回 null,由调用方退回检索。
      * 做法也一条不落:按更新时间截前几条会丢掉和这次任务相关的那条(截断只在检索里按相关度做)。
      */
-    private fun fullIfFits(active: List<MemoryItem>, rewrite: (String) -> String, max: Int): MemoryBlock? {
+    private fun fullIfFits(active: List<MemoryItem>, rewrite: (String) -> String, max: Int, fitsBytes: (String) -> Boolean): MemoryBlock? {
         val (facts, procedures) = ordered(active, maxProcedures = Int.MAX_VALUE)
         val (message, ids) = render(facts + procedures, rewrite)
-        return if (TokenEstimate.of(message) <= max) MemoryBlock(message, ids) else null
+        return if (TokenEstimate.of(message) <= max && fitsBytes(message)) MemoryBlock(message, ids) else null
     }
 
     private fun ordered(active: List<MemoryItem>, maxProcedures: Int = MAX_PROCEDURES): Pair<List<MemoryItem>, List<MemoryItem>> {

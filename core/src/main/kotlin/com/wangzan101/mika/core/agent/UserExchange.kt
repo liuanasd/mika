@@ -52,6 +52,8 @@ internal class UserExchange(
     @Volatile private var takeoverReply: CompletableDeferred<HandBack>? = null
     @Volatile private var inputReply: CompletableDeferred<String>? = null
     @Volatile private var confirmationReply: CompletableDeferred<ConfirmChoice>? = null
+    private data class HardConfirmation(val id: String, val reply: CompletableDeferred<ConfirmChoice>)
+    @Volatile private var hardConfirmation: HardConfirmation? = null
     /** 回答换成给模型的样子(带着用户屏幕时换成说明,见 [UserScreenTurns.asText]);默认原样。 */
     var answerText: suspend (String) -> String = { it }
 
@@ -93,14 +95,17 @@ internal class UserExchange(
         return true
     }
 
-    fun answerConfirmation(choice: ConfirmChoice, askId: String? = null): Boolean =
-        if (matches(askId)) confirmationReply?.complete(choice) ?: false else false
+    fun answerConfirmation(choice: ConfirmChoice, askId: String? = null): Boolean {
+        hardConfirmation?.let { return it.id == askId && it.reply.complete(choice) }
+        return if (matches(askId)) confirmationReply?.complete(choice) ?: false else false
+    }
 
     /** 任务结束:不再等任何回答。 */
     fun clear() {
         takeoverReply = null
         inputReply = null
         confirmationReply = null
+        hardConfirmation = null
         activeAsk = null
     }
 
@@ -179,6 +184,7 @@ internal class UserExchange(
 
     /** 申报和前台对得上就等用户回答(到时限按不同意,可取消);工具结果就是用户的决定。 */
     suspend fun confirm(o: Outcome.Confirm, step: Int, running: TaskState): ToolExecution {
+        if (o.request.hardPending != null) return awaitHardRelease(o.request, running)
         val g = confirmations ?: return ToolExecution(buildJsonObject {
             put("ok", false); put("error", "unknown_tool"); put("tool", RequestConfirmation.name)
             put("message", Feedback["confirmation_unavailable"]); put("recoverable", true)
@@ -237,6 +243,33 @@ internal class UserExchange(
         }))
         return if (choice.approved) ToolExecution(buildJsonObject { put("ok", true); put("approved", true); put("message", CONFIRMATION_APPROVED) })
         else error("confirmation_declined", CONFIRMATION_DECLINED, recoverable = false)
+    }
+
+    private suspend fun awaitHardRelease(
+        request: com.wangzan101.mika.core.safety.gate.ConfirmationRequest,
+        running: TaskState,
+    ): ToolExecution {
+        val hard = requireNotNull(request.hardPending)
+        val reply = CompletableDeferred<ConfirmChoice>()
+        hardConfirmation = HardConfirmation(hard.id, reply)
+        // The regular Android confirmation surface supplies a request-keyed, local, explicit answer.
+        // Do not issue a reusable approval grant or forward screen content to a channel.
+        setState(TaskState.WaitingConfirmation(request))
+        emit(RunEvent.State(now(), "AWAITING_HUMAN", hard.reason.name))
+        val answer = try {
+            withTimeoutOrNull((hard.expiresAt - System.currentTimeMillis()).coerceAtLeast(0)) { reply.await() }
+        } finally {
+            hardConfirmation = null
+        }
+        if (answer != null) setState(running)
+        return ToolExecution(buildJsonObject {
+            put("ok", answer == ConfirmChoice.Once)
+            put("hard_release", when (answer) {
+                ConfirmChoice.Once -> "explicit"
+                null -> "expired"
+                else -> "denied"
+            })
+        })
     }
 
     private fun detail(s: String) = RunEvent.clip(Redactor.text(s))

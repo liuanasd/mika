@@ -251,6 +251,10 @@ internal suspend fun TaskRun.assemblePrompt(
                 ?: "Python3, Shell"
             "状态：已就绪 | 联网：$networkMode | 预装工具：$tools"
         } else null
+        val genericStartupMemory = withContext(Dispatchers.IO) {
+            runCatching { memoryRuntime.startupTaskPrefix(listOf("conversation:$conversationId", "global")) }
+                .onFailure { Log.w(TAG, "task memory prefix unavailable", it) }.getOrNull()
+        }
         SystemPrompt.assemblePromptCacheFriendly(
             identityWithPersonaAndLang = baseWithLang,
             customPrompt = customPromptText,
@@ -260,6 +264,8 @@ internal suspend fun TaskRun.assemblePrompt(
             behaviorDocText = behaviorText,
             computeSandboxSummary = computeSandboxSummary,
             reusedTaskMemoryText = reusedTaskMemoryText,
+            genericStartupMemory = genericStartupMemory,
+            freezeStartupMemory = true,
         )
     }
     val basePrompt = when (executionMode) {

@@ -95,7 +95,7 @@ internal class TaskRunControl(
         val running = loop()
         val waiting = state._state.value as? TaskState.WaitingConfirmation
         if (running != null && waiting != null && key == ConfirmationNotifier.requestKey(waiting)) {
-            scope.launch { inbox.send(RunInput.Confirm(choice)) }
+            scope.launch { inbox.send(RunInput.Confirm(choice, waiting.request.hardPending?.id)) }
         }
     }
 

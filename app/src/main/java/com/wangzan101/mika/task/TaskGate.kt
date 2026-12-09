@@ -46,6 +46,12 @@ class TaskGate(
     /** 发现被挪走那一刻的点击计数:之后点的「继续」都算数,哪怕 Agent 还没走到 gate。 */
     @Volatile private var resumesAtMove = 0
 
+    internal fun sensitiveActions(
+        runId: String,
+        directory: java.io.File,
+        journal: com.wangzan101.mika.core.safety.gate.SensitiveActionJournal,
+    ) = com.wangzan101.mika.core.safety.gate.SensitiveActionGate(runId, PendingActionFiles(directory), journal = journal)
+
     fun onTaskMovedAway() {
         if (!movedAway.value) resumesAtMove = resumes.value
         movedAway.value = true

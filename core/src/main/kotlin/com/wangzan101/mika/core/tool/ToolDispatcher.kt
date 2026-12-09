@@ -56,6 +56,10 @@ class ToolDispatcher internal constructor(
     /** 外部选择可改变可用性的能力;只这些工具在目录和执行前重新检查。 */
     dynamicCapabilities: Set<String> = emptySet(),
 ) {
+    /** Platform-owned hard gate; deliberately independent of autonomous approval settings. */
+    var sensitiveGate: com.wangzan101.mika.core.safety.gate.SensitiveActionGate? = null
+    var localSensitiveReview: Boolean = false
+
     private val evidenceLog = EvidenceLog()
     private val shots = Shots()
     internal val ctx = ToolContext(

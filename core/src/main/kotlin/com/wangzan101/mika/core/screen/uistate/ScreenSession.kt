@@ -634,9 +634,14 @@ internal class ScreenSession(
             (if (stale) mapOf("interfaceStale" to JsonPrimitive(true)) else emptyMap()) +
             (limit?.let { mapOf("limitReached" to JsonPrimitive(it.take(LIMIT_TEXT_MAX))) } ?: emptyMap()) +
             (if (hint.isNotEmpty()) mapOf("hint" to JsonPrimitive(hint.joinToString(" "))) else emptyMap()))
-        val beforeSignature = if (surface.id == "phone" && !changed && !e.treeBlind) probe.before?.fuseSignature() else null
+        val beforeSignature = if (surface.id == "phone" && !e.treeBlind) probe.before?.fuseSignature() else null
         val signatures = beforeSignature?.let { before -> verifiedAfter?.fuseSignature()?.let { after -> before to after } }
-        return r.with(content = content, changed = changed, phoneUiSignatures = signatures)
+        val stateDiff = signatures?.let { (before, after) ->
+            com.wangzan101.mika.core.screen.StateDiff(before, after, changed || before != after, e.diff?.let {
+                com.wangzan101.mika.core.screen.PageDelta(it.added, it.removed, it.moved, it.edited, it.toggled, it.focusMoved)
+            })
+        }
+        return r.with(content = content, changed = changed, phoneUiSignatures = signatures.takeUnless { changed }, phoneStateDiff = stateDiff)
     }
 
     /** 最近一次读屏判的树够不够用;判效果时据此说「看不出变化」还是「没点上」。 */

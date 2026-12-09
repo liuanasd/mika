@@ -7,6 +7,12 @@ import com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT
 import com.wangzan101.mika.core.run.record.StepTiming
 import com.wangzan101.mika.core.tool.Risk
 import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.ConfirmationRequest
+import com.wangzan101.mika.core.safety.gate.GateResolution
+import com.wangzan101.mika.core.safety.gate.HumanRelease
+import com.wangzan101.mika.core.safety.gate.IrrevAction
+import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
+import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.safety.gate.Irreversible
 import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
 import com.wangzan101.mika.core.safety.guard.DIAGNOSTIC_VERBS
@@ -79,11 +85,19 @@ class ActionExecutor(
     private val pacing: OutwardPacing = OutwardPacing.Off,
     private val onScreenAction: ((Verb?, JsonObject, ToolExecution) -> Unit)? = null,
     private val enablePhoneUiFuse: Boolean = false,
+    explorationStepLimit: Int? = null,
+    private val reviewSensitiveAction: (suspend (ConfirmationRequest, Origin) -> ToolExecution?)? = null,
 ) {
     private val decision = ConfirmDecision(tools, confirmations, approvals, recorder = recorder, provenance = provenance, selfPackage = selfPackage, autonomous = autonomous)
     private val pass = ActionPass()
+    private val exploration = explorationStepLimit?.let { com.wangzan101.mika.core.safety.guard.BranchExplorer(it) }
+    internal val explorationStop get() = exploration?.stop
+    internal fun resumeExploration() { exploration?.startAlternative() }
     private val phoneUiFuse = com.wangzan101.mika.core.safety.guard.PhoneUiFuse()
-    internal val uiFuseTripped: Boolean get() = phoneUiFuse.tripped
+    internal var sensitiveCancelled: Boolean = false
+        private set
+    internal val uiFuseTripped: Boolean get() = phoneUiFuse.tripped ||
+        explorationStop == com.wangzan101.mika.core.safety.guard.BranchStop.NoChange
     internal fun resetUiFuse() = phoneUiFuse.reset()
 
     /** 配了确认关卡(付款能经用户同意后做)。 */
@@ -111,6 +125,7 @@ class ActionExecutor(
     }
 
     private suspend fun runAutomatic(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
+        if (sensitiveCancelled) return ActionOutcome.Cancelled(emptyList())
         if (uiFuseTripped && tools.writesScreen(call.name)) {
             val content = buildJsonObject {
                 put("ok", false); put("error", "guard_stopped"); put("executed", false)
@@ -129,9 +144,27 @@ class ActionExecutor(
             return ran(Step(call, args, origin, emptyList(), writing = false, offScreen, verb, null, followUp, reads))
         }
         // 之后的关卡、判定都按这次调用的那块屏(到这次调用结束)
+        val branch = exploration?.takeIf {
+            !offScreen && tools.writesScreen(call.name) && !tools.composite(call.name) && tools.surfaceOf(call.name) == "phone"
+        }
+        if (branch != null && !branch.reserve()) {
+            val content = buildJsonObject {
+                put("ok", false)
+                put("error", "exploration_stopped")
+                put("executed", false)
+                branch.stop?.let { put("reason", it.name) }
+            }
+            if (origin.policy.recordsRefusal) followUp.refused(content)
+            recorder.result(origin.step, call.name, verb, content, content, null, null, 0, origin.policy.source, call.id)
+            return ActionOutcome.Refused("exploration_stopped", content, emptyList())
+        }
+        var diff: com.wangzan101.mika.core.screen.StateDiff? = null
         tools.aim(call.name, args)
         try {
-            return aimed(call, origin, followUp, reads, args, offScreen, verb)
+            return aimed(call, origin, followUp, reads, args, offScreen, verb).also { result ->
+                val execution = (result as? ActionOutcome.Ran)?.exec
+                diff = execution?.takeIf { it.content["ok"] == JsonPrimitive(true) }?.phoneStateDiff
+            }
         } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
             val content = buildJsonObject {
                 put("ok", false); put("error", e.code); put("message", e.message); put("retryable", false)
@@ -143,6 +176,7 @@ class ActionExecutor(
             return ActionOutcome.Refused(e.code, content, emptyList())
         } finally {
             // 成功与否由分发器记;这里只结束这一层
+            branch?.complete(diff)
             tools.release(false)
         }
     }
@@ -192,6 +226,58 @@ class ActionExecutor(
         if (isSteerPending()) {
             return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = failCode(SKIPPED_FOR_NEW_MESSAGE)))
         }
+        // Inspect the current text tree before configurable/legacy approval. This runs for script and replay too.
+        val hardGate = tools.sensitiveGate
+        val hardAim = if (hardGate != null && writing && !offScreen && !tools.composite(call.name) &&
+            (ClassifiedRisk.changesState(verb) || verb == Verb.Swipe)) {
+            tools.interfaces.actionTarget(tools.declared(call.name), args)
+        } else null
+        val fresh = hardAim?.now()
+        val hardReason = if (hardAim != null) {
+            val aimed = hardAim.aimed
+            val element = fresh?.let { ClassifiedRisk.target(verb, hardAim.args, it) }
+            val priorElement = aimed?.let { ClassifiedRisk.target(verb, hardAim.args, it) }
+            val hit = IrreversibleDetector.classify(tools.gateTarget(call.name), hardAim.args, aimed, fresh)?.action
+            val context = listOfNotNull(element, priorElement).filterNot { it.secret }
+                .joinToString(" ") { it.name + " " + it.placeholder.orEmpty() }
+            SensitiveActionRules.classify(fresh ?: aimed, element ?: priorElement, hit, context)
+        } else null
+        if (hardGate != null && hardReason != null) {
+            val pending = hardGate.open(origin.step, SensitiveActionRules.signature(fresh), hardReason)
+            val outcome = try {
+                val request = ConfirmationRequest(IrrevAction.other, hardReason.name,
+                    if (hardReason.humanOnly) "Handle this operation yourself. Approval cannot run the original action."
+                    else "Approve only if this exact action should proceed on the unchanged screen.",
+                    null, fresh?.packageName ?: hardAim?.aimed?.packageName.orEmpty(), hardPending = pending)
+                val reply = followUp.approve(request) ?: reviewSensitiveAction?.invoke(request, origin)
+                val release = when (reply?.content?.get("hard_release")) {
+                    JsonPrimitive("explicit") -> HumanRelease.APPROVE_ORIGINAL
+                    JsonPrimitive("denied"), JsonPrimitive("expired") -> HumanRelease.DENIED
+                    else -> HumanRelease.UNAVAILABLE
+                }
+                val current = if (release == HumanRelease.APPROVE_ORIGINAL) hardAim?.now() else null
+                hardGate.resolve(pending, release, SensitiveActionRules.signature(current))
+            } finally {
+                // Cancellation, exception, and process-handback are all fail closed.
+                hardGate.cancel(pending)
+            }
+            when (outcome) {
+                GateResolution.CANCELLED -> {
+                    sensitiveCancelled = true
+                    return ActionOutcome.Cancelled(before)
+                }
+                GateResolution.EXECUTE_ONCE -> Unit
+                GateResolution.REOBSERVE, GateResolution.UNAVAILABLE -> {
+                    val result = buildJsonObject {
+                        put("ok", false); put("executed", false); put("counts_as_failure", false)
+                        put("error", if (outcome == GateResolution.REOBSERVE) "sensitive_action_reobserve" else "sensitive_action_approval_unavailable")
+                        put("message", "The original action was not executed. Observe the current screen; never replay an uncertain action.")
+                    }
+                    return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads,
+                        preset = ToolExecution(result)))
+                }
+            }
+        }
         // 没有可用的同意就不执行,也不计入失败熔断
         var d = decision.judge(call.name, args, origin)
         // 不在屏上、工具声明要问的一步(会改动东西的 root 命令):调用方问得到人就当场问,同意了按这次同意再判一次;
@@ -226,6 +312,35 @@ class ActionExecutor(
         dwelt.stop?.let { stop ->
             return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads, preset = stop, pacedMs = paced + dwelt.waitMs))
         }
+        var journalKey: String? = null
+        var approvedSig: String? = null
+        if (hardReason != null) {
+            val finalSig = hardAim?.now()?.let(SensitiveActionRules::signature)
+            if (finalSig == null || finalSig != SensitiveActionRules.signature(fresh) || isSteerPending()) {
+                return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads,
+                    preset = ToolExecution(buildJsonObject {
+                        put("ok", false); put("executed", false); put("counts_as_failure", false)
+                        put("error", "sensitive_action_reobserve")
+                    })))
+            }
+            approvedSig = finalSig
+            if (hardGate?.journalsActions == true) {
+                // The position/verb identifies this particular target on the verified page. Never digest entered text.
+                val a = hardAim?.args ?: args
+                val target = fresh?.let { ClassifiedRisk.target(verb, a, it) }
+                val targetKey = listOf(verb?.name, target?.role, target?.bounds,
+                    (a["x"] as? JsonPrimitive)?.content?.toIntOrNull(), (a["y"] as? JsonPrimitive)?.content?.toIntOrNull(),
+                ).joinToString(":")
+                journalKey = hardGate.claimJournal(hardReason, finalSig, targetKey)
+                if (journalKey == null) {
+                    return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads,
+                        preset = ToolExecution(buildJsonObject {
+                            put("ok", false); put("executed", false); put("counts_as_failure", false)
+                            put("error", "sensitive_action_outcome_unresolved")
+                        })))
+                }
+            }
+        }
         if (writing) {
             guards.noteAction()
             decision.noteWrite(call.name)
@@ -237,12 +352,27 @@ class ActionExecutor(
         site?.let(tools::outwardStart)
         var done = false
         try {
-            val outcome = if (policy.actionCapMs == null) ran(step) else {
+            suspend fun runVerified(): ActionOutcome {
+                // Persistence can suspend. Verify again after the WAL claim and with automatic screen
+                // control acquired, before dispatching anything. An abandoned claim stays non-replayable.
+                if (approvedSig != null &&
+                    (isSteerPending() || SensitiveActionRules.signature(hardAim?.now()) != approvedSig)) {
+                    return ran(Step(call, args, origin, before, writing = false, offScreen, verb, null, followUp, reads,
+                        preset = ToolExecution(buildJsonObject {
+                            put("ok", false); put("executed", false); put("counts_as_failure", false)
+                            put("error", "sensitive_action_reobserve")
+                        })))
+                }
+                return ran(step)
+            }
+            val outcome = if (policy.actionCapMs == null && approvedSig == null) ran(step) else {
                 // 先在可取消区取得执行权，再保护脚本动作与记录；不能在 NonCancellable 内等人工交回。
-                suspend fun finishAction() = withContext(NonCancellable) { ran(step) }
                 tools.withScreenControl(call.name, successful = {
                     it is ActionOutcome.Ran && it.exec.content["ok"] != JsonPrimitive(false)
-                }) { finishAction() }
+                }) {
+                    if (policy.actionCapMs == null) runVerified()
+                    else withContext(NonCancellable) { runVerified() }
+                }
             }
             if (screenPaced && outcome is ActionOutcome.Ran) tools.afterWrite(call.name, outcome.exec.content)
             if (site != null && outcome is ActionOutcome.Ran && outcome.exec.content["ok"] != JsonPrimitive(false)) {
@@ -252,6 +382,10 @@ class ActionExecutor(
             return outcome
         } finally {
             site?.let { tools.outwardEnd(it, done) }
+            journalKey?.let { key ->
+                // The UI action return alone is not durable evidence. Keep it non-replayable until verified.
+                withContext(NonCancellable) { hardGate?.markOutcomeUnknown(key) }
+            }
         }
     }
 

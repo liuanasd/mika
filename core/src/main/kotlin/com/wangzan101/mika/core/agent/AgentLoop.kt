@@ -452,7 +452,14 @@ class AgentLoop(
         val executor = ActionExecutor(tools, guards, confirmations, gate = ::awaitGate, recorder = recorder, offScreen = tools.offScreenGuard(), approvals = approvals,
             provenance = provenance,
             selfPackage = selfPackage, autonomous = autonomous, pacing = outwardPacing, onScreenAction = stages?.let { it::action },
-            enablePhoneUiFuse = enablePhoneUiFuse)
+            enablePhoneUiFuse = enablePhoneUiFuse, explorationStepLimit = maxSteps.takeIf { enablePhoneUiFuse },
+            reviewSensitiveAction = { request, origin ->
+                // Nested scripts may hold a non-cancellable dispatch lease. Return without
+                // taking the action; the caller can replan as a standalone intent.
+                if (tools.localSensitiveReview && (origin is Origin.Batch || origin == Origin.Replay)) {
+                    user.confirm(Outcome.Confirm(request, request.app), origin.step, state.value)
+                } else null
+            })
         media.clear()
         gapsNudged = false
         outcomeHealth.reset()
@@ -549,18 +556,37 @@ class AgentLoop(
         suspend fun run(): TaskState {
             replayOpening()
             openingMark("replay")
-            if (executor.uiFuseTripped) pauseUiFuse(0)?.let { return it }
+            if (executor.sensitiveCancelled) return TaskState.Cancelled
+            if (executor.uiFuseTripped) pauseUiFuse(0)?.let { return it } else handleExplorationStop(0)?.let { return it }
             for (step in 1..maxSteps) {
                 val end = runStep(step)
+                if (executor.sensitiveCancelled) return TaskState.Cancelled
                 if (executor.uiFuseTripped && end != TaskState.Cancelled) {
                     pauseUiFuse(step)?.let { return it }
                     continue // Never replay the action or the rest of a batch after resume.
                 }
                 if (end != null) return end
+                handleExplorationStop(step)?.let { return it }
             }
             appendSteers(history, inbox)
             offer.refresh()
             return finalTurn(task, history, offer.current, maxSteps + 1, labels, place, recorder, facts(), inbox, progress)
+        }
+
+        private fun handleExplorationStop(step: Int): TaskState? {
+            val stop = executor.explorationStop ?: return null
+            emit(RunEvent.State(now(), "phone_exploration_stop", "step=$step reason=${stop.name}"))
+            val advice = when (stop) {
+                com.wangzan101.mika.core.safety.guard.BranchStop.GlobalBudget ->
+                    return TaskState.Failed("Phone exploration reached the task action budget.", FailKind.Guard)
+                com.wangzan101.mika.core.safety.guard.BranchStop.Cycle ->
+                    "This branch returned to the page from two transitions ago. Read the current page and choose a different route; do not repeat this path."
+                else -> "This branch stopped at its safety limit. Verify the page before choosing a different route; do not replay prior actions."
+            }
+            executor.resumeExploration()
+            track.markRecovery()
+            history += ctx.notice("phone_exploration_stop", advice)
+            return null
         }
 
         private suspend fun pauseUiFuse(step: Int): TaskState? {
@@ -572,6 +598,7 @@ class AgentLoop(
             }
             if (guards.stop != null) return StopRules.guard(requireNotNull(guards.stop))
             executor.resetUiFuse()
+            executor.resumeExploration()
             _state.value = TaskState.Running(step, note, progress = progress.state(step))
             history += ctx.notice(com.wangzan101.mika.core.safety.guard.PhoneUiFuse.CODE,
                 "The user resumed after three unchanged phone actions. Read the current UI before choosing a different action; never replay the stopped batch.")
@@ -839,7 +866,7 @@ class AgentLoop(
                         stuckAdvice(v, typed)
                     })
                 if (end != null) return end
-                if (executor.uiFuseTripped) return null
+                if (executor.uiFuseTripped || executor.explorationStop != null) return null
                 if (scrollAdvice) noteScrollLoop()
                 if (progress.plan.complete && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
                 return null
@@ -970,7 +997,7 @@ class AgentLoop(
             if (errCode == com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT) {
                 return TaskState.Failed(Feedback["action_dispatch_timeout"], FailKind.Guard)
             }
-            if (executor.uiFuseTripped) return null
+            if (executor.uiFuseTripped || executor.explorationStop != null) return null
             val stopNow = guards.stop ?: executor.offScreenStop
             val end = StopRules.afterAction(exec.outcome, stopNow)
             if (end != null) {

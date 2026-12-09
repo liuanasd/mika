@@ -49,6 +49,7 @@ class ToolExecution(
     val playback: com.wangzan101.mika.core.run.record.PlaybackCapture? = null,
     // Local-only evidence from the existing action probes; never sent to the model or recorded.
     val phoneUiSignatures: Pair<Long, Long>? = null,
+    val phoneStateDiff: com.wangzan101.mika.core.screen.StateDiff? = null,
 ) {
     val image: ByteArray? get() = images.firstOrNull()
 
@@ -60,8 +61,10 @@ class ToolExecution(
         followUpTools: List<Verb> = this.followUpTools,
         playback: com.wangzan101.mika.core.run.record.PlaybackCapture? = this.playback,
         phoneUiSignatures: Pair<Long, Long>? = this.phoneUiSignatures,
+        phoneStateDiff: com.wangzan101.mika.core.screen.StateDiff? = this.phoneStateDiff,
     ) = ToolExecution(content, changed = changed, outcome = outcome, frame = frame, images = images, record = record,
-        screenElements = screenElements, imageIds = imageIds, observations = observations, place = place, waitMs = waitMs, followUpTools = followUpTools, playback = playback, phoneUiSignatures = phoneUiSignatures)
+        screenElements = screenElements, imageIds = imageIds, observations = observations, place = place, waitMs = waitMs, followUpTools = followUpTools, playback = playback, phoneUiSignatures = phoneUiSignatures,
+        phoneStateDiff = phoneStateDiff)
 
     /** 另读到了 [more]。 */
     fun observing(vararg more: Observation?): ToolExecution = more.filterNotNull().let { if (it.isEmpty()) this else with(observations = observations + it) }

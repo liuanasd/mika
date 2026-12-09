@@ -97,6 +97,18 @@ class ImplicitRefSnapshotTest {
         assertTrue(port.delegated.calls.isEmpty())
     }
 
+    @Test fun missingCoordinateReportsExactFieldAndOriginalKeys() = runTest {
+        val port = Port(page)
+        val d = toolDispatcher(port, stableRefs = true)
+        val result = d.execute(call("phone_tap", """{"x":"123","target":"private label"}"""))
+        assertEquals("invalid_arguments", result.content["error"]?.jsonPrimitive?.content)
+        assertEquals("y", result.content["field"]?.jsonPrimitive?.content)
+        assertEquals("""["target","x"]""", result.content["argumentKeys"].toString())
+        assertTrue(result.content["reason"]!!.jsonPrimitive.content.contains("required with x"))
+        assertTrue(!result.content.toString().contains("private label"))
+        assertTrue(port.delegated.calls.isEmpty())
+    }
+
     @Test fun unobservedOrNonStructuralRefsAreNotReused() = runTest {
         val port = Port(page)
         val d = toolDispatcher(port, stableRefs = true)

@@ -160,7 +160,17 @@ internal class RunTeardown(
         val notes = learning.learn(RunAftermath(
             conversationId, runId, k.agent.taskText ?: goal, end, k.utterances.takeIf { k.memory != null }?.all.orEmpty(), k.dispatcher.savedChanges, k.agent.usedMemoryIds,
             k.dispatcher.definitions().map { it.name }.toSet(), k.dispatcher.index,
-            events = { withContext(Dispatchers.IO) { runId?.let { k.runStore?.events(it) }.orEmpty() } },
+            events = {
+                withContext(Dispatchers.IO) {
+                    val events = runId?.let { k.runStore?.events(it) }.orEmpty()
+                    if (outcome != null && end is TaskState.Succeeded && end.reviewed && end.verified &&
+                        LearnGate.done(end, outcome)) {
+                        runCatching { memoryRuntime.learnVerifiedSelectors(events) }
+                            .onFailure { Log.w(TAG, "verified app map learning unavailable", it) }
+                    }
+                    events
+                }
+            },
             origin = provenance().origin,
             knowledge = k.knowledge,
             outcome = outcome ?: RunOutcome.Unknown,

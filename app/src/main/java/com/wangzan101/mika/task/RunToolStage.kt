@@ -62,6 +62,24 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
     val basePrompt = pr.basePrompt
     val personaLabel = pr.personaLabel
     val runSpec = pr.runSpec
+    val pendingActionsDir = File(service.noBackupFilesDir, "pending-actions")
+    val taskGate = requireNotNull(gate)
+    val sensitiveJournal = object : com.wangzan101.mika.core.safety.gate.SensitiveActionJournal {
+        override suspend fun claim(runId: String, kind: com.wangzan101.mika.core.safety.gate.SensitiveReason,
+            targetDigest: String): String? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val db = memoryRuntime.taskDatabase
+            val now = System.currentTimeMillis()
+            if (db.prepareAction(targetDigest, runId, kind.name, targetDigest, now) &&
+                db.claimAction(targetDigest, runId, now)) targetDigest else null
+        }
+
+        override suspend fun markOutcomeUnknown(runId: String, key: String) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                memoryRuntime.taskDatabase.finishAction(key, runId, null, System.currentTimeMillis())
+            }
+        }
+    }
+
     // 外部 MCP server 只在主任务接;子任务/条件检查/评测不接,避免绕过父任务审批、影响评测可复现
     if (!conditionCheck) {
         // 连上的当场归 resources:收尾(含取消、失败、连到一半被停)关作用域时一起关,stdio server 的进程和沙箱租约跟着放掉
@@ -108,6 +126,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
                 conversationId = conversationId, inlineScreen = speed.inlineScreen,
                 sandboxBudgetMs = sandboxBudgetMs,
                 adaptiveVision = speed.adaptiveVision)
+            childTools.sensitiveGate = taskGate.sensitiveActions(childSpec.id.value, pendingActionsDir, sensitiveJournal)
             childTools.manualControl = manualControl
             AgentLoop(model, childTools, basePrompt, maxSteps = childSpec.stepBudget ?: AgentLoop.DEFAULT_MAX_STEPS,
                 enablePhoneUiFuse = true,
@@ -247,6 +266,8 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         pluginTools = pluginTools, pluginScriptRunner = pluginRunner,
         pluginArgsDir = java.io.File(service.cacheDir, "plugin-args"))
     dispatcher = tools
+    tools.sensitiveGate = taskGate.sensitiveActions(key, pendingActionsDir, sensitiveJournal)
+    tools.localSensitiveReview = true
     tools.manualControl = manualControl
     manualTargetNow = target@{
         if (stopPressed || job?.isActive != true || takeover?.handedOver == true) return@target null
