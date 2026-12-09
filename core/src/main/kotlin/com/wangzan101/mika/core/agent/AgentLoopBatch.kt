@@ -56,7 +56,7 @@ internal suspend fun AgentLoop.batch(
     history += calls.results(Part.ToolResult(first.id, ScreenElementTable.text(exec.content, flags.tablesAtBirth && !isError, lean = flags.leanContext && !isError), isError, exec.observations.map { it.tag }))
     // 批做完(或停下)后再给模型一份当前元素表；只有元素信息不足才附画面。
     val dispatchTimedOut = exec.content["reason"] == JsonPrimitive(com.wangzan101.mika.core.tool.PHONE_ACTION_TIMEOUT)
-    if (!dispatchTimedOut && steps != null && ranAnyStep(exec.content)) {
+    if (!dispatchTimedOut && !executor.uiFuseTripped && steps != null && ranAnyStep(exec.content)) {
         tools.lookNow()?.let { v ->
             history += Message(Role.User, listOfNotNull(Part.Text(batchViewNote(ScreenElementTable.text(v.content, flags.tablesAtBirth, lean = flags.leanContext))), v.image?.let { tools.modelImage(it, v.imageId) }), Author.Mika)
         }
