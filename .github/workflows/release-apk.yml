@@ -136,6 +136,106 @@ jobs:
           cp app/build/outputs/apk/release/app-universal-release.apk "dist/Mika-${LABEL}.apk"
           (cd dist && sha256sum "Mika-${LABEL}-arm64.apk" "Mika-${LABEL}.apk" > SHA256SUMS.txt)
 
+      - name: Verify internal test APK identity for in-place upgrade
+        if: endsWith(steps.pkg.outputs.label, '-rc.1')
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
+          for APK in dist/*.apk; do
+            BADGING=$("$TOOLS/aapt" dump badging "$APK")
+            identity=${BADGING%%
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mika-APK-${{ steps.pkg.outputs.label }}-${{ github.sha }}
+          path: dist/
+          retention-days: 30
+          compression-level: 0
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.pkg.outputs.label }}"
+          SIGNED="${{ steps.signing.outputs.signed }}"
+          if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
+            TITLE="Aura ${TAG}"
+            HEADING="Signed release \`${TAG}\` (\`${GITHUB_SHA::7}\`). Download \`Mika-${TAG}-arm64.apk\` (recommended for modern Android) or \`Mika-${TAG}.apk\` (universal)."
+          else
+            TITLE="Mika Latest Build"
+            if [[ "$SIGNED" == "true" ]]; then
+              HEADING="Auto-built **signed release** APK from \`main\` (\`${GITHUB_SHA::7}\`). Supports direct in-app over-the-air updates."
+            else
+              HEADING="Auto-built APK from \`main\` (\`${GITHUB_SHA::7}\`). Download \`Mika-latest.apk\` directly on Android."
+            fi
+          fi
+
+          RELEASE_NOTES=$(cat <<EOF
+          ${HEADING}
+
+          ### Remote Compute Sandbox (BYO-VPS One-Line Install)
+          Run on your Linux VPS (as root) to enable the isolated SSH-forwarded compute sandbox (\`127.0.0.1:18765\`, gVisor / hardened Docker):
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+          \`\`\`
+
+          Then scan or paste the printed \`aura-sandbox://v1?...\` pairing string in **Settings › Advanced & Experimental › Compute Sandbox**.
+          EOF
+          )
+
+          ASSETS=(dist/*.apk dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; leaving its verified files and notes unchanged."
+          else
+            if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
+              if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+                gh release create "$TAG" "${ASSETS[@]}" --verify-tag --title "Mika $TAG（内部测试）" --notes "$RELEASE_NOTES" --prerelease --latest=false
+              else
+                gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --latest
+              fi
+            else
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --prerelease
+            fi
+          fi
+
+      - name: Publish pinned signed release on explicit request
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.label }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to replace it."
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref' | grep -Fx "refs/tags/$TAG" >/dev/null; then
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+            if [[ "$TAG" =~ -rc\.[0-9]+$ ]]; then
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG（内部测试）" --prerelease --latest=false \
+                --notes "Internal test; signed APKs verified against the trusted Release certificate. Source commit: $GITHUB_SHA. Install over the existing Mika APK; do not uninstall." \
+                dist/*.apk dist/SHA256SUMS.txt
+            else
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG" --latest \
+                --notes "Signed APKs verified against the trusted release certificate; source commit: $GITHUB_SHA." \
+                dist/*.apk dist/SHA256SUMS.txt
+            fi
+          else
+            echo "::error::Tag $TAG already exists; release must use a fresh version tag."
+            exit 1
+          fi
+\n'*}
+            [[ "$identity" == "package: name='com.wangzan101.mika' versionCode='68' versionName='0.5.0-rc.1'"* ]]
+            signer=$("$TOOLS/apksigner" verify --print-certs "$APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p')
+            [[ "$signer" == 4f285a285f6a5e048ed4a5b39e36ed5b8ed17b1206c981aaeb8188ece10ac0ad ]]
+            printf '%s\n' "$identity" "Release certificate SHA-256: $signer"
+          done
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
