@@ -24,8 +24,13 @@ import (
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8787", "HTTP address behind a TLS reverse proxy")
 	public := flag.String("public-url", "", "public HTTPS origin, without a path")
+	legacyPublic := flag.String("legacy-public-url", "", "previous paired-device HTTPS origin")
 	data := flag.String("data", "data/relay.json", "persistent state file")
 	ownerFile := flag.String("owner-key-file", "data/owner-key", "file containing the owner's secret (at least 32 characters)")
+	controlDB := flag.String("control-db", "", "SQLite control plane file; empty disables public beta endpoints")
+	controlKey := flag.String("control-key-file", "", "private encryption key file for the control plane")
+	modelKey := flag.String("model-key-file", "", "private loopback inference token file")
+	ota := flag.String("ota-dir", "", "directory containing signed APKs and latest.json")
 	initKey := flag.Bool("init-owner-key", false, "create an owner key file and exit; never overwrite")
 	trustProxy := flag.Bool("trust-proxy", false, "take the caller's address from the last X-Forwarded-For entry set by a reverse proxy on a loopback or private address")
 	local := flag.Bool("local-http", false, "development only: allow HTTP with both public URL and listen address on 127.0.0.1")
@@ -61,11 +66,32 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	g := newGateway(base, strings.TrimSpace(string(key)), s)
+	owner := strings.TrimSpace(string(key))
+	g := newGateway(base, owner, s)
 	g.trustProxy = *trustProxy
-	srv := &http.Server{Addr: *listen, Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *legacyPublic != "" {
+		g.legacyBase, err = gatewayOrigin(*legacyPublic, *listen, *local)
+		if err != nil {
+			log.Fatal("legacy-public-url must be an HTTPS origin")
+		}
+	}
+	if *controlDB != "" {
+		atRest, atRestErr := os.ReadFile(*controlKey)
+		upstream, upstreamErr := os.ReadFile(*modelKey)
+		if atRestErr != nil || len(strings.TrimSpace(string(atRest))) < 32 || upstreamErr != nil || len(strings.TrimSpace(string(upstream))) < 10 {
+			log.Fatal("control plane or loopback inference key unavailable")
+		}
+		control, err := openControlStore(ctx, *controlDB, strings.TrimSpace(string(atRest)))
+		if err != nil {
+			log.Fatal("cannot open control plane storage: ", err)
+		}
+		defer control.db.Close()
+		g.control = newControlPlane(control, owner, base, *ota, newStepUpstream(strings.TrimSpace(string(upstream))))
+		go g.control.runWorker(ctx)
+	}
+	srv := &http.Server{Addr: *listen, Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {
 		<-ctx.Done()
 		g.disconnect()

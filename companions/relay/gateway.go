@@ -60,6 +60,8 @@ type limitEntry struct {
 }
 type gateway struct {
 	base, ownerHash string
+	legacyBase      string
+	control         *controlPlane
 	store           *store
 	mu              sync.Mutex
 	dispatch        sync.Mutex
@@ -156,6 +158,15 @@ func relayPath(path string) bool {
 	}
 	return path == "/mcp" || path == "/api/v1" || strings.HasPrefix(path, "/api/v1/")
 }
+func (g *gateway) originForHost(host string) string {
+	for _, origin := range []string{g.base, g.legacyBase} {
+		if origin != "" && strings.EqualFold(host, strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://")) {
+			return origin
+		}
+	}
+	return ""
+}
+
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/device" {
 		c := http.NewResponseController(w)
@@ -169,8 +180,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	if !strings.EqualFold(r.Host, strings.TrimPrefix(strings.TrimPrefix(g.base, "https://"), "http://")) {
+	origin := g.originForHost(r.Host)
+	if origin == "" && (g.base != "" || r.Host != "") {
 		failure(w, 400, "invalid_host")
+		return
+	}
+	if g.control != nil && origin == g.base && controlRoute(r.URL.Path) {
+		g.control.serve(w, r, g.client(r))
 		return
 	}
 	switch r.URL.Path {

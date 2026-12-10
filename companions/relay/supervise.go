@@ -273,7 +273,7 @@ func (g *gateway) superviseLogin(w http.ResponseWriter, r *http.Request) {
 		failure(w, 405, "method_not_allowed")
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" && o != g.base {
+	if o := r.Header.Get("Origin"); o != "" && o != g.originForHost(r.Host) {
 		failure(w, 403, "invalid_origin")
 		return
 	}
@@ -374,7 +374,7 @@ func (g *gateway) superviseLogout(w http.ResponseWriter, r *http.Request) {
 		failure(w, 405, "method_not_allowed")
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" && o != g.base {
+	if o := r.Header.Get("Origin"); o != "" && o != g.originForHost(r.Host) {
 		failure(w, 403, "invalid_origin")
 		return
 	}
@@ -400,7 +400,7 @@ func (g *gateway) superviseProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		if o := r.Header.Get("Origin"); o != "" && o != g.base {
+		if o := r.Header.Get("Origin"); o != "" && o != g.originForHost(r.Host) {
 			failure(w, 403, "invalid_origin")
 			return
 		}
@@ -491,7 +491,7 @@ func (g *gateway) superviseProxy(w http.ResponseWriter, r *http.Request) {
 			switch reqObj.Action {
 			case "approval-preview", "approval-decision":
 				// A verified full-control browser session must explicitly initiate each review.
-				if r.Header.Get("Origin") != g.base || r.Header.Get("Sec-Fetch-Site") != "same-origin" {
+				if r.Header.Get("Origin") != g.originForHost(r.Host) || r.Header.Get("Sec-Fetch-Site") != "same-origin" {
 					failure(w, 403, "invalid_origin")
 					return
 				}

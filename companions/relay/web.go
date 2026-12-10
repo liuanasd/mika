@@ -153,7 +153,7 @@ func (g *gateway) language(w http.ResponseWriter, r *http.Request) {
 		failure(w, 405, "method_not_allowed")
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" && o != g.base {
+	if o := r.Header.Get("Origin"); o != "" && o != g.originForHost(r.Host) {
 		failure(w, 403, "invalid_origin")
 		return
 	}
@@ -183,7 +183,7 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 		failure(w, 405, "method_not_allowed")
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" && o != g.base {
+	if o := r.Header.Get("Origin"); o != "" && o != g.originForHost(r.Host) {
 		g.render(w, r, 403, "invalidOrigin", "", true, false)
 		return
 	}

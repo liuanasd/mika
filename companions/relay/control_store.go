@@ -1,0 +1,152 @@
+package main
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const (
+	defaultDailyQuota = 10
+	controlAPIVersion = 80
+)
+
+const controlSchema = `
+CREATE TABLE IF NOT EXISTS control_users (
+	id TEXT PRIMARY KEY, tier TEXT NOT NULL DEFAULT 'free', daily_quota INTEGER NOT NULL DEFAULT 10
+);
+CREATE TABLE IF NOT EXISTS control_devices (
+	id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES control_users(id), fingerprint_hash TEXT NOT NULL UNIQUE,
+	token_hash TEXT NOT NULL UNIQUE, revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS control_invites (
+	code_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, redeemed_device TEXT, daily_quota INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control_workflows (
+	id TEXT NOT NULL, version INTEGER NOT NULL, contract BLOB NOT NULL, active INTEGER NOT NULL DEFAULT 0,
+	candidate_id TEXT, previous_version INTEGER, activated_at INTEGER, PRIMARY KEY (id, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS control_active_workflow ON control_workflows(id) WHERE active = 1;
+CREATE TABLE IF NOT EXISTS control_tasks (
+	id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES control_devices(id), request_id TEXT NOT NULL,
+	request_hash TEXT NOT NULL, workflow_id TEXT NOT NULL, workflow_version INTEGER NOT NULL,
+	input TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, claimed_at INTEGER, claim_id TEXT,
+	quota_day TEXT NOT NULL, step_count INTEGER NOT NULL DEFAULT 0,
+	FOREIGN KEY (workflow_id, workflow_version) REFERENCES control_workflows(id, version),
+	UNIQUE (device_id, request_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS control_device_task_mutex ON control_tasks(device_id)
+	WHERE status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN');
+CREATE INDEX IF NOT EXISTS control_quota_lookup ON control_tasks(device_id, quota_day);
+CREATE TABLE IF NOT EXISTS control_steps (
+	task_id TEXT NOT NULL REFERENCES control_tasks(id), step_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+	response BLOB, started_at INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (task_id, step_id)
+);
+CREATE TABLE IF NOT EXISTS control_feedback (
+	task_id TEXT PRIMARY KEY REFERENCES control_tasks(id), status TEXT NOT NULL, package_name TEXT NOT NULL,
+	target_app_version TEXT NOT NULL, error_code TEXT NOT NULL, report TEXT NOT NULL, stored_at INTEGER NOT NULL,
+	worker_status TEXT NOT NULL DEFAULT 'pending', retry_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS control_feedback_cluster ON control_feedback(package_name,target_app_version,error_code);
+CREATE TABLE IF NOT EXISTS control_candidates (
+	id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, base_version INTEGER NOT NULL, kind TEXT NOT NULL,
+	payload TEXT NOT NULL, signature TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, source_task TEXT NOT NULL,
+	UNIQUE (source_task, kind)
+);
+CREATE TABLE IF NOT EXISTS control_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+`
+
+type controlStore struct {
+	db   *sql.DB
+	aead cipher.AEAD
+	zone *time.Location
+}
+
+func openControlStore(ctx context.Context, path, key string) (*controlStore, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	if f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0600); err != nil {
+		return nil, err
+	} else if err = f.Close(); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	fail := func(err error) (*controlStore, error) {
+		_ = db.Close()
+		return nil, err
+	}
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+		return fail(err)
+	}
+	if mode != "wal" {
+		return fail(fmt.Errorf("unexpected control database journal mode %q", mode))
+	}
+	ok := []string{"PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON", controlSchema}
+	for _, statement := range ok {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return fail(err)
+		}
+	}
+	password := sha256.Sum256([]byte("mika-control-workflows-v1:" + key))
+	block, err := aes.NewCipher(password[:])
+	if err != nil {
+		return fail(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return fail(err)
+	}
+	return &controlStore{db: db, aead: aead, zone: time.FixedZone("Asia/Shanghai", 8*60*60)}, nil
+}
+
+func (s *controlStore) quotaDay(now time.Time) string {
+	return now.In(s.zone).Format(time.DateOnly)
+}
+
+func (s *controlStore) protect(contract workflowContract) ([]byte, error) {
+	raw, err := json.Marshal(contract)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, s.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return s.aead.Seal(nonce, nonce, raw, workflowAAD(contract.ID, contract.Version)), nil
+}
+
+func (s *controlStore) unprotect(id string, version int, raw []byte) (workflowContract, error) {
+	var contract workflowContract
+	n := s.aead.NonceSize()
+	if len(raw) < n {
+		return contract, fmt.Errorf("encrypted contract is truncated")
+	}
+	result, err := s.aead.Open(nil, raw[:n], raw[n:], workflowAAD(id, version))
+	if err != nil {
+		return contract, err
+	}
+	err = json.Unmarshal(result, &contract)
+	return contract, err
+}
+
+func workflowAAD(id string, version int) []byte {
+	return []byte(fmt.Sprintf("%s/%d", id, version))
+}
