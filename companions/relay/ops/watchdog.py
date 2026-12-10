@@ -128,6 +128,9 @@ DEFAULT_CONFIG = {
     "sleep_until_hour": None,  # optional local hour (0-23, Asia/Shanghai) for sleep_patterns (e.g. 9 -> next 09:00)
     "offline_cooldown_seconds": 600,
     "offline_threshold": 5,
+    "heartbeat_stale_seconds": 120,
+    "empty_ui_threshold": 3,
+    "accessibility_fail_threshold": 3,
     "max_single_shot_attempts": 5,
     "planner_model": DEFAULT_PLANNER_MODEL,
     "fast_model": DEFAULT_FAST_MODEL,
@@ -585,6 +588,119 @@ def check_health(status, overview):
     return True, "ok"
 
 
+
+def update_phone_heartbeat(state, overview, now_ts=None):
+    """Track last successful phone poll heartbeat from overview/health payloads."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    state = dict(state or {})
+    connected = bool(isinstance(overview, dict) and overview.get("phone_connected") is True)
+    if connected:
+        state["last_phone_heartbeat_at"] = now_ts
+        state["heartbeat_miss_count"] = 0
+    else:
+        state["heartbeat_miss_count"] = int(state.get("heartbeat_miss_count") or 0) + 1
+    return state
+
+
+def heartbeat_stale(state, stale_seconds, now_ts=None):
+    """Return True when the last phone heartbeat is older than stale_seconds."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    last = state.get("last_phone_heartbeat_at")
+    if last is None:
+        return True
+    return (now_ts - float(last)) >= float(stale_seconds)
+
+
+def extract_ui_tree_signal(payload):
+    """Normalize UI-tree emptiness / accessibility failure signals from poll payloads.
+
+    Accepts overview, diagnostics, or task evidence dicts. Returns one of:
+    - ("ok", detail)
+    - ("empty_ui", detail) for consecutive-empty-tree tracking
+    - ("accessibility_fail", detail) for consecutive accessibility failures
+    """
+    if not isinstance(payload, dict):
+        return "accessibility_fail", "payload_not_object"
+    containers = [payload]
+    for key in ("device", "health", "diagnostics", "ui", "accessibility"):
+        val = payload.get(key)
+        if isinstance(val, dict):
+            containers.append(val)
+    # Explicit accessibility boolean wins when present (ignore nested detail objects).
+    for container in containers:
+        acc = container.get("accessibility")
+        if "accessibility" in container and not isinstance(acc, dict) and acc is not True:
+            return "accessibility_fail", "accessibility_disabled"
+        if container.get("accessibility_ok") is False:
+            return "accessibility_fail", "accessibility_ok_false"
+    # Empty UI tree markers.
+    for container in containers:
+        for key in ("ui_tree", "uiTree", "elements", "nodes"):
+            if key not in container:
+                continue
+            tree = container.get(key)
+            if tree is None:
+                return "empty_ui", f"{key}_null"
+            if isinstance(tree, (list, dict, str)) and len(tree) == 0:
+                return "empty_ui", f"{key}_empty"
+        if container.get("empty_ui_tree") is True:
+            return "empty_ui", "empty_ui_tree_flag"
+        if container.get("ui_tree_empty") is True:
+            return "empty_ui", "ui_tree_empty_flag"
+    return "ok", "present"
+
+
+def update_accessibility_watch(state, payload, empty_threshold=3, fail_threshold=3, now_ts=None):
+    """Track consecutive empty UI trees / accessibility failures and emit alerts.
+
+    Returns (state, alert_or_none). alert is a dict suitable for the local alert file.
+    """
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    state = dict(state or {})
+    state.setdefault("empty_ui_count", 0)
+    state.setdefault("accessibility_fail_count", 0)
+    kind, detail = extract_ui_tree_signal(payload)
+    alert = None
+    if kind == "empty_ui":
+        state["empty_ui_count"] = int(state.get("empty_ui_count") or 0) + 1
+        state["accessibility_fail_count"] = 0
+        if state["empty_ui_count"] >= int(empty_threshold):
+            alert = {
+                "kind": "ACCESSIBILITY_EMPTY_UI",
+                "detail": detail,
+                "count": state["empty_ui_count"],
+                "ts": now_ts,
+            }
+            state["empty_ui_count"] = 0
+    elif kind == "accessibility_fail":
+        state["accessibility_fail_count"] = int(state.get("accessibility_fail_count") or 0) + 1
+        state["empty_ui_count"] = 0
+        if state["accessibility_fail_count"] >= int(fail_threshold):
+            alert = {
+                "kind": "ACCESSIBILITY_DROP",
+                "detail": detail,
+                "count": state["accessibility_fail_count"],
+                "ts": now_ts,
+            }
+            state["accessibility_fail_count"] = 0
+    else:
+        state["empty_ui_count"] = 0
+        state["accessibility_fail_count"] = 0
+    return state, alert
+
+
+def write_local_alert(alert_file, alert):
+    """Append one JSON alert line. No paid external notification."""
+    if not alert_file or not isinstance(alert, dict):
+        return False
+    parent = os.path.dirname(alert_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(alert_file, "a", encoding="utf-8") as af:
+        af.write(json.dumps(alert, ensure_ascii=False) + "\n")
+    return True
+
+
 def extract_runtime_error_text(task):
     """Collect runtime error/activity/event/evidence text WITHOUT scanning the user goal prompt."""
     parts = []
@@ -998,6 +1114,10 @@ def main():
     state.setdefault("signature", None)
     state.setdefault("signature_since", None)
     state.setdefault("offline_count", 0)
+    state.setdefault("last_phone_heartbeat_at", None)
+    state.setdefault("heartbeat_miss_count", 0)
+    state.setdefault("empty_ui_count", 0)
+    state.setdefault("accessibility_fail_count", 0)
     if cfg["mode"] == "single_shot":
         # Fresh task tracking for single_shot run (via CLI or profile)
         state["task_id"] = None
@@ -1063,6 +1183,23 @@ def main():
                 continue
 
             state["offline_count"] = 0
+            state = update_phone_heartbeat(state, overview)
+            state, acc_alert = update_accessibility_watch(
+                state,
+                overview,
+                empty_threshold=int(cfg.get("empty_ui_threshold") or 3),
+                fail_threshold=int(cfg.get("accessibility_fail_threshold") or 3),
+            )
+            if acc_alert:
+                alert_file = cfg.get("alert_file") or DEFAULT_ALERT_FILE
+                write_local_alert(alert_file, acc_alert)
+                logger.emit("accessibility_alert", **acc_alert)
+            if heartbeat_stale(state, int(cfg.get("heartbeat_stale_seconds") or 120)):
+                logger.emit(
+                    "phone_heartbeat_stale",
+                    last_phone_heartbeat_at=state.get("last_phone_heartbeat_at"),
+                    stale_seconds=int(cfg.get("heartbeat_stale_seconds") or 120),
+                )
             running = overview.get("running") or []
             logger.emit(
                 "health_check_ok",
@@ -1072,6 +1209,9 @@ def main():
                 global_paused=overview.get("global_paused"),
                 server_version=overview.get("server_version"),
                 running_count=len(running),
+                last_phone_heartbeat_at=state.get("last_phone_heartbeat_at"),
+                empty_ui_count=state.get("empty_ui_count"),
+                accessibility_fail_count=state.get("accessibility_fail_count"),
             )
 
             task_id = state.get("task_id")
