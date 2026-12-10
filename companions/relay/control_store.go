@@ -7,10 +7,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -67,6 +70,29 @@ CREATE TABLE IF NOT EXISTS control_candidates (
 CREATE TABLE IF NOT EXISTS control_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `
 
+//go:embed flywheel_schema.sql
+var flywheelSchema string
+
+// All physical connections, including those recreated by database/sql, must
+// get connection-local settings. A URI avoids interpreting a filename as DSN options.
+func controlDSN(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(abs)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	u := url.URL{Scheme: "file", Path: p}
+	q := url.Values{}
+	for _, v := range []string{"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(NORMAL)", "temp_store(MEMORY)", "foreign_keys(ON)"} {
+		q.Add("_pragma", v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 type controlStore struct {
 	db   *sql.DB
 	aead cipher.AEAD
@@ -82,7 +108,11 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	} else if err = f.Close(); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	dsn, err := controlDSN(path)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -93,17 +123,26 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 		return nil, err
 	}
 	var mode string
-	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
 		return fail(err)
 	}
 	if mode != "wal" {
 		return fail(fmt.Errorf("unexpected control database journal mode %q", mode))
 	}
-	ok := []string{"PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON", controlSchema}
-	for _, statement := range ok {
-		if _, err := db.ExecContext(ctx, statement); err != nil {
-			return fail(err)
-		}
+	// Both old and new table setup are atomic. No existing rows are rewritten.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fail(err)
+	}
+	if _, err = tx.ExecContext(ctx, controlSchema); err == nil {
+		_, err = tx.ExecContext(ctx, flywheelSchema)
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return fail(err)
+	}
+	if err = tx.Commit(); err != nil {
+		return fail(err)
 	}
 	password := sha256.Sum256([]byte("mika-control-workflows-v1:" + key))
 	block, err := aes.NewCipher(password[:])

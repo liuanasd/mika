@@ -1,0 +1,350 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const adviceLimit = 800
+const onPageAdvice = "当前已在目标页，严禁重复调用 phone_open_link，请直接 phone_observe 或滚动。"
+
+type fwScope struct {
+	app, anchor string
+	onTarget    bool
+}
+type observed struct {
+	Payment   bool            `json:"paymentPage"`
+	OK        bool            `json:"ok"`
+	Current   string          `json:"currentApp"`
+	Snapshot  string          `json:"snapshotId"`
+	Changed   bool            `json:"screenChangedDuringRead"`
+	Protected bool            `json:"protected"`
+	Readable  *bool           `json:"readable"`
+	Capture   json.RawMessage `json:"captureError"`
+	Full      *bool           `json:"full"`
+	Base      json.RawMessage `json:"base"`
+	Screen    *observed       `json:"screen"`
+	Switched  string          `json:"app_switched"`
+	Chooser   json.RawMessage `json:"chooser"`
+	Covered   json.RawMessage `json:"coveredBy"`
+	Settled   *bool           `json:"settled"`
+	Elements  []struct {
+		Resource string `json:"resourceId"`
+	} `json:"elements"`
+	Tables []struct {
+		Cols []string            `json:"columns"`
+		Rows [][]json.RawMessage `json:"rows"`
+	} `json:"elementTables"`
+}
+
+func realJSON(v json.RawMessage) bool { return len(v) > 0 && string(v) != "null" }
+func scopeAllowed(c workflowContract, pkg string) bool {
+	if !packagePattern.MatchString(pkg) {
+		return false
+	}
+	for _, p := range c.Scope.AllowedPackages {
+		if p == pkg {
+			return true
+		}
+	}
+	return false
+}
+func routeScope(c workflowContract, call modelToolCall, receipt *observed) fwScope {
+	var a struct {
+		Action, Package string
+		URI             json.RawMessage
+		URL             json.RawMessage
+	}
+	if json.Unmarshal([]byte(call.Function.Arguments), &a) != nil || !scopeAllowed(c, a.Package) || a.Action == "" || realJSON(a.URI) || realJSON(a.URL) ||
+		receipt.Current != a.Package || !stable(receipt) || receipt.Switched != "" || realJSON(receipt.Chooser) || realJSON(receipt.Covered) || (receipt.Settled != nil && !*receipt.Settled) {
+		return fwScope{}
+	}
+	if receipt.Screen != nil && (receipt.Screen.Current != a.Package || !stable(receipt.Screen)) {
+		return fwScope{}
+	}
+	// The shipped client verifies a successful explicit settings intent reached the
+	// resolved component / a new matching window. The model's requested action alone
+	// or a matching package alone is not receipt evidence.
+	var id string
+	countFit, matches := 0, 0
+	for _, raw := range c.AppIntents {
+		var r struct {
+			ID, Action, PackageName string
+			URI                     string `json:"uri"`
+		}
+		if json.Unmarshal(raw, &r) != nil || r.PackageName != a.Package || r.Action == "" || r.URI != "" || !workflowIDPattern.MatchString(r.ID) {
+			continue
+		}
+		countFit++
+		if r.Action == a.Action {
+			id = r.ID
+			matches++
+		}
+	}
+	if matches != 1 {
+		return fwScope{}
+	}
+	return fwScope{a.Package, id, countFit == 1 && a.Package == c.Completion.Post.Package}
+}
+func stable(s *observed) bool {
+	return !s.Payment && !s.Changed && !s.Protected && !realJSON(s.Capture) && (s.Readable == nil || *s.Readable)
+}
+
+// Use structural resource IDs only, never display labels, text, goal, model
+// prose, cached terminal feedback from another task, or caller-supplied scope.
+func seenScope(c workflowContract, s *observed, prev fwScope) fwScope {
+	if !stable(s) || s.Snapshot == "" || !scopeAllowed(c, s.Current) {
+		return fwScope{}
+	}
+	if s.Full != nil && !*s.Full || realJSON(s.Base) {
+		return fwScope{}
+	}
+	ids := map[string]bool{}
+	add := func(x string) {
+		if safeResource(x, s.Current) {
+			ids[x] = true
+		}
+	}
+	for _, e := range s.Elements {
+		add(e.Resource)
+	}
+	for _, t := range s.Tables {
+		idx := -1
+		for i, k := range t.Cols {
+			if k == "resourceId" {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			continue
+		}
+		for _, r := range t.Rows {
+			if len(r) != len(t.Cols) {
+				continue
+			}
+			var x string
+			if json.Unmarshal(r[idx], &x) == nil {
+				add(x)
+			}
+		}
+	}
+	resolve := func(x string) string {
+		if !strings.Contains(x, ":") {
+			return s.Current + ":id/" + x
+		}
+		return x
+	}
+	onTarget := s.Current == c.Completion.Post.Package && len(c.Completion.Post.Resources) > 0
+	first := ""
+	for _, r := range c.Completion.Post.Resources {
+		x := resolve(r)
+		if !ids[x] {
+			onTarget = false
+		} else if first == "" {
+			first = x
+		}
+	}
+	if first != "" {
+		return fwScope{s.Current, first, onTarget}
+	}
+	for _, p := range c.Completion.Checkpoints {
+		if x := resolve(p.Resource); ids[x] {
+			return fwScope{s.Current, x, false}
+		}
+	}
+	// A compact v80 observation omits resource IDs. A previous exact intent
+	// landing remains usable only along a contiguous chain of stable reads.
+	if prev.app == s.Current && prev.anchor != "" && !strings.Contains(prev.anchor, ":id/") {
+		return prev
+	}
+	// For a non-terminal screen with reported resource IDs, use an exact
+	// structural anchor. Selection is canonical when several IDs are visible.
+	if len(ids) > 0 {
+		names := make([]string, 0, len(ids))
+		for id := range ids {
+			names = append(names, id)
+		}
+		sort.Strings(names)
+		return fwScope{s.Current, names[0], false}
+	}
+	return fwScope{}
+}
+func safeResource(id, pkg string) bool {
+	return strings.HasPrefix(id, pkg+":id/") && resourcePattern.MatchString(id)
+}
+func deriveRuleScope(c workflowContract, ms []modelMessage) fwScope {
+	prev := fwScope{}
+	pending := map[string]modelToolCall{}
+	seen := map[string]bool{}
+	for _, m := range ms {
+		switch m.Role {
+		case "assistant":
+			if len(pending) != 0 {
+				prev = fwScope{}
+				clear(pending)
+			}
+			for _, call := range m.ToolCalls {
+				if seen[call.ID] {
+					return fwScope{}
+				}
+				seen[call.ID] = true
+				pending[call.ID] = call
+			}
+		case "tool":
+			call, ok := pending[m.ToolCallID]
+			delete(pending, m.ToolCallID)
+			var raw string
+			var res observed
+			if !ok || json.Unmarshal(m.Content, &raw) != nil || json.Unmarshal([]byte(raw), &res) != nil || !res.OK {
+				prev = fwScope{}
+				continue
+			}
+			switch call.Function.Name {
+			case "phone_observe", "phone_list_elements":
+				snap := &res
+				if res.Screen != nil {
+					snap = res.Screen
+				}
+				prev = seenScope(c, snap, prev)
+			case "phone_open_link":
+				prev = routeScope(c, call, &res)
+			default:
+				// Navigation/writes/screenshot/non-observation receipts cannot establish
+				// presence. Never resurrect before-action scope after an ambiguous step.
+				prev = fwScope{}
+				if res.Screen != nil {
+					prev = seenScope(c, res.Screen, prev)
+				}
+			}
+		}
+	}
+	if len(pending) > 0 {
+		return fwScope{}
+	}
+	return prev
+}
+
+type hintLine struct {
+	rank, priority int
+	text, key      string
+}
+
+func assembleAdvice(scope fwScope, hints []hintLine) string {
+	if scope.app == "" || scope.anchor == "" {
+		return ""
+	}
+	if scope.onTarget {
+		hints = append(hints, hintLine{rank: -1, text: onPageAdvice})
+	}
+	sort.SliceStable(hints, func(i, j int) bool {
+		if hints[i].rank != hints[j].rank {
+			return hints[i].rank < hints[j].rank
+		}
+		if hints[i].priority != hints[j].priority {
+			return hints[i].priority > hints[j].priority
+		}
+		return hints[i].key < hints[j].key
+	})
+	if len(hints) > 0 {
+		hints = append([]hintLine{{text: "仅作导航提示，不改变原工作流门禁；验证码、登录及风控必须停下交由人工。"}}, hints...)
+	}
+	var out strings.Builder
+	n := 0
+	for _, line := range hints {
+		if line.text == "" {
+			continue
+		}
+		l := 1 + utf8.RuneCountInString(line.text)
+		if n+l > adviceLimit {
+			break
+		}
+		n += l
+		out.WriteByte('\n')
+		out.WriteString(line.text)
+	}
+	return out.String()
+}
+func reviewedHint(v string) bool {
+	return validCandidateHint(v) && strings.TrimSpace(v) != "" && strings.IndexFunc(v, func(r rune) bool { return unicode.IsControl(r) || unicode.In(r, unicode.Cf) }) == -1
+}
+
+type hintQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func scopedAdvice(ctx context.Context, q hintQuerier, c workflowContract, input stepInput) (string, error) {
+	scope := deriveRuleScope(c, input.Messages)
+	if scope.app == "" || scope.anchor == "" {
+		return "", nil
+	}
+	args := []any{c.ID, scope.app, scope.anchor}
+	// Pick a single reviewed version per logical rule. Use the newer canary or
+	// active version; precedence and tie breakers are deterministic.
+	rows, err := q.QueryContext(ctx, `WITH choices AS (SELECT error_code,action_policy,hint_text,version,
+ ROW_NUMBER() OVER (PARTITION BY error_code ORDER BY version DESC) AS rn FROM error_taxonomy
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND status IN ('active','canary') AND approved_at IS NOT NULL)
+ SELECT error_code,action_policy,hint_text FROM choices WHERE rn=1
+ ORDER BY CASE action_policy WHEN 'stop_report' THEN 0 WHEN 'block_negative' THEN 1 WHEN 'fallback_slow' THEN 2 ELSE 3 END,version DESC,error_code LIMIT 3`, args...)
+	if err != nil {
+		return "", err
+	}
+	var hints []hintLine
+	for rows.Next() {
+		var k, p, v string
+		if err = rows.Scan(&k, &p, &v); err != nil {
+			rows.Close()
+			return "", err
+		}
+		if safeCode(k) && reviewedHint(v) {
+			rank := 3
+			if p == "stop_report" || p == "block_negative" {
+				rank = 1
+			}
+			hints = append(hints, hintLine{rank: rank, key: k, text: "仅当出现 " + k + " (" + p + ")：" + v})
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", err
+	}
+	rows, err = q.QueryContext(ctx, `WITH choices AS (SELECT exception_type,recovery_action,recovery_hint,priority,version,
+ ROW_NUMBER() OVER (PARTITION BY exception_type ORDER BY version DESC) AS rn FROM exception_playbooks
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND status IN ('active','canary') AND approved_at IS NOT NULL)
+ SELECT exception_type,recovery_action,recovery_hint,priority FROM choices WHERE rn=1
+ ORDER BY CASE WHEN recovery_action IN ('need_human','abort') THEN 0 ELSE 1 END,priority DESC,version DESC,exception_type LIMIT 5`, args...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, a, v string
+		var pri int
+		if err = rows.Scan(&k, &a, &v, &pri); err != nil {
+			return "", err
+		}
+		if !reviewedHint(v) {
+			continue
+		}
+		rank := 4
+		if a == "need_human" || a == "abort" {
+			rank = 0
+		}
+		text := "仅当出现 " + k + " (" + a + ")：" + v
+		if k == "captcha" || k == "risk_control" || k == "login_expired" {
+			// No free-text recovery directions for protected challenges.
+			text = "若出现 " + k + "，停止自动操作，等待人工处理。"
+		}
+		hints = append(hints, hintLine{rank: rank, priority: pri, key: k, text: text})
+	}
+	if err = rows.Err(); err != nil {
+		return "", err
+	}
+	return assembleAdvice(scope, hints), nil
+}

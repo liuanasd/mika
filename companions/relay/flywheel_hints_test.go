@@ -1,0 +1,175 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+const qaPkg = "org.example.qa"
+const qaID = qaPkg + ":id/model"
+
+func testRuleWF() workflowContract {
+	var c workflowContract
+	c.ID = "device_info"
+	c.Scope.AllowedPackages = []string{qaPkg}
+	c.Pre.TargetPackage = qaPkg
+	c.Completion.Post.Package = qaPkg
+	c.Completion.Post.Resources = []string{qaID}
+	c.AppIntents = []json.RawMessage{json.RawMessage(`{"id":"details","action":"android.settings.DEVICE_INFO_SETTINGS","packageName":"org.example.qa"}`)}
+	return c
+}
+func withTool(tool, id, args, receipt string) []modelMessage {
+	call := modelToolCall{ID: id, Type: "function"}
+	call.Function.Name = tool
+	call.Function.Arguments = args
+	m := stringMessage("tool", receipt)
+	m.ToolCallID = id
+	return []modelMessage{{Role: "assistant", ToolCalls: []modelToolCall{call}}, m}
+}
+func qaScreen() []modelMessage {
+	return withTool("phone_observe", "a", "{}", `{"ok":true,"currentApp":"org.example.qa","snapshotId":"p1","elements":[{"resourceId":"org.example.qa:id/model"}]}`)
+}
+func TestFlywheelEvidence(t *testing.T) {
+	c := testRuleWF()
+	full := qaScreen()
+	route := withTool("phone_open_link", "r", `{"action":"android.settings.DEVICE_INFO_SETTINGS","package":"org.example.qa"}`, `{"ok":true,"changed":true,"currentApp":"org.example.qa"}`)
+	compact := withTool("phone_observe", "c", "{}", `{"ok":true,"currentApp":"org.example.qa","snapshotId":"p","elements":[{"name":"org.example.qa:id/model"}]}`)
+	cases := []struct {
+		name     string
+		ms       []modelMessage
+		expected string
+		target   bool
+	}{
+		{"structural", full, qaID, true}, {"compact text is not ID", compact, "", false}, {"prose", []modelMessage{stringMessage("user", qaID), stringMessage("assistant", qaID)}, "", false},
+		{"matched verified link", route, "details", true}, {"v80 observe after verified link", append(append([]modelMessage{}, route...), compact...), "details", true},
+		{"unreported link package", withTool("phone_open_link", "r", `{"action":"android.settings.DEVICE_INFO_SETTINGS","package":"org.example.qa"}`, `{"ok":true}`), "", false},
+		{"rejected", withTool("phone_observe", "r", "{}", `{"ok":false,"currentApp":"org.example.qa","snapshotId":"p","elements":[{"resourceId":"org.example.qa:id/model"}]}`), "", false},
+		{"stale after back", append(append([]modelMessage{}, full...), withTool("phone_back", "back", "{}", `{"ok":true}`)...), "", false},
+		{"screen changed", withTool("phone_observe", "r", "{}", `{"ok":true,"screenChangedDuringRead":true,"currentApp":"org.example.qa","snapshotId":"p","elements":[{"resourceId":"org.example.qa:id/model"}]}`), "", false},
+		{"wrong scope", withTool("phone_observe", "r", "{}", `{"ok":true,"currentApp":"org.example.other","snapshotId":"p","elements":[{"resourceId":"org.example.qa:id/model"}]}`), "", false},
+		{"stale after tap and compact", append(append(append([]modelMessage{}, route...), withTool("phone_tap", "b", "{}", `{"ok":true}`)...), compact...), "", false},
+		{"columnar", withTool("phone_observe", "r", "{}", `{"ok":true,"currentApp":"org.example.qa","snapshotId":"s","elementTables":[{"columns":["name","resourceId"],"rows":[["unused","org.example.qa:id/model"]]}]}`), qaID, true},
+		{"unknown whole page", withTool("phone_observe", "r", "{}", `{"ok":true,"currentApp":"org.example.qa","snapshotId":"p","elements":[{"resourceId":"org.example.qa:id/other"}]}`), qaPkg + ":id/other", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := deriveRuleScope(c, tc.ms)
+			if s.anchor != tc.expected || s.onTarget != tc.target {
+				t.Fatalf("scope %+v", s)
+			}
+		})
+	}
+}
+func demoStore(t *testing.T) *controlStore {
+	t.Helper()
+	s, e := openControlStore(context.Background(), filepath.Join(t.TempDir(), "scratch.db"), "test-key")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { s.db.Close() })
+	return s
+}
+func TestFlywheelDBPragmasAndSchema(t *testing.T) {
+	s := demoStore(t)
+	ctx := context.Background()
+	s.db.SetMaxOpenConns(2)
+	c1, e := s.db.Conn(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c1.Close()
+	c2, e := s.db.Conn(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c2.Close()
+	for i, c := range []*sql.Conn{c1, c2} {
+		for k, w := range map[string]string{"busy_timeout": "5000", "journal_mode": "wal", "temp_store": "2", "synchronous": "1", "foreign_keys": "1"} {
+			var got string
+			if e = c.QueryRowContext(ctx, "PRAGMA "+k).Scan(&got); e != nil || got != w {
+				t.Fatalf("conn%d %s=%v: %v", i, k, got, e)
+			}
+		}
+	}
+	var n int
+	if e = c1.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('completion_specs','error_taxonomy','exception_playbooks')`).Scan(&n); e != nil || n != 3 {
+		t.Fatal(n, e)
+	}
+	if _, e = c1.ExecContext(ctx, "INSERT INTO control_settings VALUES('marker','untouched')"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = c1.ExecContext(ctx, flywheelSchema); e != nil {
+		t.Fatal(e)
+	}
+	var x string
+	if e = c1.QueryRowContext(ctx, "SELECT value FROM control_settings WHERE key='marker'").Scan(&x); e != nil || x != "untouched" {
+		t.Fatal(x, e)
+	}
+}
+func TestFlywheelSelectionAndBudget(t *testing.T) {
+	s := demoStore(t)
+	ctx := context.Background()
+	c := testRuleWF()
+	errInsert := func(key, code, hint, wf, app, anchor, st string, ver int) {
+		t.Helper()
+		_, e := s.db.Exec(`INSERT INTO error_taxonomy (id,workflow_id,app_package,page_anchor,error_code,category,fingerprint_json,action_policy,hint_text,version,status,approved_at) VALUES(?,?,?,?,?,'execution','{}','retry_local',?,?,?,123)`, key, wf, app, anchor, code, hint, ver, st)
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	book := func(k, action, hint string, p int) error {
+		_, e := s.db.Exec(`INSERT INTO exception_playbooks(id,workflow_id,app_package,page_anchor,exception_type,fingerprint_json,recovery_action,recovery_hint,priority,version,status,approved_at) VALUES(?,?,?,?,?,'{}',?,?,?,1,'active',123)`, k, c.ID, qaPkg, qaID, k, action, hint, p)
+		return e
+	}
+	for i := 0; i < 5; i++ {
+		key := fmt.Sprintf("T%d", i)
+		errInsert(key, key, "短提示"+key, c.ID, qaPkg, qaID, "active", 1)
+	}
+	errInsert("new", "T0", "新提示", c.ID, qaPkg, qaID, "canary", 2)
+	for i, d := range []struct{ w, p, a, st string }{{"other", qaPkg, qaID, "active"}, {c.ID, qaPkg + ".other", qaID, "active"}, {c.ID, qaPkg, qaID + "x", "active"}, {c.ID, qaPkg, qaID, "candidate"}, {c.ID, qaPkg, qaID, "deprecated"}, {c.ID, qaPkg, qaID, "stale"}} {
+		errInsert(fmt.Sprintf("x%d", i), fmt.Sprintf("BAD%d", i), "不应出现", d.w, d.p, d.a, d.st, 1)
+	}
+	for i, k := range []string{"captcha", "risk_control", "login_expired", "popup", "ad", "network"} {
+		action := "dismiss_tap"
+		if i < 3 {
+			action = "need_human"
+		}
+		if e := book(k, action, "人工规则", 6-i); e != nil {
+			t.Fatal(e)
+		}
+	}
+	a, e := scopedAdvice(ctx, s.db, c, stepInput{Messages: qaScreen()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !strings.Contains(a, onPageAdvice) || strings.Contains(a, "不应出现") || strings.Contains(a, "短提示T0") || !strings.Contains(a, "新提示") || strings.Count(a, "(retry_local)") != 3 || strings.Contains(a, "network") || !strings.Contains(a, "captcha") || !strings.Contains(a, "popup") || !strings.Contains(a, "ad") {
+		t.Fatalf("incorrect selection: %q", a)
+	}
+	if _, e = s.db.Exec("UPDATE exception_playbooks SET recovery_action='dismiss_tap' WHERE exception_type='captcha'"); e == nil {
+		t.Fatal("unsafe recovery was permitted")
+	}
+	if a, e = scopedAdvice(ctx, s.db, c, stepInput{}); e != nil || a != "" {
+		t.Fatal(a, e)
+	}
+	for _, ch := range []string{"中", "😀", "x"} {
+		t.Run("800-"+ch, func(t *testing.T) {
+			scope := fwScope{"a", "b", true}
+			base := assembleAdvice(scope, nil)
+			remain := 800 - utf8.RuneCountInString(base) - 1
+			hi := strings.Repeat(ch, remain)
+			got := assembleAdvice(scope, []hintLine{{rank: 3, text: hi}, {rank: 4, text: "丢弃"}})
+			if n := utf8.RuneCountInString(got); n != 800 || !strings.HasSuffix(got, hi) || strings.Contains(got, "丢弃") || !utf8.ValidString(got) {
+				t.Fatalf("chars=%d", n)
+			}
+			if bad := assembleAdvice(scope, []hintLine{{rank: 0, text: hi + ch}, {rank: 4, text: "丢弃"}}); bad != base {
+				t.Fatalf("overflow not discarded by priority: %s", bad)
+			}
+		})
+	}
+}

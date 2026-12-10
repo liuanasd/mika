@@ -71,10 +71,12 @@ type stepInput struct {
 }
 
 type modelRequest struct {
-	Model     string         `json:"model"`
-	Messages  []modelMessage `json:"messages"`
-	Tools     []modelTool    `json:"tools,omitempty"`
-	MaxTokens int            `json:"max_tokens"`
+	// Server-only selection from the existing signed workflow, never marshaled.
+	recoveryModel string
+	Model         string         `json:"model"`
+	Messages      []modelMessage `json:"messages"`
+	Tools         []modelTool    `json:"tools,omitempty"`
+	MaxTokens     int            `json:"max_tokens"`
 }
 
 type modelResponse struct {
@@ -122,7 +124,11 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	if response.StatusCode != http.StatusOK {
 		return normalized, fmt.Errorf("inference HTTP status %d", response.StatusCode)
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 256<<10)).Decode(&normalized); err != nil {
+	var wire json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(response.Body, 256<<10)).Decode(&wire); err != nil {
+		return normalized, err
+	}
+	if err := json.Unmarshal(wire, &normalized); err != nil {
 		return normalized, err
 	}
 	if len(normalized.Choices) != 1 {
@@ -132,6 +138,12 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	message.Role = "assistant"
 	if !validMessageContent(message.Content, false) || len(message.ToolCalls) > 4 {
 		return normalized, errors.New("invalid action response")
+	}
+	if len(message.ToolCalls) == 0 && !visibleResponseText(message.Content) {
+		if normalized.Choices[0].Finish == "length" && !providerRefused(wire) {
+			return normalized, errEmptyLength
+		}
+		return normalized, errEmptyOutput
 	}
 	offered := make(map[string]bool)
 	for _, tool := range spec.Tools {
@@ -234,6 +246,9 @@ func validStep(input stepInput) bool {
 }
 
 func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
+	// The existing first-attempt behavior remains unchanged. Only a same-step
+	// correction, if needed, must finish inside the phone's 22s read budget.
+	recoveryCutoff := time.Now().Add(stepRecoveryBudget)
 	var input stepInput
 	if !decodeControl(w, r, 1<<20, &input) {
 		return
@@ -257,7 +272,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		_, _ = w.Write(cached)
 		return
 	}
-	response, err := c.upstream.chat(ctx, request)
+	response, err := c.upstream.chatPhoneStep(ctx, request, recoveryCutoff)
 	var encrypted []byte
 	if err == nil {
 		var raw []byte
@@ -273,7 +288,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	if dbErr != nil {
 		controlStorageError(w)
 	} else if err != nil {
-		controlError(w, http.StatusBadGateway, "MODEL_STEP_FAILED")
+		controlError(w, http.StatusBadGateway, stepFailureCode(err))
 	} else {
 		writeJSON(w, http.StatusOK, response)
 	}
@@ -354,6 +369,12 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	if inFlight {
 		return fail(http.StatusConflict, "STEP_IN_FLIGHT")
 	}
+	advice, hintErr := scopedAdvice(ctx, tx, contract, input)
+	if hintErr != nil {
+		// Optional guidance is not an authorization source. A failed lookup
+		// omits rules, never bypasses quota, scope, pause or completion checks.
+		advice = assembleAdvice(deriveRuleScope(contract, input.Messages), nil)
+	}
 	result, err := tx.ExecContext(ctx, "UPDATE control_tasks SET step_count=step_count+1 WHERE id=? AND step_count<?",
 		task.ID, min(contract.Scope.QuotaPerRun, contract.Scope.MaxSteps))
 	if err != nil {
@@ -381,11 +402,14 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 			prompt += "\nValidated navigation guidance: " + rule.Hint
 		}
 	}
-	messages := []modelMessage{stringMessage("system", prompt)}
+	messages := []modelMessage{stringMessage("system", prompt+advice)}
 	if task.input != "" {
 		messages = append(messages, stringMessage("user", task.input))
 	}
 	messages = append(messages, input.Messages...)
 	request = modelRequest{Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768}
+	if input.Role == "planner" || input.Role == "fast" {
+		request.recoveryModel = contract.Models.Fast
+	}
 	return request, nil, "", http.StatusOK
 }
