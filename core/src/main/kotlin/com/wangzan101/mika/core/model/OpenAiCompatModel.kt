@@ -7,7 +7,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -54,7 +53,7 @@ class OpenAiCompatModel(
     @Volatile private var omitMaxTokens = false
     @Volatile private var rejectAutoReasoningEffort = false
     private val declaredVia = ReasoningVia.ofField(reasoningField)
-    private val json = Json { ignoreUnknownKeys = true }
+    private val wireCodec = OpenAiChatWire(capabilities.vision, ::thinking, ::replayable)
 
     private fun resolveKey(): String? = keySupplier?.invoke()?.takeIf { it.isNotBlank() } ?: apiKey
 
@@ -109,8 +108,8 @@ class OpenAiCompatModel(
                 throw mapError(status, retryAfter, text)
             }
             // 有的兼容端点不守 OpenAI 的默认值:没让流式也照样回 SSE(本地、局域网上的自建服务常见)。按流读完再拼,别把 `data:` 当成坏 JSON。
-            if (!looksLikeEvents(text)) return parse(text)
-            val stream = OpenAiStream({}, coroutineContext[ModelCallHint]?.onThinking, ::parseUsage, ::thinking)
+            if (!looksLikeEvents(text)) return wireCodec.parse(text)
+            val stream = OpenAiStream({}, coroutineContext[ModelCallHint]?.onThinking, wireCodec::parseUsage, ::thinking)
             response.replay(eventsOf(text), stream::accept)
             return stream.finish()
         }
@@ -122,18 +121,18 @@ class OpenAiCompatModel(
         val onThinking = coroutineContext[ModelCallHint]?.onThinking
         var adaptTries = 0
         while (true) {
-            var stream = OpenAiStream(onText, onThinking, ::parseUsage, ::thinking)
+            var stream = OpenAiStream(onText, onThinking, wireCodec::parseUsage, ::thinking)
             var lastAutoEffort = false
             var lastCap: Int? = null
             val response = requestWithKeyRotation(::resolveKey, onKeyRejected) { key ->
-                stream = OpenAiStream(onText, onThinking, ::parseUsage, ::thinking)
+                stream = OpenAiStream(onText, onThinking, wireCodec::parseUsage, ::thinking)
                 val built = request(system, messages, tools, stream = true, key = key)
                 lastAutoEffort = built.autoEffortUsed
                 lastCap = built.capUsed
                 var raw = HttpSupport.stream(http, built.http, stream::accept)
                 if (raw.status == 400 && raw.body.contains("stream_options")) {
                     // 一些兼容端点能流式生成，却没有用量选项。
-                    stream = OpenAiStream(onText, onThinking, ::parseUsage, ::thinking)
+                    stream = OpenAiStream(onText, onThinking, wireCodec::parseUsage, ::thinking)
                     val fallbackBuilt = request(system, messages, tools, stream = true, includeUsage = false, key = key)
                     lastAutoEffort = fallbackBuilt.autoEffortUsed
                     lastCap = fallbackBuilt.capUsed
@@ -151,7 +150,7 @@ class OpenAiCompatModel(
                 }
                 throw mapError(status, retryAfter, text)
             }
-            if (text.isNotEmpty()) return parse(text).also { reply ->
+            if (text.isNotEmpty()) return wireCodec.parse(text).also { reply ->
                 reply.parts.filterIsInstance<Part.Thinking>().joinToString("") { part -> part.text }.takeIf(String::isNotEmpty)?.let { t -> onThinking?.invoke(t) }
                 reply.parts.filterIsInstance<Part.Text>().joinToString("") { part -> part.text }.takeIf(String::isNotEmpty)?.let(onText)
             }
@@ -186,10 +185,10 @@ class OpenAiCompatModel(
             // 末尾每次都变的 uncached 消息不参与标记:移动的缓存标记落在它们前面
             val stable = messages.size - messages.takeLastWhile { it.uncached }.size
             val wire = listOf(buildJsonObject { put("role", "system"); put("content", system) }) +
-                messages.take(stable).flatMap { serialize(it, replayReasoning) }
-            val tail = messages.drop(stable).flatMap { serialize(it, replayReasoning) }
+                messages.take(stable).flatMap { wireCodec.serialize(it, replayReasoning) }
+            val tail = messages.drop(stable).flatMap { wireCodec.serialize(it, replayReasoning) }
             put("messages", JsonArray((if (capabilities.promptCaching == PromptCaching.Explicit) withCacheMarks(wire) else wire) + tail))
-            if (tools.isNotEmpty()) putJsonArray("tools") { tools.forEach { add(toolJson(it)) } }
+            if (tools.isNotEmpty()) putJsonArray("tools") { tools.forEach { add(wireCodec.toolJson(it)) } }
             if (stream) {
                 put("stream", true)
                 if (includeUsage) putJsonObject("stream_options") { put("include_usage", true) }
@@ -230,59 +229,6 @@ class OpenAiCompatModel(
 
     private fun mapError(status: Int, retryAfter: String?, body: String): ModelError = ModelHttp.openAiError(status, retryAfter, body, model)
 
-    private fun toolJson(t: ToolSpec): JsonObject = buildJsonObject {
-        put("type", "function")
-        putJsonObject("function") {
-            put("name", t.name)
-            put("description", t.description)
-            put("parameters", try { json.parseToJsonElement(t.parametersJsonSchema) } catch (e: Exception) {
-                throw IllegalArgumentException("工具 ${t.name} 的参数 schema 不是合法 JSON", e)
-            })
-        }
-    }
-
-    /** 一条内部消息可能展开成多条线上消息(tool 结果各占一条,图片只能放 user 消息)。 */
-    private fun serialize(m: Message, replayReasoning: Boolean): List<JsonObject> {
-        if (m.role == Role.Assistant) return listOf(assistantJson(m, replayReasoning))
-        val out = mutableListOf<JsonObject>()
-        m.parts.filterIsInstance<Part.ToolResult>().forEach { r ->
-            out += buildJsonObject {
-                put("role", "tool"); put("tool_call_id", r.callId); put("content", r.content)
-            }
-        }
-        val rest = m.parts.filter { it is Part.Text || it is Part.Image }
-        if (rest.isNotEmpty()) {
-            val role = if (m.role == Role.System) "system" else "user"
-            val hasImage = rest.any { it is Part.Image } && capabilities.vision
-            out += buildJsonObject {
-                put("role", role)
-                if (!hasImage) {
-                    put("content", rest.joinToString("\n") { textOf(it) })
-                } else {
-                    putJsonArray("content") {
-                        rest.forEach { p ->
-                            add(buildJsonObject {
-                                if (p is Part.Image) {
-                                    put("type", "image_url")
-                                    putJsonObject("image_url") { put("url", "data:${p.mime};base64,${p.pngBase64}") }
-                                } else {
-                                    put("type", "text"); put("text", textOf(p))
-                                }
-                            })
-                        }
-                    }
-                }
-            }
-        }
-        return out
-    }
-
-    private fun textOf(p: Part): String = when (p) {
-        is Part.Text -> p.text
-        is Part.Image -> "[screenshot omitted: the current model cannot see images]"
-        else -> ""
-    }
-
     /** 收到的一段思考:记下这个地址和收到它的位置,回放时认得。 */
     private fun thinking(text: String, via: ReasoningVia) = Part.Thinking(text, via.tag(endpoint))
 
@@ -294,36 +240,6 @@ class OpenAiCompatModel(
         val declared = declaredVia ?: return null
         val untagged = parts.filter { it.opaque == null }.joinToString("") { it.text }
         return if (untagged.isEmpty()) null else untagged to declared
-    }
-
-    private fun assistantJson(m: Message, replayReasoning: Boolean): JsonObject {
-        val text = m.parts.filterIsInstance<Part.Text>().joinToString("\n") { it.text }
-        val calls = m.parts.filterIsInstance<Part.ToolCall>()
-        val replay = if (replayReasoning) replayable(m) else null
-        return buildJsonObject {
-            put("role", "assistant")
-            when {
-                // 分块的那家要整条原样放回:思考块在前,文字块在后
-                replay?.second == ReasoningVia.ThinkingChunks -> putJsonArray("content") {
-                    addJsonObject {
-                        put("type", "thinking")
-                        putJsonArray("thinking") { addJsonObject { put("type", "text"); put("text", replay.first) } }
-                    }
-                    if (text.isNotEmpty()) addJsonObject { put("type", "text"); put("text", text) }
-                }
-                text.isEmpty() && calls.isNotEmpty() -> put("content", JsonNull)
-                else -> put("content", text)
-            }
-            replay?.second?.field?.let { put(it, replay.first) }
-            if (calls.isNotEmpty()) putJsonArray("tool_calls") {
-                calls.forEach { c ->
-                    add(buildJsonObject {
-                        put("id", c.id); put("type", "function")
-                        putJsonObject("function") { put("name", c.name); put("arguments", c.argsJson) }
-                    })
-                }
-            }
-        }
     }
 
     /** 整份回复是 SSE(`data: …` 一件件)还是一份 JSON。 */
@@ -342,68 +258,6 @@ class OpenAiCompatModel(
         return out
     }
 
-    private fun parse(text: String): ModelReply {
-        try {
-            val root = json.parseToJsonElement(text).jsonObject
-            val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: throw ModelError.BadResponse("缺少 choices")
-            val msg = choice["message"]?.jsonObject ?: throw ModelError.BadResponse("缺少 message")
-            val parts = mutableListOf<Part>()
-            ReasoningVia.fields.firstNotNullOfOrNull { via ->
-                (msg[via.field!!] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }?.let { it to via }
-            }?.let { (t, via) -> parts += thinking(t, via) }
-            when (val content = msg["content"]) {
-                is JsonArray -> {
-                    val chunks = ContentChunks.of(content)
-                    if (chunks.thinking.isNotEmpty() && parts.isEmpty()) parts += thinking(chunks.thinking, ReasoningVia.ThinkingChunks)
-                    if (chunks.text.isNotEmpty()) parts += Part.Text(chunks.text)
-                }
-                is JsonPrimitive -> content.contentOrNull?.takeIf { it.isNotEmpty() }?.let { parts += Part.Text(it) }
-                else -> {}
-            }
-            (msg["tool_calls"] as? JsonArray)?.forEach { el ->
-                val c = el.jsonObject
-                val fn = c["function"]!!.jsonObject
-                parts += Part.ToolCall(
-                    c["id"]!!.jsonPrimitive.content,
-                    fn["name"]!!.jsonPrimitive.content,
-                    // 有的适配器对没有参数的工具给空串:当成 `{}`,否则调用方按 JSON 解析会失败
-                    fn["arguments"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "{}",
-                )
-            }
-            val stop = when ((choice["finish_reason"] as? JsonPrimitive)?.contentOrNull) {
-                "stop" -> StopReason.EndTurn
-                "tool_calls", "function_call" -> StopReason.ToolUse
-                "length" -> StopReason.MaxTokens
-                else -> if (parts.any { it is Part.ToolCall }) StopReason.ToolUse else StopReason.Other
-            }
-            val parsedUsage = parseUsage(root["usage"])
-            if (parts.isEmpty() && (parsedUsage == null || parsedUsage.outputTokens == 0)) {
-                throw ModelError.Server(502, "上游模型返回空响应(0 内容/0 工具调用/无用量，常见于自部署推理服务重启、显存不足或代理提前中断)")
-            }
-            // 有的模型会把工具调用标记直接吐进正文:先还原成调用,还原不了就剥掉,别把乱码交给界面(见 LeakedToolMarkup)
-            return LeakedToolMarkup.repair(ModelReply(parts, stop, parsedUsage))
-        } catch (e: ModelError) {
-            throw e
-        } catch (e: Exception) {
-            throw ModelError.BadResponse(e.message.orEmpty().take(200), e)
-        }
-    }
-
-    private fun parseUsage(el: JsonElement?): Usage? {
-        val u = el as? JsonObject ?: return null
-        fun int(o: JsonObject?, k: String) = (o?.get(k) as? JsonPrimitive)?.intOrNull
-        // 兼容接口有两种命中字段名;按字段是否存在取值
-        val hit = int(u, "prompt_cache_hit_tokens")
-        val miss = int(u, "prompt_cache_miss_tokens")
-        val inT = int(u, "prompt_tokens") ?: if (hit != null && miss != null) hit + miss else return null
-        val outT = int(u, "completion_tokens") ?: 0
-        val detail = int(u["prompt_tokens_details"] as? JsonObject, "cached_tokens")
-        val cached = maxOf(detail ?: 0, hit ?: 0).coerceAtMost(inT)
-        // completion_tokens 含思考;有的服务商在 completion_tokens_details.reasoning_tokens 里单独报
-        val reasoning = (int(u["completion_tokens_details"] as? JsonObject, "reasoning_tokens") ?: 0).coerceIn(0, outT)
-        return Usage(inT, outT, cached, reasoning, cacheReported = detail != null || hit != null)
-    }
 }
 
 /** Chat Completions 的 delta 可以把同一个工具的名称与参数拆成多帧。 */
@@ -533,7 +387,7 @@ internal enum class ReasoningVia(val wire: String, val field: String?) {
 }
 
 /** `content` 是分块数组时:`text` 块拼成回答,`thinking` 块(里面又是 `text` 块)拼成思考。别的块不认。 */
-private class ContentChunks(val text: String, val thinking: String) {
+internal class ContentChunks(val text: String, val thinking: String) {
     companion object {
         fun of(content: JsonArray): ContentChunks {
             val text = StringBuilder()

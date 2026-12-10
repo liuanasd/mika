@@ -81,6 +81,9 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
         allowScreenOffUnlocked = { FeatureFlags.get(service).screenOffVirtualDisplay() && activePhoneDisplay != null },
     ).also { watcher = it }
 
+    val cloudPort = a.cloud?.let { run ->
+        com.wangzan101.mika.cap.phone.a11y.CloudPhoneScreen(service, run.workflow.scope.allowedPackages, appAccess)
+    }
     val initialVp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
     val phoneScreen = LazyPhoneScreen(initialVp.width, initialVp.height,
         listApps = { withContext(Dispatchers.IO) { launchableApps(service.packageManager, service.packageName) } },
@@ -100,10 +103,10 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
         initialScreenMode = {
             if (executionMode == com.wangzan101.mika.core.run.ExecutionMode.MainScreen) "main" else "virtual"
         },
-    ) { connectPhone(a, appAccess, metrics, pace, shellUp, states) }
+    ) { cloudPort ?: connectPhone(a, appAccess, metrics, pace, shellUp, states) }
     val accessedPhone = com.wangzan101.mika.core.screen.uistate.AppAccessScreenPort(
         phoneScreen, appAccess,
-        packages = { phone?.screen?.accessPackages().orEmpty() },
+        packages = { if (cloudPort != null) listOf(cloudPort.foregroundPackage()) else phone?.screen?.accessPackages().orEmpty() },
         protectedUi = { appAccess.sensitiveUi }, ownPackage = service.packageName,
         windowToken = { ScreenAccessibility.windowGeneration() },
     ).also { accessGuard = it }

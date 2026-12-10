@@ -97,11 +97,12 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         }
     })
     val metricsSink = MetricsSink(metricsRecorder, metricsWriter, metricsFile)
+    val cloudGuard = a.cloud?.guard
     val agent = AgentLoop(
         model, tools,
         basePrompt,
         // Startup memory is bounded and frozen by assemblePrompt; don't mutate its cache prefix mid-run.
-        promptTransform = { base -> promptHook.transform(base) },
+        promptTransform = if (a.cloud == null) ({ base -> promptHook.transform(base) }) else null,
         // 助手断开、被挪走只在这一步用的是手机时才查
         gate = { w ->
             // 记下任务要动屏幕了:之后 Mika 屏上冒出来的 App 才算任务打开的(见 AndroidScreen.openedByUser)
@@ -123,7 +124,7 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
             )
         },
         pauseForUiFuse = { why, waiting -> taskGate.pauseForUser(why, waiting) },
-        maxSteps = env.evalHooks.maxSteps ?: runSpec.stepBudget ?: AgentLoop.DEFAULT_MAX_STEPS,
+        maxSteps = a.cloud?.workflow?.scope?.maxSteps ?: env.evalHooks.maxSteps ?: runSpec.stepBudget ?: AgentLoop.DEFAULT_MAX_STEPS,
         reviewFinalAnswer = false,
         inputTimeoutMs = TaskService.INPUT_TIMEOUT_MS,
         // 询问 / 自主:询问时只有花钱的一步先问(有确认关卡和 request_confirmation);自主时连付款也不问。
@@ -139,10 +140,10 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         // 只在 lightSteps 打开、轻量模型能调工具且与主模型不是同一份配置或同一个模型组时生效
         modelFallbacks = chainModels, modelChainProviderIds = chainProviderIds,
         router = routedLight?.let { ModelRouter(model, it, fallbacks = lightFallbacks) },
-        intentJudge = if (provenance.origin == RunOrigin.Ui) light ?: model else null,
+        intentJudge = if (a.cloud == null && provenance.origin == RunOrigin.Ui) light ?: model else null,
         intentDecision = if (provenance.origin == RunOrigin.Ui) decision else null,
         // 选路线是辅助判断:用轻量模型,没配用主模型
-        routes = if (speed.replay) RouteMatcher(light ?: model, routeStore, knowledge, decision) { detail ->
+        routes = if (speed.replay && a.cloud == null) RouteMatcher(light ?: model, routeStore, knowledge, decision) { detail ->
             sink.event(RunEvent.State(System.currentTimeMillis(), "jev_route", detail))
         } else null,
         skills = catalog,
@@ -150,7 +151,7 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         interaction = service.interaction(conversationId, channelPeer),
         profileSnapshot = profileSnapshot,
         streamReplies = true,
-        stages = chipStages.takeIf { Build.VERSION.SDK_INT >= 36 && provenance.origin == RunOrigin.Ui },
+        stages = chipStages.takeIf { a.cloud == null && Build.VERSION.SDK_INT >= 36 && provenance.origin == RunOrigin.Ui },
         userScreens = userScreens,
         // 防封开启时对同一网站/App 里连续联系别人、提交做拟人随机冷却
         outwardPacing = if (ph.pace.antiBanEnabled) OutwardPacing.human() else OutwardPacing.Off,
@@ -158,28 +159,29 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         metrics = metricsRecorder,
         settledWaiter = UiSettledWaiter(pollMs = 50L, stableMs = 150L, timeoutMs = 1200L),
         isSettled = { phone?.screen?.isUiSettled(150L) ?: true },
-        appIntentRoutes = com.wangzan101.mika.cap.phone.AndroidAppIntentLoader(service).routes(),
+        appIntentRoutes = a.cloud?.workflow?.routes() ?: com.wangzan101.mika.cap.phone.AndroidAppIntentLoader(service).routes(),
         directIntentPort = object : com.wangzan101.mika.core.agent.AppIntentRouter.DirectIntentPort {
             override suspend fun openIntent(action: String?, uri: String?, packageName: String?): Boolean =
-                phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+                cloudGuard?.consumeAction() != false && phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
             override suspend fun launchPackage(packageName: String): Boolean =
-                phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+                cloudGuard?.consumeAction() != false && phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
         },
         distilledTrajectoryStore = com.wangzan101.mika.knowledge.TrajectorySqliteStore.shared(service),
         safeReplayPort = object : com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.ReplayPort {
             override suspend fun openIntent(action: String?, uri: String?, packageName: String?): Boolean =
-                phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+                cloudGuard?.consumeAction() != false && phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
             override suspend fun launchPackage(packageName: String): Boolean =
-                phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+                cloudGuard?.consumeAction() != false && phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
             override suspend fun snapshot(): com.wangzan101.mika.core.screen.uistate.ScreenSnapshot? =
                 runCatching { phoneScreen.snapshot() }.getOrNull()
             override suspend fun tapElement(ref: String, snapshotId: String): Boolean =
-                phoneScreen.tapRef(ref, snapshotId) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+                cloudGuard?.consumeAction() != false && phoneScreen.tapRef(ref, snapshotId) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
             override suspend fun back(): Boolean =
-                phoneScreen.back() is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+                cloudGuard?.consumeAction() != false && phoneScreen.back() is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
         },
-        appExperienceStore = memoryRuntime.appExperienceStore(),
-        genericFactMemory = memoryRuntime.genericFactMemoryStore(),
+        appExperienceStore = if (a.cloud == null) memoryRuntime.appExperienceStore() else null,
+        genericFactMemory = if (a.cloud == null) memoryRuntime.genericFactMemoryStore() else null,
+        workflowGuard = a.cloud?.guard,
     )
     loop = agent
     liveFeed = agent.events.subscribe(liveEvents)
@@ -193,7 +195,12 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         ),
     )
     mcpExternalId?.let { mcpEvents = (service.application as MikaApp).remoteTasks.attach(it, agent.events) }
-    kit = LearnKit(switches, memory, utterances, tools, agent, catalog, knowledge, model, light, runStore, agent.flags.replay, priorTurns)
+    kit = if (a.cloud == null) LearnKit(switches, memory, utterances, tools, agent, catalog, knowledge, model, light, runStore, agent.flags.replay, priorTurns) else null
+    a.cloud?.let { run ->
+        agent.events.subscribe(object : com.wangzan101.mika.core.run.record.RunSink {
+            override fun event(e: RunEvent) = run.recordAction(e)
+        })
+    }
     return agent to metricsSink
 }
 

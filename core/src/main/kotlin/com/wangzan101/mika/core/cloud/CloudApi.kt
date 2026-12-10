@@ -1,0 +1,159 @@
+package com.wangzan101.mika.core.cloud
+
+import com.wangzan101.mika.core.model.HttpSupport
+import com.wangzan101.mika.core.model.ModelError
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+@Serializable
+data class CloudDevice(
+    @SerialName("device_id") val id: String,
+    @SerialName("remaining_tasks") val remaining: Int,
+    @SerialName("daily_quota") val quota: Int,
+)
+
+@Serializable
+data class CloudActivation(
+    @SerialName("device_token") val token: String,
+    @SerialName("device_id") val id: String,
+    @SerialName("remaining_tasks") val remaining: Int,
+    @SerialName("daily_quota") val quota: Int,
+) {
+    fun device() = CloudDevice(id, remaining, quota)
+    override fun toString() = "CloudActivation(id=$id)"
+}
+
+@Serializable
+data class CloudAssignment(
+    @SerialName("task_id") val taskId: String,
+    val input: String = "",
+    val workflow: CloudWorkflow,
+)
+
+@Serializable
+data class CloudWorkflowList(val workflows: List<CloudWorkflow>)
+
+@Serializable
+data class CloudOta(
+    val versionCode: Int,
+    val versionName: String,
+    @SerialName("min_supported_versionCode") val minVersionCode: Int,
+    @SerialName("release_notes") val notes: String,
+    @SerialName("apk_download_url") val apkUrl: String,
+    val sha256: String? = null,
+    val size: Long? = null,
+)
+
+class CloudHttpError(val status: Int, val code: String) : Exception("Cloud HTTP $status $code")
+
+class CloudApi(
+    private val fingerprint: String,
+    private val clientVersion: Int,
+    private val token: () -> String?,
+    base: String = DEFAULT_BASE,
+    http: OkHttpClient = OkHttpClient(),
+) {
+    private val origin = base.toHttpUrl().also { require(it.isHttps && it.encodedPath == "/") }
+    private val transport = http.newBuilder().followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
+    private val wire = CloudWorkflow.wire
+
+    suspend fun redeem(invite: String): CloudActivation = read("auth/redeem", buildJsonObject {
+        put("invite_code", invite.trim())
+        put("device_fingerprint", fingerprint)
+        put("client_version_code", clientVersion)
+    }, auth = false)
+
+    suspend fun device(): CloudDevice = read("auth/device")
+
+    suspend fun workflows(): List<CloudWorkflow> = read<CloudWorkflowList>("workflows").workflows
+        .filter { it.minClient <= clientVersion }
+
+    suspend fun latest(): CloudOta = read("app/latest", auth = false)
+
+    suspend fun dispatch(id: String, input: String, requestId: String = newRequestId()) {
+        exchange("tasks/dispatch", buildJsonObject {
+            put("workflow_id", id)
+            put("request_id", requestId)
+            put("input", input)
+        })
+    }
+
+    suspend fun claim(requestId: String): CloudAssignment? {
+        val body = exchange("tasks/claim", buildJsonObject { put("request_id", requestId) }) ?: return null
+        return wire.decodeFromString<CloudAssignment>(body)
+    }
+
+    suspend fun setPaused(taskId: String, paused: Boolean) {
+        exchange("tasks/state", buildJsonObject {
+            put("task_id", taskId)
+            put("status", if (paused) "PAUSED_FOR_HUMAN" else "RUNNING")
+        })
+    }
+
+    suspend fun feedback(payload: CloudFeedback) {
+        exchange("telemetry/feedback", wire.encodeToJsonElement(CloudFeedback.serializer(), payload) as JsonObject)
+    }
+
+    suspend fun step(taskId: String, role: String, messages: JsonArray, tools: JsonArray, targetAppVersion: String? = null): String = try {
+        exchange("agent/step", buildJsonObject {
+            put("task_id", taskId)
+            put("role", role)
+            targetAppVersion?.let { put("target_app_version", it) }
+            put("step_id", newRequestId())
+            put("messages", messages)
+            put("tools", tools)
+        }) ?: throw ModelError.BadResponse()
+    } catch (e: CloudHttpError) {
+        throw when (e.status) {
+            401, 403 -> ModelError.Auth()
+            429 -> if (e.code.endsWith("QUOTA_EXHAUSTED")) ModelError.QuotaExceeded() else ModelError.RateLimited(null)
+            else -> ModelError.Server(e.status, e.code)
+        }
+    }
+
+    private suspend inline fun <reified T> read(path: String, payload: JsonObject? = null, auth: Boolean = true): T =
+        wire.decodeFromString(checkNotNull(exchange(path, payload, auth)))
+
+    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true): String? {
+        val request = Request.Builder().url(origin.newBuilder().addPathSegments("api/v1/$path").build())
+            .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
+        if (auth) {
+            request.header("Authorization", "Bearer ${token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")}")
+            request.header("X-Mika-Device-Fingerprint", fingerprint)
+        }
+        if (payload != null) request.post(wire.encodeToString(payload).toRequestBody(JSON))
+        val response = HttpSupport.execute(transport, request.build())
+        if (response.status == 204) return null
+        if (response.status in 200..299) return response.body
+        val code = runCatching {
+            val body = wire.parseToJsonElement(response.body) as JsonObject
+            val error = body["error"]
+            val nested = (error as? JsonObject)?.get("code") as? JsonPrimitive
+            (nested?.contentOrNull ?: (body["code"] as? JsonPrimitive)?.contentOrNull ?: (error as? JsonPrimitive)?.contentOrNull)
+                ?.takeIf { ERROR.matches(it) }
+        }.getOrNull() ?: "REQUEST_FAILED"
+        throw CloudHttpError(response.status, code)
+    }
+
+    companion object {
+        const val DEFAULT_BASE = "https://mika-relay.tail049c43.ts.net"
+        private val JSON = "application/json; charset=utf-8".toMediaType()
+        private val ERROR = Regex("[A-Z0-9_]{1,60}")
+        fun newRequestId(): String = UUID.randomUUID().toString()
+    }
+}

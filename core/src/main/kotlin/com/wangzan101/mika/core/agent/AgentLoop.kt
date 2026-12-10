@@ -207,6 +207,7 @@ class AgentLoop(
     internal val safeReplayPort: com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.ReplayPort? = null,
     internal val appExperienceStore: com.wangzan101.mika.core.learn.memory.AppExperienceStore? = null,
     internal val genericFactMemory: com.wangzan101.mika.core.learn.memory.GenericFactMemoryStore? = null,
+    internal val workflowGuard: com.wangzan101.mika.core.cloud.CloudRunGuard? = null,
 ) {
     private val capturedRunEvents = mutableListOf<RunEvent>()
 
@@ -855,6 +856,16 @@ class AgentLoop(
             reportOpening()
             tools.manualControl?.awaitAutomatic()
             val controlVersion = tools.manualControl?.version
+            when (val check = workflowGuard?.beforeModel { _state.value = it ?: TaskState.Running(step, note) }) {
+                is com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Halt -> return check.state
+                com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Reobserve -> {
+                    pendingVisionMessage = null
+                    tools.invalidateScreenCaches()
+                    history += ctx.notice("cloud_resume", com.wangzan101.mika.core.cloud.CloudRunGuard.RESUMED)
+                    _state.value = TaskState.Running(step, note)
+                }
+                else -> Unit
+            }
             // Append after runtime state, which copies the last message to add its runtime part.
             val incomingVision = pendingVisionMessage
             pendingVisionMessage = null
@@ -1097,6 +1108,16 @@ class AgentLoop(
             }
             trace?.toolStarted(step, first.name, first.id, now())
             val args = parseArgs(first.argsJson)
+            when (val check = workflowGuard?.beforeAction(first, args) { _state.value = it ?: TaskState.Running(step, note) }) {
+                is com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Halt -> return check.state
+                com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Reobserve -> {
+                    val notice = com.wangzan101.mika.core.cloud.CloudRunGuard.RESUMED
+                    history += calls.results(Part.ToolResult(first.id, notice, isError = true))
+                    tools.invalidateScreenCaches()
+                    return null
+                }
+                else -> Unit
+            }
 
             // 用户刚同意的那一步要单独做:批里的步不带同意,混进去会被关卡拦下,同意也可能被别的步用掉或作废
             if (((flags.batchSteps && first.name == DO_STEPS_TOOL) || tools.composite(first.name)) && confirmations?.hasGrant == true) {

@@ -145,6 +145,11 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, workflowAttemptId: String? = null,
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
     reservation: String? = null) {
+    val cloud = (application as com.wangzan101.mika.MikaApp).cloud
+    if (provenance.origin == RunOrigin.Ui && !cloud.state.value.debugDirect && !cloud.hasAssignment(reservation)) {
+        Toast.makeText(this, "请在公测页面选择云端工作流。", Toast.LENGTH_LONG).show()
+        return
+    }
     if (pausedBlocks()) {
         finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp)
         return

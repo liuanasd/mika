@@ -105,6 +105,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     /** 各任务的标签池共用的标签总数上限。 */
     val resources = ResourceScheduler()
     val detailedTraces by lazy { DetailedTraces(this) }
+    internal val cloud by lazy { com.wangzan101.mika.cloud.MikaCloudRuntime(this) }
 
     /** 自建实时监控遥测与本地无侵入操作/资源审计引擎（AndroidX JankStats + 滚动 NDJSON + 内置监控脚本）。 */
     val telemetry by lazy {
@@ -834,6 +835,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // VPN(如 Clash Meta TUN)切换节点/开关或 Wi-Fi 与蜂窝切换时，主动清理 OkHttp 空闲连接池，
         // 避免复用 VPN 切换前的半开死连接导致 120s 假死超时。
         registerNetworkPoolReset()
+        cloud
         // 内置浏览器:设了代理才给 WebView 设上(读设置要解密,放到后台;没设代理不为此加载 WebView)
         scope.launch(Dispatchers.IO) { runCatching { com.wangzan101.mika.cap.web.WebProxy.apply(this@MikaApp) } }
         capsule.start()

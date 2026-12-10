@@ -764,8 +764,12 @@ class TaskRun(
     suspend fun execute(priorTurns: List<Turn>): TaskState {
         noticeTainted = NoticeTurn.tainted(priorTurns)
         phone = null
+        val app = service.application as MikaApp
+        val cloud = app.cloud.accept(startReservationId)?.let { TaskRunCloud(app.cloud, it) }
+        var cloudEnd: TaskState? = null
         val a = RunAssembly(
-            traces = (service.application as MikaApp).detailedTraces,
+            traces = app.detailedTraces,
+            cloud = cloud,
             // 整个运行共用一份已报告 Token 预算；子任务沿用协程上下文里的这份，不另开额度。
             tokenBudget = if (conditionCheck) null else FeatureFlags.get(service).taskTokenBudget(),
             showCost = FeatureFlags.get(service).showTaskCost(),
@@ -798,19 +802,22 @@ class TaskRun(
                     conversations.runMainChoice(conversationId) to conversations.runReasoningEffort(conversationId)
                 }.getOrDefault(null to null)
             }
-            val snapshot = env.modelSnapshot(service, session, choice, effort).also { modelSnapshot = it }
-            val m = assembleModels(snapshot) ?: return TaskState.Failed(tr(R.string.fail_no_main_model), FailKind.Environment)
-            if (!conditionCheck && !noticeTainted &&
+            val m = if (cloud != null) assembleCloudModels(cloud) else {
+                val snapshot = env.modelSnapshot(service, session, choice, effort).also { modelSnapshot = it }
+                assembleModels(snapshot) ?: return TaskState.Failed(tr(R.string.fail_no_main_model), FailKind.Environment)
+            }
+            if (cloud == null && !conditionCheck && !noticeTainted &&
                 com.wangzan101.mika.core.learn.memory.PortraitTriggerPolicy.containsExplicitCommand(goal)
             ) {
                 memoryRuntime.onExplicitUtteranceObserved(conversationId, goal, m.light ?: m.model)
             }
             val ph = assemblePhone(a)
             val taskGate = assembleGate(ph)
+            cloud?.prepare(service.packageManager, ph, taskGate)?.let { cloudEnd = it; return it }
             val rec = assembleRecord(a)
-            val mem = assembleMemory(m, ph)
+            val mem = assembleMemory(m, ph, cloud != null)
             // 系统里没有 WebView 时没有网页工具
-            val web = assembleWeb(a, ph)
+            val web = if (cloud == null) assembleWeb(a, ph) else null
             if (conditionCheck && web == null) return TaskState.Failed(tr(R.string.fail_no_web), FailKind.Environment)
             lendPage(a, m, ph, web)
             val pr = assemblePrompt(a, priorTurns, mem.portraitText, mem.mistakePromptText, mem.reusedTaskMemoryText, mem.genericStartupMemory)
@@ -818,12 +825,19 @@ class TaskRun(
             val t = assembleTools(a, m, ph, mem, rec, pr, web)
             val (agent, metricsSink) = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)
             assembleTakeover(a, agent, ph, t)
+            cloud?.watch(a, agent.state, manualControl)
             val end = try {
-                withContext(a.tally) { agent.run(pr.runSpec, inbox) }
+                withContext(a.tally) {
+                    if (cloud == null) agent.run(pr.runSpec, inbox)
+                    else kotlinx.coroutines.withTimeoutOrNull(cloud.workflow.scope.maxDurationSec * 1_000L) {
+                        agent.run(pr.runSpec, inbox)
+                    } ?: cloud.deadline()
+                }.also { cloudEnd = it }
             } finally {
                 // 任务结束（正常与异常都算）时汇总本任务的计量并记一行日志+落盘；写线程随之关闭。
                 try {
                     val summaryLine = metricsSink.recorder.summary(pr.runSpec.goal)
+                    cloud?.diagnostics(summaryLine)
                     Log.i(TAG, summaryLine)
                     metricsSink.appendLine(summaryLine)
                 } catch (_: Exception) { }
@@ -831,8 +845,11 @@ class TaskRun(
             }
             resultReadyAtMs = SystemClock.elapsedRealtime()
             return end.also { manualControl.awaitAutomatic(); usedGroups = agent.usedGroups.toList() }.let(::localizeTaskFailure).let(::withRetestHint)
+        } catch (e: CancellationException) {
+            cloudEnd = TaskState.Cancelled
+            throw e
         } finally {
-            cleanup(a)
+            try { cleanup(a) } finally { cloud?.finish(cloudEnd) }
         }
     }
 

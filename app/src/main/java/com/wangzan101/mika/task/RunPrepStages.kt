@@ -60,7 +60,13 @@ internal suspend fun TaskRun.assembleModels(snapshot: TaskModelSnapshot): RunMod
         snapshot.mainFallbacks, snapshot.mainProviderIds, knowledge, skills)
 }
 
+internal fun TaskRun.assembleCloudModels(run: TaskRunCloud): RunModels = RunModels(
+    run.models.planner, null, null, null, null, run.models.vision, emptyList(), emptyList(),
+    emptyList(), emptyList(), KnowledgeStore(emptyList()), GuideCatalog.loadBundled(),
+)
+
 internal suspend fun TaskRun.assembleRecord(a: RunAssembly): RunRecord {
+    if (a.cloud != null) return RunRecord(RunSink.NONE, null)
     var record by a::record
     var runStore by a::runStore
     val resources = a.resources
@@ -86,12 +92,14 @@ internal suspend fun TaskRun.assembleRecord(a: RunAssembly): RunRecord {
     return RunRecord(sink, trace)
 }
 
-internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone): RunMemory {
+internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone, cloud: Boolean): RunMemory {
     val skills = m.skills
     val phoneScreen = ph.phoneScreen
     // 装了哪些 App:每个任务读一次,读不到就当没有;参考资料用
     val apps = try { phoneScreen.listApps() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
-    val speed = FeatureFlags.get(service).speedFlags().copy(epochCompaction = !conditionCheck)
+    val speed = if (cloud) com.wangzan101.mika.core.agent.SpeedFlags(inlineScreen = true, replay = true,
+        deepLinks = true, leanContext = true, tablesAtBirth = true, epochCompaction = true)
+    else FeatureFlags.get(service).speedFlags().copy(epochCompaction = !conditionCheck)
     // 记忆与个人技能:进程内同一份;总开关关着就不给记忆(不检索、不注入、不提取、没有记忆工具)
     val switches = memoryRuntime.settings().switches.value.let { sw ->
         sw.copy(learnSkills = env.evalHooks.learnSkills ?: sw.learnSkills, autoRemember = env.evalHooks.rememberMemory ?: sw.autoRemember)

@@ -156,6 +156,33 @@ internal suspend fun AgentLoop.conclude(task: String, answer: String, step: Int,
     outcomeHealth.forcedFailureReason(answer)?.let { failureReason ->
         return TaskState.Failed(failureReason, FailKind.GaveUp)
     }
+    workflowGuard?.let { policy ->
+        val running = _state.value
+        when (val gate = policy.beforeModel { _state.value = it ?: running }) {
+            is com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Halt -> return gate.state
+            com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Reobserve -> {
+                _state.value = running
+                tools.invalidateScreenCaches()
+                if (history == null) return TaskState.Failed("请重新观察当前页面。", FailKind.Guard)
+                history += com.wangzan101.mika.core.model.Message(Role.User,
+                    listOf(Part.Text(com.wangzan101.mika.core.cloud.CloudRunGuard.RESUMED)), Author.Mika)
+                return null
+            }
+            else -> Unit
+        }
+        when (val proof = policy.complete()) {
+            com.wangzan101.mika.core.cloud.CompletionCheck.Verified -> return TaskState.Succeeded(answer, verified = true)
+            is com.wangzan101.mika.core.cloud.CompletionCheck.Retry -> {
+                if (history == null) return TaskState.Failed("完成条件未通过（FALSE_DONE）。", FailKind.Guard)
+                history += com.wangzan101.mika.core.model.Message(Role.User, listOf(Part.Text(
+                    "Completion was rejected by the local verifier. Read the current screen and address only: ${proof.missing.joinToString()}."
+                )), Author.Mika)
+                return null
+            }
+            is com.wangzan101.mika.core.cloud.CompletionCheck.Rejected ->
+                return TaskState.Failed("完成条件未通过（${policy.errorCode}）。", FailKind.Guard)
+        }
+    }
     if (!reviewFinalAnswer) {
         val sources = review.sourcesOnly(task, answer, media)
         if (sources.isNotEmpty()) emit(RunEvent.Sources(now(), sources))

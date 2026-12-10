@@ -33,6 +33,11 @@ internal fun TaskRun.runtimeOnDemandVision(sink: RunSink): OnDemandVisionRuntime
     )
 }
 
+// The task-loop sends bound frames through its closed vision role.
+internal fun cloudOnDemandVision(): OnDemandVisionRuntime = OnDemandVisionRuntime(
+    com.wangzan101.mika.core.screen.vision.VisionProvider { _, _ -> null }, AndroidSomImagePort,
+)
+
 private object AndroidSomImagePort : VisionImagePort {
     override suspend fun annotate(png: ByteArray, boxes: List<com.wangzan101.mika.core.screen.vision.SomBox>, maxLongEdge: Int): VisionImage? =
         withContext(Dispatchers.Default) {

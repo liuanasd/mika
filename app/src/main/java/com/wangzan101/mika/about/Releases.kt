@@ -25,6 +25,8 @@ data class ReleaseInfo(
     val apkDigest: String? = null,
     /** 已读到附件列表，空的 apkUrl 表示列表里没有兼容包。 */
     val apkListKnown: Boolean = false,
+    /** Present for cloud beta releases, whose version code is part of the signed-package check. */
+    val betaVersionCode: Long? = null,
 ) {
     /** 「从 GitHub 下载」打开的地址:有 APK 直链就下 APK,没有就打开发布页。 */
     val downloadUrl: String get() = apkUrl ?: pageUrl

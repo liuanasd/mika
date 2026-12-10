@@ -1,0 +1,140 @@
+package com.wangzan101.mika.task
+
+import android.content.pm.PackageManager
+import com.wangzan101.mika.cloud.MikaCloudRuntime
+import com.wangzan101.mika.core.agent.FailKind
+import com.wangzan101.mika.core.agent.TaskState
+import com.wangzan101.mika.core.cloud.CloudAssignment
+import com.wangzan101.mika.core.cloud.CloudActionReceipt
+import com.wangzan101.mika.core.cloud.CloudFeedback
+import com.wangzan101.mika.core.cloud.CloudOutcome
+import com.wangzan101.mika.core.cloud.CloudRunGuard
+import com.wangzan101.mika.core.cloud.CloudStepModels
+import com.wangzan101.mika.core.cloud.CloudWorkflow
+import com.wangzan101.mika.core.cloud.WorkflowVerifier
+import com.wangzan101.mika.core.run.ManualControl
+import com.wangzan101.mika.core.run.record.RunEvent
+import com.wangzan101.mika.core.screen.uistate.ActionResult
+import com.wangzan101.mika.core.supervise.DiagnosticsReader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+
+internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignment: CloudAssignment) {
+    val workflow = assignment.workflow
+    val models = CloudStepModels(runtime.api, assignment.taskId)
+    val verifier = WorkflowVerifier(workflow)
+    private val sync = Mutex()
+    private var cloudPaused = false
+    private var reportVersion = "unknown"
+    private var completionVersion: String? = null
+    private var preflightError = ""
+    private var counters = emptyMap<String, Double>()
+    private val actions = mutableListOf<CloudActionReceipt>()
+    var guard: CloudRunGuard? = null
+        private set
+
+    suspend fun prepare(pm: PackageManager, ph: RunPhone, gate: TaskGate): TaskState.Failed? {
+        val localGuard = CloudRunGuard(verifier,
+            observe = { ph.privatePhone.peek().takeIf { ph.phoneScreen.acquired } },
+            pause = { wait ->
+                gate.pauseForUser("请在当前应用处理需要手动完成的步骤，再点「继续任务」。", wait)
+                syncState(false)
+            },
+            manualPause = { runtime.takePauseRequest(assignment.taskId) },
+            switchModel = models::useFastForNextRequest,
+        ).also { guard = it }
+        val target = workflow.preconditions.targetPackage
+        val info = withContext(Dispatchers.IO) {
+            try { pm.getPackageInfo(target, 0) } catch (_: PackageManager.NameNotFoundException) { null }
+        }
+        if (info == null) return localGuard.halt("TARGET_NOT_INSTALLED").state
+        reportVersion = info.versionName?.takeIf { VERSION.matches(it) } ?: info.longVersionCode.toString()
+        models.targetVersion(reportVersion)
+        val closeout = workflow.completion.postconditions.packageName
+        completionVersion = if (closeout == target) reportVersion else withContext(Dispatchers.IO) {
+            try {
+                val pkg = pm.getPackageInfo(closeout, 0)
+                pkg.versionName?.takeIf { VERSION.matches(it) } ?: pkg.longVersionCode.toString()
+            } catch (_: PackageManager.NameNotFoundException) { null }
+        }
+        if (workflow.preconditions.requiredResources.isEmpty() && workflow.preconditions.loginResources.isEmpty()) return null
+        if (ph.privatePhone.openApp(target) !is ActionResult.Ok) return localGuard.halt("TARGET_COULD_NOT_OPEN").state
+        ph.privatePhone.waitStable(1_500)
+        return verifier.preconditions(ph.privatePhone.peek())?.let { localGuard.halt(it).state }
+    }
+
+    fun watch(a: RunAssembly, state: kotlinx.coroutines.flow.StateFlow<TaskState>, manual: ManualControl) {
+        a.side.launch {
+            combine(state, manual.state) { task, control ->
+                task is TaskState.WaitingTakeover || task is TaskState.WaitingConfirmation || task is TaskState.WaitingInput ||
+                    task is TaskState.Held && task.reason.needsYou || control == ManualControl.State.Manual
+            }.distinctUntilChanged().collect { paused -> syncState(paused) }
+        }
+    }
+
+    suspend fun syncState(paused: Boolean) {
+        sync.withLock {
+            if (paused == cloudPaused) return@withLock
+            try {
+                val accepted = withTimeoutOrNull(3_500) { runtime.api.setPaused(assignment.taskId, paused); true }
+                if (accepted == true) cloudPaused = paused
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { }
+        }
+    }
+
+    fun diagnostics(summaryLine: String) {
+        val names = setOf("total_steps", "llm_steps", "replay_steps", "total_prompt_tokens", "image_steps_ratio")
+        counters = runCatching {
+            (CloudWorkflow.wire.parseToJsonElement(summaryLine.substringAfter(' ')) as JsonObject).mapNotNull { (name, value) ->
+                if (name !in names) return@mapNotNull null
+                (value as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() && it >= 0 }?.let { name to it }
+            }.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    fun deadline(): TaskState.Failed {
+        preflightError = "DURATION_LIMIT"
+        return TaskState.Failed("已达到工作流运行时限。", FailKind.TimeLimit)
+    }
+
+    fun recordAction(event: RunEvent) {
+        if (event !is RunEvent.ToolResult || event.tool !in CloudRunGuard.tools || actions.size >= 100) return
+        val ok = runCatching { (CloudWorkflow.wire.parseToJsonElement(event.resultJson) as JsonObject)["ok"] == JsonPrimitive(true) }
+            .getOrDefault(false)
+        actions += CloudActionReceipt(event.tool, if (ok) "OK" else "FAILED")
+    }
+
+    fun finish(end: TaskState?) {
+        runtime.finishActive(assignment.taskId)
+        val result = verifier.terminal(end is TaskState.Succeeded)
+        val status = if (result == CloudOutcome.VERIFIED_DONE && completionVersion == null) CloudOutcome.PARTIAL_DONE else result
+        val rss = DiagnosticsReader.processRssKb()?.toDouble()
+        val code = guard?.errorCode?.takeIf(String::isNotBlank) ?: preflightError.takeIf(String::isNotBlank) ?: when (end) {
+            is TaskState.Succeeded -> ""
+            is TaskState.Failed -> end.kind.name.uppercase()
+            TaskState.Cancelled -> "CANCELLED"
+            else -> "INTERRUPTED"
+        }
+        val packageName = if (status == CloudOutcome.VERIFIED_DONE) workflow.completion.postconditions.packageName else workflow.preconditions.targetPackage
+        val version = if (status == CloudOutcome.VERIFIED_DONE) checkNotNull(completionVersion) else reportVersion
+        runtime.report(CloudFeedback(assignment.taskId, status, packageName, version, code,
+            guard?.evidenceNodes().orEmpty(), verifier.checkpoints,
+            counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), actions.toList()))
+    }
+
+    companion object {
+        private val VERSION = Regex("[a-zA-Z0-9][a-zA-Z0-9._+\\-]{0,39}")
+    }
+}

@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
  */
 internal class RunAssembly(
     val traces: DetailedTraces,
+    val cloud: TaskRunCloud? = null,
     // 整个运行共用一份已报告 Token 预算；子任务沿用协程上下文里的这份，不另开额度。
     val tokenBudget: Long?,
     showCost: Boolean,

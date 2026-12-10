@@ -1,0 +1,49 @@
+package com.wangzan101.mika.core.cloud
+
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class CloudFeedback(
+    @SerialName("task_id") val taskId: String,
+    val status: CloudOutcome,
+    @SerialName("package_name") val packageName: String,
+    @SerialName("target_app_version") val appVersion: String,
+    @SerialName("error_code") val errorCode: String = "",
+    val nodes: List<CloudNode> = emptyList(),
+    val checkpoints: Set<String> = emptySet(),
+    val diagnostics: Map<String, Double> = emptyMap(),
+    val actions: List<CloudActionReceipt> = emptyList(),
+)
+
+@Serializable
+data class CloudActionReceipt(val tool: String, val code: String)
+
+@Serializable
+data class CloudNode(
+    @SerialName("resource_id") val resourceId: String,
+    @SerialName("class_name") val className: String,
+)
+
+/** No free text, screenshots, tool arguments, app/account labels, or answers enter a feedback payload. */
+object CloudTelemetry {
+    private val packageName = Regex("[a-zA-Z][a-zA-Z0-9_]{0,39}(?:\\.[a-zA-Z][a-zA-Z0-9_]{0,39}){1,9}")
+    private val resource = Regex("[a-zA-Z][a-zA-Z0-9_.]{1,120}:id/[a-zA-Z_][a-zA-Z0-9_]{0,95}")
+    private val className = Regex("[a-zA-Z][a-zA-Z0-9_.]{0,119}")
+    private val numericSecret = Regex("[0-9]{5,}")
+
+    fun isPackage(value: String) = packageName.matches(value) && !numericSecret.containsMatchIn(value)
+    fun isResource(value: String) = resource.matches(value) && !numericSecret.containsMatchIn(value)
+
+    fun nodes(snapshot: ScreenSnapshot?): List<CloudNode> {
+        if (snapshot == null || snapshot.protected || snapshot.changedDuringRead) return emptyList()
+        val pkg = snapshot.packageName?.takeIf(::isPackage) ?: return emptyList()
+        return snapshot.elements.asSequence().filterNot { it.secret }.mapNotNull { node ->
+            val id = node.resourceId?.takeIf { isResource(it) && (it.startsWith("$pkg:id/") || it.startsWith("android:id/")) }
+                ?: return@mapNotNull null
+            val cls = (node.className ?: node.role).takeIf { className.matches(it) && !numericSecret.containsMatchIn(it) } ?: return@mapNotNull null
+            CloudNode(id, cls)
+        }.distinct().take(80).toList()
+    }
+}

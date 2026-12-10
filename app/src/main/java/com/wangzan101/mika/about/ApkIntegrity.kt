@@ -1,5 +1,6 @@
 package com.wangzan101.mika.about
 
+import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.download.DownloadUrls
 import java.io.File
 import java.security.MessageDigest
@@ -21,7 +22,25 @@ class ApkRejected(val reason: Reason) : Exception(reason.name) {
  * 所以下载完的文件一律再验:大小与 SHA-256(发布元数据给了才验)、包名、版本号、签名证书。
  */
 internal object ApkIntegrity {
+    private val betaApkName = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,94}\\.apk")
+    private val requiredDigest = Regex("sha256:[0-9a-fA-F]{64}")
+
     fun requireOfficialUrl(url: String) = DownloadUrls.requireRelease(url, ".apk")
+
+    fun requireBetaUrl(url: String) {
+        val prefix = "${CloudApi.DEFAULT_BASE}/api/v1/app/apk/"
+        require(url.startsWith(prefix) && betaApkName.matches(url.removePrefix(prefix))) { "invalid beta APK URL" }
+    }
+
+    fun requireBetaMetadata(release: ReleaseInfo) {
+        requireBetaUrl(requireNotNull(release.apkUrl))
+        corruptUnless(release.betaVersionCode?.let { it > 0 } == true &&
+            release.apkSize?.let { it > 0 } == true && release.apkDigest?.matches(requiredDigest) == true)
+    }
+
+    fun requireBetaVersion(archiveCode: Long, expectedCode: Long) {
+        corruptUnless(archiveCode == expectedCode)
+    }
 
     /**
      * 下载地址只能是官方发布附件,或「内置/用户添加的镜像前缀 + 官方附件地址」。
@@ -45,7 +64,7 @@ internal object ApkIntegrity {
      * 配合 [requireSameSigner] (PackageManager 提取签名证书指纹比对) 和版本号递增校验, 严禁降级与动态加载未签名 dex。
      */
     fun verifyStrict(file: File, size: Long?, digest: String?) {
-        corruptUnless(digest != null && digest.matches(Regex("sha256:[0-9a-fA-F]{64}")))
+        corruptUnless(digest != null && digest.matches(requiredDigest))
         verify(file, size, digest)
     }
 

@@ -13,6 +13,28 @@ class ApkIntegrityTest {
         ApkIntegrity.requireOfficialUrl("https://github.com/liuanasd/mika/releases/download/v0.2.0/Mika.apk")
     }
 
+    @Test fun betaReleasesRequireThePinnedEndpointAndCompleteMetadata() {
+        val base = "https://mika-relay.tail049c43.ts.net"
+        val url = "$base/api/v1/app/apk/mika-0.6.0.apk"
+        val release = ReleaseInfo("0.6.0", "Mika", "", null, base, url,
+            apkSize = 1024, apkDigest = "sha256:" + "a".repeat(64), betaVersionCode = 80)
+        ApkIntegrity.requireBetaMetadata(release)
+        ApkIntegrity.requireBetaVersion(80, 80)
+        rejects { ApkIntegrity.requireBetaVersion(81, 80) }
+        rejects { ApkIntegrity.requireBetaMetadata(release.copy(apkSize = null)) }
+        rejects { ApkIntegrity.requireBetaMetadata(release.copy(apkSize = 0)) }
+        rejects { ApkIntegrity.requireBetaMetadata(release.copy(apkDigest = null)) }
+        for (candidate in listOf(
+            "$url?redirect=true",
+            "$base/api/v1/app/apk/../mika.apk",
+            "$base/api/v1/app/apk/mika%2fupdate.apk",
+            "https://mika-relay.tail049c43.ts.net.example.com/api/v1/app/apk/mika.apk",
+            "http://mika-relay.tail049c43.ts.net/api/v1/app/apk/mika.apk",
+            "$base/updates/mika.apk",
+        )) rejects { ApkIntegrity.requireBetaUrl(candidate) }
+        rejects { ApkIntegrity.requireOfficialUrl(url) }
+    }
+
     @Test fun rejectsUntrustedDownloads() {
         for (url in listOf(
             "http://github.com/liuanasd/mika/releases/download/v0.2.0/Mika.apk",

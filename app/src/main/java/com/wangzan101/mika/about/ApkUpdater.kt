@@ -71,10 +71,17 @@ class ApkUpdater(
     /** 自动下载传入当前 Wi-Fi，手动下载沿用系统默认网络。 */
     fun download(release: ReleaseInfo, wifi: Network? = null) {
         val official = requireNotNull(release.apkUrl)
-        ApkIntegrity.requireOfficialUrl(official)
-        val settings = mirrorSettings()
-        val sources = UpdateMirrors.candidates(official, settings)
-        sources.forEach { ApkIntegrity.requireTrustedDownloadUrl(it, official, settings.mirrors) }
+        val beta = release.betaVersionCode != null
+        val sources = if (beta) {
+            ApkIntegrity.requireBetaMetadata(release)
+            listOf(official)
+        } else {
+            ApkIntegrity.requireOfficialUrl(official)
+            val settings = mirrorSettings()
+            UpdateMirrors.candidates(official, settings).also { urls ->
+                urls.forEach { ApkIntegrity.requireTrustedDownloadUrl(it, official, settings.mirrors) }
+            }
+        }
         val proxy = net.proxyFor(Uri.parse(official).host.orEmpty())
         // 下载的「身份」始终是官方地址:镜像开关或顺序变了,已经下好的同一份包不用重下。
         // 「暂停」不算在途:系统下载器有时会卡在暂停不自动恢复,再点下载就取消重下,给用户一个手动续上的口子。
@@ -88,9 +95,9 @@ class ApkUpdater(
         // remove 的后台清理可能晚于下一次下载,不能复用旧任务的文件名。
         val target = File(folder, "update-${UUID.randomUUID()}.apk")
         // 镜像可能不止一个,要在一次任务里逐个换;系统下载器做不到,所以开了镜像就由 Mika 自己下。
-        if (wifi != null || proxy != null || sources.size > 1) {
+        if (beta || wifi != null || proxy != null || sources.size > 1) {
             check(prefs.edit().putBoolean("viaApp", true).putString("url", official).putString("file", target.name).commit()) { "could not save download" }
-            proxied.start(sources, target, wifi) {
+            proxied.start(sources, target, wifi, allowRedirects = !beta, expectedSize = release.apkSize ?: -1) {
                 verifyApk(it, release)
             }
             return
@@ -136,7 +143,8 @@ class ApkUpdater(
     @Synchronized
     fun installIntent(release: ReleaseInfo): Intent {
         check(state(release).phase == DownloadPhase.Ready)
-        ApkIntegrity.requireOfficialUrl(requireNotNull(release.apkUrl))
+        if (release.betaVersionCode != null) ApkIntegrity.requireBetaMetadata(release)
+        else ApkIntegrity.requireOfficialUrl(requireNotNull(release.apkUrl))
         val target = requireNotNull(file)
         try {
             verifyApk(target, release)
@@ -158,6 +166,7 @@ class ApkUpdater(
             throw ApkRejected(ApkRejected.Reason.NotNewer)
         }
         ApkIntegrity.requireReleaseVersion(archive.versionName, release.version)
+        release.betaVersionCode?.let { ApkIntegrity.requireBetaVersion(archive.longVersionCode, it) }
         ApkIntegrity.requireSameSigner(installed.signers(), archive.signers(), archive.signerHistory())
     }
 

@@ -49,6 +49,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.lifecycleScope
 import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cloud.BetaHomeGate
 import com.wangzan101.mika.R
 import com.wangzan101.mika.about.Diagnostics
 import com.wangzan101.mika.about.DiagnosticsCollector
@@ -240,26 +241,28 @@ class MainActivity : ComponentActivity() {
             MikaTheme(dark = dark, reduceMotion = animationsOff(this)) {
                 // 在输入框外面点一下或拖动就收起键盘,全 App 统一
                 KeyboardDismissArea(Modifier.fillMaxSize()) {
-                    MikaRoot(
-                        store, monitor, ::perform, requestedConversation, { requestedConversation = null },
-                        requestedCalls, requestedCallHistoryId, { requestedCalls = false; requestedCallHistoryId = null },
-                        voiceCallSignal,
-                        requestedSharedDraft,
-                        onSharedDraftOpened = { accepted, draft ->
-                            requestedSharedDraft = null
-                            shareHandled = true
-                            // 处理完后换掉 intent,避免后续旋转屏幕再次把这次分享当成新分享或重复弹失败提示。
-                            setIntent(Intent(this@MainActivity, MainActivity::class.java))
-                            if (!accepted) {
-                                (application as MikaApp).sharedDrafts.discard(draft.attachments)
-                                Toast.makeText(this@MainActivity, R.string.share_draft_failed, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        openTeach = openTeach,
-                        onTeachOpened = { openTeach = false },
-                        requestedCallStandby = requestedCallStandby,
-                        onCallStandbyOpened = { requestedCallStandby = false },
-                    )
+                    BetaHomeGate {
+                        MikaRoot(
+                            store, monitor, ::perform, requestedConversation, { requestedConversation = null },
+                            requestedCalls, requestedCallHistoryId, { requestedCalls = false; requestedCallHistoryId = null },
+                            voiceCallSignal,
+                            requestedSharedDraft,
+                            onSharedDraftOpened = { accepted, draft ->
+                                requestedSharedDraft = null
+                                shareHandled = true
+                                // 处理完后换掉 intent,避免后续旋转屏幕再次把这次分享当成新分享或重复弹失败提示。
+                                setIntent(Intent(this@MainActivity, MainActivity::class.java))
+                                if (!accepted) {
+                                    (application as MikaApp).sharedDrafts.discard(draft.attachments)
+                                    Toast.makeText(this@MainActivity, R.string.share_draft_failed, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            openTeach = openTeach,
+                            onTeachOpened = { openTeach = false },
+                            requestedCallStandby = requestedCallStandby,
+                            onCallStandbyOpened = { requestedCallStandby = false },
+                        )
+                    }
                 }
             }
         }
@@ -345,10 +348,12 @@ class MainActivity : ComponentActivity() {
         monitor.start()
         // 每次打开都悄悄查一次新版本(两分钟内连着打开的只查一次),失败不吭声
         val app = application as MikaApp
-        val check = app.updates.autoCheckInBackground()
-        updateWatch = lifecycleScope.launch {
-            check.join()
-            app.automaticUpdates.watch(app.updates.state)
+        if (app.cloud.state.value.debugDirect) {
+            val check = app.updates.autoCheckInBackground()
+            updateWatch = lifecycleScope.launch {
+                check.join()
+                app.automaticUpdates.watch(app.updates.state)
+            }
         }
         // 电脑连接开着、服务却不在(被系统停过、从后台没能起来):界面在前台时补起来
         (application as MikaApp).mcp.ensureRunning()

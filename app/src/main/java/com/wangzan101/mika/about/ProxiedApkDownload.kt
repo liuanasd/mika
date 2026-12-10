@@ -41,20 +41,23 @@ class ProxiedApkDownload(
         sources: List<String>,
         file: File,
         wifi: Network? = null,
+        allowRedirects: Boolean = true,
+        expectedSize: Long = -1,
         verify: (File) -> Unit = {},
     ) {
         require(sources.isNotEmpty()) { "no download source" }
         cancel()
         target = file
         // 使用 Wi-Fi 自己的 DNS 和 socket，断开后连接失败，不会切到移动数据继续下载。
+        val base = if (allowRedirects) http else http.newBuilder().followRedirects(false).followSslRedirects(false).build()
         val client = wifi?.let { network ->
-            wifiBoundClient(http, network.socketFactory, object : Dns {
+            wifiBoundClient(base, network.socketFactory, object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> = network.getAllByName(hostname).toList()
             })
-        }
+        } ?: base
         // 更新包总是重下:原来的做法是覆盖或删掉同名文件,不像语音包那样跳过已校验过的。
         file.delete()
-        downloads.start(KEY, listOf(DownloadFile(file, sources, verify)), client)
+        downloads.start(KEY, listOf(DownloadFile(file, sources, verify, expectedSize)), client)
     }
 
     /** [file] 这一份的状态:正在下、下好了,或失败(没在下、也没有完整的文件)。 */
