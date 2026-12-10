@@ -161,6 +161,8 @@ class MemoryRuntime(context: Context) {
     private var portraitStore: UserPortraitStore? = null
     private var mistakeBackend: EncryptedMistakeBackend? = null
     private var mistakeLedgerStore: MistakeLedgerStore? = null
+    private var appExperienceStore: com.wangzan101.mika.core.learn.memory.AppExperienceStore? = null
+    private var genericFactStore: com.wangzan101.mika.core.learn.memory.GenericFactMemoryStore? = null
     private var localProvider: LocalPortraitMemoryProvider? = null
     private val distillJobs = ConcurrentHashMap<String, Job>()
     private val portraitTracker = PortraitSessionTriggerTracker()
@@ -276,6 +278,18 @@ class MemoryRuntime(context: Context) {
             clock = System::currentTimeMillis,
             ids = { UUID.randomUUID().toString().take(8) },
         ).also { mistakeLedgerStore = it }
+
+    /** L2 App/界面经验记忆存储（按 packageName 索引）。 */
+    @Synchronized fun appExperienceStore(): com.wangzan101.mika.core.learn.memory.AppExperienceStore =
+        appExperienceStore ?: com.wangzan101.mika.core.learn.memory.AppExperienceStore(
+            File(app.filesDir, "memory/l2_app_experiences.json"),
+        ).also { appExperienceStore = it }
+
+    /** L3 跨 App 通用长期记忆存储（默认空初始化，零业务硬编码）。 */
+    @Synchronized fun genericFactMemoryStore(): com.wangzan101.mika.core.learn.memory.GenericFactMemoryStore =
+        genericFactStore ?: com.wangzan101.mika.core.learn.memory.GenericFactMemoryStore(
+            File(app.filesDir, "memory/l3_generic_facts.json"),
+        ).also { genericFactStore = it }
 
     /** 新任务开局按场景/关键词召回最相关的最多 2–3 条错题（软参考，非硬性规则）。 */
     fun retrieveMistakesForTask(goal: String, appHints: List<String> = emptyList()): Pair<List<String>, String?> {
@@ -498,6 +512,8 @@ class MemoryRuntime(context: Context) {
         portraitTracker.clearAll()
         mistakeLedgerStore().clearAll()
         mistakeBackend().wipe()
+        appExperienceStore().clear()
+        genericFactMemoryStore().clear()
         _lastPortraitDistillStatus.value = null
         _lastMistakeReviewStatus.value = null
         runCatching { portraitStatusFile.delete() }

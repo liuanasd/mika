@@ -13,6 +13,7 @@ import com.wangzan101.mika.core.supervise.ControlApprovalKey
 import com.wangzan101.mika.core.supervise.ControlPendingApproval
 import com.wangzan101.mika.core.supervise.DiagnosticsReader
 import java.io.File
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import com.wangzan101.mika.core.safety.gate.PendingAction
@@ -363,6 +364,12 @@ class AndroidRemoteControlPort(
                 "version_code" to JsonPrimitive(BuildConfig.VERSION_CODE),
                 "distilled_trajectories_count" to JsonPrimitive(
                     runCatching { com.wangzan101.mika.knowledge.TrajectorySqliteStore.shared(app).count() }.getOrDefault(0),
+                ),
+                "l2_experience_packages" to JsonArray(
+                    runCatching { app.memory.appExperienceStore().packages() }.getOrDefault(emptyList()).map(::JsonPrimitive),
+                ),
+                "l3_fact_count" to JsonPrimitive(
+                    runCatching { app.memory.genericFactMemoryStore().count() }.getOrDefault(0),
                 ),
             ),
         )

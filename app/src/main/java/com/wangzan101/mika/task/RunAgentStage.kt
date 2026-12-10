@@ -178,6 +178,8 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
             override suspend fun back(): Boolean =
                 phoneScreen.back() is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
         },
+        appExperienceStore = memoryRuntime.appExperienceStore(),
+        genericFactMemory = memoryRuntime.genericFactMemoryStore(),
     )
     loop = agent
     liveFeed = agent.events.subscribe(liveEvents)

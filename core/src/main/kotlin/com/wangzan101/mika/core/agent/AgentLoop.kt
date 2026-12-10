@@ -202,6 +202,8 @@ class AgentLoop(
     internal val directIntentPort: AppIntentRouter.DirectIntentPort? = null,
     internal val distilledTrajectoryStore: com.wangzan101.mika.core.learn.replay.DistilledTrajectoryStore? = null,
     internal val safeReplayPort: com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.ReplayPort? = null,
+    internal val appExperienceStore: com.wangzan101.mika.core.learn.memory.AppExperienceStore? = null,
+    internal val genericFactMemory: com.wangzan101.mika.core.learn.memory.GenericFactMemoryStore? = null,
 ) {
     private val capturedRunEvents = mutableListOf<RunEvent>()
 
@@ -216,7 +218,7 @@ class AgentLoop(
     val events = RunEventBus().also { bus ->
         bus.subscribe(sink)
         trace?.let { bus.subscribe(it) }
-        if (distilledTrajectoryStore != null) {
+        if (distilledTrajectoryStore != null || appExperienceStore != null) {
             bus.subscribe(object : RunSink {
                 override fun event(e: RunEvent) {
                     if (e is RunEvent.ActionTarget || e is RunEvent.Activity || e is RunEvent.Confirmation || e is RunEvent.State) {
@@ -344,6 +346,7 @@ class AgentLoop(
         try {
             end = runLoop(task, priorTurns, inbox)
             lastEnd = end
+            var distilledIdForL2: String? = null
             if (end is TaskState.Succeeded && distilledTrajectoryStore != null && replayedTrajectoryId == null) {
                 val snapshotEvents = synchronized(capturedRunEvents) { capturedRunEvents.toList() }
                 runCatching {
@@ -356,12 +359,41 @@ class AgentLoop(
                     )
                     if (distilled != null) {
                         distilledTrajectoryStore?.upsert(distilled)
+                        distilledIdForL2 = distilled.id
                         emit(
                             RunEvent.State(
                                 now(),
                                 "safe_trajectory_distilled",
                                 "${distilled.id}:policy=${distilled.replayPolicy}:steps=${distilled.steps().size}",
                             ),
+                        )
+                    }
+                }
+            }
+            if (appExperienceStore != null) {
+                val snapshotEvents = synchronized(capturedRunEvents) { capturedRunEvents.toList() }
+                runCatching {
+                    val visitedPkgs = LinkedHashSet<String>()
+                    lastDirectIntentPackage?.let { visitedPkgs += it }
+                    snapshotEvents.filterIsInstance<RunEvent.ActionTarget>().forEach { ev ->
+                        ev.before.packageName?.let { visitedPkgs += it }
+                        ev.after.packageName?.let { visitedPkgs += it }
+                    }
+                    val failedHintByPkg = mutableMapOf<String, String>()
+                    snapshotEvents.filterIsInstance<RunEvent.ActionTarget>()
+                        .filter { !it.effective && it.target != null && it.before.packageName != null }
+                        .forEach { ev ->
+                            val pkg = ev.before.packageName!!
+                            val label = ev.target!!.name.ifBlank { ev.target.resourceId ?: ev.tool }
+                            failedHintByPkg[pkg] = "Avoid ineffective target: $label"
+                        }
+                    val trajLink = distilledIdForL2 ?: replayedTrajectoryId
+                    visitedPkgs.forEach { pkg ->
+                        appExperienceStore?.recordAppVisit(
+                            packageName = pkg,
+                            avoidElementHint = failedHintByPkg[pkg],
+                            trajectoryId = trajLink,
+                            nowMs = now(),
                         )
                     }
                 }
@@ -550,6 +582,7 @@ class AgentLoop(
         private fun facts() = ReviewFacts(acted, paymentHandedOver || recorder.outwardActs > 0, recorder.lastChangeMark?.let { !tools.readSince(it) } == true)
         // 网页上每个站点只在第一次进入时按域名找一次知识
         private val visitedSites = mutableSetOf<String>()
+        private val injectedL2Apps = mutableSetOf<String>()
 
         // 任务此刻在哪(App、站点……);由能力一侧按每次调用的结果给出
         private var place: Place? = null
@@ -606,6 +639,10 @@ class AgentLoop(
         }
 
         suspend fun run(): TaskState {
+            genericFactMemory?.renderRelevant(task)?.let { l3Text ->
+                history += ctx.notice("l3_generic_memory", l3Text)
+                emit(RunEvent.State(now(), "l3_memory_injected", "chars=${l3Text.length}"))
+            }
             replayOpening()
             openingMark("replay")
             if (executor.sensitiveCancelled) return TaskState.Cancelled
@@ -1282,7 +1319,15 @@ class AgentLoop(
                 )
             }
             for (lookup in NoticePolicy.knowledgeAfter(verb, exec.place, !isError)) when (lookup) {
-                is KnowledgeLookup.App -> injectKnowledge(history, knowledge?.byPackage(lookup.pkg), lookup.pkg)
+                is KnowledgeLookup.App -> {
+                    injectKnowledge(history, knowledge?.byPackage(lookup.pkg), lookup.pkg)
+                    if (injectedL2Apps.add(lookup.pkg)) {
+                        appExperienceStore?.renderForInjection(lookup.pkg)?.let { l2Text ->
+                            history += ctx.notice("l2_app_experience", l2Text)
+                            emit(RunEvent.State(now(), "l2_experience_injected", "${lookup.pkg}:chars=${l2Text.length}"))
+                        }
+                    }
+                }
                 // 同一份知识不会重复注入
                 is KnowledgeLookup.Site -> if (visitedSites.add(lookup.host)) injectKnowledge(history, knowledge?.byDomain(lookup.host), null)
             }
