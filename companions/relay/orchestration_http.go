@@ -307,12 +307,18 @@ func applyDriftOnSuccess(ctx context.Context, db *sql.DB, workflowID, app, ancho
 		if err != nil {
 			continue
 		}
+		// Collect IDs first, then write. Holding the SELECT cursor open while
+		// recordRuleSuccess begins a write transaction deadlocks SQLite.
+		var ids []string
 		for rows.Next() {
 			var id string
 			if rows.Scan(&id) == nil {
-				_ = recordRuleSuccess(ctx, db, table, id, now)
+				ids = append(ids, id)
 			}
 		}
 		rows.Close()
+		for _, id := range ids {
+			_ = recordRuleSuccess(ctx, db, table, id, now)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -24,8 +25,14 @@ type stepUpstream struct {
 }
 
 func newStepUpstream(key string) *stepUpstream {
+	// Local acceptance may override the loopback inference URL via
+	// MIKA_MODEL_ENDPOINT so a stub can run on a free port (e.g. not :3000).
+	url := localModelEndpoint
+	if v := strings.TrimSpace(os.Getenv("MIKA_MODEL_ENDPOINT")); v != "" {
+		url = v
+	}
 	return &stepUpstream{
-		url: localModelEndpoint, key: key,
+		url: url, key: key,
 		client: &http.Client{
 			Timeout:       55 * time.Second,
 			Transport:     &http.Transport{IdleConnTimeout: 60 * time.Second, MaxIdleConnsPerHost: 4},
