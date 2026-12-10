@@ -565,6 +565,8 @@ class AgentLoop(
         private val track = StepTrack()
         private val eachLoop = EachLoopDetector()
         private val scrollLoop = ScrollLoopDetector()
+        private var consecutiveUnchangedClicks = 0
+        private var visionCooldownSteps = 0
 
         private fun noteScrollLoop() {
             emit(RunEvent.State(now(), ScrollLoopDetector.SOURCE, "scrolls=" + ScrollLoopDetector.LIMIT))
@@ -814,8 +816,26 @@ class AgentLoop(
                     FailKind.Model,
                 )
             } catch (e: Exception) {
-                emit(RunEvent.State(now(), "model_wait_failed", "step=$step kind=${e::class.simpleName} tool_dispatched=false"))
-                return StopRules.modelFailed(e)
+                val hasImageInHistory = history.any { m -> m.role == Role.User && m.parts.any { it is Part.Image } }
+                if (hasImageInHistory && VisionOnDemandPolicy.isVisionOrRateLimitError(e)) {
+                    visionCooldownSteps = VisionOnDemandPolicy.DEFAULT_RATE_LIMIT_COOLDOWN_STEPS
+                    emit(RunEvent.State(now(), "vision_degraded_to_text", "step=$step error=${e::class.simpleName}"))
+                    val stripped = VisionOnDemandPolicy.stripImagesForTextFallback(history, e::class.simpleName ?: "vision_error")
+                    history.clear()
+                    history.addAll(stripped)
+                    try {
+                        asked = now()
+                        routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step), thinkingFor(step))
+                    } catch (retryEx: CancellationException) {
+                        throw retryEx
+                    } catch (retryEx: Exception) {
+                        emit(RunEvent.State(now(), "model_wait_failed", "step=$step kind=${retryEx::class.simpleName} tool_dispatched=false"))
+                        return StopRules.modelFailed(retryEx)
+                    }
+                } else {
+                    emit(RunEvent.State(now(), "model_wait_failed", "step=$step kind=${e::class.simpleName} tool_dispatched=false"))
+                    return StopRules.modelFailed(e)
+                }
             }
             if (routed == null) {
                 if (keepInterrupted(history, inbox, step)) onSteersConsumed(step)
@@ -1214,10 +1234,52 @@ class AgentLoop(
                 return end
             }
 
+            if (verb == Verb.Tap) {
+                if (exec.changed == false) consecutiveUnchangedClicks++ else if (exec.changed == true) consecutiveUnchangedClicks = 0
+            } else if (exec.changed == true) {
+                consecutiveUnchangedClicks = 0
+            }
+            val openedElsewhere = errCode == "opened_elsewhere" ||
+                (exec.content["hint"] as? JsonPrimitive)?.contentOrNull?.contains("opened_elsewhere", ignoreCase = true) == true
+            val interactiveNodes = ran.seen?.elements?.count { it.clickable || it.editable } ?: -1
+            val visionDecision = if (interactiveNodes >= 0 || openedElsewhere || consecutiveUnchangedClicks >= 2) {
+                VisionOnDemandPolicy.evaluate(
+                    VisionOnDemandPolicy.Signals(
+                        interactiveNodeCount = if (interactiveNodes >= 0) interactiveNodes else 99,
+                        hasNonEmptyApp = !ran.seen?.packageName.isNullOrBlank(),
+                        consecutiveUnchangedClicks = consecutiveUnchangedClicks,
+                        openedElsewhere = openedElsewhere,
+                        goalText = task,
+                        visionCooldownSteps = visionCooldownSteps,
+                    ),
+                )
+            } else {
+                VisionOnDemandPolicy.Decision(false, VisionOnDemandPolicy.TriggerReason.NONE)
+            }
+            if (!visionDecision.shouldAttachScreenshot && visionCooldownSteps > 0) {
+                visionCooldownSteps--
+            }
+
             if (exec.images.isNotEmpty()) {
                 // 读到的图片文件不是屏幕画面,不带 screenshotId
                 history += Message(Role.User, listOf(Part.Text(NoticePolicy.imageNote(verb, offScreen))) +
                     exec.images.mapIndexed { i, img -> tools.modelImage(img, if (offScreen) null else exec.imageIds.getOrNull(i)) }, Author.Mika)
+            } else if (visionDecision.shouldAttachScreenshot && picture != null && tools.seesImages) {
+                emit(
+                    RunEvent.State(
+                        now(),
+                        "vision_on_demand_triggered",
+                        "reason=${visionDecision.reason.name} nodes=$interactiveNodes unchanged=$consecutiveUnchangedClicks",
+                    ),
+                )
+                history += Message(
+                    Role.User,
+                    listOf(
+                        Part.Text("[vision_on_demand:${visionDecision.reason.name}] Attached compressed screenshot for visual disambiguation."),
+                        tools.modelImage(picture, shotId),
+                    ),
+                    Author.Mika,
+                )
             }
             for (lookup in NoticePolicy.knowledgeAfter(verb, exec.place, !isError)) when (lookup) {
                 is KnowledgeLookup.App -> injectKnowledge(history, knowledge?.byPackage(lookup.pkg), lookup.pkg)
