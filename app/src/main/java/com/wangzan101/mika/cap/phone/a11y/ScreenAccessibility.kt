@@ -229,13 +229,16 @@ open class ScreenAccessibility : AccessibilityService() {
         // takeScreenshot 是安卓 11 起才有的;更早的系统当作截不到,不让胶囊的截屏路径崩掉。
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
         // 系统不保证一定回音:过了余量就按截不到处理
-        val shot = awaitSystemCallback(SYSTEM_CALLBACK_GRACE_MS) { done ->
+        val shot = awaitSystemCallback<MainShot>(SYSTEM_CALLBACK_GRACE_MS,
+            onUndelivered = { (it as? MainShot.Ok)?.bitmap?.recycle() },
+        ) { done ->
             val callback = object : TakeScreenshotCallback {
                 override fun onSuccess(result: ScreenshotResult) {
                     val bitmap = runCatching {
                         result.hardwareBuffer.use { buffer ->
                             val hw = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return@runCatching null
-                            hw.copy(Bitmap.Config.ARGB_8888, false).also { hw.recycle() }
+                            try { hw.copy(Bitmap.Config.ARGB_8888, false) }
+                            finally { hw.recycle() }
                         }
                     }.getOrNull()
                     val shot: MainShot = bitmap?.let(MainShot::Ok) ?: MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)

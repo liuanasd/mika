@@ -40,10 +40,11 @@ class RemoteTaskApi(
             RemoteTaskError.Code.INVALID_ARGUMENT -> 400
             RemoteTaskError.Code.NOT_FOUND -> 404
             RemoteTaskError.Code.GONE -> 410
-            RemoteTaskError.Code.CONFLICT -> 409
+            RemoteTaskError.Code.CONFLICT, RemoteTaskError.Code.DEVICE_BUSY -> 409
             RemoteTaskError.Code.UNAVAILABLE -> 503
         }
-        error(status, e.code.name.lowercase(), e.message.orEmpty())
+        val code = if (e.code == RemoteTaskError.Code.DEVICE_BUSY) e.code.name else e.code.name.lowercase()
+        error(status, code, e.message.orEmpty())
     }
 
     private fun route(req: HttpRequest): HttpResponse {

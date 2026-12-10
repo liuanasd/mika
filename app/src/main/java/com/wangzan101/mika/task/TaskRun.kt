@@ -690,6 +690,7 @@ class TaskRun(
         if (resultReadyAtMs == 0L) resultReadyAtMs = SystemClock.elapsedRealtime()
         handoffUnconsumed()
         c.side.cancel()
+        phone?.screen?.releaseCaptureCache()
         runState._frames.value = null
         runState._phoneFrames.value = null
         runState._webOpen.value = false
@@ -756,6 +757,9 @@ class TaskRun(
         // 这次运行解锁过手机才挂着回锁义务;还有别的任务在跑就等,都结束了在这里锁回去(没有义务时立即返回)
         withContext(Dispatchers.Main + NonCancellable) { service.finishTaskRelock(this@TaskRun) }
     }
+
+    /** Identifies a dispatch admitted before its Android service intent was delivered. */
+    internal var startReservationId: String? = null
 
     suspend fun execute(priorTurns: List<Turn>): TaskState {
         noticeTainted = NoticeTurn.tainted(priorTurns)

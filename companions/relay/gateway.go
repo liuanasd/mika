@@ -62,6 +62,7 @@ type gateway struct {
 	base, ownerHash string
 	store           *store
 	mu              sync.Mutex
+	dispatch        sync.Mutex
 	device          *deviceLink
 	pairHash        string
 	pairUntil       time.Time
@@ -443,39 +444,87 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 		reject(503, "device_offline")
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), g.requestTimeout)
+	defer cancel()
+	request := frame{
+		Type: "request", Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery,
+		Headers: headers, Body: body, Client: g.client(r),
+	}
+	if overview, sameTask := dispatchProbe(request); overview != "" {
+		if !g.dispatch.TryLock() {
+			reject(409, "DEVICE_BUSY")
+			return
+		}
+		defer g.dispatch.Unlock()
+		probe := frame{
+			Type: "request", Method: http.MethodGet, Path: overview, Client: request.Client,
+			Headers: map[string]string{
+				"authorization": headers["authorization"], "origin": headers["origin"],
+				"accept": "application/json",
+			},
+		}
+		response, status, code := l.forward(ctx, probe)
+		switch {
+		case code != "":
+			reject(status, code)
+			return
+		case response.Status != http.StatusOK:
+			writeFrame(w, response)
+			return
+		}
+		busy, valid := deviceBusy(response.Body, sameTask)
+		if !valid {
+			reject(503, "device_state_unavailable")
+			return
+		}
+		if busy {
+			reject(409, "DEVICE_BUSY")
+			return
+		}
+	}
+	response, status, code := l.forward(ctx, request)
+	if code != "" {
+		reject(status, code)
+		return
+	}
+	writeFrame(w, response)
+}
+
+func writeFrame(w http.ResponseWriter, f frame) {
+	for k, v := range f.Headers {
+		if responseHeaders[strings.ToLower(k)] {
+			w.Header().Set(k, v)
+		}
+	}
+	w.WriteHeader(f.Status)
+	_, _ = w.Write(f.Body)
+}
+
+func (l *deviceLink) forward(ctx context.Context, request frame) (frame, int, string) {
 	id := secret()
 	reply := make(chan frame, 1)
 	l.mu.Lock()
 	if len(l.pending) >= 8 {
 		l.mu.Unlock()
-		reject(429, "device_busy")
-		return
+		return frame{}, 429, "device_busy"
 	}
 	l.pending[id] = reply
 	l.mu.Unlock()
 	defer func() { l.mu.Lock(); delete(l.pending, id); l.mu.Unlock() }()
-	ctx, cancel := context.WithTimeout(r.Context(), g.requestTimeout)
-	defer cancel()
-	if err = l.send(ctx, frame{Type: "request", ID: id, Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Headers: headers, Body: body, Client: g.client(r)}); err != nil {
+	request.ID = id
+	if err := l.send(ctx, request); err != nil {
 		l.close()
-		reject(502, "delivery_unknown")
-		return
+		return frame{}, 502, "delivery_unknown"
 	}
 	select {
 	case f := <-reply:
-		for k, v := range f.Headers {
-			if responseHeaders[strings.ToLower(k)] {
-				w.Header().Set(k, v)
-			}
-		}
-		w.WriteHeader(f.Status)
-		_, _ = w.Write(f.Body)
+		return f, f.Status, ""
 	case <-l.done:
-		reject(502, "delivery_unknown")
+		return frame{}, 502, "delivery_unknown"
 	case <-ctx.Done():
 		cancelCtx, stop := context.WithTimeout(context.Background(), time.Second)
 		_ = l.send(cancelCtx, frame{Type: "cancel", ID: id})
 		stop()
-		reject(504, "delivery_unknown")
+		return frame{}, 504, "delivery_unknown"
 	}
 }

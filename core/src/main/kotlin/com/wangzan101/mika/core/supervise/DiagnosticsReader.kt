@@ -18,6 +18,14 @@ import kotlinx.serialization.json.putJsonArray
 object DiagnosticsReader {
     private const val SUMMARY_PREFIX = "MIKA_TASK_SUMMARY "
     private val json = Json { ignoreUnknownKeys = true }
+    private val vmRss = Regex("""^VmRSS:\s+(\d+)\s+kB\s*$""")
+
+    /** Read Linux's current resident set size for this process in KiB. */
+    fun processRssKb(status: File = File("/proc/self/status")): Long? = runCatching {
+        status.useLines { lines ->
+            lines.firstNotNullOfOrNull { vmRss.matchEntire(it)?.groupValues?.get(1)?.toLongOrNull() }
+        }
+    }.getOrNull()
 
     fun emptyReport(limit: Int = 20, nowMs: Long = System.currentTimeMillis()): JsonObject =
         buildJsonObject {

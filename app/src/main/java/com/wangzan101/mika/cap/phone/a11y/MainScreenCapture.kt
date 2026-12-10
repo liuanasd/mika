@@ -57,38 +57,40 @@ internal object MainScreenCapture {
     suspend fun build(
         service: ScreenAccessibility, shot: ScreenAccessibility.MainShot, read: ScreenRead?,
         topInset: Int, bottomInset: Int, appLabel: (String) -> String,
-    ): Result = withContext(Dispatchers.Default) {
-        val pkg = read?.topPackage
-        if (pkg == service.packageName) {
-            (shot as? ScreenAccessibility.MainShot.Ok)?.bitmap?.recycle()
-            return@withContext Result.Self
-        }
-        val now = System.currentTimeMillis()
-        val label = pkg?.let(appLabel)
-        when (shot) {
-            is ScreenAccessibility.MainShot.Failed -> {
-                Log.w(TAG, "screenshot failed: ${shot.code}")
-                Result.Unavailable
-            }
-            ScreenAccessibility.MainShot.Secure -> Result.Captured(CapturedScreen(null, UserScreen("", now, pkg, label, blocked = true)))
-            is ScreenAccessibility.MainShot.Ok -> {
-                val bmp = shot.bitmap
-                try {
-                    val jpeg = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it) }.toByteArray()
-                    // 安卓 12 以前防截屏的窗口截出来是黑的:屏上有 App 窗口而画面几乎全黑就当作截不到,不发黑图
-                    if (read?.anyAppWindow != false && BitmapImageOps.isMostlyBlack(jpeg)) {
-                        return@withContext Result.Captured(CapturedScreen(null, UserScreen("", now, pkg, label, blocked = true)))
+    ): Result {
+        val captured = (shot as? ScreenAccessibility.MainShot.Ok)?.bitmap
+        try {
+            return withContext(Dispatchers.Default) {
+                val pkg = read?.topPackage
+                if (pkg == service.packageName) return@withContext Result.Self
+                val now = System.currentTimeMillis()
+                val label = pkg?.let(appLabel)
+                val bmp = when (shot) {
+                    is ScreenAccessibility.MainShot.Failed -> {
+                        Log.w(TAG, "screenshot failed: ${shot.code}")
+                        return@withContext Result.Unavailable
                     }
-                    val snap = read?.let { snapshotOf(it, bmp.width, bmp.height) }
-                    val ocr = if (snap != null && UserScreenText.needsOcr(snap)) recognize(bmp) else null
-                    val (lines, fromOcr) = snap?.let {
-                        UserScreenText.lines(it, ocr, top = normalize(topInset, bmp.height), bottom = normalize(bmp.height - bottomInset, bmp.height))
-                    } ?: (emptyList<com.wangzan101.mika.core.screen.user.ScreenLine>() to false)
-                    Result.Captured(CapturedScreen(jpeg, UserScreen("", now, pkg, label, lines = lines, fromOcr = fromOcr)))
-                } finally {
-                    bmp.recycle()
+                    ScreenAccessibility.MainShot.Secure ->
+                        return@withContext Result.Captured(CapturedScreen(null, UserScreen("", now, pkg, label, blocked = true)))
+                    is ScreenAccessibility.MainShot.Ok -> shot.bitmap
                 }
+                val jpeg = ByteArrayOutputStream().use {
+                    if (!bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it)) return@withContext Result.Unavailable
+                    it.toByteArray()
+                }
+                // 安卓 12 以前防截屏的窗口截出来是黑的:屏上有 App 窗口而画面几乎全黑就当作截不到,不发黑图
+                if (read?.anyAppWindow != false && BitmapImageOps.isMostlyBlack(jpeg)) {
+                    return@withContext Result.Captured(CapturedScreen(null, UserScreen("", now, pkg, label, blocked = true)))
+                }
+                val snap = read?.let { snapshotOf(it, bmp.width, bmp.height) }
+                val ocr = if (snap != null && UserScreenText.needsOcr(snap)) recognize(bmp) else null
+                val (lines, fromOcr) = snap?.let {
+                    UserScreenText.lines(it, ocr, top = normalize(topInset, bmp.height), bottom = normalize(bmp.height - bottomInset, bmp.height))
+                } ?: (emptyList<com.wangzan101.mika.core.screen.user.ScreenLine>() to false)
+                Result.Captured(CapturedScreen(jpeg, UserScreen("", now, pkg, label, lines = lines, fromOcr = fromOcr)))
             }
+        } finally {
+            captured?.recycle()
         }
     }
 

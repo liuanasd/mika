@@ -76,4 +76,20 @@ class UiTreeJsonTest {
         assertEquals(model.elements.map { it.ref }, output.map { it.jsonObject["ref"]!!.jsonPrimitive.content })
         assertFalse(output[0].jsonObject.containsKey("children"))
     }
+
+    @Test fun compactTreeUsesOnlyVisibleRefsAndCollapsesWrapperNodes() {
+        val s = screen().let { s ->
+            s.copy(windows = s.windows.map { w -> w.copy(nodes = listOf(UiTreeNode(
+                role = "android.widget.FrameLayout", bounds = listOf(0, 0, 999, 999),
+                text = "Decorative wrapper", children = w.nodes,
+            ))) }, elements = s.elements.map { it.copy(name = "  Screen\n   settings  ") })
+        }
+        val elements = ScreenJson.elementsCompact(s, maxElements = 1).first
+        assertEquals("Screen settings", elements.single().jsonObject["name"]!!.jsonPrimitive.content)
+        val tree = UiTreeJson.compactWindows(s, visibleElements = elements).toString()
+        assertTrue(tree.contains("@e1"))
+        assertFalse(tree.contains("@e2"))
+        assertFalse(tree.contains("FrameLayout"))
+        assertTrue(UiTreeJson.compactWindows(s, maxChars = 60).toString().length <= 60)
+    }
 }

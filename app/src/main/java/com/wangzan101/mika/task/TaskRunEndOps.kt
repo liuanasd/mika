@@ -65,7 +65,7 @@ internal fun TaskService.summarizeFailure(run: TaskRun, runId: String, reason: S
 }
 
 /** 任务收尾之后:都结束了就退出前台;还有别的任务就把前台交给它们,并放出排队的任务。 */
-internal fun TaskService.onRunEnded(run: TaskRun, store: ConversationStore) {
+internal suspend fun TaskService.onRunEnded(run: TaskRun, store: ConversationStore, afterRelease: suspend () -> Unit) {
     val wasShown = taskState.shownRun === run
     val started = center.onEnded(run)
     // 收尾时替接班的拿着的屏幕锁交给第一个放出来的;没有放出来的(排着的被取消、同一对话还有任务在跑)就放开
@@ -74,6 +74,7 @@ internal fun TaskService.onRunEnded(run: TaskRun, store: ConversationStore) {
         started.firstOrNull()?.let { it.wakeHandoff = lease } ?: lease.release()
     }
     publishRuns()
+    afterRelease()
     if (wasShown) started.firstOrNull { it.conversationId == run.conversationId }?.show()
     // 对话空出来就开始留给它的下一件,不等别的对话的任务
     val ready = center.takeReady(run.conversationId)

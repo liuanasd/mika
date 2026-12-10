@@ -37,7 +37,14 @@ private object AndroidSomImagePort : VisionImagePort {
     override suspend fun annotate(png: ByteArray, boxes: List<com.wangzan101.mika.core.screen.vision.SomBox>, maxLongEdge: Int): VisionImage? =
         withContext(Dispatchers.Default) {
             if (maxLongEdge !in 1..1080 || png.isEmpty()) return@withContext null
-            val decoded = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return@withContext null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
+            val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+            if (longEdge <= 0) return@withContext null
+            var sample = 1
+            while (longEdge / (sample * 2) >= maxLongEdge) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decoded = BitmapFactory.decodeByteArray(png, 0, png.size, options) ?: return@withContext null
             try {
                 val scale = (maxLongEdge.toDouble() / maxOf(decoded.width, decoded.height)).coerceAtMost(1.0)
                 val w = (decoded.width * scale).roundToInt().coerceAtLeast(1)

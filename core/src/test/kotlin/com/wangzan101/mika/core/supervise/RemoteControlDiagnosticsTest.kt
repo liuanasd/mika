@@ -2,6 +2,7 @@ package com.wangzan101.mika.core.supervise
 
 import com.wangzan101.mika.core.agent.StepMetricsRecorder
 import com.wangzan101.mika.core.remote.HttpRequest
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
 import com.wangzan101.mika.core.run.record.ProcessExitLog
 import com.wangzan101.mika.core.run.record.ProcessExitRecord
 import java.io.File
@@ -31,6 +32,8 @@ class RemoteControlDiagnosticsTest {
         val metricsFile = File(tmp.root, "step_metrics.jsonl")
         val exitFile = File(tmp.root, "process_exit_reasons.jsonl")
         val seenFile = File(tmp.root, "process_exit_seen.txt")
+        val processStatus = tmp.newFile("proc_status")
+        processStatus.writeText("VmHWM:\t571348 kB\nVmRSS:\t 182540 kB\n")
 
         val recorder = StepMetricsRecorder(clock = { 1000L }, onLine = { metricsFile.appendText(it + "\n") })
         recorder.recordReplaySteps("task-warm", 2, durationMs = 180L)
@@ -73,7 +76,7 @@ class RemoteControlDiagnosticsTest {
             override fun runningSnapshots() = emptyList<SupervisedTaskSnapshot>()
             override fun taskSnapshot(taskId: String) = null
             override fun startTask(goal: String, conversationId: String?, modelConfigId: String?, requestId: String?) =
-                ControlStartResult.Rejected("unused", "unused")
+                ControlStartResult.Rejected(DeviceTaskAdmission.BUSY_CODE, DeviceTaskAdmission.BUSY_MESSAGE, 409)
             override fun steerTask(taskId: String, text: String, messageId: String) = false
             override fun pauseTask(taskId: String) = ControlActionResult.Ok("ok")
             override fun resumeTask(taskId: String, checkpointPrompt: String?) = ControlActionResult.Ok("ok")
@@ -87,7 +90,10 @@ class RemoteControlDiagnosticsTest {
                     metricsFile,
                     exitFile,
                     limit = limit,
-                    extra = mapOf("app_version" to JsonPrimitive("0.5.2")),
+                    extra = mapOf(
+                        "app_version" to JsonPrimitive("0.5.2"),
+                        "rss_kb" to JsonPrimitive(DiagnosticsReader.processRssKb(processStatus)),
+                    ),
                 )
         }
 
@@ -105,6 +111,7 @@ class RemoteControlDiagnosticsTest {
 
         val body = Json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)).jsonObject
         assertEquals("0.5.2", body["app_version"]?.jsonPrimitive?.content)
+        assertEquals(182540L, body["rss_kb"]?.jsonPrimitive?.long)
         assertEquals(true, body["step_metrics_file_exists"]?.jsonPrimitive?.content?.toBoolean())
         assertEquals(true, body["process_exit_file_exists"]?.jsonPrimitive?.content?.toBoolean())
 
@@ -133,5 +140,17 @@ class RemoteControlDiagnosticsTest {
         )
         val postResp = api.handle(postReq)
         assertEquals(405, postResp.status)
+
+        val rejected = api.handle(HttpRequest(
+            method = "POST",
+            path = "/api/v1/control/tasks",
+            query = "",
+            headers = mapOf("content-type" to "application/json"),
+            body = """{"goal":"open settings"}""".toByteArray(),
+            remote = InetAddress.getLoopbackAddress(),
+        ))
+        assertEquals(409, rejected.status)
+        val error = Json.parseToJsonElement(rejected.body.toString(Charsets.UTF_8)).jsonObject["error"]!!.jsonObject
+        assertEquals("DEVICE_BUSY", error["code"]?.jsonPrimitive?.content)
     }
 }

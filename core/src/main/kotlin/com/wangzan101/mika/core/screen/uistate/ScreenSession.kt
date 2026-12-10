@@ -94,6 +94,20 @@ internal class ScreenSession(
     private val visualRouter = visionRuntime?.let { OnDemandVision(it) }
     val usesOnDemandVision get() = visualRouter != null
 
+    /** Captures the classified screen without falling back to a locally recorded playback frame. */
+    suspend fun captureOnDemandFrame(expected: ScreenSnapshot): ByteArray? {
+        if (textOnlyDepth > 0 || !SensitiveActionRules.cloudCaptureAllowed(expected)) return null
+        return withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
+            screenAttempt {
+                if (screen.isProtected()) return@screenAttempt null
+                val frame = screen.screenshotForExternalModel(expected) ?: return@screenAttempt null
+                val after = screen.peek()
+                frame.takeIf { !screen.isProtected() && SensitiveActionRules.cloudCaptureAllowed(after) &&
+                    SensitiveActionRules.signature(after) == SensitiveActionRules.signature(expected) }
+            }
+        }
+    }
+
     /**
      * One advisory lookup on an already registered snapshot. A match never dispatches a gesture.
      * Explicitly declared image-only goals can require sight even when a similarly named element exists.
@@ -453,7 +467,10 @@ internal class ScreenSession(
             else (sessionKickHint(s, ocr) ?: treeHint(tree, ocrStatus, somBoxes))?.let { put("hint", it) }
             put("viewport", buildJsonObject { put("width", s.width); put("height", s.height) })
             put("elements", elements)
-            if (surface.id == "phone" && s.windows.isNotEmpty()) put("tree", UiTreeJson.compactWindows(s))
+            if (surface.id == "phone" && s.windows.isNotEmpty()) {
+                val hierarchy = UiTreeJson.compactWindows(s, visibleElements = elements)
+                if (hierarchy.isNotEmpty()) put("tree", hierarchy)
+            }
             ocr?.let { put("visibleText", VisibleText.json(it)) }
             if (somBoxes.isNotEmpty()) {
                 put("somElements", com.wangzan101.mika.core.screen.vision.SomAnnotator.toJsonArray(somBoxes))

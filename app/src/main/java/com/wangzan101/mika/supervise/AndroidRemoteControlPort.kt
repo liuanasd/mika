@@ -35,9 +35,9 @@ import com.wangzan101.mika.settings.SelfConfigImpl
 import com.wangzan101.mika.task.MikaPauseControl
 import com.wangzan101.mika.task.TaskRun
 import com.wangzan101.mika.task.TaskService
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.UUID
 
 /**
  * 远程 AI 完整控制适配器：直接复用手机原生任务引擎、对话存储、模型配置、暂停与自配置端口，
@@ -205,23 +205,23 @@ class AndroidRemoteControlPort(
         }
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) return ControlStartResult.Rejected("invalid_argument", "任务目标不能为空", 400)
-        val convId = conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: app.conversations.newConversation()
-        if (!modelConfigId.isNullOrBlank()) {
-            val m = switchModel(modelConfigId, convId)
-            if (m is ControlActionResult.Rejected) return ControlStartResult.Rejected(m.code, m.message, m.status)
-        }
-        val liveExisting = app.taskState.runs.value.firstOrNull { it.conversationId == convId }
-        if (liveExisting != null && liveExisting.state.value !is com.wangzan101.mika.core.agent.TaskState.Terminal) {
-            liveExisting.steerSupervised(cleanGoal, requestId ?: UUID.randomUUID().toString())
-            val snap = AndroidSupervisionPort.fromLiveState(convId, liveExisting.goal, liveExisting.state.value, liveExisting.activities.value, liveExisting.runId.value, convId)
-            return ControlStartResult.Started(convId, convId, snap)
-        }
+        val reservation = TaskService.reserveStart()
+            ?: return ControlStartResult.Rejected(DeviceTaskAdmission.BUSY_CODE, DeviceTaskAdmission.BUSY_MESSAGE, 409)
+        var enqueued = false
         return try {
-            TaskService.start(app, cleanGoal, conversationId = convId, messageId = requestId)
+            val convId = conversationId?.trim()?.takeIf { it.isNotEmpty() } ?: app.conversations.newConversation()
+            if (!modelConfigId.isNullOrBlank()) {
+                val m = switchModel(modelConfigId, convId)
+                if (m is ControlActionResult.Rejected) return ControlStartResult.Rejected(m.code, m.message, m.status)
+            }
+            TaskService.startReserved(app, reservation, cleanGoal, convId)
+            enqueued = true
             val snap = AndroidSupervisionPort.fromLiveState(convId, cleanGoal, com.wangzan101.mika.core.agent.TaskState.Running(0, "正在启动工作 AI"), emptyList(), conversationId = convId)
             ControlStartResult.Started(convId, convId, snap)
         } catch (e: Exception) {
             ControlStartResult.Rejected("start_failed", "手机启动任务失败: ${e.message ?: e::class.simpleName}", 503)
+        } finally {
+            if (!enqueued) TaskService.releaseStartReservation(reservation)
         }
     }
 
@@ -362,6 +362,7 @@ class AndroidRemoteControlPort(
             extra = mapOf(
                 "app_version" to JsonPrimitive(BuildConfig.VERSION_NAME),
                 "version_code" to JsonPrimitive(BuildConfig.VERSION_CODE),
+                "rss_kb" to (DiagnosticsReader.processRssKb()?.let(::JsonPrimitive) ?: kotlinx.serialization.json.JsonNull),
                 "distilled_trajectories_count" to JsonPrimitive(
                     runCatching { com.wangzan101.mika.knowledge.TrajectorySqliteStore.shared(app).count() }.getOrDefault(0),
                 ),

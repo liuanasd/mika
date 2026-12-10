@@ -292,11 +292,15 @@ class AgentDisplay(
         handler.removeCallbacks(process)
         // 在帧线程上收尾,避免与正在处理的帧并发
         handler.post {
-            reader.close()
-            synchronized(frameLock) {
-                fullFrame?.recycle()
-                fullFrame = null
-                hasFrame = false
+            try {
+                reader.close()
+            } finally {
+                synchronized(frameLock) {
+                    fullFrame?.recycle()
+                    fullFrame = null
+                    scratch = null
+                    hasFrame = false
+                }
             }
         }
         thread.quitSafely()

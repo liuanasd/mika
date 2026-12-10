@@ -126,6 +126,41 @@ internal class ModelCaller(
     var lastRetryWaitMs = 0L
         private set
 
+    internal class MeasuredStep {
+        var imageCount = 0
+            private set
+        var imageBytes = 0
+            private set
+        var promptTokens = 0
+            private set
+        var completionTokens = 0
+            private set
+
+        fun request(messages: List<Message>) {
+            var count = 0
+            for (message in messages) for (part in message.parts) {
+                if (part is Part.Image) {
+                    count++
+                    val data = part.pngBase64
+                    val padding = if (data.endsWith("==")) 2 else if (data.endsWith('=')) 1 else 0
+                    imageBytes += (data.length * 3 / 4 - padding).coerceAtLeast(0)
+                }
+            }
+            imageCount = maxOf(imageCount, count)
+        }
+
+        fun response(usage: Usage) {
+            promptTokens += usage.inputTokens
+            completionTokens += usage.outputTokens
+        }
+    }
+
+    private var measuredStep: MeasuredStep? = null
+
+    fun beginMeasuredStep() { measuredStep = MeasuredStep() }
+
+    fun finishMeasuredStep(): MeasuredStep = requireNotNull(measuredStep).also { measuredStep = null }
+
     /** 每条已进历史的回复是哪个模型给的(按消息身份);换模型时按它去掉别家模型的私有数据。没记到的(任务开始前就在历史里的)视同主模型给的。 */
     private val producers = java.util.IdentityHashMap<Message, ChatModel>()
 
@@ -139,6 +174,7 @@ internal class ModelCaller(
 
     fun reset(prompt: String) {
         systemPrompt = prompt
+        measuredStep = null
         cachedRawPrompt = null
         cachedCompactPrompt = null
         cachedRawSpecs = null
@@ -444,7 +480,8 @@ internal class ModelCaller(
                 val callMessages = truncationPrompt?.let { sent.messages + it } ?: sent.messages
                 suspend fun invokeModel(): ModelReply {
                     val prompt = promptTransform?.invoke(effectivePrompt) ?: effectivePrompt
-                    return if (onText == null) using.complete(prompt, callMessages, effectiveSpecs)
+                    measuredStep?.request(callMessages)
+                    val result = if (onText == null) using.complete(prompt, callMessages, effectiveSpecs)
                     else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, effectiveSpecs, onText)
                     else using.complete(prompt, callMessages, effectiveSpecs).also { result ->
                         result.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }
@@ -452,6 +489,8 @@ internal class ModelCaller(
                         result.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
                             .takeIf(String::isNotEmpty)?.let(onText)
                     }
+                    result.usage?.let { measuredStep?.response(it) }
+                    return result
                 }
                 suspend fun send(): ModelReply {
                     var extraCtx: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext

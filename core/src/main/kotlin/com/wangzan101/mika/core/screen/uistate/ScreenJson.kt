@@ -10,6 +10,7 @@ object ScreenJson {
     const val DEFAULT_COMPACT_MAX_ELEMENTS = 45
     const val DEFAULT_COMPACT_MAX_CHARS = 2_400
     private const val COMPACT_NAME_MAX_CHARS = 60
+    private val layoutWhitespace = Regex("[\\s\\p{Zs}]+")
 
     /** observe 的元素数组;center 换成与 tap 坐标相同的 0–999(像素只在端口内部用);bounds 换成 size=[宽,高](同一网格,省两个冗余角坐标);返回数组与被截掉的元素数。 */
     fun elements(s: ScreenSnapshot, maxElements: Int): Pair<JsonArray, Int> {
@@ -45,12 +46,12 @@ object ScreenJson {
         val passive = indexed.filterNot { (_, e) -> e.clickable || e.editable || e.scrollable || e.hint }
         val prioritized = (interactive + passive).take(maxElements)
 
-        // 按优先级(交互元素优先)扣减字符预算,最后再按原屏顺序排回,确保屏幕底部的「沟通/提交」等交互按钮绝不被纯文本挤掉
+        // Interactable elements get the budget first. Restore screen order after selection.
         val selected = ArrayList<Pair<Int, kotlinx.serialization.json.JsonObject>>(prioritized.size)
         var usedChars = 2 // "[]"
         for ((origIdx, e) in prioritized) {
             val isInteractive = e.clickable || e.editable || e.scrollable || e.hint
-            val name = e.name.trim().let {
+            val name = layoutWhitespace.replace(e.name, " ").trim().let {
                 if (it.length <= COMPACT_NAME_MAX_CHARS) it else it.take(COMPACT_NAME_MAX_CHARS) + "…"
             }
             val obj = buildJsonObject {
@@ -61,10 +62,15 @@ object ScreenJson {
                 if (isInteractive && e.bounds.size == 4) {
                     put("size", JsonArray(listOf(JsonPrimitive(e.bounds[2] - e.bounds[0]), JsonPrimitive(e.bounds[3] - e.bounds[1]))))
                 }
+                if (name.isEmpty()) {
+                    if (e.editable) put("editable", true)
+                    if (e.scrollable) put("scrollable", true)
+                    if (e.clickable) put("clickable", true)
+                }
                 if (e.hint) put("hint", true)
             }
             val addLen = obj.toString().length + if (selected.isEmpty()) 0 else 1
-            if (selected.isNotEmpty() && usedChars + addLen > maxChars) break
+            if (usedChars + addLen > maxChars) continue
             selected += origIdx to obj
             usedChars += addLen
         }

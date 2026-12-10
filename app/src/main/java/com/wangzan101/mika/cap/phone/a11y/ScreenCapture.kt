@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
@@ -39,13 +41,26 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     private val mainFrameLock = Any()
     private var cachedMainBitmap: android.graphics.Bitmap? = null
     private var cachedMainCapturedAtMs = 0L
+    private var mainFrameGeneration = 0L
+    private val mainCacheHandler = Handler(Looper.getMainLooper())
+    private val expireMainFrame = Runnable {
+        synchronized(mainFrameLock) {
+            if (SystemClock.uptimeMillis() - cachedMainCapturedAtMs >= MAIN_FRAME_CACHE_MS) clearMainFrame()
+        }
+    }
 
     internal fun invalidateMainFrameCache() {
         synchronized(mainFrameLock) {
-            cachedMainBitmap?.let { if (!it.isRecycled) it.recycle() }
-            cachedMainBitmap = null
-            cachedMainCapturedAtMs = 0L
+            mainFrameGeneration++
+            clearMainFrame()
         }
+    }
+
+    private fun clearMainFrame() {
+        mainCacheHandler.removeCallbacks(expireMainFrame)
+        cachedMainBitmap?.recycle()
+        cachedMainBitmap = null
+        cachedMainCapturedAtMs = 0L
     }
 
     internal fun windows() = screen.a11y.windowsOn(screen.displayId)
@@ -263,12 +278,14 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
 
     private suspend fun captureMainBitmap(): android.graphics.Bitmap? {
         val now = SystemClock.uptimeMillis()
-        synchronized(mainFrameLock) {
+        val generation = synchronized(mainFrameLock) {
             val cached = cachedMainBitmap
-            if (cached != null && !cached.isRecycled && now - cachedMainCapturedAtMs <= MAIN_FRAME_CACHE_MS) {
+            if (cached != null && now - cachedMainCapturedAtMs < MAIN_FRAME_CACHE_MS) {
                 val cfg = cached.config ?: android.graphics.Bitmap.Config.ARGB_8888
                 return cached.copy(cfg, false)
             }
+            clearMainFrame()
+            mainFrameGeneration
         }
         val a11yBmp = when (val shot = screen.a11y.takeMainScreenshot()) {
             is ScreenAccessibility.MainShot.Ok -> {
@@ -282,7 +299,8 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
                     bmp
                 }
             }
-            else -> {
+            ScreenAccessibility.MainShot.Secure -> return null
+            is ScreenAccessibility.MainShot.Failed -> {
                 android.util.Log.w(AndroidScreen.TAG, "takeMainScreenshot failed ($shot), falling back to shell screencap")
                 null
             }
@@ -294,14 +312,16 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
             }
         } ?: return null
         val fresh = downscaleMainBitmapIfNeeded(rawFresh)
-        val doneAt = SystemClock.uptimeMillis()
         synchronized(mainFrameLock) {
-            val cfg = fresh.config ?: android.graphics.Bitmap.Config.ARGB_8888
-            val cachedCopy = runCatching { fresh.copy(cfg, false) }.getOrNull()
-            if (cachedCopy != null) {
-                cachedMainBitmap?.let { if (!it.isRecycled) it.recycle() }
-                cachedMainBitmap = cachedCopy
-                cachedMainCapturedAtMs = doneAt
+            if (mainFrameGeneration == generation) {
+                val cfg = fresh.config ?: android.graphics.Bitmap.Config.ARGB_8888
+                val cachedCopy = runCatching { fresh.copy(cfg, false) }.getOrNull()
+                if (cachedCopy != null) {
+                    clearMainFrame()
+                    cachedMainBitmap = cachedCopy
+                    cachedMainCapturedAtMs = SystemClock.uptimeMillis()
+                    mainCacheHandler.postAtTime(expireMainFrame, cachedMainCapturedAtMs + MAIN_FRAME_CACHE_MS)
+                }
             }
         }
         return fresh
@@ -318,9 +338,10 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
             val target = if (tw < bmp.width || th < bmp.height) {
                 android.graphics.Bitmap.createScaledBitmap(bmp, tw, th, true).also { scaled = it }
             } else bmp
-            java.io.ByteArrayOutputStream().also {
-                target.compress(android.graphics.Bitmap.CompressFormat.JPEG, 60, it)
-            }.toByteArray()
+            java.io.ByteArrayOutputStream().use {
+                if (!target.compress(android.graphics.Bitmap.CompressFormat.JPEG, 60, it)) return null
+                it.toByteArray()
+            }
         } finally {
             scaled?.recycle()
             bmp.recycle()
@@ -355,17 +376,18 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         if (!screen.hasDisplay) return@withContext null
         if (screen.mainScreenMode) {
             val bmp = captureMainBitmap() ?: return@withContext null
+            var ocrOwnsBitmap = false
             return@withContext try {
                 val bmpW = bmp.width
                 val bmpH = bmp.height
                 if (com.wangzan101.mika.cap.phone.display.FrameMath.isBlankFrame(bmpW, bmpH, bmp::getPixel)) {
-                    bmp.recycle()
                     null
                 } else {
                     val (dispW, dispH) = OverlayExclusion.mainDisplaySize(screen.a11y)
                     val rotDeg = DisplayRotationMath.ocrRotationDegrees(
                         bmpW, bmpH, dispW, dispH, OverlayExclusion.mainDisplayRotation(screen.a11y),
                     )
+                    ocrOwnsBitmap = true
                     val raw = PhoneOcr.read(bmp, rotDeg)
                     val (logicalW, logicalH) = DisplayRotationMath.logicalSizeForRotation(bmpW, bmpH, rotDeg)
                     val (physW, physH) = if ((dispW > dispH) == (logicalW > logicalH)) dispW to dispH else dispH to dispW
@@ -373,9 +395,8 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
                     val excludeBounds = if (r.isEmpty) null else RectBounds(r.left, r.top, r.right, r.bottom)
                     OverlayExclusion.filterOutExcludedOcrLines(raw, physW, physH, excludeBounds)
                 }
-            } catch (t: Throwable) {
-                bmp.recycle()
-                throw t
+            } finally {
+                if (!ocrOwnsBitmap) bmp.recycle()
             }
         }
         if (!frameServable() || screen.frameBlack() == true || screen.isBlankFrame() == true) return@withContext null

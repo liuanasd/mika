@@ -28,11 +28,10 @@ internal object ScreenElementTable {
         val screen = nested ?: result
         if (KEY in screen || ("snapshotId" !in screen && "currentApp" !in screen)) return raw
 
-        // 增量差异帧（full=false / base!=null）同样包含庞大的 XPath treeChanges（常占 70% Token）；
-        // lean 模式下直接剥离 treeChanges，完整保留 added/removed/changed 结构化元素与 @e 引用。
+        // The lean phone view already carries added, removed, and changed elements by stable ref.
         if ("base" in screen || screen["full"] == JsonPrimitive(false)) {
-            if (!lean || "treeChanges" !in screen) return raw
-            val slimDiff = JsonObject(screen - "treeChanges")
+            if (!lean || ("tree" !in screen && "treeChanges" !in screen)) return raw
+            val slimDiff = JsonObject(screen - "tree" - "treeChanges")
             val packedDiff = (if (nested == null) slimDiff else JsonObject(result + ("screen" to slimDiff))).toString()
             return if (packedDiff.length < raw.length && TokenEstimate.of(packedDiff) < TokenEstimate.of(raw)) packedDiff else raw
         }

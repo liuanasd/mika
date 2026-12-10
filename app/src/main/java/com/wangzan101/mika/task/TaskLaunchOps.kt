@@ -18,6 +18,8 @@ import com.wangzan101.mika.core.trigger.ConditionOutcome
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Channel
 import com.wangzan101.mika.core.run.DeliveryState
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
+import com.wangzan101.mika.core.run.Delivery
 import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunProvenance
@@ -68,7 +70,8 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
     provenance: RunProvenance = RunProvenance(), triggerKey: String? = null,
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null, messageId: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, triggerCondition: String? = null, workflowAttemptId: String? = null,
-    brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
+    brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
+    reservation: String? = null) {
     if (pausedBlocks()) {
         finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp = null)
         return
@@ -93,8 +96,8 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
                 center.running().lastOrNull { store.deskParent(it.conversationId) == requestedConversation }
             } else null
         if (existing != null) {
-            if (provenance.origin == RunOrigin.Ui) {
-                if (messageId != null) existing.steer(newGoal, messageId) else existing.steer(newGoal)
+            if (provenance.origin == RunOrigin.Ui && reservation == null && messageId != null) {
+                existing.steer(newGoal, messageId)
                 keepForeground()
                 return
             }
@@ -128,7 +131,7 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
     }
     startNew(newGoal, requestedConversation, provenance, triggerKey, triggerActionGoal, triggerThreadId, mcpExternalId,
         triggerCondition = triggerCondition, channelPeer = channelPeer, channelMessageId = channelMessageId, workflowAttemptId = workflowAttemptId,
-        brief = brief, preauthorizedCallNumber = preauthorizedCallNumber, executionMode = executionMode)
+        brief = brief, preauthorizedCallNumber = preauthorizedCallNumber, executionMode = executionMode, reservation = reservation)
 }
 
 /**
@@ -140,7 +143,8 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null,
     followUp: QueuedFollowUp? = null, triggerCondition: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, workflowAttemptId: String? = null,
-    brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
+    brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
+    reservation: String? = null) {
     if (pausedBlocks()) {
         finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp)
         return
@@ -159,10 +163,25 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     // 定时和电脑交来的任务不丢:这个对话还有任务时排在它后面
     val queueHere = provenance.origin == RunOrigin.Trigger || provenance.origin == RunOrigin.Mcp || provenance.origin == RunOrigin.Channel
     when (val r = center.tryStart(conversationId, newGoal, queueInConversation = queueHere,
-        channelPeer = channelPeer, channelMessageId = channelMessageId, followUp = followUp)) {
+        channelPeer = channelPeer, channelMessageId = channelMessageId, followUp = followUp, reservation = reservation)) {
         StartResult.DuplicateChannelMessage -> acknowledgeChannel(channelPeer, channelMessageId)
         StartResult.DuplicateFollowUp -> keepForeground()
         StartResult.AlreadyRunningInConversation -> keepForeground()
+        StartResult.DeviceBusy -> {
+            val app = application as com.wangzan101.mika.MikaApp
+            val message = "${DeviceTaskAdmission.BUSY_CODE}：${DeviceTaskAdmission.BUSY_MESSAGE}"
+            if (followUp != null) center.followUps.add(followUp)
+            else if (provenance.origin == RunOrigin.Ui && workflowAttemptId == null) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            triggerKey?.let { TriggerRuntime.actionFailed(this, it, message) }
+            mcpExternalId?.let { app.remoteTasks.ended(it, TaskState.Failed(message, FailKind.Environment), emptyList()) }
+            workflowAttemptId?.let { scope.launch(Dispatchers.IO) { app.workflows.complete(it, false, "", DeviceTaskAdmission.BUSY_CODE) } }
+            if (channelPeer != null && channelMessageId != null) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                acknowledgeChannel(channelPeer, channelMessageId)
+                outbox.deliver(channelFor(channelPeer), channelPeer,
+                    Delivery.Notice("busy:$channelMessageId", channelPeer.threadId, message))
+            }
+            keepForeground()
+        }
         is StartResult.Queued -> {
             nameConversation(store, conversationId, newGoal, provenance)
             r.run.provenance = provenance
@@ -197,6 +216,7 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
             taskState._conversationId.value = conversationId
             // 清空成功标准、运行编号,状态置为「正在准备」
             val run = r.run
+            run.startReservationId = reservation
             run.provenance = provenance
             run.triggerWindowKey = triggerKey
             run.triggerActionGoal = triggerActionGoal
@@ -218,13 +238,28 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
             // 先登记再显示:界面收到它的状态时,任务列表里已经有它(对话、原话)
             publishRuns()
             run.show()
-            val fg = foreground
-            if (fg != null && fg !== run && fg in center.running()) keepForeground()
-            else {
-                foreground = run
-                startInForeground(run, progressNotification(run, run.state.value))
+            try {
+                val fg = foreground
+                if (fg != null && fg !== run && fg in center.running()) keepForeground()
+                else {
+                    foreground = run
+                    startInForeground(run, progressNotification(run, run.state.value))
+                }
+                launch(run, store)
+            } catch (failure: Exception) {
+                if (run.job == null) {
+                    val reason = tr(R.string.task_error, failure.message ?: failure::class.simpleName)
+                    run.end(TaskState.Failed(reason, FailKind.Environment))
+                    if (foreground === run) foreground = null
+                    discardUnfinishedRun(run)
+                    triggerKey?.let { TriggerRuntime.actionFailed(this, it, reason) }
+                    mcpExternalId?.let {
+                        (application as com.wangzan101.mika.MikaApp).remoteTasks.ended(it,
+                            TaskState.Failed(reason, FailKind.Environment), emptyList())
+                    }
+                }
+                Log.w(TAG, "Could not launch registered task", failure)
             }
-            launch(run, store)
         }
     }
 }
@@ -320,21 +355,11 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
         // Sequential workflows must know whether the step actually completed before dispatching the next one.
         // Reuse the existing outcome judge once; unknown/partial results remain for the user to resolve.
         val workflowJudged = if (run.workflowAttemptId != null) runCatching { run.settleOutcome(end, store) }.getOrNull() else null
-        run.workflowAttemptId?.let { attempt ->
-            withContext(Dispatchers.IO) {
-                (application as com.wangzan101.mika.MikaApp).workflows.complete(attempt,
-                    end is TaskState.Succeeded && workflowJudged?.outcome == RunOutcome.Done,
-                    (end as? TaskState.Succeeded)?.answer.orEmpty(),
-                    (end as? TaskState.Failed)?.reason ?: workflowJudged?.reason.orEmpty())
-            }
-        }
         stopRunId?.let { summarizeStop(run, it, draft, store) }
         if (end is TaskState.Failed && !run.conditionCheck) run.runId.value?.let { summarizeFailure(run, it, end.reason, store) }
         if (run.conditionCheck) {
             val outcome = if (end is TaskState.Succeeded) ConditionOutcome.parse(end.answer)
                 else ConditionOutcome.Error((end as? TaskState.Failed)?.reason ?: tr(R.string.task_condition_interrupted))
-            TriggerRuntime.checked(service, run.triggerWindowKey.orEmpty(), run.triggerActionGoal.orEmpty(),
-                run.triggerThreadId.orEmpty(), outcome)
             if (outcome is ConditionOutcome.Error) {
                 val failure = TaskState.Failed(tr(R.string.task_check_unfinished, outcome.reason), FailKind.Environment)
                 recordTurn(store, run, failure, run.runId.value, audios = run.audios.value, videos = run.videos.value)
@@ -347,7 +372,10 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
                     center.running().none { it !== run } && center.queued().isEmpty()
                 }
             }
-            onRunEnded(run, store)
+            onRunEnded(run, store) {
+                TriggerRuntime.checked(service, run.triggerWindowKey.orEmpty(), run.triggerActionGoal.orEmpty(),
+                    run.triggerThreadId.orEmpty(), outcome)
+            }
             return@launch
         }
         val deliveryId = "result:${run.key}"
@@ -393,8 +421,23 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
                 }
             }
         }
-        onRunEnded(run, store)
+        onRunEnded(run, store) {
+            run.workflowAttemptId?.let { attempt ->
+                withContext(Dispatchers.IO) {
+                    (application as com.wangzan101.mika.MikaApp).workflows.complete(attempt,
+                        end is TaskState.Succeeded && workflowJudged?.outcome == RunOutcome.Done,
+                        (end as? TaskState.Succeeded)?.answer.orEmpty(),
+                        (end as? TaskState.Failed)?.reason ?: workflowJudged?.reason.orEmpty())
+                }
+            }
+        }
     }
     // 收尾前被取消(服务退出)、放出来还没跑就被停掉时,替它拿着的屏幕锁没交出去也没放开:这里放开
-    run.job?.invokeOnCompletion { waitingLockWatcher.cancel(); cpu.close(); run.wakeHandoff?.release(); run.wakeHandoff = null }
+    run.job?.invokeOnCompletion { failure ->
+        waitingLockWatcher.cancel()
+        cpu.close()
+        run.wakeHandoff?.release()
+        run.wakeHandoff = null
+        if (failure != null && center.byKey(run.key) === run) discardUnfinishedRun(run)
+    }
 }

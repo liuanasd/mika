@@ -60,6 +60,26 @@ class SystemCallbackTest {
         assertEquals("取消不该等到时限", 0L, testScheduler.currentTime)
     }
 
+    @Test fun cancellationAfterFrameAcceptanceReleasesTheUndeliveredFrame() = runTest {
+        lateinit var complete: (Int) -> Boolean
+        val released = mutableListOf<Int>()
+        val wait = async {
+            awaitSystemCallback<Int>(1_000L, onUndelivered = { released += it }) { done -> complete = done }
+        }
+        runCurrent()
+        assertTrue(complete(37))
+        wait.cancelAndJoin()
+        assertEquals(listOf(37), released)
+        assertFalse(complete(40))
+    }
+
+    @Test fun deliveryTransfersOwnershipToTheWaiter() = runTest {
+        val released = mutableListOf<Int>()
+        val value = awaitSystemCallback<Int>(1_000L, onUndelivered = { released += it }) { done -> done(25) }
+        assertEquals(25, value)
+        assertTrue(released.isEmpty())
+    }
+
     @Test fun failureToStartPropagates() = runTest {
         var thrown: Throwable? = null
         try {

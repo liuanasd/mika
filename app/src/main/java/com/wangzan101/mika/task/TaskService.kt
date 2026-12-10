@@ -23,6 +23,7 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Channel
 import com.wangzan101.mika.core.run.Delivery
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
 import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.SendOutcome
@@ -87,6 +88,7 @@ class TaskService : Service() {
             workspaceOf = { wsOf(it.conversationId) },
             resolveWorkspace = wsOf,
             seatCount = { seatLimit().max },
+            admission = deviceAdmission,
         ) { c, g ->
             TaskRun(c, g, this, scope, freeSlot())
         }
@@ -146,6 +148,12 @@ class TaskService : Service() {
         taskState._activeConversations.value = r.map { it.conversationId }
     }
 
+    internal fun discardUnfinishedRun(run: TaskRun) {
+        center.onEnded(run)
+        publishRuns()
+        if (center.runs().isEmpty()) taskState._busy.value = false
+    }
+
     internal fun id(base: Int, run: TaskRun) = base + SLOT_STRIDE * run.slot
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -173,8 +181,10 @@ class TaskService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
+        val reservation = intent?.getStringExtra(EXTRA_START_RESERVATION)
         // 系统重交旧启动请求、通知按钮或外部入口都可能在完全退出后到这里:不处理动作,也不让服务驻留
         if (FeatureFlags.get(this).quitRequested()) {
+            reservation?.let(::releaseStartReservation)
             if (intent?.action == ACTION_START_TRIGGER) TriggerHandoffWake.release()
             stopSelf(startId)
             return START_NOT_STICKY
@@ -212,9 +222,12 @@ class TaskService : Service() {
                 }
                 return START_NOT_STICKY
             }
-            ACTION_START -> begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
+            ACTION_START -> try {
+                begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
                 messageId = intent.getStringExtra(EXTRA_MESSAGE_ID), brief = intent.getStringExtra(EXTRA_BRIEF),
-                executionMode = ExecutionMode.fromWire(intent.getStringExtra(EXTRA_EXECUTION_MODE)))
+                executionMode = ExecutionMode.fromWire(intent.getStringExtra(EXTRA_EXECUTION_MODE)),
+                reservation = reservation)
+            } finally { reservation?.let(::releaseStartReservation) }
             ACTION_ENQUEUE_FOLLOWUP -> {
                 val thread = intent.getStringExtra(EXTRA_CONVERSATION)
                 val text = intent.getStringExtra(EXTRA_GOAL).orEmpty()
@@ -267,14 +280,16 @@ class TaskService : Service() {
                 }
                 return START_NOT_STICKY
             }
-            ACTION_START_MCP -> intent.getStringExtra(EXTRA_MCP_ID)?.let { id ->
-                if ((application as com.wangzan101.mika.MikaApp).remoteTasks.claimStart(id)) {
-                    begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
-                        provenance = RunProvenance(RunOrigin.Mcp,
-                            Attendance.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_ATTENDANCE) } ?: Attendance.Unattended),
-                        mcpExternalId = id)
+            ACTION_START_MCP -> try {
+                intent.getStringExtra(EXTRA_MCP_ID)?.let { id ->
+                    if ((application as com.wangzan101.mika.MikaApp).remoteTasks.claimStart(id)) {
+                        begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
+                            provenance = RunProvenance(RunOrigin.Mcp,
+                                Attendance.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_ATTENDANCE) } ?: Attendance.Unattended),
+                            mcpExternalId = id, reservation = reservation)
+                    }
                 }
-            }
+            } finally { reservation?.let(::releaseStartReservation) }
             ACTION_START_CHANNEL -> {
                 val peer = ChannelPeer(intent.getStringExtra(EXTRA_CHANNEL_ID).orEmpty(),
                     intent.getStringExtra(EXTRA_PEER_ID).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION).orEmpty())
@@ -327,16 +342,17 @@ class TaskService : Service() {
     override fun onDestroy() {
         pocketGuard.close()
         TriggerHandoffWake.release()
+        val interruptedRuns = center.runs()
         scope.cancel()
         // 服务没了就撑不住进程:留着的那一页如实关掉,对话里记下
         keeper.close(KeptPageClose.AppExit)
         getSystemService(NotificationManager::class.java).cancel(ID_KEPT)
-        if (center.runs().isNotEmpty()) {
+        if (interruptedRuns.isNotEmpty()) {
             // 标中断后当场善后(定时窗口、补送、告知、写进对话):进程还在,不等下次启动;用 App 级作用域,服务没了也做完
             center.store.interruptUnfinished()
             val app = application as com.wangzan101.mika.MikaApp
-            center.runs().forEach { r -> r.workflowAttemptId?.let(app::workflowInterrupted) }
-            center.runs().forEach { r -> r.mcpExternalId?.let { app.remoteTasks.ended(it, TaskState.Failed(tr(R.string.task_interrupted), FailKind.Interrupted), r.steers.value, r.runId.value, r.sharedFiles.value) } }
+            interruptedRuns.forEach { r -> r.workflowAttemptId?.let(app::workflowInterrupted) }
+            interruptedRuns.forEach { r -> r.mcpExternalId?.let { app.remoteTasks.ended(it, TaskState.Failed(tr(R.string.task_interrupted), FailKind.Interrupted), r.steers.value, r.runId.value, r.sharedFiles.value) } }
             (application as com.wangzan101.mika.MikaApp).runRecovery.settleInterrupted()
             taskState._state.value = TaskState.Failed(tr(R.string.task_interrupted), FailKind.Interrupted)
             taskState._runs.value = emptyList()
@@ -350,6 +366,12 @@ class TaskService : Service() {
     }
 
     companion object {
+        private val deviceAdmission = DeviceTaskAdmission()
+        private const val EXTRA_START_RESERVATION = "start_reservation"
+
+        internal fun reserveStart(): String? = deviceAdmission.reserve()
+        internal fun releaseStartReservation(reservation: String) = deviceAdmission.releaseReservation(reservation)
+
         /** 建通知频道;重复建没有副作用。App 启动时的恢复也要用,所以不依赖服务实例。 */
         internal fun ensureChannels(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
@@ -531,12 +553,25 @@ class TaskService : Service() {
             if (FeatureFlags.get(context).quitRequested()) return
             val intent = Intent(context, TaskService::class.java).setAction(ACTION_START)
                 .apply { startExtras(goal, conversationId, messageId, brief, executionMode).forEach { (k, v) -> putExtra(k, v) } }
+            sendStart(context, intent)
+        }
+
+        internal fun startReserved(context: Context, reservation: String, goal: String, conversationId: String,
+            executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
+            check(!FeatureFlags.get(context).quitRequested())
+            val intent = Intent(context, TaskService::class.java).setAction(ACTION_START)
+                .apply { startExtras(goal, conversationId, null, null, executionMode).forEach { (k, v) -> putExtra(k, v) } }
+                .putExtra(EXTRA_START_RESERVATION, reservation)
+            sendStart(context, intent)
+        }
+
+        private fun sendStart(context: Context, intent: Intent) {
             try {
-                context.startForegroundService(intent)
+                checkNotNull(context.startForegroundService(intent))
             } catch (e: Exception) {
                 // 若服务已通过 warmUp 处于前台但系统仍拒绝二次 startForegroundService，退回 startService 投递命令。
                 Log.w(TAG, "startForegroundService rejected, retrying via startService: ${e.message}")
-                context.startService(intent)
+                checkNotNull(context.startService(intent))
             }
         }
 
@@ -614,11 +649,14 @@ class TaskService : Service() {
         }
 
         /** 电脑交来的任务([RemoteTaskHub]):记在 [conversation] 这个对话里,来源记成 MCP。 */
-        fun startMcp(context: Context, goal: String, conversation: String, externalId: String, attendance: Attendance) {
-            if (FeatureFlags.get(context).quitRequested()) return
-            context.startForegroundService(Intent(context, TaskService::class.java).setAction(ACTION_START_MCP)
+        internal fun startMcp(context: Context, goal: String, conversation: String, externalId: String, attendance: Attendance,
+            reservation: String) {
+            check(!FeatureFlags.get(context).quitRequested())
+            val intent = Intent(context, TaskService::class.java).setAction(ACTION_START_MCP)
                 .putExtra(EXTRA_GOAL, goal).putExtra(EXTRA_CONVERSATION, conversation)
-                .putExtra(EXTRA_MCP_ID, externalId).putExtra(EXTRA_ATTENDANCE, attendance.name))
+                .putExtra(EXTRA_MCP_ID, externalId).putExtra(EXTRA_ATTENDANCE, attendance.name)
+                .putExtra(EXTRA_START_RESERVATION, reservation)
+            checkNotNull(context.startForegroundService(intent))
         }
 
         fun cancelMcp(context: Context, externalId: String) {

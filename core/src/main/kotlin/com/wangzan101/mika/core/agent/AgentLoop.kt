@@ -59,7 +59,10 @@ import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.ToolExecution
 import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.learn.replay.RouteMatcher
+import com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer
+import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.screen.map.ScreenMapStore
+import com.wangzan101.mika.core.screen.uistate.interfaces
 import com.wangzan101.mika.core.safety.verify.Verifier
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
@@ -598,8 +601,11 @@ class AgentLoop(
         private val track = StepTrack()
         private val eachLoop = EachLoopDetector()
         private val scrollLoop = ScrollLoopDetector()
-        private var consecutiveUnchangedClicks = 0
+        private var consecutiveUnchangedActions = 0
         private var visionCooldownSteps = 0
+        private var lastVisionSignature: String? = null
+        private var pendingVisionMessage: Message? = null
+        private var stepClickableNodes = 0
 
         private fun noteScrollLoop() {
             emit(RunEvent.State(now(), ScrollLoopDetector.SOURCE, "scrolls=" + ScrollLoopDetector.LIMIT))
@@ -648,6 +654,8 @@ class AgentLoop(
             if (executor.sensitiveCancelled) return TaskState.Cancelled
             if (executor.uiFuseTripped) pauseUiFuse(0)?.let { return it } else handleExplorationStop(0)?.let { return it }
             for (step in 1..maxSteps) {
+                stepClickableNodes = 0
+                caller.beginMeasuredStep()
                 try {
                     val end = runStep(step)
                     if (executor.sensitiveCancelled) return TaskState.Cancelled
@@ -658,7 +666,12 @@ class AgentLoop(
                     if (end != null) return end
                     handleExplorationStop(step)?.let { return it }
                 } finally {
-                    try { metrics.endStep() } catch (_: Exception) { }
+                    try {
+                        val sent = caller.finishMeasuredStep()
+                        metrics.setStepInfo(sent.imageCount > 0, sent.imageBytes, stepClickableNodes,
+                            sent.imageCount, sent.promptTokens, sent.completionTokens)
+                        metrics.endStep()
+                    } catch (_: Exception) { }
                 }
             }
             appendSteers(history, inbox)
@@ -723,10 +736,11 @@ class AgentLoop(
         }
 
         private suspend fun replayOpening() {
+            var handedOff = false
             // 0. 优先检索本地 SQLite 高置信度 safe_static 蒸馏轨迹进行 0-LLM 锚点回放
             if (distilledTrajectoryStore != null && safeReplayPort != null && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX)) {
-                val safeOutcome = runCatching {
-                    com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.replay(
+                val safeOutcome = try {
+                    SafeTrajectoryReplayer.replay(
                         goal = task,
                         store = distilledTrajectoryStore,
                         port = safeReplayPort,
@@ -735,11 +749,16 @@ class AgentLoop(
                         metrics = metrics,
                         clock = clock,
                     )
-                }.getOrNull()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
                 when (safeOutcome) {
-                    is com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.Outcome.Completed -> {
+                    is SafeTrajectoryReplayer.Outcome.Completed -> {
                         replayedTrajectoryId = safeOutcome.trajectory.id
-                        acted = true
+                        acted = safeOutcome.executedSteps > 0
+                        handedOff = true
                         emit(
                             RunEvent.State(
                                 now(),
@@ -748,14 +767,14 @@ class AgentLoop(
                             ),
                         )
                         history += ctx.notice(
-                            "safe_trajectory_replay",
-                            "Zero-LLM static trajectory replay completed ${safeOutcome.executedSteps} step(s) (id=${safeOutcome.trajectory.id}). " +
-                                "Current screen (${safeOutcome.landedPackage ?: "unknown"}): ${safeOutcome.screenSummary}. " +
-                                "Call phone_observe if needed, verify the current page, and finish the goal.",
+                            "replay_navigation_handoff",
+                            safeOutcome.handoff.toPromptJson() + "\nContinue from the current page. Do not restart or repeat the listed navigation. " +
+                                "Use the current page evidence and inspect only what remains necessary before reporting completion.",
                         )
                     }
-                    is com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.Outcome.Diverged -> {
+                    is SafeTrajectoryReplayer.Outcome.Diverged -> {
                         if (safeOutcome.executedSteps > 0) acted = true
+                        handedOff = true
                         track.markRecovery()
                         emit(
                             RunEvent.State(
@@ -765,12 +784,12 @@ class AgentLoop(
                             ),
                         )
                         history += ctx.notice(
-                            "safe_trajectory_replay",
-                            "Static trajectory replay aborted safely after ${safeOutcome.executedSteps} step(s) (${safeOutcome.reason}). " +
-                                "Current screen: ${safeOutcome.screenSummary}. Observe the current screen and continue via LLM.",
+                            "replay_navigation_handoff",
+                            safeOutcome.handoff.toPromptJson() + "\nContinue from the current page and the first unfinished step. " +
+                                "Do not restart, replay the listed actions, or retry the mismatched anchor without new evidence.",
                         )
                     }
-                    is com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.Outcome.RefusedUnsafe -> {
+                    is SafeTrajectoryReplayer.Outcome.RefusedUnsafe -> {
                         emit(
                             RunEvent.State(
                                 now(),
@@ -782,6 +801,7 @@ class AgentLoop(
                     else -> Unit
                 }
             }
+            if (handedOff) return
             // 第一次模型调用之前:有合适的路线就先照着做,不调模型;做完或对不上都交还模型
             // 路线只记、只放手机上的做法:点名用网页的任务不回放
             if (!acted && flags.replay && replay != null && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX)) {
@@ -835,6 +855,10 @@ class AgentLoop(
             reportOpening()
             tools.manualControl?.awaitAutomatic()
             val controlVersion = tools.manualControl?.version
+            // Append after runtime state, which copies the last message to add its runtime part.
+            val incomingVision = pendingVisionMessage
+            pendingVisionMessage = null
+            incomingVision?.let { history.add(it) }
             val routed = try {
                 routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step), thinkingFor(step))
             } catch (e: CancellationException) {
@@ -873,6 +897,8 @@ class AgentLoop(
                     emit(RunEvent.State(now(), "model_wait_failed", "step=$step kind=${e::class.simpleName} tool_dispatched=false"))
                     return StopRules.modelFailed(e)
                 }
+            } finally {
+                if (incomingVision != null) history.removeAll { it === incomingVision }
             }
             if (routed == null) {
                 if (keepInterrupted(history, inbox, step)) onSteersConsumed(step)
@@ -948,23 +974,9 @@ class AgentLoop(
             }
             truncatedCallTurns = 0
             return if (first == null) {
-                try {
-                    metrics.setStepInfo(
-                        sentImage = false,
-                        imageBytes = 0,
-                        clickableNodes = 0,
-                        historyImages = history.sumOf { m -> m.parts.count { it is Part.Image } },
-                        promptTokens = reply.usage?.inputTokens ?: 0,
-                        completionTokens = reply.usage?.outputTokens ?: 0,
-                    )
-                } catch (_: Exception) { }
                 handleAnswer(step, calls, text, reply.stopReason, used.name, thinkingChars, ::recordReply)
             } else {
-                handleTool(
-                    step, calls, first, reason, narration, ::recordReply,
-                    promptTokens = reply.usage?.inputTokens ?: 0,
-                    completionTokens = reply.usage?.outputTokens ?: 0,
-                )
+                handleTool(step, calls, first, reason, narration, ::recordReply)
             }
         }
 
@@ -1063,8 +1075,6 @@ class AgentLoop(
             reason: String?,
             narration: String?,
             recordReply: (String?) -> Unit,
-            promptTokens: Int = 0,
-            completionTokens: Int = 0,
         ): TaskState? {
             emptyNudged = false
             leakNudged = false
@@ -1184,6 +1194,7 @@ class AgentLoop(
                 is ActionOutcome.Ran -> action
             }
             val exec = ran.exec
+            stepClickableNodes = ran.seen?.elements?.count { it.clickable } ?: 0
             try {
                 metrics.markAction(ran.durationMs)
                 val waiter = settledWaiter
@@ -1195,14 +1206,6 @@ class AgentLoop(
                     }
                 } else 0L
                 metrics.markWait(waitedMs)
-                metrics.setStepInfo(
-                    sentImage = ran.picture != null,
-                    imageBytes = ran.picture?.size ?: 0,
-                    clickableNodes = ran.seen?.elements?.count { it.clickable } ?: 0,
-                    historyImages = history.sumOf { m -> m.parts.count { it is Part.Image } },
-                    promptTokens = promptTokens,
-                    completionTokens = completionTokens,
-                )
             } catch (_: Exception) { }
             if (scrollLoop.feed(verb, exec)) noteScrollLoop()
             val noNewData = newData.after(verb, exec)
@@ -1271,52 +1274,12 @@ class AgentLoop(
                 return end
             }
 
-            if (verb == Verb.Tap) {
-                if (exec.changed == false) consecutiveUnchangedClicks++ else if (exec.changed == true) consecutiveUnchangedClicks = 0
-            } else if (exec.changed == true) {
-                consecutiveUnchangedClicks = 0
-            }
-            val openedElsewhere = errCode == "opened_elsewhere" ||
-                (exec.content["hint"] as? JsonPrimitive)?.contentOrNull?.contains("opened_elsewhere", ignoreCase = true) == true
-            val interactiveNodes = ran.seen?.elements?.count { it.clickable || it.editable } ?: -1
-            val visionDecision = if (interactiveNodes >= 0 || openedElsewhere || consecutiveUnchangedClicks >= 2) {
-                VisionOnDemandPolicy.evaluate(
-                    VisionOnDemandPolicy.Signals(
-                        interactiveNodeCount = if (interactiveNodes >= 0) interactiveNodes else 99,
-                        hasNonEmptyApp = !ran.seen?.packageName.isNullOrBlank(),
-                        consecutiveUnchangedClicks = consecutiveUnchangedClicks,
-                        openedElsewhere = openedElsewhere,
-                        goalText = task,
-                        visionCooldownSteps = visionCooldownSteps,
-                    ),
-                )
-            } else {
-                VisionOnDemandPolicy.Decision(false, VisionOnDemandPolicy.TriggerReason.NONE)
-            }
-            if (!visionDecision.shouldAttachScreenshot && visionCooldownSteps > 0) {
-                visionCooldownSteps--
-            }
-
             if (exec.images.isNotEmpty()) {
                 // 读到的图片文件不是屏幕画面,不带 screenshotId
                 history += Message(Role.User, listOf(Part.Text(NoticePolicy.imageNote(verb, offScreen))) +
                     exec.images.mapIndexed { i, img -> tools.modelImage(img, if (offScreen) null else exec.imageIds.getOrNull(i)) }, Author.Mika)
-            } else if (visionDecision.shouldAttachScreenshot && picture != null && tools.seesImages) {
-                emit(
-                    RunEvent.State(
-                        now(),
-                        "vision_on_demand_triggered",
-                        "reason=${visionDecision.reason.name} nodes=$interactiveNodes unchanged=$consecutiveUnchangedClicks",
-                    ),
-                )
-                history += Message(
-                    Role.User,
-                    listOf(
-                        Part.Text("[vision_on_demand:${visionDecision.reason.name}] Attached compressed screenshot for visual disambiguation."),
-                        tools.modelImage(picture, shotId),
-                    ),
-                    Author.Mika,
-                )
+            } else if (!isError && tools.index[first.name]?.capability == "phone") {
+                offerPhoneVision(ran)
             }
             for (lookup in NoticePolicy.knowledgeAfter(verb, exec.place, !isError)) when (lookup) {
                 is KnowledgeLookup.App -> {
@@ -1334,6 +1297,33 @@ class AgentLoop(
             if (progress.plan.complete && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.Completed)
             if (noNewData && inbox?.hasSteers() != true) return finalTurn(task, history, offer.current, step + 1, labels, place, recorder, facts(), inbox, progress, Closeout.NoNewData)
             return null
+        }
+
+        private suspend fun offerPhoneVision(ran: ActionOutcome.Ran) {
+            when (ran.exec.changed) {
+                false -> consecutiveUnchangedActions++
+                true -> consecutiveUnchangedActions = 0
+                null -> Unit
+            }
+            val cooldown = visionCooldownSteps
+            if (cooldown > 0) visionCooldownSteps--
+            if (!tools.seesImages) return
+            val screen = tools.interfaces.onDemandPhoneSnapshot() ?: return
+            val signals = VisionOnDemandPolicy.signalsFor(screen, consecutiveUnchangedActions, latestWords.ifBlank { task }, cooldown)
+            val decision = VisionOnDemandPolicy.evaluate(signals)
+            if (!decision.shouldAttachScreenshot) return
+            val signature = SensitiveActionRules.signature(screen) ?: return
+            if (signature == lastVisionSignature) return
+            val frame = tools.interfaces.captureOnDemandPhoneFrame(screen) ?: return
+            lastVisionSignature = signature
+            emit(RunEvent.State(now(), "vision_on_demand_triggered",
+                "reason=${decision.reason.name} nodes=${signals.interactiveNodeCount} unchanged=$consecutiveUnchangedActions"))
+            pendingVisionMessage = Message(
+                Role.User,
+                listOf(Part.Text("[vision_on_demand:${decision.reason.name}] Current phone screen for visual disambiguation."),
+                    tools.modelImage(frame, null)),
+                Author.Mika,
+            )
         }
     }
 

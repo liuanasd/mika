@@ -403,6 +403,13 @@ internal class Interfaces(
     /** 此刻重新读最近操作的那块屏,不登记编号、不改模型手里的读屏;读不到为 null。 */
     suspend fun peek(): ScreenSnapshot? = session.peek()
 
+    internal fun onDemandPhoneSnapshot(): ScreenSnapshot? = session.takeIf {
+        it.usesOnDemandVision && !it.stale
+    }?.lastSnapshot
+
+    internal suspend fun captureOnDemandPhoneFrame(expected: ScreenSnapshot): ByteArray? =
+        session.takeIf { it.usesOnDemandVision }?.captureOnDemandFrame(expected)
+
     /** 等最近操作的那块屏稳定,最多 [timeoutMs];读不到状态也照常返回。 */
     override suspend fun settle(timeoutMs: Long) {
         screenAttempt { session.screen.waitStable(timeoutMs) }

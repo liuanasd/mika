@@ -17,7 +17,7 @@ private const val DEFAULT_MAX_ELEMENTS = 200
  * 没有 base、[baseVisible] 为假(模型已看不到差异要依赖的读屏)、前台 App 变了、或差异文字超过全量的一半时发全量:
  * `{"snapshotId","currentApp","full":true,"elements":[…],"truncated"}`。
  * 差异按两屏的完整元素列表算,输出时 added/changed 合计不超过 [maxElements] 个,超出的标 truncated。
- * 手机快照有窗口树时,全量结果带 tree,差异结果带 treeChanges;调用方给手机传完整元素数。
+ * 手机的精简窗口结构变化时发送替换后的 tree。其它输入使用原有 treeChanges 路径。
  */
 object InterfaceUpdate {
     fun between(
@@ -32,6 +32,7 @@ object InterfaceUpdate {
         } else {
             ScreenJson.elements(current.screen, Int.MAX_VALUE)
         }
+        val compactTree by lazy { UiTreeJson.compactWindows(current.screen, visibleElements = all) }
         fun full() = buildJsonObject {
             put("snapshotId", current.snapshotId)
             put("currentApp", current.port.packageName)
@@ -40,13 +41,15 @@ object InterfaceUpdate {
             put("elements", if (compact) all else JsonArray(all.take(maxElements)))
             put("truncated", if (compact) compactOmitted > 0 else all.size > maxElements)
             if (current.screen.windows.isNotEmpty()) {
-                put("tree", if (compact) UiTreeJson.compactWindows(current.screen) else UiTreeJson.windows(current.screen))
+                if (compact) {
+                    if (compactTree.isNotEmpty()) put("tree", compactTree)
+                } else put("tree", UiTreeJson.windows(current.screen))
             }
         }
         if (base == null || !baseVisible || base.port.packageName != current.port.packageName) return full()
         if (current.screen.windows.isNotEmpty() && !UiTreeJson.sameWindows(base.screen, current.screen)) return full()
-        val before = (if (compact) ScreenJson.elementsCompact(base.screen, maxElements) else ScreenJson.elements(base.screen, Int.MAX_VALUE))
-            .first.associateBy(::ref)
+        val beforeElements = (if (compact) ScreenJson.elementsCompact(base.screen, maxElements) else ScreenJson.elements(base.screen, Int.MAX_VALUE)).first
+        val before = beforeElements.associateBy(::ref)
         val now = all.associateBy(::ref)
         val added = all.filter { ref(it) !in before }
         val removed = before.filter { it.key !in now }.values.map { e ->
@@ -61,7 +64,7 @@ object InterfaceUpdate {
         }
         val diffChars = JsonArray(added).toString().length + JsonArray(removed).toString().length + JsonArray(changed).toString().length
         if (diffChars > all.toString().length * MAX_DIFF_RATIO) return full()
-        val treeChanges = if (current.screen.windows.isEmpty()) null else UiTreeJson.changes(base.screen, current.screen)
+        val treeChanges = if (compact || current.screen.windows.isEmpty()) null else UiTreeJson.changes(base.screen, current.screen)
         if (treeChanges != null && treeChanges.toString().length > UiTreeJson.windows(current.screen).toString().length * MAX_DIFF_RATIO) return full()
         val shownAdded = added.take(maxElements)
         val shownChanged = changed.take((maxElements - shownAdded.size).coerceAtLeast(0))
@@ -77,6 +80,8 @@ object InterfaceUpdate {
             put("unchanged", all.size - added.size - changed.size)
             if (shownAdded.size + shownChanged.size < added.size + changed.size) put("truncated", true)
             treeChanges?.let { put("treeChanges", it) }
+            if (compact && (base.screen.windows.isNotEmpty() || current.screen.windows.isNotEmpty()) &&
+                compactTree != UiTreeJson.compactWindows(base.screen, visibleElements = beforeElements)) put("tree", compactTree)
         }
     }
 

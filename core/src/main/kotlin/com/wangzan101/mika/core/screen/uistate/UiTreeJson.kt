@@ -5,6 +5,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /** 给模型看的手机窗口层级;节点只留结构与状态位(role/ref/children/交互态),文字、位置、resourceId 都在 elements 里按 ref 对应,省去重复序列化。 */
@@ -37,9 +39,10 @@ object UiTreeJson {
      * 2. Collapses redundant pass-through layout wrappers.
      * 3. Enforces [maxChars] (default 1500 chars) by progressively trimming deeper/lower-priority branches.
      */
-    fun compactWindows(s: ScreenSnapshot, maxChars: Int = MAX_TREE_CHARS): JsonArray {
+    fun compactWindows(s: ScreenSnapshot, maxChars: Int = MAX_TREE_CHARS, visibleElements: JsonArray? = null): JsonArray {
+        val visibleRefs = visibleElements?.mapNotNullTo(HashSet()) { it.jsonObject["ref"]?.jsonPrimitive?.content }
         val prunedWindows = s.windows.mapNotNull { w ->
-            val nodes = w.nodes.flatMap(::prune)
+            val nodes = w.nodes.flatMap { prune(it, visibleRefs) }
             if (nodes.isEmpty() && w.title.isNullOrBlank()) null else w.copy(nodes = nodes)
         }
         if (prunedWindows.isEmpty()) return JsonArray(emptyList())
@@ -75,39 +78,35 @@ object UiTreeJson {
 
         val topWin = prunedWindows.first()
         val kept = mutableListOf<JsonObject>()
-        var budget = (maxChars - 120).coerceAtLeast(100)
+        val envelope = buildJsonObject {
+            put("id", topWin.id)
+            put("type", topWin.type)
+            topWin.packageName?.let { put("packageName", it) }
+            put("truncated", true)
+            put("nodes", JsonArray(emptyList()))
+        }
+        var budget = maxChars - envelope.toString().length - 2
+        if (budget < 0) return JsonArray(emptyList())
         for (item in flat) {
-            val cost = item.toString().length + 1
-            if (cost > budget) break
+            val cost = item.toString().length + if (kept.isEmpty()) 0 else 1
+            if (cost > budget) continue
             kept += item
             budget -= cost
         }
-        return buildJsonArray {
-            add(buildJsonObject {
-                put("id", topWin.id)
-                put("type", topWin.type)
-                topWin.packageName?.let { put("packageName", it) }
-                put("truncated", true)
-                put("nodes", JsonArray(kept))
-            })
-        }
+        return JsonArray(listOf(JsonObject(envelope + ("nodes" to JsonArray(kept)))))
     }
 
-    internal fun prune(n: UiTreeNode): List<UiTreeNode> {
-        val children = n.children.flatMap(::prune)
+    internal fun prune(n: UiTreeNode, visibleRefs: Set<String>? = null): List<UiTreeNode> {
+        val children = n.children.flatMap { prune(it, visibleRefs) }
         val hasBounds = n.bounds.size == 4 && n.bounds[2] > n.bounds[0] && n.bounds[3] > n.bounds[1]
-        val hasText = !n.text.isNullOrBlank() || !n.description.isNullOrBlank() || !n.hintText.isNullOrBlank()
+        val ref = n.ref?.takeIf { visibleRefs == null || it in visibleRefs }
         val interactive = isInteractive(n)
-        val meaningful = hasBounds && (n.ref != null || hasText || interactive)
-        if (!meaningful) {
-            // Pure empty container: drop if leaf, collapse children upward if pass-through wrapper.
-            return children
-        }
-        // Collapse non-interactive, unreferenced layout wrappers that only wrap children.
-        if (n.ref == null && !interactive && !hasText && n.role in WRAPPER_ROLES) {
-            return children
-        }
-        return listOf(n.copy(children = children))
+        val semanticRole = n.role.substringAfterLast('.') !in WRAPPER_ROLES
+        val semanticText = n.ref == null && semanticRole &&
+            (!n.text.isNullOrBlank() || !n.description.isNullOrBlank() || !n.hintText.isNullOrBlank())
+        val grouping = children.size > 1 && semanticRole
+        if (!hasBounds || (ref == null && !interactive && !semanticText && !grouping)) return children
+        return listOf(n.copy(ref = ref, children = children))
     }
 
     private fun isInteractive(n: UiTreeNode): Boolean =

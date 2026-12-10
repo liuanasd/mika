@@ -289,6 +289,8 @@ class AndroidScreen(
 
     override val screenMode: String get() = if (mainScreenMode) "main" else "virtual"
 
+    internal fun releaseCaptureCache() = capture.invalidateMainFrameCache()
+
     /** 用户手动接管交回后强制失效旧截屏与旧节点编号缓存，保证下一轮先观测最新真实屏幕。 */
     fun invalidateAfterUserTakeover() {
         capture.invalidateMainFrameCache()

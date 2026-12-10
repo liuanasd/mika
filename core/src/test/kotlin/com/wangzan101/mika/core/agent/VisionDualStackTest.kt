@@ -10,6 +10,9 @@ import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
+import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.uistate.UiElement
+import com.wangzan101.mika.core.screen.uistate.UiStates
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -32,7 +35,6 @@ class VisionDualStackTest {
                 interactiveNodeCount = 14,
                 hasNonEmptyApp = true,
                 consecutiveUnchangedClicks = 0,
-                openedElsewhere = false,
                 goalText = "打开系统设置并查看显示选项",
             ),
         )
@@ -47,7 +49,6 @@ class VisionDualStackTest {
                 interactiveNodeCount = 1,
                 hasNonEmptyApp = true,
                 consecutiveUnchangedClicks = 0,
-                openedElsewhere = false,
                 goalText = "进入设置页",
             ),
         )
@@ -59,38 +60,52 @@ class VisionDualStackTest {
                 interactiveNodeCount = 12,
                 hasNonEmptyApp = true,
                 consecutiveUnchangedClicks = 2,
-                openedElsewhere = false,
                 goalText = "继续导航",
             ),
         )
         assertTrue(stuck.shouldAttachScreenshot)
         assertEquals(VisionOnDemandPolicy.TriggerReason.STUCK_NO_CHANGE, stuck.reason)
 
-        val elsewhere = VisionOnDemandPolicy.evaluate(
+        val oneUnchanged = VisionOnDemandPolicy.evaluate(
             VisionOnDemandPolicy.Signals(
                 interactiveNodeCount = 12,
                 hasNonEmptyApp = true,
-                consecutiveUnchangedClicks = 0,
-                openedElsewhere = true,
+                consecutiveUnchangedClicks = 1,
                 goalText = "打开设置",
             ),
         )
-        assertTrue(elsewhere.shouldAttachScreenshot)
-        assertEquals(VisionOnDemandPolicy.TriggerReason.OPENED_ELSEWHERE, elsewhere.reason)
+        assertFalse(oneUnchanged.shouldAttachScreenshot)
 
-        val explicit = VisionOnDemandPolicy.evaluate(
-            VisionOnDemandPolicy.Signals(
+        val explicit = VisionOnDemandPolicy.Signals(
                 interactiveNodeCount = 20,
                 hasNonEmptyApp = true,
                 consecutiveUnchangedClicks = 0,
-                openedElsewhere = false,
                 goalText = "请看图确认当前页面的图标样式",
-                visionCooldownSteps = 2,
-            ),
         )
-        assertTrue(explicit.shouldAttachScreenshot)
-        assertEquals(VisionOnDemandPolicy.TriggerReason.EXPLICIT_VISUAL_REQUEST, explicit.reason)
+        assertEquals(VisionOnDemandPolicy.TriggerReason.EXPLICIT_VISUAL_REQUEST, VisionOnDemandPolicy.evaluate(explicit).reason)
+        assertFalse(VisionOnDemandPolicy.evaluate(explicit.copy(visionCooldownSteps = 2)).shouldAttachScreenshot)
     }
+
+    @Test
+    fun signalsDistinguishUsableControlsFromOpaqueOrDisabledContainers() {
+        val controls = listOf(
+            node("@e1", "Button", "Display"), node("@e2", "Button", "Sound"),
+            node("@e3", "android.webkit.WebView", "Content"), node("@e4", "android.view.SurfaceView", "Preview"),
+            node("@e5", "Button", "Unavailable").copy(states = setOf(UiStates.DISABLED)),
+            node("@e6", "android.view.View", ""),
+        )
+        val screen = ScreenSnapshot("p1", "com.android.settings", controls, 720, 1600)
+        val all = VisionOnDemandPolicy.signalsFor(screen, 0, "打开显示设置", 0)
+        assertEquals(2, all.interactiveNodeCount)
+        assertFalse(VisionOnDemandPolicy.evaluate(all).shouldAttachScreenshot)
+        val opaque = VisionOnDemandPolicy.signalsFor(screen.copy(elements = controls.drop(2)), 0, "打开显示设置", 0)
+        assertEquals(0, opaque.interactiveNodeCount)
+        assertEquals(VisionOnDemandPolicy.TriggerReason.SPARSE_A11Y_TREE, VisionOnDemandPolicy.evaluate(opaque).reason)
+    }
+
+    private fun node(ref: String, role: String, name: String) = UiElement(
+        ref, role, name, 50, 50, listOf(0, 0, 100, 100), null, true, false, false,
+    )
 
     @Test
     fun visionRateLimitDegradesGracefullyToTextWithoutAborting() {

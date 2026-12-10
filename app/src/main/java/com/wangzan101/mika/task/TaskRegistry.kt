@@ -1,6 +1,7 @@
 package com.wangzan101.mika.task
 
 import com.wangzan101.mika.core.run.ChannelPeer
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
 import com.wangzan101.mika.core.run.MemoryRunStore
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunPhase
@@ -18,6 +19,7 @@ sealed interface StartResult<out R> {
     data object DuplicateFollowUp : StartResult<Nothing>
     /** 这个对话已经有任务(在跑或在排队):照 M1 规则不收,由对话自己排队。 */
     data object AlreadyRunningInConversation : StartResult<Nothing>
+    data object DeviceBusy : StartResult<Nothing>
 }
 
 /**
@@ -39,10 +41,12 @@ class TaskCenter<R : Any>(
     private val resolveWorkspace: (String) -> String = { it },
     /** 手机座位数,每次现读;在 [PhoneSeats] 的锁里调用,必须便宜、不拿别的锁。 */
     seatCount: () -> Int = { 1 },
+    private val admission: DeviceTaskAdmission? = null,
     private val create: (conversationId: String, goal: String) -> R,
 ) {
     private val running = mutableListOf<R>()
     private val queued = mutableListOf<R>()
+    private val admissionTickets = mutableMapOf<String, String>()
     /** 同时操作手机的名额,按任务编号([keyOf])占;任务收尾时在 [onEnded] 里放掉。 */
     val seats = PhoneSeats(seatCount)
     /** 迁移中的调用方继续从这里拿资源，实际所有权归 [resources]。 */
@@ -52,13 +56,28 @@ class TaskCenter<R : Any>(
     @Synchronized
     fun tryStart(conversationId: String, goal: String, queueInConversation: Boolean = false,
         channelPeer: ChannelPeer? = null, channelMessageId: String? = null,
-        followUp: QueuedFollowUp? = null): StartResult<R> {
+        followUp: QueuedFollowUp? = null, reservation: String? = null): StartResult<R> {
         if (channelMessageId != null && store.all().any {
             it.channelMessageId == channelMessageId && it.channelPeer == channelPeer
         }) return StartResult.DuplicateChannelMessage
         if (followUp != null && store.all().any { it.followUpId == followUp.id }) {
             followUps.remove(followUp.id)
             return StartResult.DuplicateFollowUp
+        }
+        if (admission != null) {
+            val ticket = admission.claim(reservation) ?: return StartResult.DeviceBusy
+            try {
+                val run = create(conversationId, goal)
+                val key = keyOf(run)
+                store.save(StoredRun(RunId(key), conversationId, goal, RunPhase.Preparing,
+                    channelPeer = channelPeer, channelMessageId = channelMessageId, followUpId = followUp?.id))
+                admissionTickets[key] = ticket
+                running += run
+                return StartResult.Started(run)
+            } catch (failure: Throwable) {
+                admission.finish(ticket)
+                throw failure
+            }
         }
         val workspace = resolveWorkspace(conversationId)
         val sameConversation = byConversation(conversationId) != null
@@ -139,6 +158,7 @@ class TaskCenter<R : Any>(
         running.removeAll { it === run }
         resources.releaseOwner(keyOf(run))
         seats.release(keyOf(run))
+        admissionTickets.remove(keyOf(run))?.let { admission?.finish(it) }
         val started = mutableListOf<R>()
         while (queued.isNotEmpty() && running.size < limit().max) {
             val index = queued.indexOfFirst { candidate ->
@@ -201,6 +221,7 @@ class TaskCenter<R : Any>(
 
     /** 这个对话的下一件;只取一件,所在对话没有任务时才取。 */
     @Synchronized fun takeReady(conversationId: String? = null): List<QueuedFollowUp> {
+        if (admission?.isBusy() == true) return emptyList()
         val started = store.all().mapNotNull { it.followUpId }.toSet()
         started.forEach(followUps::remove)
         return followUps.claimNext({ byConversation(it) == null }, conversationId) { it.id in started }

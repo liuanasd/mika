@@ -1,9 +1,15 @@
 package com.wangzan101.mika.core.learn.replay
 
+import com.wangzan101.mika.core.agent.AgentLoop
+import com.wangzan101.mika.core.agent.FakeModel
 import com.wangzan101.mika.core.agent.StepMetricsRecorder
 import com.wangzan101.mika.core.agent.UiSettledWaiter
+import com.wangzan101.mika.core.assembly.toolDispatcher
+import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.screen.uistate.UiElement
+import com.wangzan101.mika.core.testing.answerReply
+import com.wangzan101.mika.core.tool.FakeScreen
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -143,6 +149,9 @@ class SafeTrajectoryReplayTest {
         assertEquals(2, completed.executedSteps) // entry launch + 1 static tap
         assertEquals("com.android.settings", launchedPkg)
         assertEquals(listOf("e1@snap-1"), tapped)
+        assertEquals(listOf("phone_launch_app", "phone_tap"), completed.handoff.executed.map { it.action })
+        assertEquals("com.android.settings:id/display", completed.handoff.executed.last().target)
+        assertEquals("com.android.settings", completed.handoff.observedPackage)
 
         val summary = metrics.summary("打开系统设置进入显示设置")
         assertTrue(summary.contains("\"replay_steps\":2"))
@@ -214,6 +223,57 @@ class SafeTrajectoryReplayTest {
         val diverged = outcome as SafeTrajectoryReplayer.Outcome.Diverged
         assertTrue(diverged.reason.contains("anchor_mismatch"))
         assertEquals(1, store.listAll().first().failCount)
+    }
+
+    @Test
+    fun firstLlmRequestReceivesCompletedOrInterruptedNavigationWithoutRetriedActions() = runBlocking {
+        val goal = "进入设备信息页"
+        val pkg = "com.android.settings"
+        val resource = "$pkg:id/device_info"
+        val trajectory = DistilledTrajectory(
+            id = "settings-route", normalizedIntent = SafeTrajectoryDistiller.normalizeIntent(goal), entryPackage = pkg,
+            stepsJson = DistilledTrajectory.encodeSteps(listOf(
+                DistilledStep("phone_tap", "tap", resource, "Device info", expectedPackage = pkg),
+            )),
+        )
+        for (anchorMatches in listOf(true, false)) {
+            val actions = mutableListOf<String>()
+            val store = InMemoryDistilledTrajectoryStore().apply { upsert(trajectory) }
+            val port = object : SafeTrajectoryReplayer.ReplayPort {
+                override suspend fun openIntent(action: String?, uri: String?, packageName: String?) = error("unexpected intent")
+                override suspend fun launchPackage(packageName: String): Boolean { actions += "launch"; return true }
+                override suspend fun tapElement(ref: String, snapshotId: String): Boolean { actions += "tap"; return true }
+                override suspend fun back() = error("unexpected back")
+                override suspend fun snapshot(): ScreenSnapshot {
+                    val label = when {
+                        "tap" in actions -> "Device information"
+                        anchorMatches -> "Device info"
+                        else -> "System settings"
+                    }
+                    val id = if (anchorMatches && "tap" !in actions) resource else null
+                    return ScreenSnapshot("device", pkg, listOf(UiElement(
+                        "@e1", "Button", label, 100, 100, listOf(0, 0, 200, 200), id,
+                        clickable = true, editable = false, scrollable = false,
+                    )), 720, 1600)
+                }
+            }
+            val model = FakeModel(answerReply("已读取当前页面。"))
+            AgentLoop(model, toolDispatcher(FakeScreen()), "BASE", distilledTrajectoryStore = store, safeReplayPort = port).run(goal)
+            val prompt = model.requests.first().flatMap { it.parts }.filterIsInstance<Part.Text>().joinToString("\n") { it.text }
+            assertTrue(prompt, prompt.contains("replay_navigation_handoff"))
+            assertTrue(prompt, prompt.contains("\"action\":\"phone_launch_app\""))
+            if (anchorMatches) {
+                assertEquals(listOf("launch", "tap"), actions)
+                assertTrue(prompt, prompt.contains("\"status\":\"navigation_completed\""))
+                assertTrue(prompt, prompt.contains("\"target\":\"$resource\""))
+                assertTrue(prompt, prompt.contains("Device information"))
+            } else {
+                assertEquals(listOf("launch"), actions)
+                assertTrue(prompt, prompt.contains("\"status\":\"navigation_interrupted\""))
+                assertTrue(prompt, prompt.contains("\"next_unfinished_step\":2"))
+                assertTrue(prompt, prompt.contains("System settings"))
+            }
+        }
     }
 
     @Test

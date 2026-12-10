@@ -2,6 +2,7 @@ package com.wangzan101.mika.task
 
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.ChannelPeer
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
 import com.wangzan101.mika.core.run.RunPhase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +22,21 @@ class TaskRegistryTest {
 
     private var limit = ParallelLimit(2, null)
     private val registry = TaskRegistry({ limit }, { it.conversationId }, { it.key }) { c, g -> Run(c, g) }
+
+    @Test fun singleDeviceAdmissionHoldsAcrossPauseAndRejectsNewTasksWithoutQueueing() {
+        val gate = DeviceTaskAdmission()
+        val center = TaskCenter({ limit }, { it.conversationId }, { it.key }, admission = gate) { c, g -> Run(c, g) }
+        val reservation = checkNotNull(gate.reserve())
+        assertSame(StartResult.DeviceBusy, center.tryStart("local", "pending dispatch race"))
+        val first = center.tryStart("remote", "first", reservation = reservation) as StartResult.Started
+        gate.releaseReservation(reservation)
+        center.markRunning(first.run)
+        assertSame(StartResult.DeviceBusy, center.tryStart("remote", "second"))
+        assertSame(StartResult.DeviceBusy, center.tryStart("local", "scheduled", queueInConversation = true))
+        assertTrue(center.queued().isEmpty())
+        center.onEnded(first.run)
+        assertTrue(center.tryStart("local", "after teardown") is StartResult.Started)
+    }
 
     @Test fun secondConversationStartsWhenLimitTwo() {
         val a = registry.tryStart("a", "设置版本号")

@@ -22,6 +22,7 @@ import com.wangzan101.mika.core.remote.RunRecordExport
 import com.wangzan101.mika.core.remote.StartOutcome
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.run.Attendance
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
 import com.wangzan101.mika.core.run.RunEventBus
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunOrigin
@@ -99,29 +100,50 @@ class RemoteTaskHub(
         return synchronized(fileStartLock) {
             receipts.findFileRequest(id, conversation, request, owner)?.let { return synchronized(this) { current(it) } }
             val target = conversation ?: RemoteTaskService.newConversation()
-            access.uploads.consume(attachments) { uploads ->
-                access.start(target, goal, uploads) { withPaths ->
-                    launch(owner, id, withPaths, conversation, Attendance.Reachable, request, target)
+            val reservation = reserveDevice()
+            try {
+                access.uploads.consume(attachments) { uploads ->
+                    access.start(target, goal, uploads) { withPaths ->
+                        launch(owner, id, withPaths, conversation, Attendance.Reachable, request, target, reservation)
+                    }
                 }
+            } catch (failure: Throwable) {
+                TaskService.releaseStartReservation(reservation)
+                throw failure
             }
         }
     }
 
     @Synchronized private fun launch(owner: String?, id: String, goal: String, conversation: String?, attendance: Attendance,
-        fileRequest: String? = null, target: String? = conversation): RemoteTask {
+        fileRequest: String? = null, target: String? = conversation, reserved: String? = null): RemoteTask {
         if (owner != null && conversation != null && !receipts.conversationAvailable(conversation, owner))
             throw RemoteTaskError.General(RemoteTaskError.Code.NOT_FOUND, "Conversation not found")
-        receipts.find(id, goal, conversation, fileRequest, owner)?.let { return current(it) }
+        receipts.find(id, goal, conversation, fileRequest, owner)?.let {
+            reserved?.let { TaskService.releaseStartReservation(it) }
+            return current(it)
+        }
         refuseWhilePaused()
+        val reservation = reserved ?: reserveDevice()
         val task = RemoteTask(id, target ?: RemoteTaskService.newConversation(), goal, clock(), null, owner = owner)
-        receipts.insert(task, newChat = conversation == null, fileRequest = fileRequest)
-        try { TaskService.startMcp(context, goal, task.conversation, id, attendance) }
-        catch (e: Exception) {
-            receipts.finish(id, TaskState.Failed("Mika could not start the task on the phone.", FailKind.Environment), emptyList())
-            throw e
+        var enqueued = false
+        try {
+            receipts.insert(task, newChat = conversation == null, fileRequest = fileRequest)
+            try {
+                TaskService.startMcp(context, goal, task.conversation, id, attendance, reservation)
+                enqueued = true
+            } catch (e: Exception) {
+                receipts.finish(id, TaskState.Failed("Mika could not start the task on the phone.", FailKind.Environment), emptyList())
+                throw e
+            }
+        } finally {
+            if (!enqueued) TaskService.releaseStartReservation(reservation)
         }
         return task
     }
+
+    private fun reserveDevice(): String = TaskService.reserveStart() ?: throw RemoteTaskError.General(
+        RemoteTaskError.Code.DEVICE_BUSY, DeviceTaskAdmission.BUSY_MESSAGE,
+    )
 
     /** 用户在手机上暂停了 Mika:不记回执、不排队,明确拒绝;恢复后要电脑重新发。 */
     private fun refuseWhilePaused() = pause.refuseRemote()

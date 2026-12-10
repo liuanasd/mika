@@ -10,19 +10,40 @@ import kotlin.coroutines.resume
  * [start] 负责发起;它拿到的 [complete] 返回 false 表示已经不等了(过了时限,或协程被取消),调用方据此收拾迟到的结果。
  * 协程被取消时照常以取消结束,不等到时限。纯逻辑,不碰安卓类,测试里用虚拟时钟。
  */
-internal suspend fun <T> awaitSystemCallback(timeoutMs: Long, start: (complete: (T) -> Boolean) -> Unit): T? =
-    withTimeoutOrNull(timeoutMs) {
-        suspendCancellableCoroutine { cont ->
-            start { value ->
-                if (cont.isActive) {
-                    cont.resume(value)
-                    true
-                } else {
-                    false
+internal suspend fun <T : Any> awaitSystemCallback(
+    timeoutMs: Long,
+    onUndelivered: (T) -> Unit = {},
+    start: (complete: (T) -> Boolean) -> Unit,
+): T? {
+    val ownership = Any()
+    var pending: T? = null
+    var closed = false
+    var delivered: T? = null
+    try {
+        delivered = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                start { value ->
+                    val accepted = synchronized(ownership) {
+                        if (closed || pending != null || !cont.isActive) false
+                        else {
+                            pending = value
+                            true
+                        }
+                    }
+                    if (accepted) cont.resume(value)
+                    accepted
                 }
             }
         }
+        return delivered
+    } finally {
+        val unused = synchronized(ownership) {
+            closed = true
+            pending.also { pending = null }
+        }
+        if (delivered == null && unused != null) onUndelivered(unused)
     }
+}
 
 /** 系统本来就该回话的时刻之外多留的余量:通知跑在服务的主线程上,界面卡顿时会拖后。 */
 internal const val SYSTEM_CALLBACK_GRACE_MS = 5_000L

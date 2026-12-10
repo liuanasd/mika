@@ -28,6 +28,7 @@ internal object PhoneOcr {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
+    /** Takes ownership of the bitmap until both native recognizers have finished. */
     suspend fun read(bitmap: Bitmap, rotationDegrees: Int = 0): List<VisibleTextLine> {
         val recognizers = try { listOf(chinese, latin) } catch (e: Exception) {
             bitmap.recycle()
@@ -43,6 +44,10 @@ internal object PhoneOcr {
             throw e
         }
         return suspendCancellableCoroutine { continuation ->
+            if (!continuation.isActive) {
+                bitmap.recycle()
+                return@suspendCancellableCoroutine
+            }
             val remaining = AtomicInteger(recognizers.size)
             val succeeded = AtomicInteger(0)
             val lines = Collections.synchronizedList(mutableListOf<VisibleTextLine>())

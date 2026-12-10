@@ -10,6 +10,7 @@ import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.run.record.RunSink
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.screen.vision.OnDemandVisionRuntime
 import com.wangzan101.mika.core.testing.ScriptedScreen
 import com.wangzan101.mika.core.testing.Screen
 import com.wangzan101.mika.core.testing.answerReply
@@ -145,5 +146,34 @@ class AgentLoopMetricsTest {
         assertEquals(1, lines.size)
         val summary = recorder.summary("看看装了什么")
         assertTrue(summary.contains("\"total_steps\":1"))
+    }
+
+    @Test
+    fun onDemandFrameIsBoundAndSentOnceAndNeverCountedAsLocalPlayback() = runTest {
+        val lines = mutableListOf<String>()
+        val metrics = StepMetricsRecorder(onLine = { lines.add(it) })
+        var captures = 0
+        val page = ScreenSnapshot("s1", "com.android.settings", listOf(
+            button("@e1", "Display"), button("@e2", "Sound"), button("@e3", "Notifications"),
+        ), 720, 1600)
+        val screen = object : ScreenPort by FakeScreen() {
+            override suspend fun snapshot() = page
+            override suspend fun peek() = page
+            override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray {
+                assertEquals(page.packageName, expected.packageName)
+                captures++
+                return byteArrayOf(1, 2, 3)
+            }
+        }
+        val model = FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), finish())
+        val seeing = object : ChatModel by model { override val capabilities = model.capabilities.copy(vision = true) }
+        val runtime = OnDemandVisionRuntime({ _, _ -> error("unexpected visual lookup") }, { _, _, _ -> null })
+        val dispatcher = toolDispatcher(screen, visionEnabled = true, recordFrames = true, onDemandVision = runtime)
+        AgentLoop(seeing, dispatcher, "BASE", metrics = metrics).run("截图确认当前图标样式")
+
+        assertEquals(1, captures)
+        assertEquals(listOf(0, 1, 0), model.requests.map { history -> history.sumOf { m -> m.parts.count { it is Part.Image } } })
+        assertEquals(listOf(false, true, false), lines.map { it.contains("\"sent_image\":true") })
+        assertTrue(lines[1], lines[1].contains("\"image_bytes\":3"))
     }
 }

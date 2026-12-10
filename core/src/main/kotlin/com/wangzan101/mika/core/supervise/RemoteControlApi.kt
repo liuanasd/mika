@@ -3,6 +3,7 @@ package com.wangzan101.mika.core.supervise
 import com.wangzan101.mika.core.remote.HttpRequest
 import com.wangzan101.mika.core.remote.HttpResponse
 import com.wangzan101.mika.core.remote.RemoteTaskApi
+import com.wangzan101.mika.core.run.DeviceTaskAdmission
 import com.wangzan101.mika.core.run.record.Redactor
 import com.wangzan101.mika.core.safety.gate.PendingAction
 import java.util.Base64
@@ -486,8 +487,8 @@ class RemoteControlApi(
         method(req, "POST")
         val body = if (req.body.isEmpty()) buildJsonObject {} else parseBody(req, setOf("goal", "reason"))
         val snap = port.taskSnapshot(taskId) ?: throw ApiError(404, "task_not_found", "Task $taskId was not found")
-        if (snap.status in setOf("running", "starting", "queued", "paused", "waiting_for_answer", "waiting_on_phone")) {
-            throw ApiError(409, "old_attempt_active", "旧运行实例尚未停止，禁止重复启动新尝试")
+        if (snap.status in setOf("running", "starting", "queued", "paused", "paused_for_human", "waiting_for_answer", "waiting_on_phone")) {
+            throw ApiError(409, DeviceTaskAdmission.BUSY_CODE, DeviceTaskAdmission.BUSY_MESSAGE)
         }
         checkpoints.canRetry(taskId)?.let { reason ->
             throw ApiError(409, "retry_limit_reached", reason)
@@ -495,9 +496,9 @@ class RemoteControlApi(
         val customGoal = optString(body, "goal", 1_000)
         val cp = checkpoints.latestCheckpoint(taskId)
         val restartGoal = customGoal ?: cp?.resumeInstruction() ?: snap.goal
-        checkpoints.markRetryStarted(taskId)
         return when (val r = port.restartTask(taskId, restartGoal)) {
             is ControlStartResult.Started -> {
+                checkpoints.markRetryStarted(taskId)
                 events.emit(r.taskId, ControlEventType.TASK_STARTED, "recovering", "从检查点开启有限重试 (${checkpoints.retryRecord(taskId).attempts}/3)", r.snapshot.runId)
                 ok(buildJsonObject { put("ok", true); put("task_id", r.taskId); put("conversation_id", r.conversationId); put("task", taskDetailJson(r.snapshot, 0L)) }, 201)
             }
