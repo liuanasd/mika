@@ -186,9 +186,12 @@ func TestGoldenTrajectoryAdvice(t *testing.T) {
 	s := demoStore(t)
 	ctx := context.Background()
 	c := testRuleWF()
-	golden := func(id, wf, app, anchor, hint, st string, ver int, approved any) {
+	golden := func(id, wf, app, anchor, hint, st string, ver int, approved any, anchors ...string) {
 		t.Helper()
-		body, _ := json.Marshal(map[string]any{"kind": "trajectory_fragment", "hint": hint, "anchor_ids": []string{anchor}})
+		if len(anchors) == 0 {
+			anchors = []string{anchor}
+		}
+		body, _ := json.Marshal(map[string]any{"kind": "trajectory_fragment", "hint": hint, "anchor_ids": anchors})
 		if _, e := s.db.Exec(`INSERT INTO golden_trajectories(id,workflow_id,app_package,page_anchor,version,status,trajectory_json,approved_at) VALUES(?,?,?,?,?,?,?,?)`,
 			id, wf, app, anchor, ver, st, string(body), approved); e != nil {
 			t.Fatal(e)
@@ -222,14 +225,20 @@ func TestGoldenTrajectoryAdvice(t *testing.T) {
 		}
 	}
 
-	golden("g_active", c.ID, qaPkg, qaID, "正式黄金路径：先观察型号行。", "active", 2, 10)
+	stepA, stepB := qaID, qaPkg+":id/version"
+	golden("g_active", c.ID, qaPkg, qaID, "正式黄金路径：先观察型号行。", "active", 2, 10, stepA, stepB)
 	golden("g_dep", c.ID, qaPkg, qaID, "废弃轨迹", "deprecated", 3, 10)
 	golden("g_stale", c.ID, qaPkg, qaID, "过期轨迹", "stale", 4, 10)
+	wantSteps := "步骤顺序：" + stepA + " → " + stepB
 	for _, useCanary := range []bool{false, true} {
 		a := advice(useCanary)
 		if !strings.Contains(a, label+"正式黄金路径：先观察型号行。") {
 			t.Fatalf("active golden missing (useCanary=%v): %q", useCanary, a)
 		}
+		if !strings.Contains(a, wantSteps) {
+			t.Fatalf("ordered golden steps missing (useCanary=%v): %q", useCanary, a)
+		}
+		// Raw JSON key must not appear; only the readable step sequence is injected.
 		for _, bad := range []string{"候选轨迹不应注入", "废弃轨迹", "过期轨迹", "完成规格建议不应注入", `"anchor_ids"`} {
 			if strings.Contains(a, bad) {
 				t.Fatalf("%q injected (useCanary=%v): %q", bad, useCanary, a)
@@ -280,11 +289,59 @@ func TestGoldenTrajectoryAdvice(t *testing.T) {
 			t.Fatalf("safety hints missing under budget pressure (useCanary=%v): %q", useCanary, a)
 		}
 	}
-	// Safety lines outrank the golden line, so a golden that cannot fit is dropped whole.
+	// Under the 800-rune cap, drop golden before 避坑 and 避坑 before 异常.
 	scope := fwScope{"a", "b", false}
 	big := strings.Repeat("安", 380)
 	got := assembleAdvice(scope, []hintLine{{rank: 0, text: big}, {rank: 1, text: big}, {rank: 2, key: "golden", text: "黄金"}})
 	if strings.Contains(got, "黄金") || utf8.RuneCountInString(got) > adviceLimit {
 		t.Fatalf("cap/priority broken: %d", utf8.RuneCountInString(got))
+	}
+}
+
+func TestAdvicePriorityExceptionBeforePitfallBeforeGolden(t *testing.T) {
+	scope := fwScope{"org.example.qa", "org.example.qa:id/model", false}
+	exc := hintLine{rank: 0, priority: 1, key: "captcha", text: "异常线：停下交人工"}
+	pit := hintLine{rank: 1, priority: 10, key: "E1", text: "避坑线：stop_report"}
+	gold := hintLine{rank: 2, key: "golden", text: "黄金线：成功路径"}
+	got := assembleAdvice(scope, []hintLine{gold, pit, exc})
+	posExc := strings.Index(got, "异常线")
+	posPit := strings.Index(got, "避坑线")
+	posGold := strings.Index(got, "黄金线")
+	if posExc < 0 || posPit < 0 || posGold < 0 || !(posExc < posPit && posPit < posGold) {
+		t.Fatalf("order want 异常>避坑>黄金, got %q", got)
+	}
+	if !strings.HasPrefix(strings.TrimLeft(got, "\n"), "仅作导航提示") {
+		t.Fatalf("safety preamble must stay first: %q", got)
+	}
+
+	// Truncation must drop golden first, then 避坑, keeping 异常.
+	bigExc := hintLine{rank: 0, key: "captcha", text: strings.Repeat("异", 350)}
+	bigPit := hintLine{rank: 1, key: "E1", text: strings.Repeat("坑", 350)}
+	bigGold := hintLine{rank: 2, key: "golden", text: strings.Repeat("金", 350)}
+	trimmed := assembleAdvice(scope, []hintLine{bigGold, bigPit, bigExc})
+	if utf8.RuneCountInString(trimmed) > adviceLimit {
+		t.Fatalf("over cap: %d", utf8.RuneCountInString(trimmed))
+	}
+	if !strings.Contains(trimmed, "异") {
+		t.Fatalf("exception must survive truncation: %q", trimmed)
+	}
+	if strings.Contains(trimmed, "金") {
+		t.Fatalf("golden must drop before 避坑/异常: %q", trimmed)
+	}
+	// With two large bands, 避坑 may also drop; if present it must still follow 异常.
+	if strings.Contains(trimmed, "坑") {
+		if strings.Index(trimmed, "异") > strings.Index(trimmed, "坑") {
+			t.Fatalf("surviving 避坑 must remain after 异常: %q", trimmed)
+		}
+	}
+
+	// Force 避坑 to survive while golden cannot: smaller 异常+避坑, huge golden.
+	keep := assembleAdvice(scope, []hintLine{
+		{rank: 0, key: "popup", text: strings.Repeat("异", 200)},
+		{rank: 1, key: "E2", text: strings.Repeat("坑", 200)},
+		{rank: 2, key: "golden", text: strings.Repeat("金", 500)},
+	})
+	if !strings.Contains(keep, "异") || !strings.Contains(keep, "坑") || strings.Contains(keep, "金") {
+		t.Fatalf("want 异常+避坑 kept and golden dropped: %q", keep)
 	}
 }

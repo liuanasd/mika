@@ -235,6 +235,11 @@ type hintLine struct {
 	text, key      string
 }
 
+// assembleAdvice sorts rule hints as 异常(rank0) > 避坑(rank1) > 黄金(rank2),
+// then truncates at adviceLimit by dropping lower-priority (higher rank) lines first.
+// The fixed safety preamble is always prepended first. onTarget page advice uses
+// rank -1 so it stays an operational constraint ahead of training assets without
+// disturbing the 异常>避坑>黄金 band order among those assets.
 func assembleAdvice(scope fwScope, hints []hintLine) string {
 	if scope.app == "" || scope.anchor == "" {
 		return ""
@@ -312,11 +317,13 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 			return "", err
 		}
 		if safeCode(k) && reviewedHint(v) {
-			rank := 3
+			// Rank 1 = 避坑. stop_report/block_negative still sort earlier inside
+			// the band via a higher priority so safety policy stays first among 避坑.
+			pri := 0
 			if p == "stop_report" || p == "block_negative" {
-				rank = 1
+				pri = 10
 			}
-			hints = append(hints, hintLine{rank: rank, key: k, text: "仅当出现 " + k + " (" + p + ")：" + v})
+			hints = append(hints, hintLine{rank: 1, priority: pri, key: k, text: "仅当出现 " + k + " (" + p + ")：" + v})
 		}
 	}
 	err = rows.Err()
@@ -342,16 +349,17 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 		if !reviewedHint(v) {
 			continue
 		}
-		rank := 4
+		// Rank 0 = 异常. Every exception outranks every 避坑 and golden.
+		// need_human/abort keep a priority boost inside the exception band.
 		if a == "need_human" || a == "abort" {
-			rank = 0
+			pri += 1_000_000
 		}
 		text := "仅当出现 " + k + " (" + a + ")：" + v
 		if k == "captcha" || k == "risk_control" || k == "login_expired" {
 			// No free-text recovery directions for protected challenges.
 			text = "若出现 " + k + "，停止自动操作，等待人工处理。"
 		}
-		hints = append(hints, hintLine{rank: rank, priority: pri, key: k, text: text})
+		hints = append(hints, hintLine{rank: 0, priority: pri, key: k, text: text})
 	}
 	err = rows.Err()
 	rows.Close()
@@ -369,10 +377,10 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 // goldenAdvice loads at most one human-reviewed golden trajectory for the exact
 // scope triple. statusFilter is the same canary-isolation filter used above, so
 // ordinary tasks see active only and canary-marked tasks see active+canary.
-// Only the distilled "hint" string is rendered, and only if it passes the same
-// reviewed-text gate as the other rule tables. Raw trajectory_json is never
-// injected. completion_specs is deliberately not read here: it is a
-// suggestion-only archive and never influences execution.
+// The distilled hint plus an ordered, reviewed-only anchor step sequence are
+// rendered as reference-only advice (rank 2, after 异常 and 避坑). Raw
+// trajectory_json is never injected wholesale. completion_specs is deliberately
+// not read here: it is a suggestion-only archive and never influences execution.
 func goldenAdvice(ctx context.Context, q hintQuerier, args []any, statusFilter string) ([]hintLine, error) {
 	rows, err := q.QueryContext(ctx, `SELECT trajectory_json FROM golden_trajectories
  WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND approved_at IS NOT NULL
@@ -388,15 +396,38 @@ func goldenAdvice(ctx context.Context, q hintQuerier, args []any, statusFilter s
 			return nil, err
 		}
 		var body struct {
-			Hint string `json:"hint"`
+			Hint      string   `json:"hint"`
+			AnchorIDs []string `json:"anchor_ids"`
 		}
 		if json.Unmarshal([]byte(raw), &body) != nil || !reviewedHint(body.Hint) {
 			continue
 		}
-		hints = append(hints, hintLine{rank: 2, key: "golden", text: "已审核成功路径参考（不改变门禁）：" + body.Hint})
+		text := "已审核成功路径参考（不改变门禁）：" + body.Hint
+		if steps := formatGoldenSteps(body.AnchorIDs); steps != "" {
+			text += "\n" + steps
+		}
+		hints = append(hints, hintLine{rank: 2, key: "golden", text: text})
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
 	return hints, nil
+}
+
+// formatGoldenSteps keeps only reviewed-safe anchors and renders them as a
+// compact ordered path. Rejected anchors are skipped; an empty result omits
+// the step line entirely. Reference-only: never changes gates.
+func formatGoldenSteps(ids []string) string {
+	var steps []string
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if !reviewedHint(id) {
+			continue
+		}
+		steps = append(steps, id)
+	}
+	if len(steps) == 0 {
+		return ""
+	}
+	return "步骤顺序：" + strings.Join(steps, " → ")
 }
