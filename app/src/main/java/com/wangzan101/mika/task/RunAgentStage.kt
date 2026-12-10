@@ -165,6 +165,19 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
             override suspend fun launchPackage(packageName: String): Boolean =
                 phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
         },
+        distilledTrajectoryStore = com.wangzan101.mika.knowledge.TrajectorySqliteStore.shared(service),
+        safeReplayPort = object : com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.ReplayPort {
+            override suspend fun openIntent(action: String?, uri: String?, packageName: String?): Boolean =
+                phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+            override suspend fun launchPackage(packageName: String): Boolean =
+                phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+            override suspend fun snapshot(): com.wangzan101.mika.core.screen.uistate.ScreenSnapshot? =
+                runCatching { phoneScreen.snapshot() }.getOrNull()
+            override suspend fun tapElement(ref: String, snapshotId: String): Boolean =
+                phoneScreen.tapRef(ref, snapshotId) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+            override suspend fun back(): Boolean =
+                phoneScreen.back() is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+        },
     )
     loop = agent
     liveFeed = agent.events.subscribe(liveEvents)

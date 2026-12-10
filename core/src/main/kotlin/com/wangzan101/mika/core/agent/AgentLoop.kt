@@ -200,11 +200,15 @@ class AgentLoop(
     private val enablePhoneUiFuse: Boolean = pauseForUiFuse != null,
     internal val appIntentRoutes: List<AppIntentRouter.Route> = emptyList(),
     internal val directIntentPort: AppIntentRouter.DirectIntentPort? = null,
+    internal val distilledTrajectoryStore: com.wangzan101.mika.core.learn.replay.DistilledTrajectoryStore? = null,
+    internal val safeReplayPort: com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.ReplayPort? = null,
 ) {
+    private val capturedRunEvents = mutableListOf<RunEvent>()
+
     init {
         require(maxSteps > 0) { "maxSteps must be positive" }
-        // 只有开着回放才在写操作前取目标元素与锚点
-        tools.captureTargets = flags.replay
+        // 只有开着回放或启用了本地轨迹蒸馏存储才在写操作前取目标元素与锚点
+        tools.captureTargets = flags.replay || distilledTrajectoryStore != null
         tools.observeMcpCalls(::showMcpCall)
     }
 
@@ -212,6 +216,17 @@ class AgentLoop(
     val events = RunEventBus().also { bus ->
         bus.subscribe(sink)
         trace?.let { bus.subscribe(it) }
+        if (distilledTrajectoryStore != null) {
+            bus.subscribe(object : RunSink {
+                override fun event(e: RunEvent) {
+                    if (e is RunEvent.ActionTarget || e is RunEvent.Activity || e is RunEvent.Confirmation || e is RunEvent.State) {
+                        synchronized(capturedRunEvents) {
+                            if (capturedRunEvents.size < 400) capturedRunEvents += e
+                        }
+                    }
+                }
+            })
+        }
     }
     internal val sink = RecordOrder(events).also { order ->
         // 记进证据账本的每条观察原样进运行记录(跟在读到它的那次调用的结果后面)
@@ -275,6 +290,7 @@ class AgentLoop(
     /** 本轮由通用 Intent 直达路由命中的入口 URI/Action（供轨迹蒸馏记录 entry_intent_uri）。 */
     @Volatile internal var lastDirectIntentUri: String? = null
     @Volatile internal var lastDirectIntentPackage: String? = null
+    @Volatile internal var replayedTrajectoryId: String? = null
     internal val review = AnswerReview(tools, verifier, ::emit, ::now)
     /** 本任务每一步存下的画面编号(步 → 编号),回答的来源按它附上画面。 */
     internal val media = mutableMapOf<Int, MutableList<Int>>()
@@ -323,9 +339,33 @@ class AgentLoop(
         lastEnd = null
         lastDirectIntentUri = null
         lastDirectIntentPackage = null
+        replayedTrajectoryId = null
+        synchronized(capturedRunEvents) { capturedRunEvents.clear() }
         try {
             end = runLoop(task, priorTurns, inbox)
             lastEnd = end
+            if (end is TaskState.Succeeded && distilledTrajectoryStore != null && replayedTrajectoryId == null) {
+                val snapshotEvents = synchronized(capturedRunEvents) { capturedRunEvents.toList() }
+                runCatching {
+                    val distilled = com.wangzan101.mika.core.learn.replay.SafeTrajectoryDistiller.distillFromRun(
+                        goal = task,
+                        events = snapshotEvents,
+                        entryIntentUri = lastDirectIntentUri,
+                        entryPackage = lastDirectIntentPackage,
+                        nowMs = now(),
+                    )
+                    if (distilled != null) {
+                        distilledTrajectoryStore?.upsert(distilled)
+                        emit(
+                            RunEvent.State(
+                                now(),
+                                "safe_trajectory_distilled",
+                                "${distilled.id}:policy=${distilled.replayPolicy}:steps=${distilled.steps().size}",
+                            ),
+                        )
+                    }
+                }
+            }
             return end
         } catch (e: CancellationException) {
             end = TaskState.Cancelled
@@ -644,9 +684,68 @@ class AgentLoop(
         }
 
         private suspend fun replayOpening() {
+            // 0. 优先检索本地 SQLite 高置信度 safe_static 蒸馏轨迹进行 0-LLM 锚点回放
+            if (distilledTrajectoryStore != null && safeReplayPort != null && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX)) {
+                val safeOutcome = runCatching {
+                    com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.replay(
+                        goal = task,
+                        store = distilledTrajectoryStore,
+                        port = safeReplayPort,
+                        settledWaiter = settledWaiter,
+                        isSettled = isSettled ?: { true },
+                        metrics = metrics,
+                        clock = clock,
+                    )
+                }.getOrNull()
+                when (safeOutcome) {
+                    is com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.Outcome.Completed -> {
+                        replayedTrajectoryId = safeOutcome.trajectory.id
+                        acted = true
+                        emit(
+                            RunEvent.State(
+                                now(),
+                                "safe_trajectory_replay",
+                                "completed:${safeOutcome.trajectory.id}:steps=${safeOutcome.executedSteps}",
+                            ),
+                        )
+                        history += ctx.notice(
+                            "safe_trajectory_replay",
+                            "Zero-LLM static trajectory replay completed ${safeOutcome.executedSteps} step(s) (id=${safeOutcome.trajectory.id}). " +
+                                "Current screen (${safeOutcome.landedPackage ?: "unknown"}): ${safeOutcome.screenSummary}. " +
+                                "Call phone_observe if needed, verify the current page, and finish the goal.",
+                        )
+                    }
+                    is com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.Outcome.Diverged -> {
+                        if (safeOutcome.executedSteps > 0) acted = true
+                        track.markRecovery()
+                        emit(
+                            RunEvent.State(
+                                now(),
+                                "safe_trajectory_replay",
+                                "diverged:${safeOutcome.trajectory.id}:steps=${safeOutcome.executedSteps}:reason=${safeOutcome.reason}",
+                            ),
+                        )
+                        history += ctx.notice(
+                            "safe_trajectory_replay",
+                            "Static trajectory replay aborted safely after ${safeOutcome.executedSteps} step(s) (${safeOutcome.reason}). " +
+                                "Current screen: ${safeOutcome.screenSummary}. Observe the current screen and continue via LLM.",
+                        )
+                    }
+                    is com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.Outcome.RefusedUnsafe -> {
+                        emit(
+                            RunEvent.State(
+                                now(),
+                                "safe_trajectory_replay",
+                                "refused:${safeOutcome.trajectory.id}:${safeOutcome.reason}",
+                            ),
+                        )
+                    }
+                    else -> Unit
+                }
+            }
             // 第一次模型调用之前:有合适的路线就先照着做,不调模型;做完或对不上都交还模型
             // 路线只记、只放手机上的做法:点名用网页的任务不回放
-            if (flags.replay && replay != null && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX)) {
+            if (!acted && flags.replay && replay != null && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX)) {
                 val reviewRoute = provenance.origin == RunOrigin.Ui && intentGate != null && routeMatcher?.candidates(task)?.isNotEmpty() == true
                 if (reviewRoute) intent = assessIntent()
                 if (!reviewRoute || intent == IntentGate.Intent.Read || intent == IntentGate.Intent.Act) {

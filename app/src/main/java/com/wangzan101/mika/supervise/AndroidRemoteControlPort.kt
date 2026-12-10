@@ -361,6 +361,9 @@ class AndroidRemoteControlPort(
             extra = mapOf(
                 "app_version" to JsonPrimitive(BuildConfig.VERSION_NAME),
                 "version_code" to JsonPrimitive(BuildConfig.VERSION_CODE),
+                "distilled_trajectories_count" to JsonPrimitive(
+                    runCatching { com.wangzan101.mika.knowledge.TrajectorySqliteStore.shared(app).count() }.getOrDefault(0),
+                ),
             ),
         )
 
