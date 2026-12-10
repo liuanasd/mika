@@ -150,6 +150,9 @@ class AgentLoop(
     val flags: SpeedFlags = SpeedFlags.OFF,
     /** 事件时间与耗时用的钟;测试里换成假时钟。 */
     internal val clock: () -> Long = System::currentTimeMillis,
+    internal val metrics: StepMetricsRecorder = StepMetricsRecorder(),
+    internal val settledWaiter: UiSettledWaiter? = null,
+    internal val isSettled: (() -> Boolean)? = null,
     /** 大小模型分工;只在 flags.lightSteps 打开时用。 */
     router: ModelRouter? = null,
     /** UI 对话第一次要用工具时的独立意图判断；null 保留评测与其他入口的原行为。 */
@@ -559,14 +562,18 @@ class AgentLoop(
             if (executor.sensitiveCancelled) return TaskState.Cancelled
             if (executor.uiFuseTripped) pauseUiFuse(0)?.let { return it } else handleExplorationStop(0)?.let { return it }
             for (step in 1..maxSteps) {
-                val end = runStep(step)
-                if (executor.sensitiveCancelled) return TaskState.Cancelled
-                if (executor.uiFuseTripped && end != TaskState.Cancelled) {
-                    pauseUiFuse(step)?.let { return it }
-                    continue // Never replay the action or the rest of a batch after resume.
+                try {
+                    val end = runStep(step)
+                    if (executor.sensitiveCancelled) return TaskState.Cancelled
+                    if (executor.uiFuseTripped && end != TaskState.Cancelled) {
+                        pauseUiFuse(step)?.let { return it }
+                        continue // Never replay the action or the rest of a batch after resume.
+                    }
+                    if (end != null) return end
+                    handleExplorationStop(step)?.let { return it }
+                } finally {
+                    try { metrics.endStep() } catch (_: Exception) { }
                 }
-                if (end != null) return end
-                handleExplorationStop(step)?.let { return it }
             }
             appendSteers(history, inbox)
             offer.refresh()
@@ -581,7 +588,21 @@ class AgentLoop(
                     return TaskState.Failed("Phone exploration reached the task action budget.", FailKind.Guard)
                 com.wangzan101.mika.core.safety.guard.BranchStop.CheckpointLost ->
                     return TaskState.Failed("The phone checkpoint could not be verified; no more Back actions were attempted.", FailKind.Guard)
-                com.wangzan101.mika.core.safety.guard.BranchStop.BranchBudget,
+                com.wangzan101.mika.core.safety.guard.BranchStop.BranchBudget -> {
+                    if (executor.returnToCheckpoint(step)) {
+                        guards.stop?.let { return StopRules.guard(it) }
+                        "The phone is at the verified exploration checkpoint. Read the current page and choose a different route; do not repeat the stopped path."
+                    } else {
+                        if (executor.sensitiveCancelled) return TaskState.Cancelled
+                        if (executor.explorationStop == com.wangzan101.mika.core.safety.guard.BranchStop.GlobalBudget) {
+                            return TaskState.Failed("Phone exploration reached the task action budget.", FailKind.Guard)
+                        }
+                        guards.stop?.let { return StopRules.guard(it) }
+                        executor.resumeExploration()
+                        emit(RunEvent.State(now(), "phone_exploration_branch_reset", "step=$step reason=BranchBudget"))
+                        "The current multi-step branch reached its local step window. Re-observe the current screen (phone_observe), verify progress, and take a direct path to finish the goal."
+                    }
+                }
                 com.wangzan101.mika.core.safety.guard.BranchStop.Cycle -> {
                     if (!executor.returnToCheckpoint(step)) {
                         if (executor.sensitiveCancelled) return TaskState.Cancelled
@@ -628,11 +649,14 @@ class AgentLoop(
         }
 
         private suspend fun runStep(step: Int): TaskState? {
+            try { metrics.startStep(task, step) } catch (_: Exception) { }
+            val captureStart = now()
             if (appendSteers(history, inbox)) onSteersConsumed(step)
             if (maxSteps != Int.MAX_VALUE) TurnPolicy.beforeStep(TurnSnapshot(step, maxSteps))?.let { history += ctx.notice(it.source, it.text) }
             appendRuntimeState(history, place, labels, step, progress.pending(step, afterFirstTool = firstToolStep == step - 1))
             _state.value = TaskState.Running(step, note, progress = progress.state(step))
             offer.refresh()
+            try { metrics.markCapture(now() - captureStart) } catch (_: Exception) { }
             var asked = now()
             // 开局耗时在等用户交还控制之前记:手动接管的时间不算进开局
             reportOpening()
@@ -704,6 +728,7 @@ class AgentLoop(
             val retryWaitMs = caller.lastRetryWaitMs
             val repliedAtMs = now()
             val latencyMs = repliedAtMs - asked - retryWaitMs
+            try { metrics.markLlm(latencyMs) } catch (_: Exception) { }
             // 随调用写的字是进度说明,界面上的实时那一行先用它
             val narration = text.takeIf { !calls.isEmpty && it.isNotEmpty() }
             val stepThinking = reply.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }.takeIf(String::isNotBlank)
@@ -732,9 +757,23 @@ class AgentLoop(
             }
             truncatedCallTurns = 0
             return if (first == null) {
+                try {
+                    metrics.setStepInfo(
+                        sentImage = false,
+                        imageBytes = 0,
+                        clickableNodes = 0,
+                        historyImages = history.sumOf { m -> m.parts.count { it is Part.Image } },
+                        promptTokens = reply.usage?.inputTokens ?: 0,
+                        completionTokens = reply.usage?.outputTokens ?: 0,
+                    )
+                } catch (_: Exception) { }
                 handleAnswer(step, calls, text, reply.stopReason, used.name, thinkingChars, ::recordReply)
             } else {
-                handleTool(step, calls, first, reason, narration, ::recordReply)
+                handleTool(
+                    step, calls, first, reason, narration, ::recordReply,
+                    promptTokens = reply.usage?.inputTokens ?: 0,
+                    completionTokens = reply.usage?.outputTokens ?: 0,
+                )
             }
         }
 
@@ -833,6 +872,8 @@ class AgentLoop(
             reason: String?,
             narration: String?,
             recordReply: (String?) -> Unit,
+            promptTokens: Int = 0,
+            completionTokens: Int = 0,
         ): TaskState? {
             emptyNudged = false
             leakNudged = false
@@ -952,6 +993,26 @@ class AgentLoop(
                 is ActionOutcome.Ran -> action
             }
             val exec = ran.exec
+            try {
+                metrics.markAction(ran.durationMs)
+                val waiter = settledWaiter
+                val settled = isSettled
+                val waitedMs = if (waiter != null && settled != null) {
+                    when (val r = waiter.awaitSettled(settled)) {
+                        is UiSettledWaiter.Result.Settled -> r.waitedMs
+                        is UiSettledWaiter.Result.Timeout -> r.waitedMs
+                    }
+                } else 0L
+                metrics.markWait(waitedMs)
+                metrics.setStepInfo(
+                    sentImage = ran.picture != null,
+                    imageBytes = ran.picture?.size ?: 0,
+                    clickableNodes = ran.seen?.elements?.count { it.clickable } ?: 0,
+                    historyImages = history.sumOf { m -> m.parts.count { it is Part.Image } },
+                    promptTokens = promptTokens,
+                    completionTokens = completionTokens,
+                )
+            } catch (_: Exception) { }
             if (scrollLoop.feed(verb, exec)) noteScrollLoop()
             val noNewData = newData.after(verb, exec)
             if (noNewData) emit(RunEvent.State(now(), "no_new_data", NewDataTracker.LIMIT.toString()))

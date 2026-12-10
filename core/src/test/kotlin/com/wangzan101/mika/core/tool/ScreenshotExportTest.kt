@@ -46,7 +46,10 @@ class ScreenshotExportTest {
         val sb = FakeSandbox(SandboxStatus.NotInstalled)
         try {
             val tools = toolDispatcher(FakeScreen(), sandbox = sb, workspace = { "thread" })
-            assertEquals("save_path_required", tools.execute(call("phone_screenshot")).content.s("error"))
+            val auto = tools.execute(call("phone_screenshot"))
+            assertEquals("true", auto.content.s("ok"))
+            assertEquals("true", auto.content.s("autoSaved"))
+            assertTrue(auto.content.s("path").startsWith("/workspace/.mika-cache/screenshot-"))
             val args = """{"savePath":"/workspace/screen.png"}"""
             assertEquals("true", tools.execute(call("phone_screenshot", args)).content.s("ok"))
             assertEquals("file_exists", tools.execute(call("phone_screenshot", args)).content.s("error"))

@@ -59,7 +59,11 @@ internal class Screenshot(f: ScreenFamily) : ScreenTool(f, "screenshot") {
     override fun readOnly(args: JsonObject) = "savePath" !in args
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
-        val savePath = a.str("savePath", max = 4096)
+        val requestedSavePath = a.str("savePath", max = 4096)
+        val autoSaved = requestedSavePath == null && !ctx.config.visionEnabled && ctx.config.saveScreenshot != null
+        val savePath = requestedSavePath ?: if (autoSaved) {
+            "/workspace/.mika-cache/screenshot-step${ctx.currentStep}-${System.currentTimeMillis()}-${java.util.UUID.randomUUID().toString().take(8)}.png"
+        } else null
         if (savePath == null && !ctx.config.visionEnabled)
             return fail("save_path_required", "This model cannot view images. Set savePath to a new .png path under /workspace to capture a screenshot for the user.")
         if (savePath != null && ctx.config.saveScreenshot == null)
@@ -92,7 +96,15 @@ internal class Screenshot(f: ScreenFamily) : ScreenTool(f, "screenshot") {
         shots.remember(Recall(shotId, ctx.currentStep, s?.packageName, png.takeUnless { onDemand }, s?.let(::screenText).orEmpty()))
         return ToolExecution(okObj {
             s?.let { put("width", it.width); put("height", it.height) }; put("screenshotId", shotId)
-            saved?.let { put("path", it); put("size", png.size); put("hint", "Use share_file with this path to deliver the screenshot to the user.") }
+            if (autoSaved) put("autoSaved", true)
+            saved?.let {
+                put("path", it); put("size", png.size)
+                put("hint", if (autoSaved) {
+                    "This model cannot view images; screenshot was auto-saved to $it. Prefer phone_observe or phone_query to read UI text, or use share_file with this path to deliver the screenshot to the user."
+                } else {
+                    "Use share_file with this path to deliver the screenshot to the user."
+                })
+            }
         }, image = png.takeIf { ctx.config.visionEnabled && !onDemand }, imageIds = if (ctx.config.visionEnabled && !onDemand) listOf(shotId) else emptyList(),
             followUpTools = if (saved == null) emptyList() else listOf(Verb.ShareFile))
     }

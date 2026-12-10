@@ -812,9 +812,19 @@ class TaskRun(
             val pr = assemblePrompt(a, priorTurns, mem.portraitText, mem.mistakePromptText, mem.reusedTaskMemoryText, mem.genericStartupMemory)
             injectedMistakeIds = mem.mistakeIds
             val t = assembleTools(a, m, ph, mem, rec, pr, web)
-            val agent = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)
+            val (agent, metricsSink) = assembleAgent(a, m, ph, taskGate, mem, rec, pr, web, t, priorTurns)
             assembleTakeover(a, agent, ph, t)
-            val end = withContext(a.tally) { agent.run(pr.runSpec, inbox) }
+            val end = try {
+                withContext(a.tally) { agent.run(pr.runSpec, inbox) }
+            } finally {
+                // 任务结束（正常与异常都算）时汇总本任务的计量并记一行日志+落盘；写线程随之关闭。
+                try {
+                    val summaryLine = metricsSink.recorder.summary(pr.runSpec.goal)
+                    Log.i(TAG, summaryLine)
+                    metricsSink.appendLine(summaryLine)
+                } catch (_: Exception) { }
+                try { metricsSink.close() } catch (_: Exception) { }
+            }
             resultReadyAtMs = SystemClock.elapsedRealtime()
             return end.also { manualControl.awaitAutomatic(); usedGroups = agent.usedGroups.toList() }.let(::localizeTaskFailure).let(::withRetestHint)
         } finally {

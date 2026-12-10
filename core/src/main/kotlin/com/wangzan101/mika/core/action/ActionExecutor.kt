@@ -94,7 +94,9 @@ class ActionExecutor(
 ) {
     private val decision = ConfirmDecision(tools, confirmations, approvals, recorder = recorder, provenance = provenance, selfPackage = selfPackage, autonomous = autonomous)
     private val pass = ActionPass()
-    private val exploration = explorationStepLimit?.let { com.wangzan101.mika.core.safety.guard.BranchExplorer(it) }
+    private val exploration = explorationStepLimit?.let {
+        com.wangzan101.mika.core.safety.guard.BranchExplorer(globalLimit = it, maxBranchSteps = 20)
+    }
     internal val explorationStop get() = exploration?.stop
     internal fun resumeExploration() { exploration?.startAlternative() }
     /** Recover through guarded, exact Back key dispatch, not the phone_back coordinate fallback. */
@@ -210,7 +212,11 @@ class ActionExecutor(
                 put("ok", false)
                 put("error", "exploration_stopped")
                 put("executed", false)
-                branch.stop?.let { put("reason", it.name) }
+                put("recoverable", branch.stop != BranchStop.GlobalBudget)
+                branch.stop?.let {
+                    put("reason", it.name)
+                    put("message", "Exploration guard paused further phone actions (${it.name}). Re-observe the current screen with phone_observe before choosing the next step.")
+                }
             }
             if (origin.policy.recordsRefusal) followUp.refused(content)
             recorder.result(origin.step, call.name, verb, content, content, null, null, 0, origin.policy.source, call.id)

@@ -10,8 +10,10 @@ import com.wangzan101.mika.cap.web.WebSites
 import com.wangzan101.mika.core.action.OutwardPacing
 import com.wangzan101.mika.core.agent.AgentLoop
 import com.wangzan101.mika.core.agent.ModelRouter
+import com.wangzan101.mika.core.agent.StepMetricsRecorder
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.agent.Turn
+import com.wangzan101.mika.core.agent.UiSettledWaiter
 import com.wangzan101.mika.core.cap.web.WEB
 import com.wangzan101.mika.core.learn.knowledge.ChannelFacts
 import com.wangzan101.mika.core.run.record.RunEvent
@@ -26,6 +28,9 @@ import com.wangzan101.mika.takeover.Takeover
 import com.wangzan101.mika.takeover.TakeoverPort
 import com.wangzan101.mika.takeover.stoppedAt
 import com.wangzan101.mika.task.TaskRun.Companion.TAG
+import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 // 运行装配:Agent 循环与接管
-internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: RunPhone, taskGate: TaskGate, mem: RunMemory, rec: RunRecord, pr: RunPrompt, web: LazyWebPort?, t: RunTools, priorTurns: List<Turn>): AgentLoop {
+internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: RunPhone, taskGate: TaskGate, mem: RunMemory, rec: RunRecord, pr: RunPrompt, web: LazyWebPort?, t: RunTools, priorTurns: List<Turn>): Pair<AgentLoop, MetricsSink> {
     var runStore by a::runStore
     var dispatcher by a::dispatcher
     var mcpEvents by a::mcpEvents
@@ -82,6 +87,16 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
     // 主模型及备援服务商都来自开局那一份快照；运行中改设置只影响下一次任务。
     val chainModels = m.mainFallbacks
     val chainProviderIds = m.mainProviderIds
+    // StepMetrics 落盘：每步一行 JSON 追加到 filesDir/metrics/step_metrics.jsonl，后台单线程写，写失败静默丢弃，绝不抛到主流程。
+    val metricsDir = File(service.filesDir, "metrics").apply { mkdirs() }
+    val metricsFile = File(metricsDir, "step_metrics.jsonl")
+    val metricsWriter = Executors.newSingleThreadExecutor()
+    val metricsRecorder = StepMetricsRecorder(onLine = { line ->
+        metricsWriter.execute {
+            try { metricsFile.appendText(line + "\n") } catch (_: Exception) { }
+        }
+    })
+    val metricsSink = MetricsSink(metricsRecorder, metricsWriter, metricsFile)
     val agent = AgentLoop(
         model, tools,
         basePrompt,
@@ -140,6 +155,9 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         // 防封开启时对同一网站/App 里连续联系别人、提交做拟人随机冷却
         outwardPacing = if (ph.pace.antiBanEnabled) OutwardPacing.human() else OutwardPacing.Off,
         personaLabel = personaLabel,
+        metrics = metricsRecorder,
+        settledWaiter = UiSettledWaiter(pollMs = 50L, stableMs = 150L, timeoutMs = 1200L),
+        isSettled = null,
     )
     loop = agent
     liveFeed = agent.events.subscribe(liveEvents)
@@ -154,7 +172,25 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
     )
     mcpExternalId?.let { mcpEvents = (service.application as MikaApp).remoteTasks.attach(it, agent.events) }
     kit = LearnKit(switches, memory, utterances, tools, agent, catalog, knowledge, model, light, runStore, agent.flags.replay, priorTurns)
-    return agent
+    return agent to metricsSink
+}
+
+/** StepMetrics 的落盘接收器：recorder 记步，writer 后台单线程写文件。 */
+class MetricsSink(
+    val recorder: StepMetricsRecorder,
+    private val writer: ExecutorService,
+    private val metricsFile: File? = null,
+) {
+    fun appendLine(line: String) {
+        if (metricsFile == null) return
+        try {
+            writer.execute {
+                try { metricsFile.appendText(line + "\n") } catch (_: Exception) { }
+            }
+        } catch (_: Exception) { }
+    }
+
+    fun close() { writer.shutdown() }
 }
 
 internal suspend fun TaskRun.assembleTakeover(a: RunAssembly, agent: AgentLoop, ph: RunPhone, t: RunTools) {
