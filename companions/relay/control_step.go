@@ -270,6 +270,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		return
 	}
 	ctx := r.Context()
+	_, _ = circuitBreakExpiredHolds(ctx, c.store.db, c.now())
 	request, cached, code, status := c.reserveStep(ctx, identity, input)
 	if code != "" {
 		controlError(w, status, code)
@@ -280,9 +281,21 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		_, _ = w.Write(cached)
 		return
 	}
-	response, err := c.upstream.chatPhoneStep(ctx, request, recoveryCutoff)
-	if err == nil && request.onTargetPage {
-		response, err = c.upstream.guardRedundantOpenLink(ctx, request, response, recoveryCutoff)
+	var response modelResponse
+	var err error
+	if force, forceErr := consumeForcedObserve(ctx, c.store.db, input.TaskID); forceErr == nil && force {
+		// After NEED_HUMAN resume, VPS forces exactly one phone_observe before
+		// continuing. No model call; phone protocol unchanged.
+		response = forcedPhoneObserveResponse()
+	} else {
+		response, err = c.upstream.chatPhoneStep(ctx, request, recoveryCutoff)
+	}
+	if err == nil && request.onTargetPage && len(response.Choices) > 0 {
+		// Skip open-link guard when we already forced phone_observe.
+		forced := len(response.Choices[0].Message.ToolCalls) == 1 && response.Choices[0].Message.ToolCalls[0].Function.Name == "phone_observe"
+		if !forced {
+			response, err = c.upstream.guardRedundantOpenLink(ctx, request, response, recoveryCutoff)
+		}
 	}
 	var encrypted []byte
 	if err == nil {

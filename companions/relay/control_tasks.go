@@ -269,7 +269,31 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		controlError(w, http.StatusBadRequest, "INVALID_TASK_STATE")
 		return
 	}
-	result, err := c.store.db.ExecContext(r.Context(), `UPDATE control_tasks SET status=?
+	ctx := r.Context()
+	_, _ = circuitBreakExpiredHolds(ctx, c.store.db, c.now())
+	var owner, cur string
+	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status FROM control_tasks WHERE id=?`, input.TaskID).Scan(&owner, &cur); err != nil {
+		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if owner != identity.id || (cur != stateRunning && cur != stateHuman) {
+		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if input.Status == stateRunning && cur == stateHuman {
+		var openHold int
+		_ = c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_human_holds
+ WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0`, input.TaskID).Scan(&openHold)
+		if openHold > 0 {
+			if err := resumeNeedHuman(ctx, c.store.db, input.TaskID, c.now()); err != nil {
+				controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": input.Status})
+			return
+		}
+	}
+	result, err := c.store.db.ExecContext(ctx, `UPDATE control_tasks SET status=?
 		WHERE id=? AND device_id=? AND status IN ('RUNNING','PAUSED_FOR_HUMAN')`, input.Status, input.TaskID, identity.id)
 	if err != nil {
 		controlStorageError(w)

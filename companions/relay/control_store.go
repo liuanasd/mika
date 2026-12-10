@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS control_settings (key TEXT PRIMARY KEY, value TEXT NO
 //go:embed flywheel_schema.sql
 var flywheelSchema string
 
+//go:embed orchestration_schema.sql
+var orchestrationSchema string
+
 // All physical connections, including those recreated by database/sql, must
 // get connection-local settings. A URI avoids interpreting a filename as DSN options.
 func controlDSN(path string) (string, error) {
@@ -136,6 +139,9 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	}
 	if _, err = tx.ExecContext(ctx, controlSchema); err == nil {
 		_, err = tx.ExecContext(ctx, flywheelSchema)
+	}
+	if err == nil {
+		_, err = tx.ExecContext(ctx, orchestrationSchema)
 	}
 	if err != nil {
 		_ = tx.Rollback()
