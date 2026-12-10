@@ -35,6 +35,7 @@ type controlIdentity struct {
 	version int
 	quota   int
 	owner   bool
+	tenant  string
 }
 
 func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstream *stepUpstream) *controlPlane {
@@ -67,7 +68,7 @@ func controlRoute(path string) bool {
 	case "/api/v1/workflows":
 		return true
 	}
-	for _, prefix := range []string{"/api/v1/auth/", "/api/v1/admin/", "/api/v1/agent/", "/api/v1/app/", "/api/v1/telemetry/"} {
+	for _, prefix := range []string{"/api/v1/auth/", "/api/v1/admin/", "/api/v1/agent/", "/api/v1/app/", "/api/v1/telemetry/", "/api/v1/memory/"} {
 		if strings.HasPrefix(path, prefix) {
 			return true
 		}
@@ -86,7 +87,16 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	case "/api/v1/auth/device", "/api/v1/workflows", "/api/v1/tasks/status", "/api/v1/app/latest", "/api/v1/admin/candidates":
 		method = http.MethodGet
 	case "/api/v1/auth/redeem", "/api/v1/tasks/dispatch", "/api/v1/tasks/claim", "/api/v1/tasks/state", "/api/v1/agent/step",
-		"/api/v1/telemetry/feedback", "/api/v1/admin/invites", "/api/v1/admin/workflows", "/api/v1/admin/devices", "/api/v1/admin/promote":
+		"/api/v1/telemetry/feedback", "/api/v1/admin/invites", "/api/v1/admin/workflows", "/api/v1/admin/devices", "/api/v1/admin/promote",
+		"/api/v1/admin/parents", "/api/v1/admin/dispatch-pause":
+	case "/api/v1/memory/l3":
+		// Dual method: GET read / POST write. Auth still required below.
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			w.Header().Set("Allow", "GET, POST")
+			controlError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED")
+			return
+		}
+		method = r.Method
 	default:
 		if strings.HasPrefix(path, "/api/v1/app/apk/") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			c.serveAPK(w, r)
@@ -100,7 +110,7 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		controlError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED")
 		return
 	}
-	if r.URL.RawQuery != "" && path != "/api/v1/workflows" && path != "/api/v1/tasks/status" {
+	if r.URL.RawQuery != "" && path != "/api/v1/workflows" && path != "/api/v1/tasks/status" && path != "/api/v1/memory/l3" {
 		controlError(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
@@ -169,6 +179,16 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		c.listCandidates(w, r)
 	case "/api/v1/admin/promote":
 		c.promoteCandidate(w, r)
+	case "/api/v1/admin/parents":
+		c.createParentTaskHTTP(w, r)
+	case "/api/v1/admin/dispatch-pause":
+		c.setDispatchPauseHTTP(w, r)
+	case "/api/v1/memory/l3":
+		if r.Method == http.MethodGet {
+			c.getL3MemoryHTTP(w, r, identity)
+		} else {
+			c.putL3MemoryHTTP(w, r, identity)
+		}
 	}
 }
 
@@ -217,9 +237,9 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 	}
 	identity := controlIdentity{version: version}
 	err := c.store.db.QueryRowContext(r.Context(), `
-		SELECT d.id,u.daily_quota FROM control_devices d JOIN control_users u ON u.id=d.user_id
+		SELECT d.id,u.daily_quota,COALESCE(u.tenant_id,'default') FROM control_devices d JOIN control_users u ON u.id=d.user_id
 		WHERE d.token_hash=? AND d.fingerprint_hash=? AND d.revoked=0`, digest(token), digest(fingerprint)).
-		Scan(&identity.id, &identity.quota)
+		Scan(&identity.id, &identity.quota, &identity.tenant)
 	if errors.Is(err, sql.ErrNoRows) {
 		return controlIdentity{}, http.StatusUnauthorized
 	}
@@ -234,8 +254,9 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 
 func (c *controlPlane) createInvite(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		DailyQuota int `json:"daily_quota"`
-		ValidHours int `json:"valid_hours"`
+		DailyQuota int    `json:"daily_quota"`
+		ValidHours int    `json:"valid_hours"`
+		TenantID   string `json:"tenant_id"`
 	}
 	if !decodeControl(w, r, 1024, &input) {
 		return
@@ -246,18 +267,25 @@ func (c *controlPlane) createInvite(w http.ResponseWriter, r *http.Request) {
 	if input.ValidHours == 0 {
 		input.ValidHours = 24
 	}
-	if input.DailyQuota < 1 || input.DailyQuota > 300 || input.ValidHours < 1 || input.ValidHours > 720 {
+	if input.TenantID == "" {
+		input.TenantID = "default"
+	}
+	if input.DailyQuota < 1 || input.DailyQuota > 300 || input.ValidHours < 1 || input.ValidHours > 720 || (!validTenantID(input.TenantID) && input.TenantID != "default") {
 		controlError(w, http.StatusBadRequest, "INVALID_INVITE_OPTIONS")
+		return
+	}
+	if _, err := c.store.db.ExecContext(r.Context(), `INSERT OR IGNORE INTO control_tenants(id,display_name) VALUES(?,?)`, input.TenantID, input.TenantID); err != nil {
+		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 		return
 	}
 	code := secret()[:24]
 	expires := c.now().Add(time.Duration(input.ValidHours) * time.Hour)
-	if _, err := c.store.db.ExecContext(r.Context(), "INSERT INTO control_invites(code_hash,expires_at,daily_quota) VALUES(?,?,?)",
-		digest(code), expires.Unix(), input.DailyQuota); err != nil {
+	if _, err := c.store.db.ExecContext(r.Context(), "INSERT INTO control_invites(code_hash,expires_at,daily_quota,tenant_id) VALUES(?,?,?,?)",
+		digest(code), expires.Unix(), input.DailyQuota, input.TenantID); err != nil {
 		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"invite_code": code, "expires_at": expires.UTC(), "daily_quota": input.DailyQuota})
+	writeJSON(w, http.StatusCreated, map[string]any{"invite_code": code, "expires_at": expires.UTC(), "daily_quota": input.DailyQuota, "tenant_id": input.TenantID})
 }
 
 func (c *controlPlane) redeem(w http.ResponseWriter, r *http.Request) {
@@ -320,9 +348,14 @@ func (c *controlPlane) redeem(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, sql.ErrNoRows) {
 			deviceID = "dev_" + secret()[:22]
 			userID := "usr_" + secret()[:22]
-			_, err = tx.ExecContext(ctx, "INSERT INTO control_users(id,daily_quota) VALUES(?,?)", userID, quota)
+			var inviteTenant string
+			_ = tx.QueryRowContext(ctx, "SELECT COALESCE(tenant_id,'default') FROM control_invites WHERE code_hash=?", codeHash).Scan(&inviteTenant)
+			if inviteTenant == "" {
+				inviteTenant = "default"
+			}
+			_, err = tx.ExecContext(ctx, "INSERT INTO control_users(id,daily_quota,tenant_id) VALUES(?,?,?)", userID, quota, inviteTenant)
 			if err == nil {
-				_, err = tx.ExecContext(ctx, "INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash) VALUES(?,?,?,?)", deviceID, userID, fingerprint, digest(token))
+				_, err = tx.ExecContext(ctx, "INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash,tenant_id) VALUES(?,?,?,?,?)", deviceID, userID, fingerprint, digest(token), inviteTenant)
 			}
 			if err == nil {
 				_, err = tx.ExecContext(ctx, "UPDATE control_invites SET redeemed_device=? WHERE code_hash=?", deviceID, codeHash)

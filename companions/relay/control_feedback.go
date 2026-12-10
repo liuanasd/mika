@@ -186,16 +186,27 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 	if report.Package == "" || report.Version == "" || report.Status != stateVerified && report.Code == "" {
 		workerStatus = "ineligible"
 	}
+	// Auto NEED_HUMAN: keep phone-visible PAUSED_FOR_HUMAN instead of terminal fail.
+	finalStatus := report.Status
+	if reason, ok := needHumanReason(report.Code); ok && report.Status != stateVerified {
+		_ = reason
+		finalStatus = stateHuman
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_feedback
 		(task_id,status,package_name,target_app_version,error_code,report,stored_at,worker_status) VALUES(?,?,?,?,?,?,?,?)`,
 		task.ID, report.Status, report.Package, report.Version, report.Code, string(raw), c.now().Unix(), workerStatus)
 	if err == nil {
-		_, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=?", report.Status, task.ID)
+		_, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=?", finalStatus, task.ID)
 	}
 	if err != nil || tx.Commit() != nil {
 		controlStorageError(w)
 		return
 	}
+	anchor := "feedback"
+	if len(report.Checkpoints) > 0 {
+		anchor = report.Checkpoints[0]
+	}
+	applyFeedbackOrchestration(ctx, c.store, report, task.WorkflowID, report.Package, anchor, c.now())
 	feedbackReceipt(w, report)
 }
 

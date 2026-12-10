@@ -573,6 +573,29 @@ def fetch_and_log_diagnostics(relay, logger, task_id, trigger, limit=5):
     return data
 
 
+
+def pause_cloud_dispatch(cfg, logger, reason="watchdog_alert"):
+    """Pause cloud task dispatch (control_settings / admin API) after heartbeat or empty-UI alerts."""
+    url = (cfg.get("cloud_dispatch_pause_url") or "").strip()
+    owner = (cfg.get("cloud_owner_token") or "").strip()
+    if not url or not owner:
+        logger.emit("dispatch_pause_skipped", reason=reason, detail="cloud_dispatch_pause_url_or_token_missing")
+        return False
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"paused": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + owner},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            logger.emit("dispatch_paused", reason=reason, http_status=getattr(resp, "status", None))
+            return True
+    except Exception as exc:
+        logger.emit("dispatch_pause_failed", reason=reason, error=str(exc)[:200])
+        return False
+
 def check_health(status, overview):
     if status != 200 or not isinstance(overview, dict):
         return False, f"overview_http_{status}"
@@ -1194,12 +1217,14 @@ def main():
                 alert_file = cfg.get("alert_file") or DEFAULT_ALERT_FILE
                 write_local_alert(alert_file, acc_alert)
                 logger.emit("accessibility_alert", **acc_alert)
+                pause_cloud_dispatch(cfg, logger, reason=str(acc_alert.get("kind") or "accessibility_alert"))
             if heartbeat_stale(state, int(cfg.get("heartbeat_stale_seconds") or 120)):
                 logger.emit(
                     "phone_heartbeat_stale",
                     last_phone_heartbeat_at=state.get("last_phone_heartbeat_at"),
                     stale_seconds=int(cfg.get("heartbeat_stale_seconds") or 120),
                 )
+                pause_cloud_dispatch(cfg, logger, reason="phone_heartbeat_stale")
             running = overview.get("running") or []
             logger.emit(
                 "health_check_ok",

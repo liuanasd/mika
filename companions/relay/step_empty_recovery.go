@@ -17,7 +17,7 @@ var errRecoveryTime = errors.New("empty-response recovery exceeded its remaining
 var errUpstreamRateLimit = errors.New("upstream rate limited")
 var errUpstreamTimeout = errors.New("upstream request timed out")
 
-const stepRecoveryBudget = 18 * time.Second
+const stepRecoveryBudget = 24 * time.Second
 const minRetryWindow = 2 * time.Second
 const sameModelRecoveryMax = 1536
 

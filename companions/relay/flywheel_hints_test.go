@@ -145,14 +145,14 @@ func TestFlywheelSelectionAndBudget(t *testing.T) {
 		}
 	}
 	// Ordinary tasks read active only: canary "新提示" must not win the full fleet.
-	a, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, false)
+	a, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, false, "default")
 	if e != nil {
 		t.Fatal(e)
 	}
 	if !strings.Contains(a, onPageAdvice) || strings.Contains(a, "不应出现") || strings.Contains(a, "新提示") || !strings.Contains(a, "短提示T0") || strings.Count(a, "(retry_local)") != 3 || strings.Contains(a, "network") || !strings.Contains(a, "captcha") || !strings.Contains(a, "popup") || !strings.Contains(a, "ad") {
 		t.Fatalf("active-only selection incorrect: %q", a)
 	}
-	canaryAdvice, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, true)
+	canaryAdvice, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, true, "default")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -207,7 +207,7 @@ func TestGoldenTrajectoryAdvice(t *testing.T) {
 	}
 	advice := func(useCanary bool) string {
 		t.Helper()
-		a, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, useCanary)
+		a, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, useCanary, "default")
 		if e != nil {
 			t.Fatal(e)
 		}

@@ -170,7 +170,11 @@ func (c *controlPlane) workflows(w http.ResponseWriter, r *http.Request, identit
 		} else if err != nil {
 			controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 		} else {
-			writeJSON(w, http.StatusOK, map[string]workflowContract{"workflow": contract})
+			out := contract
+			if !identity.owner {
+				out = clientFacingContract(contract)
+			}
+			writeJSON(w, http.StatusOK, map[string]workflowContract{"workflow": out})
 		}
 		return
 	}
@@ -195,6 +199,9 @@ func (c *controlPlane) workflows(w http.ResponseWriter, r *http.Request, identit
 			return
 		}
 		if identity.owner || identity.version >= contract.MinClient {
+			if !identity.owner {
+				contract = clientFacingContract(contract)
+			}
 			contracts = append(contracts, contract)
 		}
 	}

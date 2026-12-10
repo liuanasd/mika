@@ -84,6 +84,10 @@ func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, iden
 
 func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context, input taskRequest, identity controlIdentity) {
 	now := c.now()
+	if dispatchPaused(ctx, c.store.db) {
+		controlError(w, http.StatusServiceUnavailable, "DISPATCH_PAUSED")
+		return
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		controlStorageError(w)
@@ -91,8 +95,9 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	}
 	defer tx.Rollback()
 	var quota int
-	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota FROM control_devices d
-		JOIN control_users u ON u.id=d.user_id WHERE d.id=? AND d.revoked=0`, input.DeviceID).Scan(&quota)
+	var tenantID string
+	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota, COALESCE(u.tenant_id,'default') FROM control_devices d
+		JOIN control_users u ON u.id=d.user_id WHERE d.id=? AND d.revoked=0`, input.DeviceID).Scan(&quota, &tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "DEVICE_NOT_FOUND")
 		return
@@ -174,11 +179,14 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
 		return
 	}
+	if tenantID == "" {
+		tenantID = "default"
+	}
 	task = controlTask{ID: "task_" + secret()[:25], Status: stateQueued, WorkflowID: contract.ID, WorkflowVersion: contract.Version}
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_tasks
-		(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`, task.ID, input.DeviceID, input.RequestID, requestHash, task.WorkflowID,
-		task.WorkflowVersion, input.Input, task.Status, now.Unix(), c.store.quotaDay(now))
+		(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day,tenant_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, task.ID, input.DeviceID, input.RequestID, requestHash, task.WorkflowID,
+		task.WorkflowVersion, input.Input, task.Status, now.Unix(), c.store.quotaDay(now), tenantID)
 	if err != nil || tx.Commit() != nil {
 		controlStorageError(w)
 		return
@@ -254,7 +262,7 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlTask
 		Input    string           `json:"input"`
 		Workflow workflowContract `json:"workflow"`
-	}{task, task.input, contract})
+	}{task, task.input, clientFacingContract(contract)})
 }
 
 func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
