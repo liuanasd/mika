@@ -12,8 +12,14 @@ import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.testing.answerReply
 import com.wangzan101.mika.core.tool.FakeScreen
+import java.io.IOException
+import java.net.UnknownHostException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -61,5 +67,38 @@ class ModelCallerRetryWaitTest {
         caller.ask(history, emptyList(), step = 1)
         assertEquals(1, model.calls)
         assertEquals(0, caller.lastRetryWaitMs)
+    }
+
+    @Test fun realRetrySurvivesWatchdogWithoutRetainingMessagesOrLeakingAcrossTurns() = runTest {
+        val secret = "test.invalid/private?token=never-emit"
+        var attempts = 0
+        val model = object : ChatModel {
+            override val name = "redacted-watchdog-test"
+            override val capabilities = Capabilities(toolCalls = true, vision = false, contextTokens = 32_768, reasoning = false)
+            override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
+                when (++attempts) {
+                    1 -> throw ModelError.Network(IOException("private wrapper", UnknownHostException(secret)))
+                    2 -> throw ModelError.Server(503, secret)
+                    else -> awaitCancellation()
+                }
+        }
+        val caller = caller(model, RetryPolicy(maxRetries = 3, baseMs = 4, jitter = { 0.0 }))
+        suspend fun waitOne(): ModelWaitTimedOut = runCatching {
+            awaitModelTurn(null, idleMs = 50, totalMs = 150) { _, _ -> caller.ask(history, emptyList(), step = 1) }
+        }.exceptionOrNull() as ModelWaitTimedOut
+
+        val withRetry = waitOne()
+        assertEquals(3, attempts)
+        assertEquals("HTTP_503", withRetry.detail.lastRetry)
+        assertEquals("MODEL_WAIT_INACTIVITY_LAST_HTTP_503", withRetry.detail.feedbackCode)
+        val end = StopRules.modelFailed(withRetry)
+        assertEquals(withRetry.detail.feedbackCode, end.modelWait?.feedbackCode)
+        assertTrue(end.reason.contains("HTTP_503"))
+        assertFalse(end.reason.contains(secret))
+        assertFalse(withRetry.toString().contains(secret))
+        val withoutRetry = waitOne()
+        assertEquals(4, attempts)
+        assertNull(withoutRetry.detail.lastRetry)
+        assertEquals("MODEL_WAIT_INACTIVITY", withoutRetry.detail.feedbackCode)
     }
 }

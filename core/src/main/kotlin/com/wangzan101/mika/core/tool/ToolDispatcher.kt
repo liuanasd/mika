@@ -507,7 +507,7 @@ class ToolDispatcher internal constructor(
 
     /** 打开链接的工具此刻会不会放行这组参数(只看链接规则与参考资料,不执行)。 */
     fun linkAllowed(action: String?, uri: String?, pkg: String?): Boolean =
-        LinkPolicy.check(action, uri, pkg) == null && (action != null || ctx.linkListed(uri, pkg))
+        LinkPolicy.check(action, uri, pkg, ctx.config.allowPinnedSettings) == null && (action != null || ctx.linkListed(uri, pkg))
 
     /** 循环把带链接的参考资料交给模型时登记这些链接。 */
     fun allowLinks(links: List<Link>) {

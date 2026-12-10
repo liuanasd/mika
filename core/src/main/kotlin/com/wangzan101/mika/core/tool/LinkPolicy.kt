@@ -41,7 +41,7 @@ object LinkPolicy {
     }
 
     /** null = 允许;否则是给模型看的错误说明。 */
-    fun check(action: String?, uri: String?, pkg: String?): String? {
+    fun check(action: String?, uri: String?, pkg: String?, allowPinnedSettings: Boolean = false): String? {
         if (action == null && uri == null) return "Give uri, or action for an Android settings page."
         if (pkg != null && !PACKAGE.matches(pkg)) return "package must be an Android package name."
         if (uri != null && (uri.length > MAX_URI || uri.any { it.isWhitespace() || it.isISOControl() })) {
@@ -49,7 +49,7 @@ object LinkPolicy {
         }
         if (action != null) {
             if (action !in SETTINGS_ACTIONS) return "action must be one of the Android settings actions: ${SETTINGS_ACTIONS.joinToString()}."
-            if (pkg != null) return "package is not used with action."
+            if (pkg != null && (!allowPinnedSettings || action == APP_DETAILS)) return "package is not used with action."
             if (action == APP_DETAILS) {
                 val target = uri?.takeIf { it.startsWith("package:") }?.removePrefix("package:")
                 if (target == null || !PACKAGE.matches(target)) return "$APP_DETAILS needs uri package:<package name>, e.g. package:com.example.app."

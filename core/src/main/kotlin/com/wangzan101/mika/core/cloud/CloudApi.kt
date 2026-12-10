@@ -11,9 +11,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.UUID
@@ -60,6 +62,14 @@ data class CloudOta(
 
 class CloudHttpError(val status: Int, val code: String) : Exception("Cloud HTTP $status $code")
 
+/** Same proxy, TLS, authentication, and dispatcher; no socket is shared or kept for a future inference attempt. */
+internal fun OkHttpClient.forCloudStep(): OkHttpClient = newBuilder()
+    .protocols(listOf(Protocol.HTTP_1_1))
+    .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+    .connectTimeout(10, TimeUnit.SECONDS).writeTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(22, TimeUnit.SECONDS).callTimeout(24, TimeUnit.SECONDS)
+    .build()
+
 class CloudApi(
     private val fingerprint: String,
     private val clientVersion: Int,
@@ -70,6 +80,8 @@ class CloudApi(
     private val origin = base.toHttpUrl().also { require(it.isHttps && it.encodedPath == "/") }
     private val transport = http.newBuilder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
+    // Only inference uses this private, zero-idle pool. Other cloud endpoints keep their original policy.
+    private val stepTransport = transport.forCloudStep()
     private val wire = CloudWorkflow.wire
 
     suspend fun redeem(invite: String): CloudActivation = read("auth/redeem", buildJsonObject {
@@ -137,7 +149,9 @@ class CloudApi(
             request.header("X-Mika-Device-Fingerprint", fingerprint)
         }
         if (payload != null) request.post(wire.encodeToString(payload).toRequestBody(JSON))
-        val response = HttpSupport.execute(transport, request.build())
+        val isStep = path == "agent/step"
+        if (isStep) request.header("Connection", "close")
+        val response = HttpSupport.execute(if (isStep) stepTransport else transport, request.build())
         if (response.status == 204) return null
         if (response.status in 200..299) return response.body
         val code = runCatching {
@@ -151,7 +165,7 @@ class CloudApi(
     }
 
     companion object {
-        const val DEFAULT_BASE = "https://mika-relay.tail049c43.ts.net"
+        const val DEFAULT_BASE = "https://mika.152.32.201.122.sslip.io:8091"
         private val JSON = "application/json; charset=utf-8".toMediaType()
         private val ERROR = Regex("[A-Z0-9_]{1,60}")
         fun newRequestId(): String = UUID.randomUUID().toString()

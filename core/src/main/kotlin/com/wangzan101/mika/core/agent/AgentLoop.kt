@@ -882,11 +882,8 @@ class AgentLoop(
                     if (keepInterrupted(history, inbox, step)) onSteersConsumed(step)
                     return null
                 }
-                emit(RunEvent.State(now(), "model_wait_timeout", "step=$step boundary=${e.boundary} tool_dispatched=false"))
-                return TaskState.Failed(
-                    "模型等待超时，未执行下一步。此前操作可能已完成；继续前请先核对当前界面与发送记录。",
-                    FailKind.Model,
-                )
+                emit(RunEvent.State(now(), "model_wait_timeout", "step=$step boundary=${e.boundary} tool_dispatched=false code=${e.detail.feedbackCode}"))
+                return e.detail.taskState()
             } catch (e: Exception) {
                 val hasImageInHistory = history.any { m -> m.role == Role.User && m.parts.any { it is Part.Image } }
                 if (hasImageInHistory && VisionOnDemandPolicy.isVisionOrRateLimitError(e)) {

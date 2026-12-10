@@ -550,6 +550,7 @@ internal class ModelCaller(
                 if (again) { anchors.clear(); overflowRewrote = true }
                 if (!again) throw e
             } catch (e: ModelError) {
+                if (RetryPolicy.transient(e)) currentCoroutineContext()[ModelWaitEvidence]?.note(e)
                 onText?.invoke("")
                 onThinking?.invoke("")
                 if (e is ModelError.RateLimited) {

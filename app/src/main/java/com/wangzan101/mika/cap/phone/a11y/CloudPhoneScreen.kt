@@ -1,8 +1,10 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
@@ -10,15 +12,22 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.Display
 import android.view.KeyEvent
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.core.agent.AppIntentRouter
+import com.wangzan101.mika.core.cloud.CloudIntentLanding
+import com.wangzan101.mika.core.cloud.CloudIntentWindow
 import com.wangzan101.mika.core.device.access.AppAccessPolicy
 import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
@@ -152,7 +161,75 @@ internal class CloudPhoneScreen(
     override suspend fun openLink(action: String?, uri: String?, packageName: String?): ActionResult = withContext(Dispatchers.Main.immediate) {
         if (action == null || action !in AppIntentRouter.ALLOWED_ACTIONS || !action.startsWith("android.settings.") ||
             uri != null || packageName == null || !allowedPackage(packageName)) return@withContext stale
-        launch(Intent(action).setPackage(packageName), packageName)
+        val intent = Intent(action).setPackage(packageName)
+        val target = context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo
+            ?.takeIf { it.packageName == packageName && it.exported && it.enabled }
+            ?: return@withContext ActionResult.Failed("CLOUD_INTENT_TARGET_UNAVAILABLE")
+        launchSettings(
+            intent.setComponent(ComponentName(target.packageName, target.name)),
+            packageName,
+            setOfNotNull(target.name, target.targetActivity),
+        )
+    }
+
+    private suspend fun launchSettings(intent: Intent, pkg: String, targetClasses: Set<String>): ActionResult = coroutineScope {
+        val a11y = service ?: return@coroutineScope unavailable
+        val before = intentWindow()
+        val landing = CloudIntentLanding(pkg, before)
+        val since = SystemClock.uptimeMillis()
+        var matchedWindow: Int? = null
+        val events = launch(start = CoroutineStart.UNDISPATCHED) {
+            a11y.eventsFor(Display.DEFAULT_DISPLAY).collect { event ->
+                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    event.eventTime >= since && event.packageName?.toString() == pkg &&
+                    event.className?.toString() in targetClasses) {
+                    matchedWindow = event.windowId
+                }
+            }
+        }
+        offered = null
+        try {
+            // Do not clear the whole task. If the resolved Settings component is already
+            // beneath another Settings page, bring that component (not just its task) forward.
+            val started = runCatching {
+                a11y.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            }.isSuccess
+            if (!started) return@coroutineScope ActionResult.Failed("CLOUD_INTENT_START_REJECTED")
+            repeat(16) {
+                delay(150)
+                if (!allowedPackage(pkg) || service !== a11y) return@coroutineScope stale
+                val current = intentWindow()
+                if (landing.confirmed(current, matchedWindow)) {
+                    return@coroutineScope ActionResult.Ok(changed = current != before)
+                }
+            }
+            ActionResult.Failed("CLOUD_INTENT_DESTINATION_NOT_CONFIRMED")
+        } finally {
+            events.cancel()
+        }
+    }
+
+    // Compare only structural view identifiers in memory. No labels or screen content are recorded.
+    private fun intentWindow(): CloudIntentWindow? {
+        val win = windows().firstOrNull() ?: return null
+        val root = win.root ?: return null
+        val pkg = root.packageName?.toString() ?: return null
+        if (!allowedPackage(pkg)) return null
+        val nodes = ArrayDeque<AccessibilityNodeInfo>()
+        nodes.add(root)
+        var remaining = 48
+        var structure = 1
+        while (nodes.isNotEmpty() && remaining-- > 0) {
+            val node = nodes.removeFirst()
+            structure = 31 * structure + (node.className?.toString()?.hashCode() ?: 0)
+            structure = 31 * structure + (node.viewIdResourceName?.hashCode() ?: 0)
+            structure = 31 * structure + node.childCount
+            repeat(minOf(node.childCount, (48 - nodes.size).coerceAtLeast(0))) { index ->
+                node.getChild(index)?.let(nodes::addLast)
+            }
+        }
+        return CloudIntentWindow(pkg, win.id, structure)
     }
 
     private suspend fun launch(intent: Intent, pkg: String): ActionResult {

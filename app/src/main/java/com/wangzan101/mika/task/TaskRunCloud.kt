@@ -121,7 +121,10 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
         val result = verifier.terminal(end is TaskState.Succeeded)
         val status = if (result == CloudOutcome.VERIFIED_DONE && completionVersion == null) CloudOutcome.PARTIAL_DONE else result
         val rss = DiagnosticsReader.processRssKb()?.toDouble()
-        val code = guard?.errorCode?.takeIf(String::isNotBlank) ?: preflightError.takeIf(String::isNotBlank) ?: when (end) {
+        // A previous, recoverable FALSE_DONE must not mask the actual terminal watchdog boundary.
+        // Guard and preflight stops do not carry modelWait and retain their original codes.
+        val code = (end as? TaskState.Failed)?.modelWait?.feedbackCode ?:
+            guard?.errorCode?.takeIf(String::isNotBlank) ?: preflightError.takeIf(String::isNotBlank) ?: when (end) {
             is TaskState.Succeeded -> ""
             is TaskState.Failed -> end.kind.name.uppercase()
             TaskState.Cancelled -> "CANCELLED"

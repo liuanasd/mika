@@ -80,7 +80,11 @@ sealed interface TaskState {
         val doubtful: Boolean get() = reviewed && !verified
     }
     /** [kind] 由产生失败的代码自己给出,不从 [reason] 文字里猜。 */
-    data class Failed(val reason: String, val kind: FailKind, val code: FailureCode? = null) : Terminal
+    data class Failed(val reason: String, val kind: FailKind, val code: FailureCode? = null,
+        val modelWait: ModelWaitFailure? = null) : Terminal {
+        // Keep the existing state summary contract; the bounded diagnostic is carried separately.
+        override fun toString(): String = "Failed(reason=$reason, kind=$kind, code=$code)"
+    }
     data object Cancelled : Terminal
 }
 

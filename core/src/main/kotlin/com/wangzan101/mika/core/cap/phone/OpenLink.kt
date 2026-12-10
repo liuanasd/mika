@@ -44,7 +44,7 @@ internal object OpenLink : PhoneTool {
         val uri = a.str("uri", max = 2000)?.trim()
         val action = a.str("action")?.trim()
         val pkg = a.str("package")?.trim()
-        LinkPolicy.check(action, uri, pkg)?.let { return fail("invalid_link", it) }
+        LinkPolicy.check(action, uri, pkg, ctx.config.allowPinnedSettings)?.let { return fail("invalid_link", it) }
         if (action == null && !ctx.linkListed(uri, pkg)) {
             return fail("invalid_link", Feedback["link_not_listed"])
         }

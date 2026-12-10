@@ -1,8 +1,18 @@
 package com.wangzan101.mika.core.agent
 
+import com.wangzan101.mika.core.model.ModelError
 import com.wangzan101.mika.core.run.RunInbox
+import java.io.EOFException
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -56,6 +66,7 @@ class ModelTurnWatchdogTest {
     @Test fun continuingStreamStillHonorsHardDeadline() = runTest {
         val result = runCatching {
             awaitModelTurn<String>(null, idleMs = 60, totalMs = 180) { text, _ ->
+                currentCoroutineContext()[ModelWaitEvidence]!!.note(ModelError.Network(UnknownHostException("private.invalid")))
                 repeat(20) {
                     text("partial-$it")
                     delay(20)
@@ -63,7 +74,27 @@ class ModelTurnWatchdogTest {
                 "too late"
             }
         }
-        assertEquals("deadline", (result.exceptionOrNull() as ModelWaitTimedOut).boundary)
+        val stopped = result.exceptionOrNull() as ModelWaitTimedOut
+        assertEquals("deadline", stopped.boundary)
+        assertEquals("MODEL_WAIT_DEADLINE_LAST_NET_DNS", stopped.detail.feedbackCode)
+    }
+
+    @Test fun networkClassificationOnlyUsesClosedCategoriesEvenForWrappedOrOpaqueErrors() {
+        val evidence = ModelWaitEvidence()
+        val sensitive = "private.invalid/account?id=12345"
+        val cases = listOf(
+            UnknownHostException(sensitive) to "NET_DNS", SSLHandshakeException(sensitive) to "NET_TLS",
+            SocketTimeoutException(sensitive) to "NET_SOCKET_TIMEOUT", NoRouteToHostException(sensitive) to "NET_NO_ROUTE",
+            ConnectException(sensitive) to "NET_CONNECT", EOFException(sensitive) to "NET_EOF",
+            InterruptedIOException("timeout") to "NET_IO_TIMEOUT", IOException(sensitive) to "NET_IO",
+        )
+        for ((cause, category) in cases) {
+            evidence.note(ModelError.Network(IOException(sensitive, cause)))
+            assertEquals(category, evidence.lastRetry)
+            val failure = ModelWaitFailure(ModelWaitLimit.INACTIVITY, evidence)
+            assertTrue(Regex("[A-Z][A-Z0-9_]{0,63}").matches(failure.feedbackCode))
+            assertTrue(sensitive !in failure.taskState().reason)
+        }
     }
 
     @Test fun steeringCancelsModelAndRetainsGuidanceWithoutCreatingAnotherRequest() = runTest {

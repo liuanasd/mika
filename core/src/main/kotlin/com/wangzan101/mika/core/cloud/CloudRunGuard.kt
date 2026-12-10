@@ -4,6 +4,7 @@ import com.wangzan101.mika.core.agent.FailKind
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import com.wangzan101.mika.core.tool.LinkPolicy
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -38,7 +39,8 @@ class CloudRunGuard(
             if (target !in allowed) return halt("CLOUD_PACKAGE_NOT_ALLOWED", outside = true)
             if (call.name == "phone_open_link") {
                 val action = (args["action"] as? JsonPrimitive)?.contentOrNull
-                if (action == null || !action.startsWith("android.settings.") || args["uri"] != null || args["url"] != null) {
+                if (action == null || args["uri"] != null || args["url"] != null ||
+                    LinkPolicy.check(action, null, target, allowPinnedSettings = true) != null) {
                     return halt("CLOUD_INTENT_NOT_ALLOWED", outside = true)
                 }
             }

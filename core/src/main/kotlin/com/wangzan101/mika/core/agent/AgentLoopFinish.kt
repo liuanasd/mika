@@ -62,7 +62,9 @@ internal suspend fun AgentLoop.routedOrRedirect(
     return result
 }
 
-internal class ModelWaitTimedOut(val boundary: String) : Exception(boundary)
+internal class ModelWaitTimedOut(val detail: ModelWaitFailure) : Exception(detail.feedbackCode) {
+    val boundary get() = detail.boundary
+}
 
 private sealed interface ModelWaitSignal<out T> {
     data class Reply<T>(val value: T) : ModelWaitSignal<T>
@@ -75,11 +77,12 @@ internal suspend fun <T : Any> awaitModelTurn(
     inbox: RunInbox?,
     onText: ((String) -> Unit)? = null,
     onThinking: ((String) -> Unit)? = null,
-    idleMs: Long = 60_000L,
+    idleMs: Long = MODEL_WAIT_IDLE_MS,
     totalMs: Long = 180_000L,
     firstProgress: () -> Unit = {},
     request: suspend ((String) -> Unit, (String) -> Unit) -> T,
 ): T? {
+    val evidence = ModelWaitEvidence()
     val final = withTimeoutOrNull(totalMs) {
         coroutineScope {
             val activity = Channel<Unit>(Channel.CONFLATED)
@@ -91,7 +94,7 @@ internal suspend fun <T : Any> awaitModelTurn(
                 if (value.isNotBlank() && previous.getAndSet(value) != value) activity.trySend(Unit)
                 publish?.invoke(value)
             }
-            val pending = async { request({ relay(it, text, onText) }, { relay(it, thinking, onThinking) }) }
+            val pending = async(evidence) { request({ relay(it, text, onText) }, { relay(it, thinking, onThinking) }) }
             try {
                 var signal: ModelWaitSignal<T>
                 var sawProgress = false
@@ -105,7 +108,7 @@ internal suspend fun <T : Any> awaitModelTurn(
                             }
                             pending.onAwait { ModelWaitSignal.Reply(it) }
                         }
-                    } ?: throw ModelWaitTimedOut("inactivity")
+                    } ?: throw ModelWaitTimedOut(ModelWaitFailure(ModelWaitLimit.INACTIVITY, evidence))
                 } while (signal == ModelWaitSignal.Progress)
                 signal
             } finally {
@@ -113,7 +116,7 @@ internal suspend fun <T : Any> awaitModelTurn(
                 pending.cancelAndJoin()
             }
         }
-    } ?: throw ModelWaitTimedOut("deadline")
+    } ?: throw ModelWaitTimedOut(ModelWaitFailure(ModelWaitLimit.DEADLINE, evidence))
     return (final as? ModelWaitSignal.Reply)?.value
 }
 

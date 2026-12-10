@@ -117,6 +117,20 @@ class OpenLinkTest {
         assertEquals(14, LinkPolicy.SETTINGS_ACTIONS.size)
     }
 
+    @Test fun cloudSettingsActionKeepsItsPinnedPackage() = runTest {
+        val screen = LinkScreen()
+        val action = "android.settings.DEVICE_INFO_SETTINGS"
+        val pkg = "com.android.settings"
+        val request = call("""{"action":"$action","package":"$pkg"}""")
+        assertEquals("invalid_link", d(screen).execute(request).content.s("error"))
+        assertTrue(screen.opened.isEmpty())
+
+        val cloud = toolDispatcher(screen, deepLinks = true, allowPinnedSettings = true)
+        assertTrue(cloud.linkAllowed(action, null, pkg))
+        assertTrue(cloud.execute(request).content["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(listOf(Triple(action, null, pkg)), screen.opened)
+    }
+
     @Test fun appDetailsNeedsPackageUri() = runTest {
         val s = LinkScreen()
         val a = "android.settings.APPLICATION_DETAILS_SETTINGS"

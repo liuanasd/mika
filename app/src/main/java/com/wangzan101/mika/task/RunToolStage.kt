@@ -164,6 +164,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
             })
         },
         onDemandVision = if (a.cloud != null) cloudOnDemandVision() else runtimeOnDemandVision(sink).takeUnless { conditionCheck },
+        allowPinnedSettings = a.cloud != null,
         smsLogin = if (provenance.origin == RunOrigin.Ui && !conditionCheck && !runSpec.readOnly) {
             com.wangzan101.mika.cap.phone.sms.AndroidSmsLogin(service, phoneServices.smsLogin, appAccess,
                 accessedPhone, privatePhone) { phone?.screen }.also { smsLogin = it }
