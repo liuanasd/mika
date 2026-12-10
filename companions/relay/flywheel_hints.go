@@ -279,16 +279,26 @@ type hintQuerier interface {
 }
 
 func scopedAdvice(ctx context.Context, q hintQuerier, c workflowContract, input stepInput) (string, error) {
+	return scopedAdviceFor(ctx, q, c, input, false)
+}
+
+// useCanary=true only for tasks explicitly assigned a canary workflow version.
+// Ordinary traffic reads active rules exclusively and never mixes canary in.
+func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, input stepInput, useCanary bool) (string, error) {
 	scope := deriveRuleScope(c, input.Messages)
 	if scope.app == "" || scope.anchor == "" {
 		return "", nil
 	}
 	args := []any{c.ID, scope.app, scope.anchor}
-	// Pick a single reviewed version per logical rule. Use the newer canary or
-	// active version; precedence and tie breakers are deterministic.
+	statusFilter := `status='active'`
+	if useCanary {
+		statusFilter = `status IN ('active','canary')`
+	}
+	// Pick a single reviewed version per logical rule. Canary only participates
+	// when the task carries an explicit canary mark; otherwise active alone.
 	rows, err := q.QueryContext(ctx, `WITH choices AS (SELECT error_code,action_policy,hint_text,version,
  ROW_NUMBER() OVER (PARTITION BY error_code ORDER BY version DESC) AS rn FROM error_taxonomy
- WHERE workflow_id=? AND app_package=? AND page_anchor=? AND status IN ('active','canary') AND approved_at IS NOT NULL)
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND approved_at IS NOT NULL)
  SELECT error_code,action_policy,hint_text FROM choices WHERE rn=1
  ORDER BY CASE action_policy WHEN 'stop_report' THEN 0 WHEN 'block_negative' THEN 1 WHEN 'fallback_slow' THEN 2 ELSE 3 END,version DESC,error_code LIMIT 3`, args...)
 	if err != nil {
@@ -316,7 +326,7 @@ func scopedAdvice(ctx context.Context, q hintQuerier, c workflowContract, input 
 	}
 	rows, err = q.QueryContext(ctx, `WITH choices AS (SELECT exception_type,recovery_action,recovery_hint,priority,version,
  ROW_NUMBER() OVER (PARTITION BY exception_type ORDER BY version DESC) AS rn FROM exception_playbooks
- WHERE workflow_id=? AND app_package=? AND page_anchor=? AND status IN ('active','canary') AND approved_at IS NOT NULL)
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND approved_at IS NOT NULL)
  SELECT exception_type,recovery_action,recovery_hint,priority FROM choices WHERE rn=1
  ORDER BY CASE WHEN recovery_action IN ('need_human','abort') THEN 0 ELSE 1 END,priority DESC,version DESC,exception_type LIMIT 5`, args...)
 	if err != nil {

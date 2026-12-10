@@ -165,6 +165,14 @@ func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candi
 		candidate.ID, candidate.Workflow, candidate.Version, candidate.Kind, string(payload), signature, c.now().Unix(), taskID); err != nil {
 		return err
 	}
+	var storedID string
+	if err = tx.QueryRowContext(ctx, `SELECT id FROM control_candidates WHERE source_task=? AND kind=?`, taskID, candidate.Kind).Scan(&storedID); err != nil {
+		return err
+	}
+	// Typed flywheel assets stay candidate-only. Idempotent on source_cand_id.
+	if err = bridgeCandidateAssets(ctx, tx, candidate, storedID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "UPDATE control_feedback SET worker_status='distilled' WHERE task_id=?", taskID); err != nil {
 		return err
 	}
@@ -178,7 +186,7 @@ func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candi
 		return err
 	}
 	if verified >= 3 {
-		err = c.startCanary(ctx, candidate.ID)
+		err = c.startCanary(ctx, storedID)
 		if errors.Is(err, errStaleCandidate) {
 			return nil
 		}

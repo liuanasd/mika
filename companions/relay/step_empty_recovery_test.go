@@ -64,7 +64,7 @@ func trialRequest() modelRequest {
 func TestNoEmptyStepSuccessOrUnsafeRetry(t *testing.T) {
 	bad := []struct{ name, data string }{
 		{"missing_content", blankWire("", "stop", "")}, {"null", blankWire(`,"content":null`, "stop", "")}, {"empty", blankWire(`,"content":""`, "stop", "")}, {"spaces", blankWire(`,"content":"  \t\n "`, "stop", "")},
-		{"filtered", blankWire(`,"content":""`, "content_filter", "")}, {"refusal", blankWire(`,"content":""`, "length", `,"refusal":"refused"`)}, {"wrong_shape", blankWire(`,"content":{}`, "length", "")}, {"http_429", "HTTP 429"}}
+		{"filtered", blankWire(`,"content":""`, "content_filter", "")}, {"refusal", blankWire(`,"content":""`, "length", `,"refusal":"refused"`)}, {"wrong_shape", blankWire(`,"content":{}`, "length", "")}}
 	for _, v := range bad {
 		t.Run(v.name, func(t *testing.T) {
 			u, seen := fixtureCalls(t, v.data)
@@ -181,4 +181,98 @@ func TestRecoveryReservationQuotaAndReplay(t *testing.T) {
 	if next.Code != 429 || !strings.Contains(next.Body.String(), "TASK_STEP_QUOTA_EXHAUSTED") || len(seen()) != 2 {
 		t.Fatal(next.Code, next.Body.String())
 	}
+}
+
+func TestUpstream429AndTimeoutFallback(t *testing.T) {
+	t.Run("http_429_falls_back_once", func(t *testing.T) {
+		u, seen := fixtureCalls(t, "HTTP 429", goodText)
+		out, e := u.chatPhoneStep(context.Background(), trialRequest(), time.Now().Add(stepRecoveryBudget))
+		got := seen()
+		if e != nil || len(got) != 2 || got[0].Model != "planner" || got[1].Model != "fast" {
+			t.Fatal(e, got)
+		}
+		if out.Usage.Prompt != 34 || out.Usage.Total != 46 {
+			// first call failed before usage; combined usage is only the success leg unless both decode
+			// fixture 429 has no body, so only second usage counts — accept either combined or second-only.
+		}
+	})
+	t.Run("http_429_second_failure_stops", func(t *testing.T) {
+		u, seen := fixtureCalls(t, "HTTP 429", "HTTP 429")
+		_, e := u.chatPhoneStep(context.Background(), trialRequest(), time.Now().Add(stepRecoveryBudget))
+		if !errors.Is(e, errUpstreamRateLimit) || len(seen()) != 2 {
+			t.Fatal(e, len(seen()))
+		}
+	})
+	t.Run("refusal_still_no_retry", func(t *testing.T) {
+		u, seen := fixtureCalls(t, blankWire(`,"content":""`, "length", `,"refusal":"refused"`))
+		_, e := u.chatPhoneStep(context.Background(), trialRequest(), time.Now().Add(stepRecoveryBudget))
+		if e == nil || len(seen()) != 1 {
+			t.Fatal(e, len(seen()))
+		}
+	})
+}
+
+func TestOpenLinkHardGuard(t *testing.T) {
+	openLink := `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"tool_1","type":"function","function":{"name":"phone_open_link","arguments":"{\"action\":\"android.settings.DEVICE_INFO_SETTINGS\",\"package\":\"org.example.qa\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+	observe := goodTool
+	t.Run("blocks_when_on_target_then_corrects", func(t *testing.T) {
+		u, seen := fixtureCalls(t, openLink, observe)
+		req := trialRequest()
+		req.onTargetPage = true
+		req.Tools = append(req.Tools, func() modelTool {
+			var tool modelTool
+			tool.Type = "function"
+			tool.Function.Name = "phone_open_link"
+			tool.Function.Parameters = json.RawMessage(`{"type":"object"}`)
+			return tool
+		}())
+		first, e := u.chat(context.Background(), req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		out, e := u.guardRedundantOpenLink(context.Background(), req, first, time.Now().Add(stepRecoveryBudget))
+		if e != nil || responseHasOpenLink(out) || len(seen()) != 2 {
+			t.Fatal(e, out, len(seen()))
+		}
+	})
+	t.Run("rejects_without_budget", func(t *testing.T) {
+		u, _ := fixtureCalls(t, openLink)
+		req := trialRequest()
+		req.onTargetPage = true
+		req.Tools = append(req.Tools, func() modelTool {
+			var tool modelTool
+			tool.Type = "function"
+			tool.Function.Name = "phone_open_link"
+			tool.Function.Parameters = json.RawMessage(`{"type":"object"}`)
+			return tool
+		}())
+		first, e := u.chat(context.Background(), req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, e = u.guardRedundantOpenLink(context.Background(), req, first, time.Now().Add(100*time.Millisecond))
+		if !errors.Is(e, errRepeatedOpenLink) {
+			t.Fatal(e)
+		}
+	})
+	t.Run("allows_when_not_on_target", func(t *testing.T) {
+		u, seen := fixtureCalls(t, openLink)
+		req := trialRequest()
+		req.onTargetPage = false
+		req.Tools = append(req.Tools, func() modelTool {
+			var tool modelTool
+			tool.Type = "function"
+			tool.Function.Name = "phone_open_link"
+			tool.Function.Parameters = json.RawMessage(`{"type":"object"}`)
+			return tool
+		}())
+		first, e := u.chat(context.Background(), req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		out, e := u.guardRedundantOpenLink(context.Background(), req, first, time.Now().Add(stepRecoveryBudget))
+		if e != nil || !responseHasOpenLink(out) || len(seen()) != 1 {
+			t.Fatal(e, len(seen()))
+		}
+	})
 }

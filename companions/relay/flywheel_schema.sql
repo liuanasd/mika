@@ -41,3 +41,19 @@ CREATE TABLE IF NOT EXISTS exception_playbooks (
 );
 CREATE INDEX IF NOT EXISTS exception_playbooks_scope ON exception_playbooks(workflow_id,app_package,page_anchor,status,priority DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS exception_playbooks_active ON exception_playbooks(workflow_id,app_package,page_anchor,exception_type) WHERE status='active';
+CREATE TABLE IF NOT EXISTS golden_trajectories (
+ id TEXT PRIMARY KEY NOT NULL, workflow_id TEXT NOT NULL, app_package TEXT NOT NULL,
+ page_anchor TEXT NOT NULL, version INTEGER NOT NULL CHECK(version > 0),
+ status TEXT NOT NULL DEFAULT 'candidate' CHECK(status IN ('candidate','canary','active','deprecated','stale')),
+ trajectory_json TEXT NOT NULL CHECK(json_valid(trajectory_json) AND json_type(trajectory_json)='object'),
+ source_cand_id TEXT, created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)), approved_at INTEGER,
+ CHECK(length(workflow_id)>0 AND length(app_package)>0 AND length(page_anchor)>0),
+ CHECK(status NOT IN ('canary','active') OR approved_at IS NOT NULL),
+ UNIQUE(workflow_id,app_package,page_anchor,version)
+);
+CREATE INDEX IF NOT EXISTS golden_trajectories_scope ON golden_trajectories(workflow_id,app_package,page_anchor,status,version DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS golden_trajectories_active ON golden_trajectories(workflow_id,app_package,page_anchor) WHERE status='active';
+CREATE UNIQUE INDEX IF NOT EXISTS golden_trajectories_source ON golden_trajectories(source_cand_id) WHERE source_cand_id IS NOT NULL AND length(source_cand_id)>0;
+CREATE UNIQUE INDEX IF NOT EXISTS completion_specs_source ON completion_specs(source_cand_id) WHERE source_cand_id IS NOT NULL AND length(source_cand_id)>0;
+CREATE UNIQUE INDEX IF NOT EXISTS error_taxonomy_source ON error_taxonomy(source_cand_id) WHERE source_cand_id IS NOT NULL AND length(source_cand_id)>0;
+CREATE UNIQUE INDEX IF NOT EXISTS exception_playbooks_source ON exception_playbooks(source_cand_id) WHERE source_cand_id IS NOT NULL AND length(source_cand_id)>0;

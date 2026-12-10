@@ -6,9 +6,10 @@ CREATE TABLE control_workflows(id,version,active);
 CREATE TABLE control_tasks(id,workflow_id,status,step_count,claimed_at,created_at,input,device_id);
 CREATE TABLE control_feedback(task_id,stored_at,error_code,worker_status,report);
 CREATE TABLE control_candidates(id,workflow_id,kind,status,base_version,source_task,created_at,payload);
-CREATE TABLE completion_specs(id,workflow_id,app_package,page_anchor,version,status,spec_json);
-CREATE TABLE error_taxonomy(id,workflow_id,app_package,page_anchor,version,status,error_code,category,action_policy,hint_text);
-CREATE TABLE exception_playbooks(id,workflow_id,app_package,page_anchor,version,status,exception_type,recovery_action,recovery_hint,priority);
+CREATE TABLE completion_specs(id,workflow_id,app_package,page_anchor,version,status,spec_json,source_cand_id,created_at);
+CREATE TABLE error_taxonomy(id,workflow_id,app_package,page_anchor,version,status,error_code,category,action_policy,hint_text,source_cand_id,created_at);
+CREATE TABLE exception_playbooks(id,workflow_id,app_package,page_anchor,version,status,exception_type,recovery_action,recovery_hint,priority,source_cand_id,created_at);
+CREATE TABLE golden_trajectories(id,workflow_id,app_package,page_anchor,version,status,trajectory_json,source_cand_id,created_at);
 """
 A="task_"+"A"*25; B="task_"+"B"*25; C="task_"+"C"*25
 XA="cand_"+"D"*24; XB="cand_"+"E"*24; SECRET="private-chat account@example.org 18855551111 sk-test-NOT-A-REAL-KEY"
@@ -25,16 +26,17 @@ class TestAudit(unittest.TestCase):
     d.execute("insert into control_feedback values(?,?,?,?,?)",(i,t,SECRET,"distilled",json.dumps(report)))
    d.execute("insert into control_candidates values(?,?,?,'candidate',3,?,1,?)",(XA,"sample","l2_rule",A,SECRET))
    d.execute("insert into control_candidates values(?,?,?,'candidate',3,?,2,?)",(XB,"unrelated","trajectory_fragment",C,SECRET))
-   d.execute("insert into error_taxonomy values(?,?,'test.pkg',?,1,'active',?,'contract','stop_report',?)",(SECRET,"sample",SECRET,SECRET,SECRET))
-   d.execute("insert into exception_playbooks values(?,?,'test.pkg',?,5,'canary','captcha','need_human',?,1)",(SECRET,"sample",SECRET,SECRET))
-   d.execute("insert into completion_specs values(?,?,'test.pkg',?,2,'stale',?)",(SECRET,"sample",SECRET,SECRET))
+   d.execute("insert into error_taxonomy values(?,?,'test.pkg',?,1,'active',?,'contract','stop_report',?,NULL,1)",(SECRET,"sample",SECRET,SECRET,SECRET))
+   d.execute("insert into exception_playbooks values(?,?,'test.pkg',?,5,'canary','captcha','need_human',?,1,NULL,1)",(SECRET,"sample",SECRET,SECRET))
+   d.execute("insert into completion_specs values(?,?,'test.pkg',?,2,'stale',?,NULL,1)",(SECRET,"sample",SECRET,SECRET))
+   d.execute("insert into golden_trajectories values(?,?,'test.pkg',?,1,'candidate',?,?,1)",("gt1","sample","anchor-x","{}",XA))
    d.commit()
  def tearDown(self):self.tmp.cleanup()
  def runcli(self,*args):
   return subprocess.run([sys.executable,str(HERE/"export_audit_pack.py"),"--db",str(self.path),*args],capture_output=True,text=True)
  def test_cli_uses_exact_workflow_and_complete_rollup(self):
   raw=self.runcli("--workflow","sample","--limit","20","--compact");self.assertEqual(raw.returncode,0);o=json.loads(raw.stdout)
-  self.assertEqual(set(o),set("workflow_id exported_at window_stats current_active_rules pending_candidates sanitized_traces".split()))
+  self.assertEqual(set(o),set("workflow_id exported_at window_stats current_active_rules pending_candidates pending_typed_assets sanitized_traces".split()))
   z=o["window_stats"]; self.assertEqual((z["total_runs"],z["verified_done"],z["false_done"],z["avg_steps"],z["avg_latency_sec"],z["avg_prompt_tokens"],z["image_step_ratio"]),(2,1,1,2.5,20.5,50,0.4))
   self.assertEqual([t["task_id"] for t in o["sanitized_traces"]],[B,A]);self.assertEqual([c["id"] for c in o["pending_candidates"]],[XA]);self.assertNotIn(XB,raw.stdout);self.assertNotIn(C,raw.stdout)
  def test_strict_allowlist_even_approved_free_text_and_raw_fields(self):
@@ -53,6 +55,7 @@ class TestAudit(unittest.TestCase):
   with contextlib.closing(audit.open_ro(self.path)) as c:
    with self.assertRaises(sqlite3.OperationalError):c.execute("DELETE FROM control_tasks")
    self.assertEqual(c.execute("pragma query_only").fetchone()[0],1)
+  self.assertIn("mode=ro", pathlib.Path(self.path).resolve(strict=True).as_uri()+"?mode=ro")
   self.assertEqual(hashlib.sha256(self.path.read_bytes()).digest(),before)
   missing=self.path.parent/'missing.db'
   with self.assertRaises(FileNotFoundError):audit.open_ro(missing)

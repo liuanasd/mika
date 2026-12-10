@@ -98,7 +98,7 @@ func TestFlywheelDBPragmasAndSchema(t *testing.T) {
 		}
 	}
 	var n int
-	if e = c1.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('completion_specs','error_taxonomy','exception_playbooks')`).Scan(&n); e != nil || n != 3 {
+	if e = c1.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('completion_specs','error_taxonomy','exception_playbooks','golden_trajectories')`).Scan(&n); e != nil || n != 4 {
 		t.Fatal(n, e)
 	}
 	if _, e = c1.ExecContext(ctx, "INSERT INTO control_settings VALUES('marker','untouched')"); e != nil {
@@ -144,12 +144,20 @@ func TestFlywheelSelectionAndBudget(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	a, e := scopedAdvice(ctx, s.db, c, stepInput{Messages: qaScreen()})
+	// Ordinary tasks read active only: canary "新提示" must not win the full fleet.
+	a, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, false)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if !strings.Contains(a, onPageAdvice) || strings.Contains(a, "不应出现") || strings.Contains(a, "短提示T0") || !strings.Contains(a, "新提示") || strings.Count(a, "(retry_local)") != 3 || strings.Contains(a, "network") || !strings.Contains(a, "captcha") || !strings.Contains(a, "popup") || !strings.Contains(a, "ad") {
-		t.Fatalf("incorrect selection: %q", a)
+	if !strings.Contains(a, onPageAdvice) || strings.Contains(a, "不应出现") || strings.Contains(a, "新提示") || !strings.Contains(a, "短提示T0") || strings.Count(a, "(retry_local)") != 3 || strings.Contains(a, "network") || !strings.Contains(a, "captcha") || !strings.Contains(a, "popup") || !strings.Contains(a, "ad") {
+		t.Fatalf("active-only selection incorrect: %q", a)
+	}
+	canaryAdvice, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if strings.Contains(canaryAdvice, "短提示T0") || !strings.Contains(canaryAdvice, "新提示") {
+		t.Fatalf("canary cohort selection incorrect: %q", canaryAdvice)
 	}
 	if _, e = s.db.Exec("UPDATE exception_playbooks SET recovery_action='dismiss_tap' WHERE exception_type='captcha'"); e == nil {
 		t.Fatal("unsafe recovery was permitted")

@@ -11,9 +11,10 @@ LIVE_DB = Path('/mika-relay/data/control.db')
 SCOPE = ('workflow_id', 'app_package', 'page_anchor')
 KEYS = {'completion_specs': SCOPE,
         'error_taxonomy': SCOPE + ('error_code',),
-        'exception_playbooks': SCOPE + ('exception_type',)}
+        'exception_playbooks': SCOPE + ('exception_type',),
+        'golden_trajectories': SCOPE}
 
-def change(path, kind, command, rule_id=None, target=None, scope=None, version=None):
+def change(path, kind, command, rule_id=None, target=None, scope=None, version=None, force=False):
     path = path.resolve(strict=True)
     if not path.is_file():
         raise ValueError('not a database file')
@@ -32,7 +33,19 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
         where = ' AND '.join(k+'=?' for k in keys)
         if command == 'promote':
             rec = db.execute(f'SELECT * FROM {kind} WHERE id=?', (rule_id,)).fetchone()
-            if rec is None or rec['status'] not in ({'candidate'} if target == 'canary' else {'candidate','canary'}):
+            if rec is None:
+                raise ValueError('invalid source rule or status')
+            # Strong state machine: candidate -> canary -> active.
+            # Skipping canary requires an explicit --force (still never auto).
+            if target == 'canary':
+                allowed = {'candidate'}
+            elif target == 'active':
+                allowed = {'canary'} if not force else {'candidate', 'canary'}
+            else:
+                raise ValueError('invalid target status')
+            if rec['status'] not in allowed:
+                if target == 'active' and rec['status'] == 'candidate' and not force:
+                    raise ValueError('candidate cannot promote to active without canary; pass --force to override')
                 raise ValueError('invalid source rule or status')
             scope = tuple(rec[k] for k in keys)
         else:
@@ -45,7 +58,12 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
             if rec is None or rec['status'] not in {'active', 'deprecated'}:
                 raise ValueError('only an active or deprecated version within the same scope may be restored')
             target = 'active'
-        retired = ('active','canary')
+        # Canary coexists with active. Only an active promotion (or rollback to
+        # active) retires the previous active/canary pair in the same scope.
+        if target == 'canary':
+            retired = ('canary',)
+        else:
+            retired = ('active', 'canary')
         count = db.execute(f"UPDATE {kind} SET status='deprecated' WHERE {where} AND id<>? AND status IN (" +
                            ','.join('?' for _ in retired) + ')', (*scope, rec['id'], *retired)).rowcount
         now = int(time.time())
@@ -63,6 +81,8 @@ def main():
     promote = subs.add_parser('promote')
     promote.add_argument('--id', required=True)
     promote.add_argument('--to', dest='target', choices=('canary','active'),required=True)
+    promote.add_argument('--force', action='store_true',
+                         help='allow candidate->active skip of canary (manual only)')
     rewind = subs.add_parser('rollback')
     rewind.add_argument('--workflow', required=True)
     rewind.add_argument('--app-package', required=True)
@@ -72,7 +92,7 @@ def main():
     a = parser.parse_args()
     try:
         if a.command == 'promote':
-            result = change(a.db, a.table, a.command, a.id, a.target)
+            result = change(a.db, a.table, a.command, a.id, a.target, force=a.force)
         else:
             if bool(a.rule_key) != (len(KEYS[a.table]) == 4) or a.version < 1:
                 raise ValueError('invalid scope key or version')

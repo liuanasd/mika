@@ -47,6 +47,8 @@ def safe_hint(raw, key, vocab):
 def checked_int(x, top=2_147_483_647):
     return x if type(x) is int and 0 <= x <= top else None
 def open_ro(db):
+    # Hard isolation: training drafts and promote/rollback never share this handle.
+    # SQLite URI mode=ro rejects writes even before query_only.
     con = sqlite3.connect(pathlib.Path(db).resolve(strict=True).as_uri()+"?mode=ro",uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=5000")
@@ -62,7 +64,7 @@ def effective_rules(con, workflow):
     def base(row):
         ref = scopes.setdefault((row["app_package"],row["page_anchor"]),len(scopes)+1)
         return {"scope_ref":"scope_"+str(ref),"version":checked_int(row["version"]),"status":listed(row["status"],{"active","canary"})}
-    for tab,cols in [("completion_specs",""),("error_taxonomy",",error_code,category,action_policy,hint_text"),("exception_playbooks",",exception_type,recovery_action,recovery_hint,priority")]:
+    for tab,cols in [("completion_specs",""),("golden_trajectories",""),("error_taxonomy",",error_code,category,action_policy,hint_text"),("exception_playbooks",",exception_type,recovery_action,recovery_hint,priority")]:
         rows=con.execute("SELECT "+common+cols+" FROM "+tab+" WHERE workflow_id=? AND status IN ('active','canary') ORDER BY app_package,page_anchor,version,id",(workflow,))
         result=[]
         for row in rows:
@@ -75,6 +77,7 @@ def effective_rules(con, workflow):
                 act=listed(row["recovery_action"],RECOVERIES)
                 hint,source=safe_hint(row["recovery_hint"],act,RECOVERIES)
                 i.update(exception_type=listed(row["exception_type"],EXCEPTIONS),recovery_action=act,recovery_hint=hint,hint_representation=source,priority=checked_int(row["priority"]))
+            # completion_specs / golden_trajectories: metadata only; never export free-text JSON bodies.
             result.append(i)
         output[tab]=result
     return output
@@ -121,8 +124,15 @@ def export(con, workflow, limit):
     for r in con.execute("SELECT id,kind,status,base_version,source_task FROM control_candidates WHERE workflow_id=? AND status='candidate' ORDER BY created_at DESC,id",(workflow,)):
         qualified.append({"id":safe_id(r["id"],CAND_ID),"kind":listed(r["kind"],CANDIDATE_KIND),"status":"candidate",
                           "base_version":checked_int(r["base_version"]),"source_task":safe_id(r["source_task"],TASK_ID)})
+    pending_assets=[]
+    for tab in ("golden_trajectories","completion_specs","error_taxonomy","exception_playbooks"):
+        for r in con.execute("SELECT id,status,version,source_cand_id FROM "+tab+" WHERE workflow_id=? AND status='candidate' ORDER BY created_at DESC,id LIMIT 50",(workflow,)):
+            pending_assets.append({"table":tab,"id":r["id"] if isinstance(r["id"],str) else None,
+                                   "status":"candidate","version":checked_int(r["version"]),
+                                   "source_cand_id":safe_id(r["source_cand_id"],CAND_ID) if r["source_cand_id"] else None})
     return {"workflow_id":workflow,"exported_at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "window_stats":stats,"current_active_rules":effective_rules(con,workflow),"pending_candidates":qualified,"sanitized_traces":traces}
+            "window_stats":stats,"current_active_rules":effective_rules(con,workflow),
+            "pending_candidates":qualified,"pending_typed_assets":pending_assets,"sanitized_traces":traces}
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db",default=DEFAULT_DB);p.add_argument("--workflow",required=True);p.add_argument("--limit",type=int,default=20);p.add_argument("--compact",action="store_true")

@@ -73,6 +73,8 @@ type stepInput struct {
 type modelRequest struct {
 	// Server-only selection from the existing signed workflow, never marshaled.
 	recoveryModel string
+	onTargetPage  bool
+	useCanary     bool
 	Model         string         `json:"model"`
 	Messages      []modelMessage `json:"messages"`
 	Tools         []modelTool    `json:"tools,omitempty"`
@@ -118,9 +120,15 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	req.Header.Set("Authorization", "Bearer "+u.key)
 	response, err := u.client.Do(req)
 	if err != nil {
+		if isUpstreamTimeout(err) {
+			return normalized, fmt.Errorf("%w", errUpstreamTimeout)
+		}
 		return normalized, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusTooManyRequests {
+		return normalized, errUpstreamRateLimit
+	}
 	if response.StatusCode != http.StatusOK {
 		return normalized, fmt.Errorf("inference HTTP status %d", response.StatusCode)
 	}
@@ -273,6 +281,9 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		return
 	}
 	response, err := c.upstream.chatPhoneStep(ctx, request, recoveryCutoff)
+	if err == nil && request.onTargetPage {
+		response, err = c.upstream.guardRedundantOpenLink(ctx, request, response, recoveryCutoff)
+	}
 	var encrypted []byte
 	if err == nil {
 		var raw []byte
@@ -369,12 +380,20 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	if inFlight {
 		return fail(http.StatusConflict, "STEP_IN_FLIGHT")
 	}
-	advice, hintErr := scopedAdvice(ctx, tx, contract, input)
+	useCanary := false
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM control_workflows w
+		JOIN control_candidates p ON p.id=w.candidate_id AND p.status='canary'
+		WHERE w.id=? AND w.version=?)`, task.WorkflowID, task.WorkflowVersion).Scan(&useCanary); err != nil {
+		return storage()
+	}
+	advice, hintErr := scopedAdviceFor(ctx, tx, contract, input, useCanary)
 	if hintErr != nil {
 		// Optional guidance is not an authorization source. A failed lookup
 		// omits rules, never bypasses quota, scope, pause or completion checks.
 		advice = assembleAdvice(deriveRuleScope(contract, input.Messages), nil)
 	}
+	onTarget := deriveRuleScope(contract, input.Messages).onTarget
 	result, err := tx.ExecContext(ctx, "UPDATE control_tasks SET step_count=step_count+1 WHERE id=? AND step_count<?",
 		task.ID, min(contract.Scope.QuotaPerRun, contract.Scope.MaxSteps))
 	if err != nil {
@@ -407,7 +426,7 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		messages = append(messages, stringMessage("user", task.input))
 	}
 	messages = append(messages, input.Messages...)
-	request = modelRequest{Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768}
+	request = modelRequest{Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768, onTargetPage: onTarget, useCanary: useCanary}
 	if input.Role == "planner" || input.Role == "fast" {
 		request.recoveryModel = contract.Models.Fast
 	}

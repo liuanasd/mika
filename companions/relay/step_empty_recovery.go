@@ -14,6 +14,8 @@ import (
 var errEmptyOutput = errors.New("inference returned no visible text or actions")
 var errEmptyLength = fmt.Errorf("completion budget exhausted without visible output: %w", errEmptyOutput)
 var errRecoveryTime = errors.New("empty-response recovery exceeded its remaining budget")
+var errUpstreamRateLimit = errors.New("upstream rate limited")
+var errUpstreamTimeout = errors.New("upstream request timed out")
 
 const stepRecoveryBudget = 18 * time.Second
 const minRetryWindow = 2 * time.Second
@@ -47,17 +49,53 @@ func stepFailureCode(e error) string {
 		return "MODEL_EMPTY_RECOVERY_TIMEOUT"
 	case errors.Is(e, errEmptyOutput):
 		return "MODEL_EMPTY_OUTPUT"
+	case errors.Is(e, errRepeatedOpenLink):
+		return "MODEL_REPEATED_OPEN_LINK"
+	case errors.Is(e, errUpstreamRateLimit):
+		return "MODEL_UPSTREAM_RATE_LIMITED"
+	case errors.Is(e, errUpstreamTimeout):
+		return "MODEL_UPSTREAM_TIMEOUT"
 	default:
 		return "MODEL_STEP_FAILED"
 	}
 }
 
+func isUpstreamTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne interface{ Timeout() bool }
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func retryableUpstream(err error) bool {
+	return errors.Is(err, errUpstreamRateLimit) || errors.Is(err, errUpstreamTimeout)
+}
+
 // This runs only for phone steps and after exactly one successful step reservation.
-// It does not run for the background distiller. Errors, network timeouts, explicit
-// refusals and filters are never retried. No tool or success text is synthesized.
+// It does not run for the background distiller. Explicit refusals, content filters
+// and malformed replies are never retried. Empty finish_reason=length still gets
+// one same-step correction. HTTP 429 and network timeouts may fall back once to
+// the contract recovery model inside the remaining phone-step budget.
 func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cutoff time.Time) (modelResponse, error) {
 	first, err := u.chat(ctx, spec)
-	if !errors.Is(err, errEmptyLength) || spec.recoveryModel == "" {
+	reason := ""
+	switch {
+	case errors.Is(err, errEmptyLength):
+		reason = "blank_length"
+	case retryableUpstream(err):
+		if errors.Is(err, errUpstreamRateLimit) {
+			reason = "http_429"
+		} else {
+			reason = "upstream_timeout"
+		}
+	default:
+		return first, err
+	}
+	if spec.recoveryModel == "" {
 		return first, err
 	}
 	if p, ok := ctx.Deadline(); ok && p.Before(cutoff) {
@@ -76,20 +114,20 @@ func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cut
 		strategy = "same_model_bounded"
 		retry.MaxTokens = min(2*spec.MaxTokens, sameModelRecoveryMax)
 	}
-	// Only model / output budget may change. Original scope, completion evidence,
-	// tool schemas and full input are identical. Do not append a fake assistant message.
+	// Only model / output budget may change for blank-length recovery. 429/timeout
+	// fallback uses the same rule: original scope and tools stay identical.
 	second, e := u.chat(retryCtx, retry)
 	if e != nil {
 		if errors.Is(e, context.DeadlineExceeded) || errors.Is(retryCtx.Err(), context.DeadlineExceeded) {
 			e = errRecoveryTime
 		}
-		log.Printf("model_step_recovery reason=blank_length route=%s attempts=2 outcome=%s", strategy, stepFailureCode(e))
+		log.Printf("model_step_recovery reason=%s route=%s attempts=2 outcome=%s", reason, strategy, stepFailureCode(e))
 		return second, e
 	}
 	// The client sees one step, but diagnostics must count both actual provider calls.
 	second.Usage.Prompt += first.Usage.Prompt
 	second.Usage.Completion += first.Usage.Completion
 	second.Usage.Total += first.Usage.Total
-	log.Printf("model_step_recovery reason=blank_length route=%s attempts=2 outcome=usable", strategy)
+	log.Printf("model_step_recovery reason=%s route=%s attempts=2 outcome=usable", reason, strategy)
 	return second, nil
 }
