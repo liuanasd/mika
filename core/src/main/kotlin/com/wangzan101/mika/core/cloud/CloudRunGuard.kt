@@ -33,6 +33,11 @@ class CloudRunGuard(
     suspend fun beforeModel(wait: (TaskState?) -> Unit): Step = checkSurface(wait)
 
     suspend fun beforeAction(call: Part.ToolCall, args: JsonObject, wait: (TaskState?) -> Unit): Step {
+        verifier.workflow.strictActionPolicy?.let { strict ->
+            if (!strict.permitsTool(call.name) || call.name == "phone_tap" && !strict.permitsTapShape(args)) {
+                return halt("CLOUD_ACTION_POLICY_DENIED")
+            }
+        }
         if (call.name !in tools) return halt("CLOUD_TOOL_NOT_ALLOWED", outside = true)
         if (call.name == "phone_launch_app" || call.name == "phone_open_link") {
             val target = (args["package"] as? JsonPrimitive)?.contentOrNull

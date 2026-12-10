@@ -36,7 +36,9 @@ internal class CloudPhoneScreen(
     private val context: Context,
     private val allowed: Set<String>,
     override val appAccess: AppAccessPolicy,
+    private val strict: com.wangzan101.mika.core.cloud.StrictActionPolicy? = null,
 ) : ScreenPort {
+    private val denied = ActionResult.Failed("CLOUD_ACTION_POLICY_DENIED")
     private val service get() = ScreenAccessibility.instance.value
     override val screenMode = "main"
     private data class Frame(val id: String, val generation: Long, val windowId: Int, val read: ScreenRead)
@@ -77,6 +79,7 @@ internal class CloudPhoneScreen(
     override suspend fun screenshotPng(): ByteArray? = null
 
     override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? {
+        if (strict != null) return null
         val frame = offered?.takeIf { it.id == expected.snapshotId && it.generation == ScreenAccessibility.windowGeneration() } ?: return null
         val current = windows().firstOrNull()?.takeIf { it.id == frame.windowId } ?: return null
         if (!allowedPackage(current.root?.packageName?.toString()) || frame.read.passwordField) return null
@@ -114,6 +117,31 @@ internal class CloudPhoneScreen(
 
     override suspend fun tapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.Main.immediate) {
         val node = selected(ref, snapshotId) ?: return@withContext stale
+        strict?.let { policy ->
+            val permit = kotlinx.coroutines.currentCoroutineContext()[com.wangzan101.mika.core.cloud.StrictTapPermit]
+                ?: return@withContext denied
+            val frame = offered ?: return@withContext denied
+            val win = windows().singleOrNull()?.takeIf { it.id == frame.windowId } ?: return@withContext denied
+            val m = context.resources.displayMetrics
+            val area = service?.overlays()?.area()
+            val fresh = ScreenReader.read(listOf(win), area?.width ?: m.widthPixels, area?.height ?: m.heightPixels)
+            if (!node.refresh()) return@withContext denied
+            val activeOverlay = service?.windowsOn(Display.DEFAULT_DISPLAY).orEmpty().any { w ->
+                w.id != win.id && w.layer >= win.layer && (w.isActive || w.isFocused)
+            }
+            val text = node.text?.toString()
+            val description = node.contentDescription?.toString()
+            val exact = text?.takeIf { it.isNotEmpty() } ?: description
+            val matches = fresh.entries.count { it.element.clickable && it.element.name == exact }
+            val safe = fresh.hasAppWindow && !fresh.passwordField && fresh.hash == frame.read.hash &&
+                !frame.read.passwordField && !activeOverlay && frame.generation == ScreenAccessibility.windowGeneration() &&
+                node.windowId == win.id && node.isEnabled && node.isVisibleToUser && !node.isEditable && !node.isPassword
+            if (!permit.consumeFor(policy, node.packageName?.toString(), ref, snapshotId,
+                    text, description, node.viewIdResourceName,
+                    node.className?.toString(), node.isClickable, safe, matches)) return@withContext denied
+            // Never reuse a frame after an attempted external action, even when Android reports failure.
+            offered = null
+        }
         // Do not escalate a child's intent to a different clickable ancestor here.
         result(node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
@@ -121,6 +149,7 @@ internal class CloudPhoneScreen(
     override suspend fun tapXY(x: Int, y: Int): ActionResult = stale
 
     override suspend fun typeText(ref: String?, snapshotId: String?, text: String): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (strict != null) return@withContext denied
         val node = selected(ref, snapshotId) ?: return@withContext stale
         if (!node.isEditable || node.isPassword || text.length > 400) return@withContext stale
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
@@ -130,22 +159,26 @@ internal class CloudPhoneScreen(
     override suspend fun clearText(ref: String?, snapshotId: String?): ActionResult = typeText(ref, snapshotId, "")
 
     override suspend fun scroll(ref: String?, snapshotId: String?, down: Boolean): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (strict != null) return@withContext denied
         val target = ref ?: offered?.read?.entries?.firstOrNull { it.element.scrollable }?.element?.ref ?: return@withContext stale
         val node = selected(target, snapshotId) ?: return@withContext stale
         result(node.isScrollable && node.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
     }
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (strict != null) return@withContext denied
         if (!allowedPackage(foregroundPackage())) return@withContext stale
         val path = Path().apply { moveTo(x1.toFloat(), y1.toFloat()); lineTo(x2.toFloat(), y2.toFloat()) }
         result(service?.gesture(Display.DEFAULT_DISPLAY, path, durationMs.coerceIn(180, 800)) == true)
     }
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (strict != null) return@withContext denied
         result(allowedPackage(foregroundPackage()) && service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) == true)
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (strict != null) return@withContext denied
         if (Build.VERSION.SDK_INT < 30 || keyCode != KeyEvent.KEYCODE_ENTER) return@withContext stale
         val node = selected(null, null)?.takeIf { it.isEditable && !it.isPassword } ?: return@withContext stale
         result(node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
@@ -159,6 +192,7 @@ internal class CloudPhoneScreen(
     }
 
     override suspend fun openLink(action: String?, uri: String?, packageName: String?): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (strict != null) return@withContext denied
         if (action == null || action !in AppIntentRouter.ALLOWED_ACTIONS || !action.startsWith("android.settings.") ||
             uri != null || packageName == null || !allowedPackage(packageName)) return@withContext stale
         val intent = Intent(action).setPackage(packageName)

@@ -31,7 +31,7 @@ import kotlinx.serialization.json.doubleOrNull
 
 internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignment: CloudAssignment) {
     val workflow = assignment.workflow
-    val models = CloudStepModels(runtime.api, assignment.taskId)
+    val models = CloudStepModels(runtime.api, assignment.taskId, workflow.strictActionPolicy)
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
     private var cloudPaused = false

@@ -18,9 +18,11 @@ data class CloudWorkflow(
     @SerialName("error_boundary") val errors: CloudErrors,
     @SerialName("app_intents") val appIntents: List<AppIntentRouter.Route> = emptyList(),
     @SerialName("l2_rules") val rules: List<CloudL2Rule> = emptyList(),
+    @SerialName("strict_action_policy") val strictActionPolicy: StrictActionPolicy? = null,
 ) {
     fun validate(client: Int) {
         require(client >= minClient && version > 0)
+        strictActionPolicy?.validate(minClient)
         require(id.matches(Regex("[a-zA-Z0-9_-]{1,80}")) && systemPrompt.isNotBlank())
         require(scope.maxSteps in 1..120 && scope.maxDurationSec in 1..3600 && scope.quotaPerRun in 1..200)
         require(scope.allowedPackages.isNotEmpty() && scope.allowedPackages.all(CloudTelemetry::isPackage))

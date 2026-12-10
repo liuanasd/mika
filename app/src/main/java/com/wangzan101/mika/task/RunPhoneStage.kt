@@ -82,7 +82,7 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     ).also { watcher = it }
 
     val cloudPort = a.cloud?.let { run ->
-        com.wangzan101.mika.cap.phone.a11y.CloudPhoneScreen(service, run.workflow.scope.allowedPackages, appAccess)
+        com.wangzan101.mika.cap.phone.a11y.CloudPhoneScreen(service, run.workflow.scope.allowedPackages, appAccess, run.workflow.strictActionPolicy)
     }
     val initialVp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
     val phoneScreen = LazyPhoneScreen(initialVp.width, initialVp.height,

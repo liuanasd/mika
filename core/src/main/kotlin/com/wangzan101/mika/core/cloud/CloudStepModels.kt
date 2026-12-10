@@ -17,12 +17,13 @@ import kotlinx.serialization.json.JsonArray
 /** The only model transport for an assigned cloud task. Each instance is scoped to that task. */
 class CloudStepModels internal constructor(
     private val appVersion: AtomicReference<String?> = AtomicReference(),
+    private val strict: StrictActionPolicy? = null,
     private val step: suspend (role: String, messages: JsonArray, tools: JsonArray) -> String,
 ) {
-    constructor(api: CloudApi, taskId: String) : this(api, taskId, AtomicReference())
+    constructor(api: CloudApi, taskId: String, strict: StrictActionPolicy? = null) : this(api, taskId, strict, AtomicReference())
 
-    private constructor(api: CloudApi, taskId: String, version: AtomicReference<String?>) : this(
-        version, { role, messages, tools -> api.step(taskId, role, messages, tools, version.get()) },
+    private constructor(api: CloudApi, taskId: String, strict: StrictActionPolicy?, version: AtomicReference<String?>) : this(
+        version, strict, { role, messages, tools -> api.step(taskId, role, messages, tools, version.get()) },
     )
 
     fun targetVersion(version: String) { appVersion.set(version) }
@@ -51,6 +52,8 @@ class CloudStepModels internal constructor(
             // The relay associates a versioned prompt with the assignment. Local system messages
             // and provider-specific thinking are excluded from the step payload.
             val history = closedHistory(messages)
+            if (strict != null && history.any { m -> m.parts.any { it is Part.Image } })
+                throw ModelError.BadResponse("STRICT_IMAGE_NOT_ALLOWED")
             val role = when {
                 history.any { message -> message.parts.any { it is Part.Image } } -> StepRole.Vision
                 defaultRole == StepRole.Planner && switchOnce.compareAndSet(true, false) -> StepRole.Fast
@@ -58,7 +61,7 @@ class CloudStepModels internal constructor(
                 else -> defaultRole
             }
             val codec = if (role == StepRole.Vision) imageWire else textWire
-            val offered = tools.filter { it.name in ALLOWED_TOOLS }.distinctBy { it.name }
+            val offered = tools.filter { it.name in ALLOWED_TOOLS && strict?.permitsTool(it.name) != false }.distinctBy { it.name }
             val result = step(role.wire, JsonArray(history.flatMap { codec.serialize(it, replayReasoning = false) }),
                 JsonArray(offered.map(codec::toolJson)))
             val reply = try {
@@ -66,6 +69,8 @@ class CloudStepModels internal constructor(
             } catch (_: ModelError.BadResponse) {
                 throw ModelError.BadResponse("INVALID_STEP_RESPONSE")
             }
+            if (strict != null && reply.parts.count { it is Part.ToolCall } > 1)
+                throw ModelError.BadResponse("STRICT_SINGLE_TOOL_REQUIRED")
             val allowed = offered.mapTo(HashSet()) { it.name }
             if (reply.parts.any { it is Part.ToolCall && it.name !in allowed }) {
                 throw ModelError.BadResponse("STEP_TOOL_NOT_ALLOWED")

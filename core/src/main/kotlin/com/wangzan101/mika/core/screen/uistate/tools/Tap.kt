@@ -65,6 +65,16 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val phone = name == "phone_tap"
+        ctx.strictCloudPolicy?.let { policy ->
+            if (!phone || !policy.permitsTapShape(a.o)) return fail("cloud_action_policy_denied", "Action not authorised.")
+            val ref = a.str("ref") ?: return fail("cloud_action_policy_denied", "Missing target.")
+            val id = a.str("snapshotId") ?: return fail("cloud_action_policy_denied", "Missing snapshot.")
+            val permit = policy.permit(ctx.session.stabilizer?.latest, ref, id)
+                ?: return fail("cloud_action_policy_denied", "Observe a unique authorised target.")
+            return kotlinx.coroutines.withContext(permit) {
+                ctx.action(ctx.screen.tapRef(permit.portRef, permit.portSnapshot))
+            }
+        }
         // Ref and coordinates can point at different controls. Reject the ambiguity;
         // never turn an expired ref into a coordinate click.
         val input = if (phone) Args(a.tool, JsonObject(a.o.mapValues { (key, value) ->

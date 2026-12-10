@@ -650,7 +650,7 @@ class AgentLoop(
                 history += ctx.notice("l3_generic_memory", l3Text)
                 emit(RunEvent.State(now(), "l3_memory_injected", "chars=${l3Text.length}"))
             }
-            replayOpening()
+            if (workflowGuard?.verifier?.workflow?.strictActionPolicy == null) replayOpening()
             openingMark("replay")
             if (executor.sensitiveCancelled) return TaskState.Cancelled
             if (executor.uiFuseTripped) pauseUiFuse(0)?.let { return it } else handleExplorationStop(0)?.let { return it }

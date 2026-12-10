@@ -98,6 +98,7 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
     })
     val metricsSink = MetricsSink(metricsRecorder, metricsWriter, metricsFile)
     val cloudGuard = a.cloud?.guard
+    tools.strictCloudPolicy = a.cloud?.workflow?.strictActionPolicy
     val agent = AgentLoop(
         model, tools,
         basePrompt,

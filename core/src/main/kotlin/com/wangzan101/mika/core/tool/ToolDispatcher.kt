@@ -430,6 +430,10 @@ class ToolDispatcher internal constructor(
     }
 
     /** 开着时写操作执行前取目标元素与锚点(回放开关打开时由循环设置)。 */
+    var strictCloudPolicy: com.wangzan101.mika.core.cloud.StrictActionPolicy?
+        get() = ctx.strictCloudPolicy
+        set(value) { ctx.strictCloudPolicy = value }
+
     var captureTargets: Boolean
         get() = surfaces.captureTargets
         set(v) { surfaces.captureTargets = v }
