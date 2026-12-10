@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "routes": [
+    {
+      "id": "sys_device_info",
+      "keywords": ["关于手机", "关于本机", "系统版本", "device info", "about phone"],
+      "action": "android.settings.DEVICE_INFO_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android About Phone / Device Info settings"
+    },
+    {
+      "id": "sys_display",
+      "keywords": ["显示设置", "屏幕亮度", "显示与亮度", "display settings"],
+      "action": "android.settings.DISPLAY_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Display settings"
+    },
+    {
+      "id": "sys_wifi",
+      "keywords": ["wifi设置", "无线网络设置", "打开wifi", "wi-fi settings"],
+      "action": "android.settings.WIFI_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Wi-Fi settings"
+    },
+    {
+      "id": "sys_bluetooth",
+      "keywords": ["蓝牙设置", "打开蓝牙", "bluetooth settings"],
+      "action": "android.settings.BLUETOOTH_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Bluetooth settings"
+    },
+    {
+      "id": "sys_sound",
+      "keywords": ["声音设置", "音量设置", "铃声设置", "sound settings"],
+      "action": "android.settings.SOUND_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Sound settings"
+    },
+    {
+      "id": "sys_accessibility",
+      "keywords": ["无障碍设置", "辅助功能设置", "accessibility settings"],
+      "action": "android.settings.ACCESSIBILITY_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Accessibility settings"
+    },
+    {
+      "id": "sys_battery_saver",
+      "keywords": ["省电模式", "电池设置", "battery saver"],
+      "action": "android.settings.BATTERY_SAVER_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Battery Saver settings"
+    },
+    {
+      "id": "sys_storage",
+      "keywords": ["存储空间", "查看存储", "storage settings"],
+      "action": "android.settings.INTERNAL_STORAGE_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Internal Storage settings"
+    },
+    {
+      "id": "sys_date_time",
+      "keywords": ["日期和时间", "时间设置", "date settings"],
+      "action": "android.settings.DATE_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Date & Time settings"
+    },
+    {
+      "id": "sys_locale",
+      "keywords": ["语言设置", "系统语言", "language settings"],
+      "action": "android.settings.LOCALE_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Language settings"
+    },
+    {
+      "id": "sys_apps",
+      "keywords": ["应用管理", "已安装应用", "application settings"],
+      "action": "android.settings.APPLICATION_SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android Application list settings"
+    },
+    {
+      "id": "sys_app_details_template",
+      "keywords": ["应用详情", "app details"],
+      "action": "android.settings.APPLICATION_DETAILS_SETTINGS",
+      "uriTemplate": "package:{package}",
+      "fallbackPackage": "com.android.settings",
+      "description": "Generic template to open details page for a specified package"
+    },
+    {
+      "id": "sys_settings_root",
+      "keywords": ["系统设置", "打开设置", "open settings"],
+      "action": "android.settings.SETTINGS",
+      "fallbackPackage": "com.android.settings",
+      "description": "Direct route to Android System Settings home"
+    },
+    {
+      "id": "generic_alarms",
+      "keywords": ["查看闹钟", "闹钟列表", "show alarms"],
+      "action": "android.intent.action.SHOW_ALARMS",
+      "description": "Generic Android Show Alarms intent"
+    },
+    {
+      "id": "generic_dial_template",
+      "keywords": ["拨号盘", "dial number"],
+      "action": "android.intent.action.DIAL",
+      "uriTemplate": "tel:{number}",
+      "description": "Generic Android Dialer template (opens dial pad only, never auto-calls)"
+    }
+  ]
+}

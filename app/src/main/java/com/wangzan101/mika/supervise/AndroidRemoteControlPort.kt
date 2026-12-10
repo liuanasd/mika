@@ -1,5 +1,6 @@
 package com.wangzan101.mika.supervise
 
+import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.model.Capabilities
@@ -10,6 +11,10 @@ import com.wangzan101.mika.core.supervise.ControlActionResult
 import com.wangzan101.mika.core.supervise.ControlApprovalDecision
 import com.wangzan101.mika.core.supervise.ControlApprovalKey
 import com.wangzan101.mika.core.supervise.ControlPendingApproval
+import com.wangzan101.mika.core.supervise.DiagnosticsReader
+import java.io.File
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import com.wangzan101.mika.core.safety.gate.PendingAction
 import com.wangzan101.mika.core.action.ConfirmChoice
 import com.wangzan101.mika.core.run.InputReceipt
@@ -347,6 +352,17 @@ class AndroidRemoteControlPort(
         return if (err == null) ControlActionResult.Ok("已更新设置 $key = $value")
         else ControlActionResult.Rejected("invalid_argument", err, 400)
     }
+
+    override fun diagnostics(limit: Int): JsonObject =
+        DiagnosticsReader.buildReport(
+            stepMetricsFile = File(File(app.filesDir, "metrics"), "step_metrics.jsonl"),
+            processExitFile = File(File(app.filesDir, "diagnostics"), "process_exit_reasons.jsonl"),
+            limit = limit,
+            extra = mapOf(
+                "app_version" to JsonPrimitive(BuildConfig.VERSION_NAME),
+                "version_code" to JsonPrimitive(BuildConfig.VERSION_CODE),
+            ),
+        )
 
     private fun TaskRun.matchesTask(taskId: String): Boolean =
         conversationId == taskId || mcpExternalId == taskId

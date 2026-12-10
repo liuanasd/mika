@@ -69,6 +69,20 @@ class StepMetricsRecorder(
 
     private var current: StepBuilder? = null
     private val finished = mutableMapOf<String, MutableList<StepMetrics>>()
+    private val replayCounts = mutableMapOf<String, Int>()
+    private val replayDurationsMs = mutableMapOf<String, Long>()
+
+    fun recordReplayStep(taskId: String, durationMs: Long = 0L) {
+        if (taskId.isEmpty()) return
+        replayCounts[taskId] = (replayCounts[taskId] ?: 0) + 1
+        replayDurationsMs[taskId] = (replayDurationsMs[taskId] ?: 0L) + durationMs.coerceAtLeast(0L)
+    }
+
+    fun recordReplaySteps(taskId: String, count: Int, durationMs: Long = 0L) {
+        if (taskId.isEmpty() || count <= 0) return
+        replayCounts[taskId] = (replayCounts[taskId] ?: 0) + count
+        replayDurationsMs[taskId] = (replayDurationsMs[taskId] ?: 0L) + durationMs.coerceAtLeast(0L)
+    }
 
     fun startStep(taskId: String, step: Int) {
         current = StepBuilder(taskId, step, clock())
@@ -120,22 +134,28 @@ class StepMetricsRecorder(
 
     fun summary(taskId: String): String {
         val steps = finished.remove(taskId).orEmpty()
-        val totalSteps = steps.size
+        val llmSteps = steps.size
+        val replaySteps = replayCounts.remove(taskId) ?: 0
+        val replayMs = replayDurationsMs.remove(taskId) ?: 0L
+        val totalSteps = llmSteps + replaySteps
         val sumCapture = steps.sumOf { it.captureMs }
         val sumLlm = steps.sumOf { it.llmRttMs }
         val sumAction = steps.sumOf { it.actionMs }
         val sumWait = steps.sumOf { it.waitMs }
         val totalPrompt = steps.sumOf { it.promptTokens }
         val imageSteps = steps.count { it.sentImage }
-        val ratio = if (totalSteps == 0) 0.0 else imageSteps.toDouble() / totalSteps
+        val ratio = if (llmSteps == 0) 0.0 else imageSteps.toDouble() / llmSteps
 
-        val totalMsValue = steps.sumOf { it.captureMs + it.llmRttMs + it.actionMs + it.waitMs }
+        val totalMsValue = steps.sumOf { it.captureMs + it.llmRttMs + it.actionMs + it.waitMs } + replayMs
 
         return buildString {
             append("MIKA_TASK_SUMMARY ")
             append('{')
             append("\"taskId\":").append(json(taskId))
             append(",\"total_steps\":").append(totalSteps)
+            append(",\"llm_steps\":").append(llmSteps)
+            append(",\"replay_steps\":").append(replaySteps)
+            append(",\"replay_ms\":").append(replayMs)
             append(",\"total_ms\":").append(totalMsValue)
             append(",\"sum_capture_ms\":").append(sumCapture)
             append(",\"sum_llm_rtt_ms\":").append(sumLlm)

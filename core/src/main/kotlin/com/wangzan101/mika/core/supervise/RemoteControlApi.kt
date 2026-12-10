@@ -166,6 +166,7 @@ interface RemoteControlPort {
     fun answerTask(taskId: String, text: String): ControlActionResult
     fun toolOptions(): List<ControlToolOption>
     fun setToolOption(key: String, value: String): ControlActionResult
+    fun diagnostics(limit: Int = 20): JsonObject = DiagnosticsReader.emptyReport(limit)
 }
 
 /**
@@ -203,6 +204,11 @@ class RemoteControlApi(
     private fun route(req: HttpRequest): HttpResponse {
         val query = parseQuery(req.query)
         when (req.path) {
+            "$PREFIX/diagnostics" -> {
+                method(req, "GET")
+                val limit = query["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+                return ok(port.diagnostics(limit))
+            }
             "$PREFIX/overview" -> {
                 method(req, "GET")
                 val sinceSeq = query["since_seq"]?.toLongOrNull() ?: 0L

@@ -158,6 +158,13 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         metrics = metricsRecorder,
         settledWaiter = UiSettledWaiter(pollMs = 50L, stableMs = 150L, timeoutMs = 1200L),
         isSettled = { phone?.screen?.isUiSettled(150L) ?: true },
+        appIntentRoutes = com.wangzan101.mika.cap.phone.AndroidAppIntentLoader(service).routes(),
+        directIntentPort = object : com.wangzan101.mika.core.agent.AppIntentRouter.DirectIntentPort {
+            override suspend fun openIntent(action: String?, uri: String?, packageName: String?): Boolean =
+                phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+            override suspend fun launchPackage(packageName: String): Boolean =
+                phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
+        },
     )
     loop = agent
     liveFeed = agent.events.subscribe(liveEvents)

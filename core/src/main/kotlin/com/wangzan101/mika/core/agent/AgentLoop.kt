@@ -198,6 +198,8 @@ class AgentLoop(
     internal val stages: TaskStages? = null,
     private val pauseForUiFuse: (suspend (String, (TaskState?) -> Unit) -> Unit)? = null,
     private val enablePhoneUiFuse: Boolean = pauseForUiFuse != null,
+    internal val appIntentRoutes: List<AppIntentRouter.Route> = emptyList(),
+    internal val directIntentPort: AppIntentRouter.DirectIntentPort? = null,
 ) {
     init {
         require(maxSteps > 0) { "maxSteps must be positive" }
@@ -270,6 +272,9 @@ class AgentLoop(
     internal var earlierGoals: List<String> = emptyList()
     /** 本次运行的结局;判过结局后路线计数要用([noteOutcome])。 */
     @Volatile internal var lastEnd: TaskState? = null
+    /** 本轮由通用 Intent 直达路由命中的入口 URI/Action（供轨迹蒸馏记录 entry_intent_uri）。 */
+    @Volatile internal var lastDirectIntentUri: String? = null
+    @Volatile internal var lastDirectIntentPackage: String? = null
     internal val review = AnswerReview(tools, verifier, ::emit, ::now)
     /** 本任务每一步存下的画面编号(步 → 编号),回答的来源按它附上画面。 */
     internal val media = mutableMapOf<Int, MutableList<Int>>()
@@ -316,6 +321,8 @@ class AgentLoop(
         var end: TaskState? = null
         replay?.reset()
         lastEnd = null
+        lastDirectIntentUri = null
+        lastDirectIntentPackage = null
         try {
             end = runLoop(task, priorTurns, inbox)
             lastEnd = end
@@ -644,6 +651,34 @@ class AgentLoop(
                 if (reviewRoute) intent = assessIntent()
                 if (!reviewRoute || intent == IntentGate.Intent.Read || intent == IntentGate.Intent.Act) {
                     replay.run(task, history, executor, ctx, track)?.let { place = it; acted = true }
+                }
+            }
+            if (!acted && directIntentPort != null && appIntentRoutes.isNotEmpty() && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX)) {
+                when (val outcome = AppIntentRouter.tryDirectLaunch(task, appIntentRoutes, directIntentPort)) {
+                    is AppIntentRouter.DirectOutcome.DirectOpened -> {
+                        val route = outcome.route
+                        lastDirectIntentUri = outcome.resolvedUri ?: route.action?.let { "action:$it" }
+                        lastDirectIntentPackage = route.packageName ?: route.fallbackPackage
+                        acted = true
+                        emit(RunEvent.State(now(), "direct_intent_route", "hit:${route.id}:${lastDirectIntentUri.orEmpty()}"))
+                        history += ctx.notice(
+                            "direct_intent_route",
+                            "Direct intent router already opened target page (${route.id}: ${lastDirectIntentUri.orEmpty()}). Call phone_observe to inspect the current screen and complete the task.",
+                        )
+                    }
+                    is AppIntentRouter.DirectOutcome.FallbackLaunched -> {
+                        lastDirectIntentPackage = outcome.fallbackPackage
+                        acted = true
+                        emit(RunEvent.State(now(), "direct_intent_route", "fallback:${outcome.route.id}:${outcome.fallbackPackage}"))
+                        history += ctx.notice(
+                            "direct_intent_route",
+                            "Direct intent (${outcome.route.id}) was unavailable and fell back to launching ${outcome.fallbackPackage}. Call phone_observe and continue via UI tree navigation.",
+                        )
+                    }
+                    is AppIntentRouter.DirectOutcome.Failed -> {
+                        emit(RunEvent.State(now(), "direct_intent_route", "failed:${outcome.route.id}:${outcome.reason}"))
+                    }
+                    AppIntentRouter.DirectOutcome.NotMatched -> Unit
                 }
             }
         }
