@@ -88,6 +88,12 @@ open class ScreenAccessibility : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             windowGeneration.incrementAndGet()
         }
+        val eventDisplayId = displayOf(event)
+        if (event.eventType != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+            event.eventType != AccessibilityEvent.TYPE_ANNOUNCEMENT
+        ) {
+            lastEventUptimeByDisplay[eventDisplayId] = android.os.SystemClock.uptimeMillis()
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && splash != null && displayOf(event) == Display.DEFAULT_DISPLAY) splash?.onWindowState()
         val app = application as? com.wangzan101.mika.MikaApp
         // Do not copy local consent fields or privately filled code events into teaching/observers.
@@ -304,9 +310,13 @@ open class ScreenAccessibility : AccessibilityService() {
         /** 窗口变了(加上、拿掉、挪动,包括输入法弹出收起):只是个信号,订阅方自己去读窗口。 */
         private val windowChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         private val windowGeneration = java.util.concurrent.atomic.AtomicLong()
+        private val lastEventUptimeByDisplay = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
         /** 窗口每加上、拿掉、换页一次就加一(任何屏上的都算);只用来判断「窗口自上次以来变没变」,值本身没有含义。 */
         fun windowGeneration(): Long = windowGeneration.get()
+
+        /** 指定屏幕上最近一次无障碍界面事件的 uptimeMillis；尚未记录过返回 0L。 */
+        fun lastEventUptimeMs(displayId: Int): Long = lastEventUptimeByDisplay[displayId] ?: 0L
 
         /** 主屏上用户动过手的次数(点击、长按、滚动、改字、触摸开始);不留事件内容,只数次数。 */
         private val mainInteractions = java.util.concurrent.atomic.AtomicLong()

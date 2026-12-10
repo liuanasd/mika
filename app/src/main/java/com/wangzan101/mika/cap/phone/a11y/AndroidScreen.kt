@@ -570,9 +570,9 @@ class AndroidScreen(
                 null
             }
         } ?: return ActionResult.Failed("action_failed")
-        // Layer-3 点击后验防落空: 界面无变化时等 350ms 动画落地并做一次微调/重定位重试
+        // Layer-3 点击后验防落空: 界面无变化时使用事件驱动自适应等待（安静 120ms 即提前返回，上限 350ms）
         if (!changed && !mainSurfaceWithoutFrame && retryWhenUnchanged && secondaryRetry != null) {
-            delay(POST_TAP_SETTLE_MS)
+            withEventClock { it.awaitQuiet(ADAPTIVE_POST_TAP_QUIET_MS, POST_TAP_SETTLE_MS) }
             val lateChanged = treeHash() != beforeTree || FrameMath.differs(beforeFrame, frameSignature())
             if (lateChanged) {
                 changed = true
@@ -600,7 +600,7 @@ class AndroidScreen(
             }
         }
         if (!changed && !mainSurfaceWithoutFrame && retryWhenUnchanged && secondaryRetry == null) {
-            delay(POST_TAP_SETTLE_MS)
+            withEventClock { it.awaitQuiet(ADAPTIVE_POST_TAP_QUIET_MS, POST_TAP_SETTLE_MS) }
             val latePkg = foregroundTaskPackage() ?: ScreenReader.topPackage(windows())
             if (treeHash() != beforeTree || FrameMath.differs(beforeFrame, frameSignature()) ||
                 (beforeInitialPkg != null && latePkg != null && latePkg != beforeInitialPkg)
@@ -802,6 +802,13 @@ class AndroidScreen(
         return runCatching { FrameMath.isBlack(bmp.width, bmp.height, bmp::getPixel) }.getOrNull()
     }
 
+    /** 基于无障碍事件流判断当前屏幕是否已安静至少 [quietMs] 毫秒（供 UiSettledWaiter 动态等待使用）。 */
+    fun isUiSettled(quietMs: Long = 150L): Boolean {
+        val last = ScreenAccessibility.lastEventUptimeMs(displayId)
+        if (last <= 0L) return true
+        return (SystemClock.uptimeMillis() - last) >= quietMs
+    }
+
     // ---------- 事件时钟 ----------
 
     /** 记录这块屏上最近一次界面事件的时间。 */
@@ -851,6 +858,8 @@ class AndroidScreen(
         const val FULL_SCREEN_SHARE = 0.8f
         /** 刚冒出来的窗口可能还在开场动画里:等这么久再看一次,确认它是不是一直不是整屏。 */
         const val POPUP_SETTLE_MS = 300L
+        /** 自适应点击后置安静判定时长：无障碍事件安静满该时长即提前返回，免去固定 350ms 盲等。 */
+        const val ADAPTIVE_POST_TAP_QUIET_MS = 120L
         const val MAX_USER_TAPS = 32
         /** 用户在主屏的选择框里选了之后,等选中的 App 上来最多多久;等着用户选时多久看一次。 */
         const val PICK_WAIT_MS = 3_000L

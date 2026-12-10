@@ -157,7 +157,7 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         personaLabel = personaLabel,
         metrics = metricsRecorder,
         settledWaiter = UiSettledWaiter(pollMs = 50L, stableMs = 150L, timeoutMs = 1200L),
-        isSettled = null,
+        isSettled = { phone?.screen?.isUiSettled(150L) ?: true },
     )
     loop = agent
     liveFeed = agent.events.subscribe(liveEvents)

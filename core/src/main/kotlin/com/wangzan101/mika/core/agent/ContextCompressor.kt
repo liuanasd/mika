@@ -131,17 +131,30 @@ class ContextCompressor(
         // 仅在真正触发压缩边界（大小超限 / 轮数到界 / 历史图片积压超过滑动窗口+2）时一次性裁剪旧屏与旧图并固化进 View.base。
         val sentImages = sent.sumOf { m -> m.parts.count { it is Part.Image } }
         val imagesOver = slidingWindowImages < Int.MAX_VALUE && sentImages > slidingWindowImages + IMAGE_CACHE_SLACK
+        val heavyScreens = if (screenPruneWindow != null) {
+            sent.count { m ->
+                m.author != Author.User && m.parts.any { p ->
+                    p is Part.ToolResult && p.content.length >= SCREEN_PRUNE_MIN_CHARS &&
+                        ("\"elements\":[" in p.content || "\"tree\":[" in p.content)
+                }
+            }
+        } else 0
+        val screensOver = screenPruneWindow != null && heavyScreens > screenPruneWindow + SCREEN_PRUNE_SLACK
         val compact = (last != null && view == null) || (aggressive && view?.aggressive != true) || size > trigger
         val roundOver = foldEvery != null && toolRounds(sent) > keepRecent + foldEvery
         val epoch = epochSteps?.let { completedSteps.coerceAtLeast(0) / it } ?: 0
         val epochDue = epoch > (appliedEpochs[contextTokens] ?: 0)
         if (!compact && !roundOver && !epochDue) {
-            // 仅截图数量超过滑动窗口时，只把最早的旧截图换成文本占位并持久化到 View，
-            // 确保此后连续步保持只追加，绝不逐轮改写前缀打穿 Prompt Cache。
-            val trimmed = when {
-                imagesOver -> HistoryPruner.limitImages(sent, effectiveMaxImages)
-                maxImages < Int.MAX_VALUE && sentImages > maxImages -> HistoryPruner.limitImages(sent, maxImages)
-                else -> sent
+            // 仅在截图数量或重型控件树数量超过滑动窗口+缓冲时，锯齿式一次性裁剪并持久化到 View，
+            // 确保中间连续步保持只追加，兼顾 KV Prompt Cache 与 Token 体积控制。
+            var trimmed = sent
+            if (screensOver) {
+                trimmed = HistoryPruner.prune(trimmed, tools, HistoryPruner.Cut(screenPruneWindow!!))
+            }
+            trimmed = when {
+                imagesOver -> HistoryPruner.limitImages(trimmed, effectiveMaxImages)
+                maxImages < Int.MAX_VALUE && sentImages > maxImages -> HistoryPruner.limitImages(trimmed, maxImages)
+                else -> trimmed
             }
             if (trimmed !== sent) {
                 views[contextTokens] = View(history.toList(), trimmed, view?.folded ?: 0, view?.aggressive ?: false)
@@ -437,7 +450,11 @@ class ContextCompressor(
         const val LEAN_HISTORY_BUDGET = 20_000
         const val LEAN_KEEP_RECENT = 6
         const val LEAN_FOLD_EVERY = 20
-        const val LEAN_SCREEN_PRUNE_WINDOW = 1
+        const val LEAN_SCREEN_PRUNE_WINDOW = 2
+        /** 重型控件树锯齿裁剪缓冲：最多保留 window + slack 步（默认 3 步），超出时一次性压回 window（2 步）。 */
+        const val SCREEN_PRUNE_SLACK = 1
+        /** 仅当屏幕工具结果达到该字符数阈值时计入重型控件树裁剪，避免误伤极简状态回执并维持 KV 缓存稳定。 */
+        const val SCREEN_PRUNE_MIN_CHARS = 1_200
         /**
          * 还没有真实用量可校准时估算乘的比值。粗估对英文、JSON 常偏少(分词器切得更碎),宁可早一点压,不要先超长再狠压。
          */
