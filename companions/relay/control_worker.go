@@ -176,22 +176,11 @@ func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candi
 	if _, err := tx.ExecContext(ctx, "UPDATE control_feedback SET worker_status='distilled' WHERE task_id=?", taskID); err != nil {
 		return err
 	}
-	var verified int
-	if err = tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT t.device_id) FROM control_candidates p
-		JOIN control_tasks t ON t.id=p.source_task WHERE p.signature=? AND p.base_version=? AND p.status='candidate'`,
-		signature, candidate.Version).Scan(&verified); err != nil {
-		return err
-	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	if verified >= 3 {
-		err = c.startCanary(ctx, storedID)
-		if errors.Is(err, errStaleCandidate) {
-			return nil
-		}
-	}
-	return err
+	// Training outputs stay candidate. Human review promotes via promoteCandidate.
+	return nil
 }
 
 var errStaleCandidate = errors.New("candidate is unavailable or based on an inactive workflow")
@@ -299,15 +288,8 @@ func (c *controlPlane) rollbackCanaries(ctx context.Context) error {
 			status = "superseded"
 		case total >= 5 && item.failed*5 > total*2:
 			status = "rolled_back"
-		case total >= 5 && item.passed*5 >= total*4:
-			status = "active"
-			if _, err := tx.ExecContext(ctx, "UPDATE control_workflows SET active=0 WHERE id=? AND version=?", item.workflow, item.base); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE control_workflows SET active=1 WHERE id=? AND version=?", item.workflow, item.version); err != nil {
-				return err
-			}
 		}
+		// Passing a canary does not promote it to active. Human final review decides.
 		if status != "" {
 			if _, err := tx.ExecContext(ctx, "UPDATE control_candidates SET status=? WHERE id=?", status, item.candidate); err != nil {
 				return err
