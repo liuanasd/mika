@@ -181,3 +181,110 @@ func TestFlywheelSelectionAndBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestGoldenTrajectoryAdvice(t *testing.T) {
+	s := demoStore(t)
+	ctx := context.Background()
+	c := testRuleWF()
+	golden := func(id, wf, app, anchor, hint, st string, ver int, approved any) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"kind": "trajectory_fragment", "hint": hint, "anchor_ids": []string{anchor}})
+		if _, e := s.db.Exec(`INSERT INTO golden_trajectories(id,workflow_id,app_package,page_anchor,version,status,trajectory_json,approved_at) VALUES(?,?,?,?,?,?,?,?)`,
+			id, wf, app, anchor, ver, st, string(body), approved); e != nil {
+			t.Fatal(e)
+		}
+	}
+	spec := func(id, hint, st string, ver int, approved any) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"suggestion_only": true, "hint": hint})
+		if _, e := s.db.Exec(`INSERT INTO completion_specs(id,workflow_id,app_package,page_anchor,version,status,spec_json,approved_at) VALUES(?,?,?,?,?,?,?,?)`,
+			id, c.ID, qaPkg, qaID, ver, st, string(body), approved); e != nil {
+			t.Fatal(e)
+		}
+	}
+	advice := func(useCanary bool) string {
+		t.Helper()
+		a, e := scopedAdviceFor(ctx, s.db, c, stepInput{Messages: qaScreen()}, useCanary)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return a
+	}
+	const label = "已审核成功路径参考（不改变门禁）："
+
+	golden("g_cand", c.ID, qaPkg, qaID, "候选轨迹不应注入", "candidate", 1, nil)
+	golden("g_otherwf", "other", qaPkg, qaID, "其他工作流轨迹", "active", 1, 10)
+	golden("g_otheranchor", c.ID, qaPkg, qaID+"x", "其他页面轨迹", "active", 1, 10)
+	spec("c_active", "完成规格建议不应注入", "active", 1, 10)
+	for _, bad := range []string{"候选轨迹不应注入", "其他工作流轨迹", "其他页面轨迹", "完成规格建议不应注入"} {
+		if a := advice(false); strings.Contains(a, bad) {
+			t.Fatalf("unreviewed/foreign asset injected: %q", a)
+		}
+	}
+
+	golden("g_active", c.ID, qaPkg, qaID, "正式黄金路径：先观察型号行。", "active", 2, 10)
+	golden("g_dep", c.ID, qaPkg, qaID, "废弃轨迹", "deprecated", 3, 10)
+	golden("g_stale", c.ID, qaPkg, qaID, "过期轨迹", "stale", 4, 10)
+	for _, useCanary := range []bool{false, true} {
+		a := advice(useCanary)
+		if !strings.Contains(a, label+"正式黄金路径：先观察型号行。") {
+			t.Fatalf("active golden missing (useCanary=%v): %q", useCanary, a)
+		}
+		for _, bad := range []string{"候选轨迹不应注入", "废弃轨迹", "过期轨迹", "完成规格建议不应注入", `"anchor_ids"`} {
+			if strings.Contains(a, bad) {
+				t.Fatalf("%q injected (useCanary=%v): %q", bad, useCanary, a)
+			}
+		}
+	}
+
+	golden("g_canary", c.ID, qaPkg, qaID, "灰度黄金路径：新型号入口。", "canary", 5, 10)
+	if a := advice(false); strings.Contains(a, "灰度黄金路径") || !strings.Contains(a, "正式黄金路径") {
+		t.Fatalf("ordinary task must read active golden only: %q", a)
+	}
+	if a := advice(true); !strings.Contains(a, "灰度黄金路径") || strings.Contains(a, "正式黄金路径") || strings.Count(a, label) != 1 {
+		t.Fatalf("canary task must take newest reviewed golden once: %q", a)
+	}
+
+	// Unsafe text in the stored hint is dropped by the reviewed-text gate.
+	if _, e := s.db.Exec(`UPDATE golden_trajectories SET trajectory_json='{"hint":"联系 13800138000"}' WHERE id='g_canary'`); e != nil {
+		t.Fatal(e)
+	}
+	if a := advice(true); strings.Contains(a, "13800138000") {
+		t.Fatalf("private golden hint injected: %q", a)
+	}
+
+	// Combined advice, golden included, never exceeds the 800-rune cap.
+	if _, e := s.db.Exec(`UPDATE golden_trajectories SET trajectory_json=? WHERE id='g_canary'`,
+		`{"hint":"`+strings.Repeat("金", 300)+`"}`); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 3; i++ {
+		k := fmt.Sprintf("E%d", i)
+		if _, e := s.db.Exec(`INSERT INTO error_taxonomy (id,workflow_id,app_package,page_anchor,error_code,category,fingerprint_json,action_policy,hint_text,version,status,approved_at) VALUES(?,?,?,?,?,'execution','{}','stop_report',?,1,'active',123)`,
+			k, c.ID, qaPkg, qaID, k, strings.Repeat("错", 200)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for i, k := range []string{"captcha", "popup", "ad"} {
+		if _, e := s.db.Exec(`INSERT INTO exception_playbooks(id,workflow_id,app_package,page_anchor,exception_type,fingerprint_json,recovery_action,recovery_hint,priority,version,status,approved_at) VALUES(?,?,?,?,?,'{}','need_human',?,?,1,'active',123)`,
+			k, c.ID, qaPkg, qaID, k, strings.Repeat("异", 200), 3-i); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, useCanary := range []bool{false, true} {
+		a := advice(useCanary)
+		if n := utf8.RuneCountInString(a); n > adviceLimit {
+			t.Fatalf("combined advice %d > %d (useCanary=%v)", n, adviceLimit, useCanary)
+		}
+		if !strings.Contains(a, "仅当出现 E0 (stop_report)") {
+			t.Fatalf("safety hints missing under budget pressure (useCanary=%v): %q", useCanary, a)
+		}
+	}
+	// Safety lines outrank the golden line, so a golden that cannot fit is dropped whole.
+	scope := fwScope{"a", "b", false}
+	big := strings.Repeat("安", 380)
+	got := assembleAdvice(scope, []hintLine{{rank: 0, text: big}, {rank: 1, text: big}, {rank: 2, key: "golden", text: "黄金"}})
+	if strings.Contains(got, "黄金") || utf8.RuneCountInString(got) > adviceLimit {
+		t.Fatalf("cap/priority broken: %d", utf8.RuneCountInString(got))
+	}
+}

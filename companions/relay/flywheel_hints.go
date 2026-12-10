@@ -353,8 +353,50 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 		}
 		hints = append(hints, hintLine{rank: rank, priority: pri, key: k, text: text})
 	}
-	if err = rows.Err(); err != nil {
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
 		return "", err
 	}
+	golden, err := goldenAdvice(ctx, q, args, statusFilter)
+	if err != nil {
+		return "", err
+	}
+	hints = append(hints, golden...)
 	return assembleAdvice(scope, hints), nil
+}
+
+// goldenAdvice loads at most one human-reviewed golden trajectory for the exact
+// scope triple. statusFilter is the same canary-isolation filter used above, so
+// ordinary tasks see active only and canary-marked tasks see active+canary.
+// Only the distilled "hint" string is rendered, and only if it passes the same
+// reviewed-text gate as the other rule tables. Raw trajectory_json is never
+// injected. completion_specs is deliberately not read here: it is a
+// suggestion-only archive and never influences execution.
+func goldenAdvice(ctx context.Context, q hintQuerier, args []any, statusFilter string) ([]hintLine, error) {
+	rows, err := q.QueryContext(ctx, `SELECT trajectory_json FROM golden_trajectories
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND approved_at IS NOT NULL
+ ORDER BY version DESC,id LIMIT 1`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hints []hintLine
+	for rows.Next() {
+		var raw string
+		if err = rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var body struct {
+			Hint string `json:"hint"`
+		}
+		if json.Unmarshal([]byte(raw), &body) != nil || !reviewedHint(body.Hint) {
+			continue
+		}
+		hints = append(hints, hintLine{rank: 2, key: "golden", text: "已审核成功路径参考（不改变门禁）：" + body.Hint})
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return hints, nil
 }
