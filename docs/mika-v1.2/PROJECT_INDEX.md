@@ -16,12 +16,12 @@
 |---|---|
 | B01 | [BASELINE_AUDIT](BASELINE_AUDIT.md)、[DEPENDENCY_BASELINE](DEPENDENCY_BASELINE.md)、[HIGH_RISK_ENTRY_AUDIT](HIGH_RISK_ENTRY_AUDIT.md) |
 | B02 | [CONTROL_ICD_V2](CONTROL_ICD_V2.md)、[CONTROL_WIRE_V2](CONTROL_WIRE_V2.md)、[CONTROL_REFS_V2](CONTROL_REFS_V2.md)、[共享 fixtures](fixtures/) |
-| B03 | [SAFETY_POLICY_V1](SAFETY_POLICY_V1.md)、[LEGACY_ENTRY_HARDENING](LEGACY_ENTRY_HARDENING.md)、[LEGACY_CREDENTIAL_CLEANUP](LEGACY_CREDENTIAL_CLEANUP.md)、[NATIVE_BINDING_B033A](NATIVE_BINDING_B033A.md) |
+| B03 | [SAFETY_POLICY_V1](SAFETY_POLICY_V1.md)、[LEGACY_ENTRY_HARDENING](LEGACY_ENTRY_HARDENING.md)、[LEGACY_CREDENTIAL_CLEANUP](LEGACY_CREDENTIAL_CLEANUP.md)、[NATIVE_BINDING_B033A](NATIVE_BINDING_B033A.md)、[PROMPT_TRUST_B033B](PROMPT_TRUST_B033B.md) |
 | B14 | [MODEL_GATEWAY_REQUIREMENTS](MODEL_GATEWAY_REQUIREMENTS.md)，仅需求输入 |
 ## 4. 当前已核验断点
-- 最新业务提交 [646b102](https://github.com/liuanasd/mika/commit/646b102f4df5b45be75c9d27947002d6788985e8)：B03.3a 原生实例身份比较与受限参数候选，未接入统一派发。
-- 本次复核：实际 Kotlin 源码与测试的 git blob 校验一致，Kotlin 1.9.0/JRE 21 独立编译运行 66 cases PASS。见 PROGRESS 最新记录。旧记录的测试结论此前未提供实际执行证据，本次独立实测补齐，不倒填历史。
-- 下一批 B03.3b：结构化 Prompt Compiler 信任域与拒绝默认入口骨架；B03.3c 逐入口接线及失败闭锁。随后按依赖进入 B04，不跨越未验收安全门禁。
+- 当前业务批次 B03.3b（真实 SHA 读取当前 HEAD）；前序 [646b102](https://github.com/liuanasd/mika/commit/646b102f4df5b45be75c9d27947002d6788985e8) B03.3a 的66项独立测试已在 [3d1baa5](https://github.com/liuanasd/mika/commit/3d1baa532f56f198f93fca8d943365ae33f26acd) 实测补齐证据。
+- 本批新增纯 Kotlin 结构化提示词和关闭式门禁骨架，144项实际独立检查PASS；SafetyPolicy 适配与运行时未验证、未接入统一派发。详见 PROGRESS 和本批文档。
+- 下一批 B03.3c1：统一入口拒绝默认、核对所有前置副作用及真实调用/事实；之后 c2 迁移旧提示词、MCP/复合/间接动作、Relay，必要时继续拆分。B04/B05/B06/B12 验收前不得启用新版。
 - 其余 28 个主批次的实时状态以 PROGRESS 与计划为准；不把批次序号当完成率。
 ## 5. 约束与发布
 用户授权逐批开发、提交，不授权生产部署、发布、真实压力测试或训练。完整工程编译后续由用户集中进行；每批仍执行可用隔离测试。禁止改生产 Caddy/443/Funnel、购买资源、新增辅助 APK、触发未获授权的发布流程。永久财产禁令、客户端先隐私判断、STOP/撤权优先、未知副作用对账、第三方写本期关闭。任何模型、提示词、管理员配置和热更新不可解除永久边界。B01/B02 及完整工程、真机、120项联合验收仍未关闭，不得宣称可发布。

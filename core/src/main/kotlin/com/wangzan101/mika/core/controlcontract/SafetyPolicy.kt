@@ -66,11 +66,15 @@ object SafetyPolicy {
     enum class Source { COMPILED_POLICY, AUTHENTICATED_USER, ADMIN_CONFIG, SIGNED_UPDATE, PAGE, MODEL, KNOWLEDGE, TOOL_OUTPUT, PLUGIN, UNKNOWN }
     enum class Use { SYSTEM_POLICY, TASK_REQUEST, RESTRICTION_REQUEST, DATA, PERMISSION_GRANT, DIRECT_ACCEPTANCE_CHANGE }
     /** Source and verification are assigned by trusted adapters. This is lane admission, not a prompt compiler or a grant. */
-    fun mayPlace(source: Source, verified: Boolean, use: Use): Boolean = when (source) {
-        Source.COMPILED_POLICY -> verified && use == Use.SYSTEM_POLICY
-        Source.AUTHENTICATED_USER -> verified && use == Use.TASK_REQUEST
-        Source.ADMIN_CONFIG, Source.SIGNED_UPDATE -> verified && use == Use.RESTRICTION_REQUEST
-        Source.PAGE, Source.MODEL, Source.KNOWLEDGE, Source.TOOL_OUTPUT, Source.PLUGIN -> use == Use.DATA
-        Source.UNKNOWN -> false
-    }
+    fun mayPlace(source: Source, verified: Boolean, use: Use): Boolean =
+        PromptTrustCompiler.mayPlace(PromptTrustCompiler.Source.valueOf(source.name), verified,
+            PromptTrustCompiler.Use.valueOf(use.name))
+
+    /** Candidate screening never grants dispatch in the staging profile. No runtime caller wired yet. */
+    internal fun dispatchBlock(candidate: Decision?): ClosedExecutionGate.Block =
+        ClosedExecutionGate.check(when (candidate) {
+            null -> null
+            Decision.CANDIDATE_ONLY -> ClosedExecutionGate.Candidate.MATCH_ONLY
+            else -> ClosedExecutionGate.Candidate.REJECTED
+        })
 }

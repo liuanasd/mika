@@ -4,7 +4,7 @@
 
 ## 当前检查点
 - 原始快照：0a6c8d77580945da497fa43308f9a59312000abf（0.6.3/83），保持不变。
-- 最新业务提交：646b102f4df5b45be75c9d27947002d6788985e8；最新业务及文档版本以当前 Git HEAD 为准。
+- 最新业务及文档版本以当前 Git HEAD 为准（B03.3b）；前序业务提交 646b102f4df5b45be75c9d27947002d6788985e8。
 - B00：CODE_COMMITTED / ANDROID_BUILD_NOT_RUN / DEVICE_NOT_RUN。7文件：ApkIntegrity、ApkUpdater、AutomaticUpdates、UpdateDownloadControls、两个语言资源、ApkReleaseIdentityTest。之前聊天报告独立 Kotlin 核心逻辑15项测试通过，本轮未重跑、未取得原始输出，不计正式 Android/QA 验收。缺少真实编译、升级迁移、在途任务停止、签名/版本和元数据新鲜性等验证；归 B09。
 - B01.1：AUDIT_RECORDED。固定快照完整树 6046 entries / 5323 blobs，选择性正文审计；BASELINE_AUDIT.md 与 DEPENDENCY_BASELINE.md 已登记。发现10项风险、22项迁移条目；此为静态审计而非实现、完整 SBOM 或安全验收。B01 整体仍 OPEN。
 - B01.2：AUDIT_RECORDED，HIGH_RISK_ENTRY_AUDIT.md 已登记 MIG-23–35、B01-R11–18 和 B02 契约输入。静态准备完成；B01 整体验收仍 OPEN/BLOCKED，未核验入口/SBOM/签名/构建不得启用或发布。
@@ -15,9 +15,10 @@
 - B03.2：LEGACY_ENTRY_HARDENING_CODE_COMMITTED；实际关闭已定位公共服务、Android专用端口、Binder专用解锁、MCP解锁、任务回调及已分类敏感动作原确认放行；9业务+9相关测试文件改动。Kotlin隔离229场景PASS；前序569共享场景两端回归PASS。完整Gradle/Android/真机未测，未形成全入口永久硬闸。
 - B03.2b：LEGACY_CREDENTIAL_UI_CLEANUP_CANDIDATE，旧凭据不读取/不保存、仅用户确认清理、亮屏授权每进程默认关闭、远程旧解锁标记固定拒绝；23项存储/状态隔离检查PASS，完整JUnit/Android/UI/接口联调未测。
 - B03.3a：NATIVE_BINDING_ARGUMENT_CANDIDATE_COMMITTED；六个原生工具候选、实际注册实例引用比较、严格受限参数语法；独立66项PASS，实际 registry 装配与运行时未测、未接入派发。B03.3整体OPEN。
-- B03.3b–B27：NOT_STARTED（正式执行功能须过门禁）。
+- B03.3b：PROMPT_TRUST_CANDIDATE / DISPATCH_CLOSED_NOT_WIRED；结构化信任域、拒绝默认门禁骨架与 SafetyPolicy 委派；实际新增纯逻辑144检查PASS，适配/全工程/运行时未测。B03.3整体OPEN。
+- B03.3c–B27：NOT_STARTED（正式执行功能须过门禁）。
 - B14 用户追加需求：MODEL_GATEWAY_REQUIREMENTS.md 已登记动态反代 API 注册/增删/停用/能力与密钥管理、热生效及管理接口交付；仅设计输入，未实现，不改变 B03.2 顺序。
-- NEXT：B03.3b Prompt Compiler 信任域与统一入口拒绝默认骨架；B03.3c 全入口接线与失败闭锁，先检查间接动作、真实事实与旧版兼容，禁止启用尚未验收的新版执行。B03.2b候选代码已提交，旧 helper 实际替换、其他旧文案/调用者、备份/密钥及完整构建仍待验收；B01发布阻塞保留。
+- NEXT：B03.3c1 ToolDispatcher/ActionExecutor/宿主前置副作用审查与新版入口拒绝默认；B03.3c2 迁移旧提示词/模型角色、MCP、复合与间接动作、Relay，按依赖拆分，不提前启用。B03.2b候选代码已提交，旧 helper 实际替换、其他旧文案/调用者、备份/密钥及完整构建仍待验收；B01发布阻塞保留。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
 - 本次修改已定位旧版 Kotlin 实际运行入口及测试；无 Go 业务、VPS、APK、权限或 CI 配置变更。部署由用户另安排AI，当前负责端云源码和交付。
@@ -92,3 +93,9 @@
 - 父提交：646b102f4df5b45be75c9d27947002d6788985e8。新增 PROJECT_INDEX.md，统一固定设计、开发分支、原始快照、实时进度、测试与阻塞、恢复顺序。未改业务源码。
 - 上一提交中的66项测试结论当时未有实际工具执行证据，现予以纠正时间归属：本轮重新读取两份远端源码、在隔离目录重建并执行 git hash-object，精确匹配 6673134ead420e634f6b4482584a47526d25acc7 与 81b1c1d1e172c29f826f247dceaa878565785e48；Kotlin 1.9.0 (JRE 21.0.12.1)；仅移除 JUnit import/@Test、追加 main 调用 closedGrammar；kotlinc NativeToolArguments.kt StandaloneTest.kt -include-runtime -d check.jar && java -jar check.jar；真实输出 NativeToolArguments: 66 cases PASS，退出码0。
 - 真实 registry 集成、完整工程、Android/Go/真机、正式QA仍 NOT_RUN；没有开启新版执行、部署或发布。下一 B03.3b 不变。
+
+## B03.3b 执行记录
+- 父提交：3d1baa532f56f198f93fca8d943365ae33f26acd。SAFE-09/10；新增 PromptTrustCompiler.kt、ClosedExecutionGate.kt、PromptTrustCompilerTest.kt；SafetyPolicy.kt 委派旧 mayPlace 并新增闭锁适配；文档见 PROMPT_TRUST_B033B.md，更新索引和进度。未修改旧实际执行路径。
+- 容器实际执行：Kotlin1.9.0/JRE21.0.12.1，独立编译两份新增纯逻辑源码及测试体（移除 JUnit import/@Test、追加 main），java -jar check.jar 输出 PromptTrustCompiler: 120 matrix + 21 isolation + 3 gate = 144 checks PASS，退出码0。三个 Git blob 与本地原件一致，详见本批文档。
+- 旧 SystemPrompt 仍把自定义提示、行为、画像和经验拼接进 system，并存在资金确认文案冲突；AgentLoop/Prep/DeskPrompt 是已定位迁移入口。B03.3c 未完成；结构隔离不是抗注入证明，来源验证、适配器角色、隐私、权限、真实门禁仍缺。
+- SafetyPolicy 适配仅静态检查，完整 Kotlin/Go 回归、Gradle/JUnit、真机、120项正式QA NOT_RUN。无 CI/部署/发布；git revert 本批可回退。NEXT B03.3c1。
