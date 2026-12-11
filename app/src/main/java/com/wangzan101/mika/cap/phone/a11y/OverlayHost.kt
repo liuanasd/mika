@@ -270,6 +270,8 @@ class OverlayWindow internal constructor(
     private val owners: OverlayOwners,
     private var touchable: Boolean,
 ) {
+    internal fun isAttachedToSystem(): Boolean = frame.isAttachedToWindow
+
     var isOpen = true
         private set
 

@@ -13,6 +13,10 @@ import com.wangzan101.mika.capsule.CapsuleController.Companion.TAG
 // 胶囊:按状态渲染窗口、显隐同步与复位
 internal fun CapsuleController.render(s: Snapshot) {
     last = s
+    if (scopedReadSuppressed) {
+        hide()
+        return
+    }
     val service = s.service
     if (windowOn != null && windowOn !== service) {
         talk.abort()

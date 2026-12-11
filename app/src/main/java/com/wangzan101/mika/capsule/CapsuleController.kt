@@ -243,6 +243,22 @@ class CapsuleController(
     /** 顶部灵动岛展示期间隐藏独立的圆形悬浮球，将其入口融入灵动岛左侧下拉框。 */
     @Volatile internal var suppressedByDynamicIsland: Boolean = false
 
+    // Only Mika-owned windows are removed. Never exempt an accessibility window by package, title or type.
+    internal var scopedReadSuppressed = false
+        private set
+
+    internal fun suppressForScopedRead(): () -> Boolean {
+        val owned = listOfNotNull(window, cardWindow, panelWindow, arcWindow)
+        scopedReadSuppressed = true
+        hide()
+        return { owned.none { it.isAttachedToSystem() } }
+    }
+
+    internal fun restoreAfterScopedRead() {
+        scopedReadSuppressed = false
+        refresh() // Re-evaluate the user's existing settings and state, not an unconditional show.
+    }
+
     fun setSuppressedByDynamicIsland(suppressed: Boolean) {
         if (suppressedByDynamicIsland == suppressed) return
         suppressedByDynamicIsland = suppressed

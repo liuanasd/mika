@@ -129,6 +129,11 @@ internal class MainScreenEdgeGlowWindow(private val context: Context) {
         }
     }
 
+    internal fun checkPreviousWindowDetached(): () -> Boolean {
+        val old = rootView
+        return { old?.isAttachedToWindow != true }
+    }
+
     fun hide() = onMain {
         val view = rootView ?: return@onMain
         rootView = null

@@ -96,6 +96,38 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
     private val edgeGlow = MainScreenEdgeGlowWindow(app)
     private val touchRipple = TouchRippleOverlayController(app)
     private val auraForeground = MutableStateFlow(false)
+    private val scopedRead = MutableStateFlow(false)
+    // Main-thread ownership prevents a stale finally from restoring a newer guarded run.
+    private var scopedOwner: String? = null
+
+    internal suspend fun suppressOwnedForScopedRead(taskId: String): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (scopedOwner != null && scopedOwner != taskId) return false
+        scopedOwner = taskId
+        val banner = bannerView
+        val noEdge = edgeGlow.checkPreviousWindowDetached()
+        val noCapsule = app.capsule.suppressForScopedRead()
+        val noRipple = touchRipple.setScopedSuppressed(true)
+        scopedRead.value = true
+        edgeGlow.hide()
+        removeBanner()
+        // Check the actual old app-owned Views after removeViewImmediate; never assume success.
+        return kotlinx.coroutines.withTimeoutOrNull(600L) {
+            while (banner?.isAttachedToWindow == true || !noEdge() || !noCapsule() || !noRipple()) {
+                kotlinx.coroutines.delay(16L)
+            }
+            true
+        } ?: false
+    }
+
+    internal fun restoreOwnedAfterScopedRead(taskId: String) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (scopedOwner != taskId) return
+        scopedOwner = null
+        scopedRead.value = false
+        touchRipple.setScopedSuppressed(false)
+        app.capsule.restoreAfterScopedRead()
+    }
     private var bannerView: View? = null
     private var bannerOwner: OverlayOwner? = null
     private var watchJob: Job? = null
@@ -141,8 +173,8 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 app.taskState.globalBanner,
                 app.taskState.activeExecutionMode,
                 app.taskState.mainScreenActive,
-                auraForeground,
-            ) { banner, mode, mainActive, inForeground ->
+                auraForeground, scopedRead,
+            ) { banner, mode, mainActive, inForeground, scoped ->
                 val isTakeoverOrPaused = banner is GlobalBannerState.Alert && (
                     banner.kind == AlertKind.TakeoverActive ||
                         banner.kind == AlertKind.TakeoverNeeded ||
@@ -151,10 +183,10 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 val showEdge = mainActive || (
                     mode == ExecutionMode.MainScreen && (banner is GlobalBannerState.Running || isTakeoverOrPaused)
                     )
-                Triple(banner, showEdge to isTakeoverOrPaused, inForeground)
+                Triple(banner, showEdge to isTakeoverOrPaused, inForeground || scoped)
             }.collect { (banner, edgePair, inForeground) ->
                 val (showEdge, isTakeoverOrPaused) = edgePair
-                val canDraw = Settings.canDrawOverlays(app)
+                val canDraw = !scopedRead.value && Settings.canDrawOverlays(app)
                 edgeGlow.setStyle(if (isTakeoverOrPaused) EdgeGlowStyle.Amber else EdgeGlowStyle.Aurora)
                 edgeGlow.setVisible(canDraw && showEdge && !inForeground)
                 val showOverlayBanner = canDraw && !inForeground && banner != GlobalBannerState.Hidden

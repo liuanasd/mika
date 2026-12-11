@@ -765,7 +765,7 @@ class TaskRun(
         noticeTainted = NoticeTurn.tainted(priorTurns)
         phone = null
         val app = service.application as MikaApp
-        val cloud = app.cloud.accept(startReservationId, key)?.let { TaskRunCloud(app.cloud, it) }
+        val cloud = app.cloud.accept(startReservationId, key)?.let { TaskRunCloud(app, it) }
         var cloudEnd: TaskState? = null
         val a = RunAssembly(
             traces = app.detailedTraces,

@@ -103,11 +103,23 @@ internal class TouchRippleOverlayController(private val app: Context) {
     private var overlayWm: WindowManager? = null
     private var owner: RippleOverlayOwner? = null
 
+    private var scopedSuppressed = false
+    internal fun setScopedSuppressed(value: Boolean): () -> Boolean {
+        val old = overlayView
+        scopedSuppressed = value
+        if (value) {
+            hideJob?.cancel()
+            activeRipples.clear()
+            removeOverlay()
+        }
+        return { old?.isAttachedToWindow != true }
+    }
+
     fun start() {
         if (collectJob != null) return
         collectJob = scope.launch {
             TouchRippleBus.events.collect { event ->
-                if (event.displayId != Display.DEFAULT_DISPLAY) return@collect
+                if (scopedSuppressed || event.displayId != Display.DEFAULT_DISPLAY) return@collect
                 hideJob?.cancel()
                 ensureAttached() ?: return@collect
                 val now = System.nanoTime()

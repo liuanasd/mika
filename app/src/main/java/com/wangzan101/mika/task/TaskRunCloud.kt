@@ -29,7 +29,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 
-internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignment: CloudAssignment) {
+internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val assignment: CloudAssignment) {
+    private val runtime: MikaCloudRuntime get() = app.cloud
     val workflow = assignment.workflow
     val models = CloudStepModels(runtime.api, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2 || workflow.scopedV3)
     val verifier = WorkflowVerifier(workflow)
@@ -46,7 +47,15 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
         private set
 
     suspend fun prepare(pm: PackageManager, ph: RunPhone, gate: TaskGate): TaskState.Failed? {
-        if (workflow.scopedV3) scopedDisplayLease = com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay.acquire()
+        if (workflow.scopedV3) {
+            scopedDisplayLease = com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay.acquire()
+            if (!withContext(Dispatchers.Main.immediate) {
+                    app.globalStatusOverlay.suppressOwnedForScopedRead(assignment.taskId)
+                }) {
+                preflightError = "OWNED_OVERLAY_NOT_DETACHED"
+                return TaskState.Failed(preflightError, FailKind.Guard)
+            }
+        }
         val localGuard = CloudRunGuard(verifier,
             observe = { ph.privatePhone.peek().takeIf { ph.phoneScreen.acquired } },
             pause = { wait ->
@@ -129,8 +138,14 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
         actions += CloudActionReceipt(event.tool, if (ok) "OK" else "FAILED")
     }
 
-    fun finish(end: TaskState?) {
-        scopedDisplayLease?.close(); scopedDisplayLease = null
+    suspend fun finish(end: TaskState?) {
+        if (scopedDisplayLease != null) {
+            try {
+                withContext(Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) {
+                    app.globalStatusOverlay.restoreOwnedAfterScopedRead(assignment.taskId)
+                }
+            } finally { scopedDisplayLease?.close(); scopedDisplayLease = null }
+        }
         runtime.finishActive(assignment.taskId)
         val result = verifier.terminal(end is TaskState.Succeeded)
         val status = if (result == CloudOutcome.VERIFIED_DONE && completionVersion == null) CloudOutcome.PARTIAL_DONE else result
