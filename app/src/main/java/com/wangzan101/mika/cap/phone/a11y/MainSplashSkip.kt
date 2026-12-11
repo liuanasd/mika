@@ -50,11 +50,18 @@ internal class MainSplashSkip(private val service: ScreenAccessibility, private 
         },
     )
 
-    private val port = object : SplashAdSkipper.Port {
+    private fun port(epoch: Long, owner: String) = object : SplashAdSkipper.Port {
         override suspend fun skipScan(thorough: Boolean, ids: List<String>): SkipScan? = scan.scan(thorough, ids)
         override val memory = SplashButtons.of(service)
-        override suspend fun clickSkip(key: Int) = scan.click(key)
-        override suspend fun tap(x: Int, y: Int) { this@MainSplashSkip.tap(x, y) }
+        override suspend fun clickSkip(key: Int) = GuardedMainDisplay.standaloneAction(epoch) {
+            allowed(owner) && ScreenReader.topPackage(service.windowsOn(Display.DEFAULT_DISPLAY)) == owner && scan.click(key)
+        }
+        override suspend fun tap(x: Int, y: Int) {
+            GuardedMainDisplay.standaloneAction(epoch) {
+                allowed(owner) && ScreenReader.topPackage(service.windowsOn(Display.DEFAULT_DISPLAY)) == owner &&
+                    this@MainSplashSkip.tap(x, y)
+            }
+        }
         override suspend fun settle(ms: Long) = delay(ms)
         override fun changes() = service.eventsFor(Display.DEFAULT_DISPLAY).filter { it.eventType and AndroidScreen.IGNORED_EVENTS == 0 }.map { }
     }
@@ -67,7 +74,8 @@ internal class MainSplashSkip(private val service: ScreenAccessibility, private 
                 last = top
                 watch?.cancel()
                 if (top in ignored || !allowed(top)) continue
-                watch = SplashAdSkipper.watch(scope, port, top, WATCH_MS) { Log.i(TAG, "skipped splash ad in $top: ${it.label}") }
+                val epoch = GuardedMainDisplay.standaloneEpoch() ?: continue
+                watch = SplashAdSkipper.watch(scope, port(epoch, top), top, WATCH_MS) { Log.i(TAG, "skipped standalone splash") }
             }
         }
     }
