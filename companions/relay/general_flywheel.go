@@ -220,22 +220,26 @@ func generalClassification(v generalEvidence, r feedbackReport) (kind, anchor, r
 		v.relayGuard == 0 && v.relayHolds == 0 && r.GuardViolations != nil && *r.GuardViolations == 0 && len(r.GuardEvents) == 0 && v.rating != "not_as_expected" {
 		return "workflow_proposal", anchor, "", tools
 	}
-	if environmentNoise(r.Code) {
-		return "", "", "", nil
-	}
+	// A native evidence/finality check increments the same aggregate as
+	// some action guards. Only a typed native verdict can prove a physical
+	// hard deny or handoff; keep explicit terminal diagnostics otherwise.
 	switch {
-	case v.rating == "not_as_expected":
-		reason = "USER_MISMATCH"
 	case len(r.GuardEvents) > 0 && r.GuardEvents[len(r.GuardEvents)-1].Verdict == "HARD_DENY":
 		reason = "EXPLICIT_HARD_DENY"
 	case len(r.GuardEvents) > 0:
 		reason = "HUMAN_HANDOFF_NO_ACTION"
-	case v.relayGuard > 0 || r.GuardViolations != nil && *r.GuardViolations > 0:
-		reason = "GUARD_REJECTED"
+	case environmentNoise(r.Code):
+		return "", "", "", nil
+	case v.relayGuard > 0:
+		reason = "RELAY_ACTION_REJECTED"
 	case safeCode(r.Code):
 		reason = r.Code
+	case v.rating == "not_as_expected":
+		reason = "USER_MISMATCH"
 	case failed:
 		reason = "ACTION_FAILED"
+	case r.GuardViolations != nil && *r.GuardViolations > 0:
+		reason = "GENERAL_CHECK_NOT_MET"
 	case r.Status != stateVerified && safeCode(r.Status):
 		reason = r.Status
 	default:
