@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestFreeRegisterTopupAndRunUpload(t *testing.T) {
+func TestClosedRegistrationInviteTopupAndRunUpload(t *testing.T) {
 	const owner = "test-owner-secret-long-enough-for-a-fixture"
 	const host = "relay.example.test"
 	const fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -49,12 +49,21 @@ func TestFreeRegisterTopupAndRunUpload(t *testing.T) {
 	}
 	post := http.MethodPost
 	reg := map[string]any{"device_fingerprint": fp, "client_version_code": 80}
-	first := call(post, "/api/v1/auth/register", "", "", reg, 200)
+	closed := call(post, "/api/v1/auth/register", "", "", reg, 403)
+	if closed["error"].(map[string]any)["code"] != "REGISTRATION_CLOSED" {
+		t.Fatalf("registration was not closed: %v", closed)
+	}
+	var devices int
+	if err := db.db.QueryRow("SELECT COUNT(*) FROM control_devices").Scan(&devices); err != nil || devices != 0 {
+		t.Fatalf("closed registration wrote %d devices: %v", devices, err)
+	}
+	enrollment := call(post, "/api/v1/admin/invites", owner, "", map[string]int{"daily_quota": 10}, 201)["invite_code"]
+	reg["invite_code"] = enrollment
+	first := call(post, "/api/v1/auth/redeem", "", "", reg, 200)
 	token := first["device_token"].(string)
 	if first["daily_quota"] != float64(10) {
-		t.Fatalf("free quota: %v", first["daily_quota"])
+		t.Fatalf("enrollment quota: %v", first["daily_quota"])
 	}
-	call(post, "/api/v1/auth/register", "", "", reg, 409)
 	call(http.MethodGet, "/api/v1/auth/device", token, fp, nil, 200)
 	invite := call(post, "/api/v1/admin/invites", owner, "", map[string]int{"daily_quota": 5}, 201)["invite_code"]
 	top := call(post, "/api/v1/auth/topup", token, fp, map[string]any{"invite_code": invite}, 200)

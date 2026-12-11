@@ -119,11 +119,7 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		c.latestAPK(w)
 		return
 	case "/api/v1/auth/register":
-		if !c.limit("register:"+client, 8, time.Minute) {
-			c.register(w, r)
-		} else {
-			controlError(w, http.StatusTooManyRequests, "RATE_LIMITED")
-		}
+		controlError(w, http.StatusForbidden, "REGISTRATION_CLOSED")
 		return
 	case "/api/v1/auth/redeem":
 		if !c.limit("redeem:"+client, 8, time.Minute) {
