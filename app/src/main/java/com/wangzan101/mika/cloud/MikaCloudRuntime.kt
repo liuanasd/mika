@@ -188,7 +188,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     /** No first-catalog fallback. On an ambiguous retry, reuse the exact idempotency key, never re-route on the phone. */
-    suspend fun submitIntent(input: String): String? = withContext(Dispatchers.IO) {
+    suspend fun submitIntent(input: String, dashboardEntry: Boolean = false): String? = withContext(Dispatchers.IO) {
         val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
         val identity = deviceToken ?: return@withContext "DEVICE_NOT_ACTIVATED"
         val goal = input.trim()
@@ -206,7 +206,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             val digest = MessageDigest.getInstance("SHA-256").digest(goal.toByteArray()).joinToString("") { "%02x".format(it) }
             val request = ambiguousSubmit?.takeIf { it.device == owner && it.digest == digest }
                 ?: IntentAttempt(owner, digest, CloudApi.newRequestId()).also { ambiguousSubmit = it }
-            val receipt = api.dispatchIntent(goal, request.id)
+            val receipt = api.dispatchIntent(goal, request.id, dashboardEntry = dashboardEntry)
             if (identity != deviceToken) return@withContext "DEVICE_NOT_ACTIVATED"
             if (receipt != null) {
                 history.record(owner, receipt)

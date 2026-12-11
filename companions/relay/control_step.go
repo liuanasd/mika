@@ -78,6 +78,7 @@ type stepInput struct {
 }
 
 type modelRequest struct {
+	entryUsage *generalEntryUse // server metadata, never sent to phone or model
 	// Server-only selection from the existing signed workflow, never marshaled.
 	generalMode           bool
 	generalFinalOnly      bool
@@ -140,6 +141,12 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+u.key)
+	// Count only the outbound payload that still contains this reviewed entry line;
+	// force-observe, a cached reply or replaced retry context never implies use.
+	sentEntry := spec.entryUsage != nil && spec.entryUsage.inRequest(spec.Messages)
+	if sentEntry {
+		spec.entryUsage.attempts++
+	}
 	response, err := u.client.Do(req)
 	if err != nil {
 		if isUpstreamTimeout(err) {
@@ -148,6 +155,9 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		return normalized, err
 	}
 	defer response.Body.Close()
+	if sentEntry && response.StatusCode == http.StatusOK {
+		spec.entryUsage.httpOK++
+	}
 	if response.StatusCode == http.StatusTooManyRequests {
 		return normalized, errUpstreamRateLimit
 	}
@@ -412,6 +422,9 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		if audit != nil {
 			dbErr = appendGeneralGuardAudit(finish, finTx, input.TaskID, identity.id, request.generalOrdinal, *audit)
 		}
+		if dbErr == nil && request.entryUsage != nil {
+			dbErr = request.entryUsage.record(finish, finTx, input)
+		}
 		if dbErr == nil && errors.Is(err, errGeneralAction) {
 			_, dbErr = finTx.ExecContext(finish, `UPDATE control_general_routes SET guard_violations=guard_violations+1 WHERE task_id=?`, input.TaskID)
 		}
@@ -624,6 +637,15 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		// omits rules, never bypasses quota, scope, pause or completion checks.
 		advice = assembleAdvice(deriveRuleScope(contract, input.Messages), nil)
 	}
+	var entryUsage *generalEntryUse
+	if contract.ID == generalID && auditOrdinal == 1 && lastObserved.value == "" {
+		// Entry advice never grants authority. Bad/absent metadata should not block
+		// an otherwise valid task; the already checked action policy still applies.
+		next, usage, e := withGeneralEntry(ctx, tx, contract, input, taskTenant, advice)
+		if e == nil {
+			advice, entryUsage = next, usage
+		}
+	}
 	if err != nil || tx.Commit() != nil {
 		return storage()
 	}
@@ -690,7 +712,8 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	}
 	request = modelRequest{
 		generalMode: generalMode, generalFinalOnly: lastObserved.value != "", generalGuardFrame: frame, generalObserveOnly: afterNavigation && lastObserved.value == "", generalOrdinal: auditOrdinal, ToolChoice: choice, generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
-		Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
+		entryUsage: entryUsage,
+		Model:      model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
 		onTargetPage: onTarget, useCanary: useCanary, recoveryModel: recovery,
 		workflowID: contract.ID, appPackage: ruleScope.app, pageAnchor: ruleScope.anchor,
 		stepIndex: stepIndexFromID(input.StepID), tenantID: tenantID,

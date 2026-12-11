@@ -44,6 +44,9 @@ func ensureGeneralFlywheelSchema(ctx context.Context, db *sql.DB) error {
  `); e != nil {
 		return e
 	}
+	if _, e = tx.ExecContext(ctx, generalEntrySchema); e != nil {
+		return e
+	}
 	if _, e = tx.ExecContext(ctx, observedResultSchema); e != nil {
 		return e
 	}
@@ -70,6 +73,9 @@ func recordGeneralStepEvidence(ctx context.Context, tx *sql.Tx, store *controlSt
 	}
 	if !validGeneralKey(wf.TaskKey) {
 		return errors.New("general task scope unavailable")
+	}
+	if e := recordGeneralEntryNavigation(ctx, tx, store, wf, in); e != nil {
+		return e
 	}
 	if e := recordObservedAtoms(ctx, tx, store, wf, in); e != nil {
 		return e
@@ -280,6 +286,19 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 		}
 	}
 	kind, anchor, reason, tools := generalClassification(v, r)
+	// An independently corroborated native button guard can ground a negative
+	// lesson even if no final scalar was proposed and the user cancelled. Don't
+	// infer a specific action from a generic error, protected challenge or network noise.
+	if r.Status != stateVerified && v.state != stateVerified && r.Package == v.pkg && validTenantID(v.tenant) &&
+		generalKeySyntax.MatchString(v.key) && (r.Code == "CANCELLED" || !environmentNoise(r.Code)) {
+		a, why, err := observedGuardLesson(ctx, c.store.db, id, v.pkg, r.GuardEvents)
+		if err != nil {
+			return err
+		}
+		if a != "" {
+			kind, anchor, reason, tools = "general_avoidance", a, why, nil
+		}
+	}
 	if kind == "" {
 		_, e = c.store.db.ExecContext(ctx, `UPDATE control_feedback SET worker_status='ineligible' WHERE task_id=? AND worker_status='pending'`, id)
 		return e

@@ -25,6 +25,16 @@ func bridgeCandidateAssets(ctx context.Context, tx *sql.Tx, candidate optimizati
 		if !validTenantID(candidate.Tenant) || !validGeneralKey(candidate.TaskKey) || !safeResource(candidate.PageAnchor, candidate.Package) {
 			return fmt.Errorf("invalid general trajectory scope")
 		}
+		// New dashboard-proven runs get an entry-scoped golden; the associated
+		// control candidate still carries the verified final resource. Legacy rows
+		// and sources without authenticated dispatch metadata keep their old scope.
+		qualifying, e := hasGeneralDispatchSource(ctx, tx, sourceID, candidate)
+		if e != nil {
+			return e
+		}
+		if qualifying {
+			return insertGoldenCandidate(ctx, tx, candidate, sourceID, generalDashboardAnchor)
+		}
 		return insertGoldenCandidate(ctx, tx, candidate, sourceID, candidate.PageAnchor)
 	}
 	switch candidate.Kind {
@@ -74,7 +84,7 @@ func insertGoldenCandidate(ctx context.Context, tx *sql.Tx, candidate optimizati
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(map[string]any{
+	meta := map[string]any{
 		"observed_tools":     candidate.ObservedTools,
 		"kind":               candidate.Kind,
 		"package_name":       candidate.Package,
@@ -82,7 +92,19 @@ func insertGoldenCandidate(ctx context.Context, tx *sql.Tx, candidate optimizati
 		"anchor_ids":         candidate.Anchors,
 		"hint":               candidate.Hint,
 		"base_version":       candidate.Version,
-	})
+	}
+	if anchor == generalDashboardAnchor && candidate.Workflow == generalID {
+		nav, e := sourceEntryNavigation(ctx, tx, sourceID, candidate.Package)
+		if e != nil {
+			return e
+		}
+		if nav == nil {
+			nav = []string{}
+		}
+		meta["entry_navigation"] = nav
+		meta["verified_result_anchor"] = candidate.PageAnchor
+	}
+	body, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}

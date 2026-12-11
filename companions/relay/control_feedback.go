@@ -271,7 +271,8 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		return
 	}
 	// A late native guard report after the user's cancel may still be
-	// archived, but must never change CANCELLED, queue a worker or award success.
+	// archived, but must never change CANCELLED or award success. Only a genuine
+	// v83 button-level native intervention can queue a negative lesson.
 	cancelledEvidence := task.WorkflowID == generalID && task.Status == stateCancelled && len(report.GuardEvents) > 0 &&
 		report.Status != stateVerified && report.ObservedEvidence == nil
 	if task.Status != stateRunning && task.Status != stateHuman && !cancelledEvidence {
@@ -300,6 +301,10 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		}
 	}
 	if cancelledEvidence {
+		if err = c.archiveCancelledGuardFeedback(ctx, tx, task.ID, report, string(raw)); err != nil {
+			controlStorageError(w)
+			return
+		}
 		if err = tx.Commit(); err != nil {
 			controlStorageError(w)
 			return

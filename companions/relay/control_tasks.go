@@ -58,11 +58,12 @@ func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) err
 }
 
 type taskRequest struct {
-	WorkflowID string   `json:"workflow_id"`
-	RequestID  string   `json:"request_id"`
-	DeviceID   string   `json:"device_id"`
-	Input      string   `json:"input"`
-	Forbidden  []string `json:"forbidden_actions,omitempty"`
+	dashboardEntry bool     // derived from an authenticated handset dispatch only; not decoded from JSON
+	WorkflowID     string   `json:"workflow_id"`
+	RequestID      string   `json:"request_id"`
+	DeviceID       string   `json:"device_id"`
+	Input          string   `json:"input"`
+	Forbidden      []string `json:"forbidden_actions,omitempty"`
 }
 
 func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
@@ -86,6 +87,8 @@ func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, iden
 		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
 		return
 	}
+	input.dashboardEntry = !identity.owner && identity.general && identity.version >= 83 && input.WorkflowID == "" &&
+		len(r.Header.Values("X-Mika-Entry")) == 1 && r.Header.Get("X-Mika-Entry") == "dashboard_v1"
 	c.storeDispatch(w, r.Context(), input, identity)
 }
 
@@ -234,6 +237,9 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	if err == nil && routed != nil {
 		forbids, _ := json.Marshal(routed.Forbidden)
 		_, err = tx.ExecContext(ctx, "INSERT INTO control_general_routes (task_id,task_key,app_package,anchor,action,forbid_json,reviewed_asset_id) VALUES (?,?,?,?,?,?,?)", task.ID, routed.Key, routed.Package, routed.Anchor, routed.Action, string(forbids), routed.ReviewedID)
+		if err == nil && input.dashboardEntry && identity.tenant == tenantID {
+			err = recordGeneralDispatchEntry(ctx, tx, task.ID, tenantID, routed.Key, routed.Package)
+		}
 	}
 	if err != nil || tx.Commit() != nil {
 		controlStorageError(w)

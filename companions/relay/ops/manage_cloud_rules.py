@@ -14,7 +14,32 @@ KEYS = {'completion_specs': SCOPE,
         'exception_playbooks': SCOPE + ('exception_type',),
         'golden_trajectories': SCOPE}
 
-def change(path, kind, command, rule_id=None, target=None, scope=None, version=None, force=False, tenant=None, task_key=None):
+DASHBOARD_ENTRY = 'entry:com.wangzan101.mika/dashboard_v1'
+
+def validate_general_review(db, kind, rec):
+    if rec['workflow_id'] != 'general_explore':
+        return
+    if kind != 'golden_trajectories' or not rec['tenant_id'] or rec['tenant_id'] == 'global' or not rec['task_key']:
+        raise ValueError('general approval requires exact tenant and intent scope')
+    if rec['page_anchor'] == DASHBOARD_ENTRY:
+        # A dashboard key is not an Android resource. An actual authenticated
+        # source dispatch and verified terminal resource are BOTH required.
+        src = db.execute("""SELECT p.page_anchor FROM control_candidates p
+            JOIN control_general_dispatch_entries d ON d.task_id=p.source_task AND d.tenant_id=p.tenant_id
+              AND d.task_key=p.task_key AND d.app_package=p.app_package
+            JOIN control_tasks t ON t.id=d.task_id AND t.tenant_id=d.tenant_id AND t.workflow_id=p.workflow_id
+            JOIN control_general_routes r ON r.task_id=d.task_id AND r.task_key=d.task_key AND r.app_package=d.app_package
+            WHERE p.id=? AND p.workflow_id='general_explore' AND p.kind='workflow_proposal' AND p.status NOT IN ('deprecated','stale')
+            AND p.tenant_id=? AND p.task_key=? AND p.app_package=? AND d.entry_anchor=?
+            AND t.status='VERIFIED_DONE'""",
+            (rec['source_cand_id'], rec['tenant_id'], rec['task_key'], rec['app_package'], DASHBOARD_ENTRY)).fetchone()
+        body = json.loads(rec['trajectory_json'])
+        if not src or not src[0].startswith(rec['app_package']+':id/') or src[0] != body.get('verified_result_anchor'):
+            raise ValueError('entry approval requires the original verified dispatch, package and result anchor')
+    elif not rec['page_anchor'].startswith(rec['app_package']+':id/'):
+        raise ValueError('general approval requires a real scoped page anchor')
+
+def change(path, kind, command, rule_id=None, target=None, scope=None, version=None, force=False, tenant=None, task_key=None, no_retire=False):
     path = path.resolve(strict=True)
     if not path.is_file():
         raise ValueError('not a database file')
@@ -57,10 +82,7 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
                     raise ValueError('candidate cannot promote to active without canary; pass --force to override')
                 raise ValueError('invalid source rule or status')
             scope = tuple(rec[k] for k in scope_keys)
-            if rec['workflow_id']=='general_explore' and (
-                    kind!='golden_trajectories' or not rec['tenant_id'] or rec['tenant_id']=='global'
-                    or not rec['task_key'] or not rec['page_anchor'].startswith(rec['app_package']+':id/')):
-                raise ValueError('general approval requires a tenant-scoped real page anchor and task key')
+
         else:
             if len(scope) != len(keys) or any(not value for value in scope):
                 raise ValueError('supply every logical scope field')
@@ -77,6 +99,7 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
             if rec is None or rec['status'] not in {'active', 'deprecated'}:
                 raise ValueError('only an active or deprecated version within the same scope may be restored')
             target = 'active'
+        validate_general_review(db, kind, rec)
         # Canary coexists with active. Only an active promotion (or rollback to
         # active) retires the previous active/canary pair in the same scope.
         if target == 'canary':
@@ -85,6 +108,8 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
             retired = ('active', 'canary')
         count = db.execute(f"UPDATE {kind} SET status='deprecated' WHERE {where} AND id<>? AND status IN (" +
                            ','.join('?' for _ in retired) + ')', (*scope, rec['id'], *retired)).rowcount
+        if no_retire and count:
+            raise ValueError('another approved/canary would be retired; transaction rolled back')
         now = int(time.time())
         db.execute(f'UPDATE {kind} SET status=?, approved_at=? WHERE id=?', (target, now, rec['id']))
         db.execute('COMMIT')
@@ -100,6 +125,7 @@ def main():
     promote = subs.add_parser('promote')
     promote.add_argument('--id', required=True)
     promote.add_argument('--to', dest='target', choices=('canary','active'),required=True)
+    promote.add_argument('--no-retire', action='store_true', help='refuse the entire transaction if any existing rule would be changed')
     promote.add_argument('--force', action='store_true',
                          help='allow candidate->active skip of canary (manual only)')
     rewind = subs.add_parser('rollback')
@@ -113,7 +139,7 @@ def main():
     a = parser.parse_args()
     try:
         if a.command == 'promote':
-            result = change(a.db, a.table, a.command, a.id, a.target, force=a.force)
+            result = change(a.db, a.table, a.command, a.id, a.target, force=a.force, no_retire=a.no_retire)
         else:
             if bool(a.rule_key) != (len(KEYS[a.table]) == 4) or a.version < 1:
                 raise ValueError('invalid scope key or version')

@@ -129,7 +129,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
         pending = true
         scope.launch {
             try {
-                val result = app.cloud.submitIntent(sent)
+                val result = app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
                     if (draft == sent) draft = ""
                     notice = "云端已受理。执行进度与最终结果见任务回执。"

@@ -170,12 +170,12 @@ class CloudApi(
     }
 
     /** No task type or catalog choice goes on the wire. Routing is entirely on the server. */
-    suspend fun dispatchIntent(input: String, requestId: String = newRequestId()): CloudTaskReceipt? {
+    suspend fun dispatchIntent(input: String, requestId: String = newRequestId(), dashboardEntry: Boolean = false): CloudTaskReceipt? {
         require(clientVersion >= GENERAL_MIN_VERSION && validIntent(input))
         val body = exchange("tasks/dispatch", buildJsonObject {
             put("request_id", requestId)
             put("input", input)
-        }) ?: return null
+        }, dashboardEntry = dashboardEntry) ?: return null
         return runCatching { wire.decodeFromString<CloudTaskReceipt>(body) }.getOrNull()?.takeIf { it.isValid() }
     }
 
@@ -240,7 +240,7 @@ class CloudApi(
     private suspend inline fun <reified T> read(path: String, payload: JsonObject? = null, auth: Boolean = true): T =
         wire.decodeFromString(checkNotNull(exchange(path, payload, auth)))
 
-    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null): String? {
+    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null, dashboardEntry: Boolean = false): String? {
         val url = origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
         val request = Request.Builder().url(url.build())
@@ -250,6 +250,9 @@ class CloudApi(
                 if (clientVersion >= OBSERVED_MIN_VERSION) "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY" else GENERAL_CAPABILITY)
             request.header("Authorization", "Bearer ${token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")}")
             request.header("X-Mika-Device-Fingerprint", fingerprint)
+        }
+        if (dashboardEntry && auth && path == "tasks/dispatch" && clientVersion >= 83) {
+            request.header("X-Mika-Entry", "dashboard_v1")
         }
         if (payload != null) request.post(wire.encodeToString(payload).toRequestBody(JSON))
         val isStep = path == "agent/step"
