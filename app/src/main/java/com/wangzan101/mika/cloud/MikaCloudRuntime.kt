@@ -50,7 +50,8 @@ internal data class BetaState(
 internal class MikaCloudRuntime(private val app: MikaApp) {
     private val prefs = app.getSharedPreferences("public-beta", Context.MODE_PRIVATE)
     private val cipher = KeystoreKeyCipher("mika-public-beta-device")
-    private val mutable = MutableStateFlow(BetaState(debugDirect = prefs.getBoolean("debug_direct", false)))
+    // 本地模型不再受支持：忽略已保存的 debug_direct，始终走云端。
+    private val mutable = MutableStateFlow(BetaState(debugDirect = false))
     val state = mutable.asStateFlow()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val pending = ConcurrentHashMap<String, CloudAssignment>()
@@ -135,8 +136,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     fun setDebugDirect(value: Boolean) {
-        prefs.edit().putBoolean("debug_direct", value).apply()
-        mutable.update { it.copy(debugDirect = value, error = null) }
+        // 本地模型直连已取消，开关不再生效，并清掉旧值。
+        prefs.edit().remove("debug_direct").apply()
+        mutable.update { it.copy(debugDirect = false, error = null) }
         wake.trySend(Unit)
     }
 

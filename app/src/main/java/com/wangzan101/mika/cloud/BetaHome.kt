@@ -26,7 +26,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -116,14 +115,6 @@ internal fun BetaHome(startInSettings: Boolean = false, onBack: (() -> Unit)? = 
             }
             if (!forced && settings) {
                 BetaPermissions(accessibility != null)
-                BetaCard("本地调试") {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("启用本地模型直连")
-                        Switch(checked = state.debugDirect, enabled = !activeTask,
-                            onCheckedChange = cloud::setDebugDirect)
-                    }
-                }
             }
             if (!forced && !settings) {
                 if (state.ota?.versionCode?.let { it > BuildConfig.VERSION_CODE } == true) {

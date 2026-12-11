@@ -146,8 +146,13 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
     reservation: String? = null) {
     val cloud = (application as com.wangzan101.mika.MikaApp).cloud
-    if (provenance.origin == RunOrigin.Ui && !cloud.state.value.debugDirect && !cloud.hasAssignment(reservation)) {
-        Toast.makeText(this, "请在公测页面选择云端工作流。", Toast.LENGTH_LONG).show()
+    // 全部交给云端：任何来源发起、又没有云端派单的任务都不启动，避免在手机本地调用模型。
+    if (!cloud.hasAssignment(reservation)) {
+        if (provenance.origin == RunOrigin.Ui) {
+            Toast.makeText(this, "请在公测页面选择云端工作流。", Toast.LENGTH_LONG).show()
+        } else {
+            finishRejectedStart(triggerKey, mcpExternalId)
+        }
         return
     }
     if (pausedBlocks()) {
