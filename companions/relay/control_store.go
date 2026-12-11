@@ -143,6 +143,9 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err == nil {
 		_, err = tx.ExecContext(ctx, orchestrationSchema)
 	}
+	if err == nil {
+		_, err = tx.ExecContext(ctx, runUploadSchema)
+	}
 	if err != nil {
 		_ = tx.Rollback()
 		return fail(err)

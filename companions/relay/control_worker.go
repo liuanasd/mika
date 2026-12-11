@@ -35,6 +35,9 @@ func (c *controlPlane) runWorker(ctx context.Context) {
 		if err := c.optimizeNext(ctx); err != nil && ctx.Err() == nil {
 			log.Print("control feedback worker iteration failed")
 		}
+		if _, err := c.distillUpload(ctx); err != nil && ctx.Err() == nil {
+			log.Print("control run upload worker iteration failed")
+		}
 		if err := c.rollbackCanaries(ctx); err != nil && ctx.Err() == nil {
 			log.Print("control canary check failed")
 		}

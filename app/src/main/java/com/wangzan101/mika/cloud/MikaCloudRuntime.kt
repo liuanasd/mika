@@ -18,6 +18,7 @@ import com.wangzan101.mika.core.cloud.CloudOta
 import com.wangzan101.mika.core.cloud.CloudOutcome
 import com.wangzan101.mika.core.cloud.CloudWorkflow
 import com.wangzan101.mika.core.net.NetProxy
+import com.wangzan101.mika.record.RunUploader
 import com.wangzan101.mika.core.run.ExecutionMode
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.settings.KeystoreKeyCipher
@@ -37,6 +38,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+
+private const val MAX_CLOUD_INPUT = 1200
 
 internal data class BetaState(
     val device: CloudDevice? = null,
@@ -72,16 +75,43 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     init {
         app.appScope.launch(Dispatchers.IO) {
             deviceToken = restoreToken()
+            if (deviceToken == null) registerFree()
             refresh()
+            RunUploader.shared(app).flush(api) { deviceToken != null }
             while (isActive) {
                 if (canClaim()) takeNext()
                 withTimeoutOrNull(5_000) { wake.receive() }
+                RunUploader.shared(app).flush(api) { deviceToken != null }
             }
+        }
+    }
+
+    /** 免邀请码登记；失败只记录错误，下一轮刷新时再试。 */
+    private suspend fun registerFree() {
+        try {
+            val result = api.register()
+            val encrypted = cipher.encrypt(result.token.toByteArray())
+            check(prefs.edit().putString("device", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
+            deviceToken = result.token
+            mutable.update { it.copy(device = result.device(), error = null) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            mutable.update { it.copy(error = code(e)) }
         }
     }
 
     suspend fun activate(invite: String) = withContext(Dispatchers.IO) {
         try {
+            // 已登记的设备提交邀请码是增加额度；未登记时先免费登记再增额。
+            if (deviceToken == null) registerFree()
+            if (deviceToken != null) {
+                val topped = api.topUp(invite)
+                mutable.update { it.copy(device = topped, error = null) }
+                refresh()
+                wake.trySend(Unit)
+                return@withContext
+            }
             val result = api.redeem(invite)
             val encrypted = cipher.encrypt(result.token.toByteArray())
             check(prefs.edit().putString("device", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
@@ -100,6 +130,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     suspend fun refresh() {
         val ota = attempt { api.latest() }
         if (ota != null) mutable.update { it.copy(ota = ota) }
+        if (deviceToken == null) registerFree()
         if (deviceToken == null) return
         try {
             val account = api.device()
@@ -140,6 +171,29 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         prefs.edit().remove("debug_direct").apply()
         mutable.update { it.copy(debugDirect = false, error = null) }
         wake.trySend(Unit)
+    }
+
+    /**
+     * 没有云端派单的发起（界面、后续消息、定时、渠道、电脑连接）不在手机本地执行，改为交给云端派单。
+     * 返回 null 表示已交给云端，否则返回错误码。
+     */
+    suspend fun handOffToCloud(goal: String): String? = withContext(Dispatchers.IO) {
+        if (deviceToken == null) registerFree()
+        if (deviceToken == null) return@withContext "DEVICE_NOT_ACTIVATED"
+        try {
+            var workflow = state.value.workflows.firstOrNull()?.id
+            if (workflow == null) {
+                workflow = api.workflows().firstOrNull()?.id
+            }
+            if (workflow == null) return@withContext "NO_CLOUD_WORKFLOW"
+            api.dispatch(workflow, goal.take(MAX_CLOUD_INPUT))
+            wake.trySend(Unit)
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            code(e)
+        }
     }
 
     fun hasAssignment(ticket: String?): Boolean = ticket != null && pending.containsKey(ticket)

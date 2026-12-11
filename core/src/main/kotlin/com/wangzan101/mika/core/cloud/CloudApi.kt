@@ -90,6 +90,27 @@ class CloudApi(
         put("client_version_code", clientVersion)
     }, auth = false)
 
+    /** 不用邀请码登记设备，拿到免费额度；同一设备重复登记返回原设备。 */
+    suspend fun register(): CloudActivation = read("auth/register", buildJsonObject {
+        put("device_fingerprint", fingerprint)
+        put("client_version_code", clientVersion)
+    }, auth = false)
+
+    /** 已登记设备提交邀请码增加额度。 */
+    suspend fun topUp(invite: String): CloudDevice = read("auth/topup", buildJsonObject {
+        put("invite_code", invite.trim())
+    })
+
+    /** 上传一条手机运行记录；云端按运行编号去重。 */
+    suspend fun uploadRun(runId: String, run: JsonObject, events: String, metrics: JsonObject?) {
+        exchange("telemetry/runs", buildJsonObject {
+            put("run_id", runId)
+            put("run", run)
+            put("events", events)
+            metrics?.let { put("metrics", it) }
+        })
+    }
+
     suspend fun device(): CloudDevice = read("auth/device")
 
     suspend fun workflows(): List<CloudWorkflow> = read<CloudWorkflowList>("workflows").workflows

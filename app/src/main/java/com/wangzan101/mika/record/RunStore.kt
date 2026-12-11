@@ -170,7 +170,8 @@ class RunStore internal constructor(
         parent.listFiles { f -> f.isDirectory && ID_RE.matches(f.name) }.orEmpty().sortedBy { it.name }
 
     private fun prune() {
-        runDirs().dropLast(keep).forEach { it.deleteRecursively() }
+        // 只删除已经复制进上传队列（或已上传）的旧记录，上传成功前不因保留上限丢失。
+        runDirs().dropLast(keep).forEach { if (RunUploader.safeToPrune(root.parentFile ?: root, it.name)) it.deleteRecursively() }
     }
 
     companion object {

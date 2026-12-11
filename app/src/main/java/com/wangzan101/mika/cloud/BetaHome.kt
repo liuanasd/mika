@@ -122,20 +122,9 @@ internal fun BetaHome(startInSettings: Boolean = false, onBack: (() -> Unit)? = 
                 }
                 val device = state.device
                 if (device == null) {
-                    BetaCard("邀请码激活") {
-                        OutlinedTextField(invite, { invite = it.take(96) }, Modifier.fillMaxWidth(),
-                            label = { Text("内测邀请码") }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                            visualTransformation = PasswordVisualTransformation())
-                        Button(onClick = {
-                            val code = invite.trim()
-                            submit {
-                                cloud.activate(code)
-                                if (cloud.state.value.device != null) invite = ""
-                            }
-                        }, enabled = !pending && invite.isNotBlank()) {
-                            Text(if (pending) "正在验证" else "激活此设备")
-                        }
+                    BetaCard("正在连接云端") {
+                        Text("首次使用会自动登记设备并领取免费额度，不需要邀请码。")
+                        TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) { Text("重新连接") }
                     }
                     BetaPermissions(accessibility != null)
                 } else {
@@ -162,6 +151,20 @@ internal fun BetaHome(startInSettings: Boolean = false, onBack: (() -> Unit)? = 
                                 state.workflows.any { it.id == selected }) {
                                 Text(if (pending) "正在提交" else "开始任务")
                             }
+                        }
+                        if (device.remaining <= 0) Text("今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。")
+                        OutlinedTextField(invite, { invite = it.take(96) }, Modifier.fillMaxWidth(),
+                            label = { Text("邀请码（增加额度）") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                            visualTransformation = PasswordVisualTransformation())
+                        Button(onClick = {
+                            val code = invite.trim()
+                            submit {
+                                cloud.activate(code)
+                                if (cloud.state.value.error == null) invite = ""
+                            }
+                        }, enabled = !pending && invite.isNotBlank()) {
+                            Text(if (pending) "正在提交" else "增加额度")
                         }
                         TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) { Text("刷新额度与工作流") }
                     }
@@ -335,10 +338,12 @@ private fun BetaCard(title: String, content: @Composable () -> Unit) {
 private fun betaError(code: String): String = when (code) {
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
     "DEVICE_NOT_READY" -> "请解锁设备并检查无障碍服务是否在线。"
-    "QUOTA_EXCEEDED" -> "今日免费额度已用完。"
+    "QUOTA_EXCEEDED", "DAILY_QUOTA_EXHAUSTED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"
     "INVITE_EXPIRED" -> "邀请码已过期。"
     "INVITE_INVALID", "INVALID_INVITE" -> "邀请码不可用，请核对后重试。"
-    "DEVICE_NOT_ACTIVATED" -> "请重新输入邀请码激活设备。"
+    "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，请稍后重试。"
+    "INVITE_ALREADY_USED" -> "这个邀请码已经用过了。"
+    "INVITE_UNAVAILABLE" -> "邀请码不可用或已过期。"
     else -> "请求失败（$code），请重试。"
 }
 

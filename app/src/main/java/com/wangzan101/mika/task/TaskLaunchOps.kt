@@ -138,6 +138,14 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
  * 活任务检查之后的公共部分:建/排一个任务。[followUp] 是排队里取出来的项(或引导 fallback):
  * 运行真正 `markRunning` 时才结束它的持久排队生命周期;这个对话刚好又有任务时,tryStart 会在同一个锁里把它放回队列。
  */
+internal fun cloudHandoffReason(code: String): String = when (code) {
+    "DAILY_QUOTA_EXHAUSTED", "QUOTA_EXCEEDED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"
+    "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
+    "NO_CLOUD_WORKFLOW" -> "云端当前没有可用工作流，这次任务没有开始。"
+    "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，这次任务没有开始。"
+    else -> "没能交给云端（$code），这次任务没有开始。"
+}
+
 internal fun TaskService.startNew(newGoal: String, requestedConversation: String?,
     provenance: RunProvenance = RunProvenance(), triggerKey: String? = null,
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null,
@@ -146,12 +154,28 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
     reservation: String? = null) {
     val cloud = (application as com.wangzan101.mika.MikaApp).cloud
-    // 全部交给云端：任何来源发起、又没有云端派单的任务都不启动，避免在手机本地调用模型。
+    // 全部交给云端：没有云端派单的发起不在手机本地执行，改为交给云端派单，由云端领单后带派单凭据启动。
     if (!cloud.hasAssignment(reservation)) {
-        if (provenance.origin == RunOrigin.Ui) {
-            Toast.makeText(this, "请在公测页面选择云端工作流。", Toast.LENGTH_LONG).show()
-        } else {
-            finishRejectedStart(triggerKey, mcpExternalId)
+        val goalForCloud = newGoal
+        val queued = followUp
+        scope.launch {
+            val error = cloud.handOffToCloud(goalForCloud)
+            if (queued != null) {
+                // 已交给云端的后续消息从队列移除；没交出去的放回队列，等下次再试，不留在已取走状态。
+                if (error == null) center.followUps.remove(queued.id) else center.followUps.add(queued)
+            }
+            if (error != null) {
+                val reason = cloudHandoffReason(error)
+                triggerKey?.let { TriggerRuntime.actionFailed(this@startNew, it, reason) }
+                mcpExternalId?.let {
+                    (application as com.wangzan101.mika.MikaApp).remoteTasks.ended(
+                        it, TaskState.Failed(reason, FailKind.Environment), emptyList(),
+                    )
+                }
+                if (provenance.origin == RunOrigin.Ui) withContext(Dispatchers.Main) {
+                    Toast.makeText(this@startNew, reason, Toast.LENGTH_LONG).show()
+                }
+            }
         }
         return
     }
