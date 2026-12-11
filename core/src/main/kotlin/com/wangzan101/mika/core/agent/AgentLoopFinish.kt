@@ -94,6 +94,7 @@ internal suspend fun <T : Any> awaitModelTurn(
                 if (value.isNotBlank() && previous.getAndSet(value) != value) activity.trySend(Unit)
                 publish?.invoke(value)
             }
+            evidence.onRetry = { activity.trySend(Unit) }
             val pending = async(evidence) { request({ relay(it, text, onText) }, { relay(it, thinking, onThinking) }) }
             try {
                 var signal: ModelWaitSignal<T>

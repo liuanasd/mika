@@ -63,6 +63,33 @@ class ModelTurnWatchdogTest {
         assertEquals("inactivity", (stopped.exceptionOrNull() as ModelWaitTimedOut).boundary)
     }
 
+    @Test fun recordedRateLimitRetriesCountAsActivityButStillHonorHardDeadline() = runTest {
+        val result = runCatching {
+            awaitModelTurn<String>(null, idleMs = 60, totalMs = 180) { _, _ ->
+                val evidence = currentCoroutineContext()[ModelWaitEvidence]!!
+                repeat(20) {
+                    delay(40)
+                    evidence.note(ModelError.RateLimited(null))
+                }
+                "too late"
+            }
+        }
+        val stopped = result.exceptionOrNull() as ModelWaitTimedOut
+        assertEquals("deadline", stopped.boundary)
+    }
+
+    @Test fun recordedRateLimitRetriesKeepWaitingPastIdleWindow() = runTest {
+        val result = awaitModelTurn<String>(null, idleMs = 60, totalMs = 600) { _, _ ->
+            val evidence = currentCoroutineContext()[ModelWaitEvidence]!!
+            repeat(3) {
+                delay(40)
+                evidence.note(ModelError.RateLimited(null))
+            }
+            "answered after rotation"
+        }
+        assertEquals("answered after rotation", result)
+    }
+
     @Test fun continuingStreamStillHonorsHardDeadline() = runTest {
         val result = runCatching {
             awaitModelTurn<String>(null, idleMs = 60, totalMs = 180) { text, _ ->

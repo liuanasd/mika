@@ -24,6 +24,9 @@ internal class ModelWaitEvidence : AbstractCoroutineContextElement(Key) {
     @Volatile var lastRetry: String? = null
         private set
 
+    /** 模型已经回了一次一时的故障(如限流)时通知等待方:这是「有响应」,不算无输出。 */
+    @Volatile var onRetry: (() -> Unit)? = null
+
     fun note(error: ModelError) {
         lastRetry = when (error) {
             is ModelError.Network -> networkCategory(error.cause)
@@ -36,6 +39,7 @@ internal class ModelWaitEvidence : AbstractCoroutineContextElement(Key) {
             is ModelError.StreamCut -> "STREAM_CUT"
             else -> return
         }
+        onRetry?.invoke()
     }
 
     private fun networkCategory(cause: Throwable?): String {

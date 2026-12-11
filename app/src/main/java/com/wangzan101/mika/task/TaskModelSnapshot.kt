@@ -12,6 +12,7 @@ import com.wangzan101.mika.settings.ModelChoice
 import com.wangzan101.mika.settings.Provider
 import com.wangzan101.mika.settings.ProviderStore
 import com.wangzan101.mika.settings.effectiveRoles
+import com.wangzan101.mika.settings.freeModelPollFallbacks
 import com.wangzan101.mika.settings.lightFallbackChain
 import com.wangzan101.mika.settings.mainFallbackChain
 import com.wangzan101.mika.settings.mainProviderId
@@ -44,7 +45,13 @@ data class TaskModelSnapshot(
         ): TaskModelSnapshot =
             synchronized(store) {
                 val choices = store.effectiveRoles(mainOverride, mainEffort)
-                val (mainFallbacks, fallbackProviders) = store.mainFallbackChain(session, mainOverride, mainEffort)
+                var (mainFallbacks, fallbackProviders) = store.mainFallbackChain(session, mainOverride, mainEffort)
+                if (mainFallbacks.isEmpty()) {
+                    // 用户没设备援链时,免费模型自动轮询同一服务商的其他免费模型
+                    val (polled, polledProviders) = store.freeModelPollFallbacks(session, mainOverride, mainEffort)
+                    mainFallbacks = polled
+                    fallbackProviders = polledProviders
+                }
                 TaskModelSnapshot(
                     main = store.modelFor(ModelRole.Main, session, mainOverride, mainEffort),
                     light = store.modelFor(ModelRole.Light, session, mainOverride, mainEffort),

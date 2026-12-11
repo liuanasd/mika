@@ -25,6 +25,8 @@ import kotlinx.coroutines.CancellationException
 import com.wangzan101.mika.core.model.usage.ConversationMeter
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -410,7 +412,7 @@ internal class ModelCaller(
     /** 对 [using] 的一次完整尝试:压缩、发请求、同成员重试、超长再压。[hasNext]:它放弃之后还有组里下一个成员或链上的备援可换。 */
     private suspend fun attemptMember(
         history: List<Message>, specs: List<ToolSpec>, using: ChatModel, policy: RetryPolicy, step: Int,
-        onText: ((String) -> Unit)?, onThinking: ((String) -> Unit)?, clock: AttemptClock, maxRetries: Int, hasNext: Boolean,
+        outerText: ((String) -> Unit)?, outerThinking: ((String) -> Unit)?, clock: AttemptClock, maxRetries: Int, hasNext: Boolean,
     ): ModelReply {
         var retries = 0
         val contextTokens = using.capabilities.contextTokens
@@ -454,60 +456,92 @@ internal class ModelCaller(
                 } else {
                     null
                 }
-                val effectiveHint = when {
+                var effectiveHint = when {
                     truncationHint != null -> truncationHint
                     inheritedHint?.reasoningEffort != null ->
                         (if (boundedMaxTokens != null && inheritedHint.maxTokens == null) inheritedHint.copy(maxTokens = boundedMaxTokens) else inheritedHint)
-                            .let { h -> if (onThinking != null && h.onThinking == null) h.copy(onThinking = onThinking) else h }
+                            .let { h -> if (outerThinking != null && h.onThinking == null) h.copy(onThinking = outerThinking) else h }
                     specs.isNotEmpty() && using in thinkingDisabledModels -> ModelCallHint(
                         reasoningEffort = "none",
                         autoReasoningEffort = true,
                         maxTokens = boundedMaxTokens,
-                        onThinking = onThinking,
+                        onThinking = outerThinking,
                     )
                     specs.isNotEmpty() && using.capabilities.reasoning -> ModelCallHint(
                         reasoningEffort = "low",
                         autoReasoningEffort = true,
                         maxTokens = boundedMaxTokens,
-                        onThinking = onThinking,
+                        onThinking = outerThinking,
                     )
-                    boundedMaxTokens != null || onThinking != null -> (inheritedHint ?: ModelCallHint()).copy(
+                    boundedMaxTokens != null || outerThinking != null -> (inheritedHint ?: ModelCallHint()).copy(
                         maxTokens = boundedMaxTokens,
-                        onThinking = onThinking ?: inheritedHint?.onThinking,
+                        onThinking = outerThinking ?: inheritedHint?.onThinking,
                     )
                     else -> inheritedHint
                 }
                 val callMessages = truncationPrompt?.let { sent.messages + it } ?: sent.messages
-                suspend fun invokeModel(): ModelReply {
+                suspend fun invokeModel(
+                        onText: ((String) -> Unit)?,
+                        onThinking: ((String) -> Unit)?,
+                    ): ModelReply {
                     val prompt = promptTransform?.invoke(effectivePrompt) ?: effectivePrompt
                     measuredStep?.request(callMessages)
                     val result = if (onText == null) using.complete(prompt, callMessages, effectiveSpecs)
                     else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, effectiveSpecs, onText)
                     else using.complete(prompt, callMessages, effectiveSpecs).also { result ->
                         result.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }
-                            .takeIf(String::isNotEmpty)?.let { t -> onThinking?.invoke(t) }
+                            .takeIf(String::isNotEmpty)?.let { t -> outerThinking?.invoke(t) }
                         result.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
                             .takeIf(String::isNotEmpty)?.let(onText)
                     }
                     result.usage?.let { measuredStep?.response(it) }
                     return result
                 }
-                suspend fun send(): ModelReply {
+                suspend fun send(
+                    onText: ((String) -> Unit)? = outerText,
+                    onThinking: ((String) -> Unit)? = outerThinking,
+                ): ModelReply {
                     var extraCtx: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
                     if (currentCoroutineContext()[ConversationMeter] != null && roleOf(using) == ROLE_MAIN) {
                         extraCtx += ConversationMeter.MainRequest(step)
                     }
-                    if (effectiveHint != null) extraCtx += effectiveHint
-                    return if (extraCtx === kotlin.coroutines.EmptyCoroutineContext) invokeModel() else withContext(extraCtx) { invokeModel() }
+                    effectiveHint?.let { extraCtx += it }
+                    return if (extraCtx === kotlin.coroutines.EmptyCoroutineContext) invokeModel(onText, onThinking)
+                    else withContext(extraCtx) { invokeModel(onText, onThinking) }
                 }
-                val reply = if (trace == null) send() else {
+                // 后面还有成员或备援(例如免费模型轮询)时,这个模型一直不回复也不能拖到整轮 60 秒无输出被判超时:
+                // 超过 [SILENT_FAILOVER_MS] 就当作它一时不可用,交给下面的逻辑换下一个。
+                suspend fun bounded(): ModelReply {
+                    if (!hasNext) return send()
+                    // 只在一直没有任何输出时才放弃:已经开始吐字或思考的慢模型继续等,由整轮等待上限兜底。
+                    val progressed = java.util.concurrent.atomic.AtomicBoolean(false)
+                    // 思考内容经 ModelCallHint.onThinking 流式回来,也算有输出。
+                    effectiveHint?.onThinking?.let { cb ->
+                        effectiveHint = effectiveHint?.copy(onThinking = { v -> if (v.isNotBlank()) progressed.set(true); cb(v) })
+                    }
+                    val watchText: ((String) -> Unit)? = outerText?.let { cb -> { v: String -> if (v.isNotBlank()) progressed.set(true); cb(v) } }
+                    val watchThinking: ((String) -> Unit)? = outerThinking?.let { cb -> { v: String -> if (v.isNotBlank()) progressed.set(true); cb(v) } }
+                    return kotlinx.coroutines.coroutineScope {
+                        val pending = async { send(watchText, watchThinking) }
+                        val first = kotlinx.coroutines.withTimeoutOrNull(SILENT_FAILOVER_MS) { pending.await() }
+                        when {
+                            first != null -> first
+                            progressed.get() -> pending.await()
+                            else -> {
+                                pending.cancel()
+                                throw ModelError.Network(SilentModelTimeout(SILENT_FAILOVER_MS))
+                            }
+                        }
+                    }
+                }
+                val reply = if (trace == null) bounded() else {
                     val change = when {
                         overflowRewrote -> "overflow_compaction folded=" + raw.foldedSteps
                         raw.rewritten && current != sent.messages -> "history_rewritten folded=" + raw.foldedSteps
                         else -> null
                     }
                     overflowRewrote = false
-                    trace.modelCall(step, using, tools::verb, change, callMessages) { send() }
+                    trace.modelCall(step, using, tools::verb, change, callMessages) { bounded() }
                 }
                 val truncatedThinkingOnly = reply.stopReason == StopReason.MaxTokens &&
                     reply.parts.none { it is Part.ToolCall } &&
@@ -515,14 +549,14 @@ internal class ModelCaller(
                 if (truncatedThinkingOnly && !truncationRetried) {
                     truncationRetried = true
                     thinkingDisabledModels += using
-                    onText?.invoke("")
-                    onThinking?.invoke("")
+                    outerText?.invoke("")
+                    outerThinking?.invoke("")
                     emit(RunEvent.State(now(), "model_retry", "${roleOf(using)} max_tokens_thinking #1"))
                     truncationHint = ModelCallHint(
                         reasoningEffort = if (specs.isNotEmpty()) "none" else "low",
                         autoReasoningEffort = true,
                         maxTokens = inheritedHint?.maxTokens,
-                        onThinking = onThinking,
+                        onThinking = outerThinking,
                     )
                     truncationPrompt = Message(
                         Role.User,
@@ -538,8 +572,8 @@ internal class ModelCaller(
                     r.usage?.let { compressor.calibrate(sent.estimate + overhead, it.inputTokens) }
                 }
             } catch (e: ModelError.ContextTooLong) {
-                onText?.invoke("")
-                onThinking?.invoke("")
+                outerText?.invoke("")
+                outerThinking?.invoke("")
                 val maxOverflow = if (flags.leanContext) CompactionPolicy.MAX_OVERFLOW_RETRIES else 1
                 val (after, again) = CompactionPolicy.overflow(compaction, overflowRetries, maxRetries = maxOverflow) {
                     compressor.overflow(history, contextTokens, overhead, lastSentTotalTokens = currentTokens)
@@ -551,13 +585,16 @@ internal class ModelCaller(
                 if (!again) throw e
             } catch (e: ModelError) {
                 if (RetryPolicy.transient(e)) currentCoroutineContext()[ModelWaitEvidence]?.note(e)
-                onText?.invoke("")
-                onThinking?.invoke("")
+                outerText?.invoke("")
+                outerThinking?.invoke("")
+                // 这个模型一直不回复、后面还有别的可换:不在它身上重试,立刻换下一个。
+                if (hasNext && e is ModelError.Network && generateSequence<Throwable>(e) { it.cause }.any { it is SilentModelTimeout }) throw e
                 if (e is ModelError.RateLimited) {
                     // 429：记进全局冷却窗口，别的任务/子代理也一起等；没有重试额度、或等待超过 [RATE_LIMIT_FAILOVER_WAIT_BUDGET_MS] 而后面还有成员或备援可换时，立刻交出去切换。
                     val wait = RateLimitGovernor.reportRateLimited(using.name, e.retryAfterMs)
-                    val withinRetryLimit = retries < maxRetries &&
-                        (!hasNext || retries < RATE_LIMIT_FAILOVER_RETRIES)
+                    // 后面还有成员或备援(例如免费模型轮询)时,限流不等待、不在同一模型上重试,立刻换下一个。
+                    if (hasNext) throw e
+                    val withinRetryLimit = retries < maxRetries
                     val withinWaitLimit = !hasNext || wait <= RATE_LIMIT_FAILOVER_WAIT_BUDGET_MS
                     if (!withinRetryLimit || !withinWaitLimit || taskRetryWaitMs + wait > policy.taskWaitBudgetMs) throw e
                     retries += 1
@@ -593,6 +630,8 @@ internal class ModelCaller(
         const val ROLE_LIGHT_REJECTED = "light_rejected"
         /** 后面还有组内成员或备援可换时，只给当前模型一次 429 重试机会，避免在单模型冷却里耗尽任务预算。 */
         private const val RATE_LIMIT_FAILOVER_RETRIES = 1
+        /** 后面还有模型可换时,单个模型一直不回复最多等多久;要明显短于整轮 60 秒无输出上限,留时间给下一个模型。 */
+        internal const val SILENT_FAILOVER_MS = 25_000L
         /** 后面还有组内成员或备援可换时，超过这段 Retry-After 就直接切换。 */
         private const val RATE_LIMIT_FAILOVER_WAIT_BUDGET_MS = 5_000L
         /** 上下文窗口 ≤ 32K 的模型自动启用紧凑提示词、工具 Schema 瘦身与滚动压缩，避免起步即耗尽大半窗口。 */
@@ -613,3 +652,6 @@ internal fun visibleReads(messages: List<Message>): Set<String> {
     }
     return out
 }
+
+/** 后面还有模型可换时,这个模型在限定时间内一直没有任何输出。 */
+internal class SilentModelTimeout(limitMs: Long) : java.net.SocketTimeoutException("model silent for ${limitMs}ms")

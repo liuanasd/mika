@@ -274,7 +274,7 @@ class ModelCallerGroupTest {
     }
 
     @Test
-    fun rateLimitedMemberIsRetriedOnceBeforeTheNextMember() = runTest {
+    fun rateLimitedMemberSwitchesToTheNextMemberWithoutRetrying() = runTest {
         RateLimitGovernor.reset()
         var aCalls = 0
         val a = object : ChatModel {
@@ -291,14 +291,14 @@ class ModelCallerGroupTest {
             listOf(poolMember("a", a, 0), poolMember("b", b, 1)),
             ModelHealthRegistry(), StickyTable(), "g/s",
         )
-        // 策略允许重试 3 次;组里还有下一个成员时,限流和别的一时故障一样只在同一成员上重试一次
+        // 策略允许重试 3 次;组里还有下一个成员时,限流不等待、不在同一成员上重试,立刻换下一个(免费模型轮询)
         val caller = ModelCaller(pool, toolDispatcher(FakeScreen()), null, SpeedFlags.OFF,
             RetryPolicy(maxRetries = 3, jitter = { 0.0 }), {}, { 0 })
         caller.reset("system")
         try {
             val answer = caller.ask(emptyList(), emptyList(), 1)
             assertEquals(listOf(Part.Text("from b")), answer.parts)
-            assertEquals(2, aCalls)
+            assertEquals(1, aCalls)
             assertEquals(1, b.requests.size)
         } finally {
             RateLimitGovernor.reset()
