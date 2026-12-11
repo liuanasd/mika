@@ -80,6 +80,8 @@ type stepInput struct {
 type modelRequest struct {
 	entryUsage *generalEntryUse // server metadata, never sent to phone or model
 	// Server-only selection from the existing signed workflow, never marshaled.
+	generalScoped         bool
+	generalPackage        string
 	generalMode           bool
 	generalFinalOnly      bool
 	generalObserveOnly    bool
@@ -383,14 +385,23 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	var observation generalResultProposal
 	var isProposal bool
 	var audit *generalGuardAuditEvent
+	var nativeTarget scopedTarget
+	var targetBound bool
 	if err == nil && request.generalMode {
+		if request.generalScoped && len(response.Choices) == 1 && len(response.Choices[0].Message.ToolCalls) == 1 {
+			nativeTarget, targetBound = boundScopedTarget(request, response.Choices[0].Message.ToolCalls[0])
+		}
 		category, handoff := translateGeneralHandoff(request, &response)
 		if handoff {
 			// The proposal did not execute an action or pause anything. Only the later
 			// authenticated device state/feedback can establish either decision.
 			audit = &generalGuardAuditEvent{Source: "relay", Event: "HANDOFF_PROPOSED", ActionType: category, DenyCode: "NONE", TargetRole: "category_role"}
+			if targetBound {
+				audit.TargetRole = nativeTarget.role
+				audit.TargetResource = nativeTarget.resource
+			}
 		}
-		if !handoff {
+		if !handoff && !request.generalScoped {
 			observation, isProposal = translateObservedProposal(&response, input.StepID)
 		}
 		if !handoff && !isProposal && !validateGeneralResponse(request, response) {
@@ -419,7 +430,10 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	finTx, dbErr := c.store.db.BeginTx(finish, nil)
 	if dbErr == nil {
 		defer finTx.Rollback()
-		if audit != nil {
+		if request.generalScoped && err == nil && targetBound {
+			_, dbErr = finTx.ExecContext(finish, `INSERT INTO control_general_action_targets(task_id,step_id,target_hash,target_resource,target_role,action_category) VALUES(?,?,?,?,?,?)`, input.TaskID, input.StepID, scopedTargetHash(input.TaskID, input.StepID, nativeTarget.snap, nativeTarget.ref), nativeTarget.resource, nativeTarget.role, nativeTarget.category)
+		}
+		if dbErr == nil && audit != nil {
 			dbErr = appendGeneralGuardAudit(finish, finTx, input.TaskID, identity.id, request.generalOrdinal, *audit)
 		}
 		if dbErr == nil && request.entryUsage != nil {
@@ -496,6 +510,9 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	contract, err := loadTaskContract(ctx, tx, c.store, task)
 	if err != nil {
 		return storage()
+	}
+	if scopedMode(contract) && !(identity.scoped && identity.version >= scopedGeneralMin) {
+		return fail(http.StatusUpgradeRequired, "SCOPED_CAPABILITY_REQUIRED")
 	}
 	goal, err := openGeneralGoal(c.store, task)
 	if err != nil {
@@ -613,7 +630,7 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		}
 		err = recordGeneralStepEvidence(ctx, tx, c.store, contract, input)
 		if err == nil {
-			frame, afterNavigation, err = guardPreviousFrame(ctx, tx, c.store, input)
+			frame, afterNavigation, err = guardPreviousFrame(ctx, tx, c.store, input, contract.Pre.TargetPackage)
 		}
 		if err == nil {
 			err = tx.QueryRowContext(ctx, `SELECT COUNT(*),EXISTS(SELECT 1 FROM control_general_observation_atoms WHERE task_id=? AND step_id=? AND app_package=?) FROM control_steps WHERE task_id=?`, input.TaskID, input.StepID, settingsPkg, input.TaskID).Scan(&auditOrdinal, &hasFreshAtoms)
@@ -675,7 +692,7 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	var forbidden, generalAllowed []string
 	if task.WorkflowID == generalID {
 		policy := contract.ExecutionPolicy
-		if policy == nil || policy.VerificationMode != "observed_v2" || len(contract.AppIntents) == 0 || len(contract.AppIntents) > 4 {
+		if !scopedMode(contract) && (policy == nil || policy.VerificationMode != "observed_v2" || len(contract.AppIntents) == 0 || len(contract.AppIntents) > 4) {
 			return storage()
 		}
 		seen := map[string]bool{}
@@ -698,7 +715,11 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 			input.Tools = nil
 			messages = []modelMessage{stringMessage("system", "The authenticated handset matched your preceding read proposal and returned its native acknowledgement. This turn has NO tools. Author only the exact public scalar in the following data as the final answer, preserving every decimal, space and unit. Do not repeat the proposal, invoke a tool, add a label or infer a new value."), stringMessage("user", lastObserved.value)}
 		} else {
-			input.Tools, choice = filterObservedTurn(genericTools(input.Tools), afterNavigation, hasFreshAtoms)
+			if scopedMode(contract) {
+				input.Tools, choice = filterObservedTurn(scopedTools(input.Tools, contract.Pre.TargetPackage, frame), afterNavigation, false)
+			} else {
+				input.Tools, choice = filterObservedTurn(genericTools(input.Tools), afterNavigation, hasFreshAtoms)
+			}
 			// New app only: while evidence has not been ACKed, a truthful incomplete
 			// result has an explicit tool; ordinary final prose is not an exit.
 			messages[0] = stringMessage("system", prompt+advice+" This turn requires one allowed tool, not a plain-text final answer. If the fresh page proves the requested read, propose that exact visible resource/value for independent verification; otherwise use scoped navigation, a fresh observation, or the honest incomplete tool. A final answer is allowed only in a later no-tools turn.")
@@ -711,7 +732,7 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		}
 	}
 	request = modelRequest{
-		generalMode: generalMode, generalFinalOnly: lastObserved.value != "", generalGuardFrame: frame, generalObserveOnly: afterNavigation && lastObserved.value == "", generalOrdinal: auditOrdinal, ToolChoice: choice, generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
+		generalScoped: scopedMode(contract), generalPackage: contract.Pre.TargetPackage, generalMode: generalMode, generalFinalOnly: lastObserved.value != "", generalGuardFrame: frame, generalObserveOnly: afterNavigation && lastObserved.value == "", generalOrdinal: auditOrdinal, ToolChoice: choice, generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
 		entryUsage: entryUsage,
 		Model:      model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
 		onTargetPage: onTarget, useCanary: useCanary, recoveryModel: recovery,

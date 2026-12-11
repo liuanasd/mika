@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 )
 
@@ -172,6 +173,22 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 			return
 		}
 		if routed != nil {
+			code, err = applyReviewedPackage(ctx, tx, identity, input.Input, routed)
+			if err != nil {
+				controlStorageError(w)
+				return
+			}
+			if code != "" {
+				status := http.StatusUnprocessableEntity
+				if code == "APP_SCOPE_NOT_GRANTED" {
+					status = http.StatusForbidden
+				}
+				if code == "SCOPED_CAPABILITY_REQUIRED" {
+					status = http.StatusUpgradeRequired
+				}
+				controlError(w, status, code)
+				return
+			}
 			if err = ensureGeneralBase(ctx, tx, c.store, now.Unix()); err != nil {
 				controlStorageError(w)
 				return
@@ -294,6 +311,10 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlStorageError(w)
 		return
 	}
+	if scopedMode(contract) && !identity.scoped {
+		controlError(w, http.StatusUpgradeRequired, "SCOPED_CAPABILITY_REQUIRED")
+		return
+	}
 	if identity.version < contract.MinClient {
 		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
 		return
@@ -324,11 +345,19 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 
 func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
 	var input struct {
-		TaskID string `json:"task_id"`
-		Status string `json:"status"`
+		TaskID     string            `json:"task_id"`
+		Status     string            `json:"status"`
+		GuardEvent *deviceGuardEvent `json:"guard_event,omitempty"`
 	}
 	if !decodeControl(w, r, 2048, &input) {
 		return
+	}
+	if ev := input.GuardEvent; ev != nil {
+		one := 1
+		if input.Status != stateHuman || !identity.scoped || identity.version < scopedGeneralMin || ev.Verdict != "PAUSED_FOR_HUMAN" || ev.TargetResource == "" || !validDeviceGuardEvents([]deviceGuardEvent{*ev}, &one) {
+			controlError(w, http.StatusBadRequest, "INVALID_BUTTON_HOLD")
+			return
+		}
 	}
 	if !workflowIDPattern.MatchString(input.TaskID) || input.Status != stateRunning && input.Status != stateHuman && input.Status != stateCancelled {
 		controlError(w, http.StatusBadRequest, "INVALID_TASK_STATE")
@@ -339,6 +368,10 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	var owner, cur, workflowID string
 	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status,workflow_id FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?`, input.TaskID, identity.id, identity.tenant).Scan(&owner, &cur, &workflowID); err != nil {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if input.GuardEvent != nil && workflowID != generalID {
+		controlError(w, http.StatusBadRequest, "INVALID_BUTTON_HOLD")
 		return
 	}
 	if owner == identity.id && workflowID == generalID && !checkGenericAccess(identity) {
@@ -377,10 +410,29 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 			controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 			return
 		}
+		if v := input.GuardEvent; v != nil {
+			var mode, forbids string
+			var ordinal int
+			err = tx.QueryRowContext(ctx, `SELECT r.action,r.forbid_json, (SELECT COUNT(*) FROM control_steps s WHERE s.task_id=r.task_id) FROM control_general_routes r WHERE r.task_id=?`, input.TaskID).Scan(&mode, &forbids, &ordinal)
+			if err != nil {
+				controlStorageError(w)
+				return
+			}
+			var negative []string
+			if mode != scopedGeneralProfile || json.Unmarshal([]byte(forbids), &negative) != nil || slices.Contains(negative, "forbid_"+v.Category) || v.Step != ordinal {
+				controlError(w, http.StatusUnprocessableEntity, "BUTTON_RECEIPT_MISMATCH")
+				return
+			}
+			audit := generalGuardAuditEvent{Source: "device_state", Event: stateHuman, ActionType: v.Category, DenyCode: "NATIVE_HOLD", TargetRole: "target_unknown"}
+			if err = appendGeneralGuardAudit(ctx, tx, input.TaskID, identity.id, v.Step, audit, *v); err != nil {
+				controlError(w, http.StatusUnprocessableEntity, "BUTTON_RECEIPT_MISMATCH")
+				return
+			}
+		}
 		if nowStatus == stateRunning {
 			if _, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=? AND status=?", stateHuman, input.TaskID, stateRunning); err == nil {
 				_, err = tx.ExecContext(ctx, "UPDATE control_general_routes SET human_holds=human_holds+1,resume_read=1 WHERE task_id=?", input.TaskID)
-				if err == nil {
+				if err == nil && input.GuardEvent == nil {
 					err = storeCorrelatedGeneralHold(ctx, tx, input.TaskID, identity.id)
 				}
 			}

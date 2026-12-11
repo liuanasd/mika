@@ -26,6 +26,7 @@ var generalForbids = []string{"forbid_send_resume", "forbid_send_message", "forb
 var readonlySettingsActions = map[string]bool{"android.settings.INTERNAL_STORAGE_SETTINGS": true, "android.settings.BATTERY_SAVER_SETTINGS": true, "android.settings.DEVICE_INFO_SETTINGS": true, "android.settings.SETTINGS": true}
 
 type generalPolicy struct {
+	TargetSigner     string   `json:"target_signer_sha256,omitempty"`
 	Profile          string   `json:"profile"`
 	TaskKey          string   `json:"task_key"`
 	Forbidden        []string `json:"forbidden_actions"`
@@ -37,7 +38,11 @@ type generalRoute struct {
 }
 
 func hasGeneralCapability(headers []string, version int) bool {
-	if version < generalMin || len(headers) > 8 {
+	return declaredCapability(headers, version, generalMin, generalCap)
+}
+
+func declaredCapability(headers []string, version, minVersion int, want string) bool {
+	if version < minVersion || len(headers) > 8 {
 		return false
 	}
 	for _, line := range headers {
@@ -45,7 +50,7 @@ func hasGeneralCapability(headers []string, version int) bool {
 			return false
 		}
 		for _, cap := range strings.Split(line, ",") {
-			if strings.TrimSpace(cap) == generalCap {
+			if strings.TrimSpace(cap) == want {
 				return true
 			}
 		}
@@ -84,7 +89,7 @@ func containsAny(s string, terms ...string) bool {
 func explicitGeneralDenials(s string) (string, []string) {
 	clauses := []struct{ actions, values []string }{
 		{generalForbids, []string{"执行任何写操作", "任何写入", "write anything"}},
-		{[]string{"forbid_send_resume"}, []string{"发送简历", "投递简历", "发简历", "send a resume", "send my resume"}},
+		{[]string{"forbid_send_resume"}, []string{"同意发送简历", "发送简历", "投递简历", "发简历", "send a resume", "send my resume"}},
 		{[]string{"forbid_send_message"}, []string{"发送消息", "发消息", "发信息", "send messages", "send a message"}},
 		{[]string{"forbid_send_resume", "forbid_send_message", "forbid_submit"}, []string{"发送", "send"}},
 		{[]string{"forbid_submit"}, []string{"提交", "投递", "submit"}},
@@ -189,7 +194,20 @@ func loadTaskContract(ctx context.Context, tx *sql.Tx, s *controlStore, task con
 	if e := tx.QueryRowContext(ctx, "SELECT task_key,app_package,anchor,action,forbid_json FROM control_general_routes WHERE task_id=?", task.ID).Scan(&r.Key, &r.Package, &r.Anchor, &r.Action, &forbids); e != nil {
 		return contract, e
 	}
-	if r.Package != settingsPkg || r.Anchor != "" || r.Action != "" || !generalKeySyntax.MatchString(r.Key) || json.Unmarshal([]byte(forbids), &r.Forbidden) != nil || !validGeneralForbids(r.Forbidden) {
+	if r.Anchor != "" || !generalKeySyntax.MatchString(r.Key) || json.Unmarshal([]byte(forbids), &r.Forbidden) != nil || !validGeneralForbids(r.Forbidden) {
+		return contract, errGeneralAction
+	}
+	if r.Action == scopedGeneralProfile && validScopedPackage(r.Package) {
+		signer, e := scopedTaskSigner(ctx, tx, task.ID, r.Package)
+		if e != nil {
+			return contract, e
+		}
+		if !validDigest(signer) {
+			return contract, errGeneralAction
+		}
+		return loadScopedContract(r, signer)
+	}
+	if r.Package != settingsPkg || r.Action != "" {
 		return contract, errGeneralAction
 	}
 	contract = workflowContract{ID: generalID, Version: 2, MinClient: generalMin, TaskKey: r.Key, ExecutionPolicy: &generalPolicy{Profile: "settings_readonly_v1", TaskKey: r.Key, Forbidden: r.Forbidden, VerificationMode: "observed_v2"}, Models: defaults3A, Scope: scopeBoundary{[]string{settingsPkg}, 15, 300, 15}}
@@ -285,7 +303,7 @@ func openGeneralGoal(store *controlStore, t controlTask) (string, error) {
 // Disjoint from any phone tool or raw gesture: no model-provided coordinates,
 // identifiers, text or gestures cross this handoff boundary. Phone interprets the
 // sentinel as a pause followed by a fresh observation, never an actual write.
-func translateGeneralHandoff(_ modelRequest, resp *modelResponse) (string, bool) {
+func translateGeneralHandoff(req modelRequest, resp *modelResponse) (string, bool) {
 	if len(resp.Choices) != 1 || len(resp.Choices[0].Message.ToolCalls) != 1 {
 		return "", false
 	}
@@ -294,6 +312,17 @@ func translateGeneralHandoff(_ modelRequest, resp *modelResponse) (string, bool)
 		return "", false
 	}
 	var a map[string]string
+	if req.generalScoped {
+		t, ok := boundScopedTarget(req, *c)
+		if !ok {
+			return "", false
+		}
+		b, _ := json.Marshal(map[string]string{"human_action": t.category, "snapshotId": t.snap, "ref": t.ref})
+		c.Function.Name = "phone_observe"
+		c.Function.Arguments = string(b)
+		resp.Choices[0].Message.Content = nil
+		return t.category, true
+	}
 	if json.Unmarshal([]byte(c.Function.Arguments), &a) != nil || len(a) != 1 || !slices.Contains(generalForbids, "forbid_"+a["category"]) {
 		return "", false
 	}
@@ -524,8 +553,15 @@ func validateGeneralResponse(req modelRequest, resp modelResponse) bool {
 	case "phone_open_link":
 		return len(a) == 2 && str("package") == settingsPkg && slices.Contains(req.generalAllowedActions, str("action"))
 	case "phone_tap":
+		if req.generalScoped {
+			_, ok := boundScopedTarget(req, call)
+			return ok
+		}
 		return len(a) == 2 && generalRef.MatchString(str("ref")) && generalSnapshot.MatchString(str("snapshotId"))
 	case "phone_launch_app":
+		if req.generalScoped {
+			return len(a) == 1 && str("package") == req.generalPackage && validScopedPackage(req.generalPackage)
+		}
 		return len(a) == 1 && str("package") == settingsPkg
 	case "phone_observe", "phone_list_elements":
 		return len(a) == 0

@@ -32,7 +32,8 @@ var errGuardAudit = errors.New("invalid structural guard audit")
 var guardAuditResourceName = regexp.MustCompile("^[a-z][a-z0-9_]{0,63}$")
 
 func safeGuardResource(s string) bool {
-	return safeResource(s, settingsPkg) && guardAuditResourceName.MatchString(strings.TrimPrefix(s, settingsPkg+":id/")) && !privateObservationAnchor.MatchString(strings.TrimPrefix(s, settingsPkg+":id/"))
+	pkg, _, ok := strings.Cut(s, ":id/")
+	return ok && safeGuardResourceFor(s, pkg)
 }
 func safeGuardRole(s string) bool {
 	return slices.Contains([]string{"target_unknown", "category_role", "control", "button", "switch", "checkbox", "radio", "toggle", "edit", "menu", "link", "row", "list", "item", "tab", "text", "image", "slider", "spinner", "container"}, s)
@@ -41,7 +42,7 @@ func guardCategory(s string) bool { return slices.Contains(generalForbids, "forb
 func safeAuditAction(s string) bool {
 	return guardCategory(s) || slices.Contains([]string{"unknown_tool", "multiple_actions", "tap", "launch", "open_link", "observe", "elements", "scroll", "swipe", "back", "input", "key", "screenshot", "wait", "finish_read", "handoff", "not_done"}, s)
 }
-func appendGeneralGuardAudit(ctx context.Context, tx *sql.Tx, taskID, deviceID string, step int, e generalGuardAuditEvent) error {
+func appendGeneralGuardAudit(ctx context.Context, tx *sql.Tx, taskID, deviceID string, step int, e generalGuardAuditEvent, native ...deviceGuardEvent) error {
 	if step < 1 || step > 15 || !safeAuditAction(e.ActionType) || !safeGuardRole(e.TargetRole) || e.TargetResource != "" && !safeGuardResource(e.TargetResource) {
 		return errGuardAudit
 	}
@@ -66,20 +67,54 @@ func appendGeneralGuardAudit(ctx context.Context, tx *sql.Tx, taskID, deviceID s
 		return errGuardAudit
 	}
 	// The phone's event contains an ordinal, not a trusted arbitrary task, tenant or step ID.
-	var tenant, sid string
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(t.tenant_id,'default'),s.step_id FROM control_tasks t
+	var tenant, sid, pkg, mode, forbids string
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(t.tenant_id,'default'),s.step_id,r.app_package,r.action,r.forbid_json FROM control_tasks t
  JOIN control_general_routes r ON r.task_id=t.id JOIN control_steps s ON s.task_id=t.id
- WHERE t.id=? AND t.device_id=? AND t.workflow_id='general_explore' AND t.claimed_at IS NOT NULL ORDER BY s.rowid LIMIT 1 OFFSET ?`, taskID, deviceID, step-1).Scan(&tenant, &sid)
+ WHERE t.id=? AND t.device_id=? AND t.workflow_id='general_explore' AND t.claimed_at IS NOT NULL ORDER BY s.rowid LIMIT 1 OFFSET ?`, taskID, deviceID, step-1).Scan(&tenant, &sid, &pkg, &mode, &forbids)
 	if err != nil {
 		return err
 	}
-	if e.Source != "relay" {
+	if e.TargetResource != "" && !safeGuardResourceFor(e.TargetResource, pkg) {
+		return errGuardAudit
+	}
+	if len(native) > 0 && native[0].TargetResource != "" && mode != scopedGeneralProfile {
+		return errGuardAudit
+	}
+	if (e.Source == "device_feedback" || (e.Source == "device_state" && len(native) == 1)) && mode == scopedGeneralProfile {
+		// A raw report is not authority to name a target: recompute its binding from
+		// the Relay ledger of the exact previously-delivered call on this device.
+		e.TargetRole, e.TargetResource = "target_unknown", ""
+		if len(native) != 1 {
+			return errGuardAudit
+		}
+		v := native[0]
+		var negative []string
+		if json.Unmarshal([]byte(forbids), &negative) != nil {
+			return errGuardAudit
+		}
+		if slices.Contains(negative, "forbid_"+v.Category) && v.Verdict != "HARD_DENY" {
+			return errGuardAudit
+		}
+		if v.Verdict == "HARD_DENY" && !slices.Contains(negative, "forbid_"+v.Category) {
+			e.DenyCode = "DEVICE_GUARD"
+		}
+		ok, err := verifyScopedEvent(ctx, tx, taskID, tenant, sid, v)
+		if err != nil {
+			return err
+		}
+		if ok {
+			e.TargetRole, e.TargetResource = v.TargetRole, v.TargetResource
+		}
+	} else if e.Source != "relay" {
 		// No device event may introduce a target ID or role string from a caller.
 		e.TargetRole, e.TargetResource = "category_role", ""
 		var role, res string
 		err = tx.QueryRowContext(ctx, `SELECT target_role,target_resource FROM control_general_guard_audit WHERE task_id=? AND tenant_id=? AND step_id=? AND source='relay' AND event='HANDOFF_PROPOSED' AND action_type=?`, taskID, tenant, sid, e.ActionType).Scan(&role, &res)
 		if err == nil {
 			e.TargetRole, e.TargetResource = role, res
+			if mode == scopedGeneralProfile {
+				e.TargetRole, e.TargetResource = "category_role", ""
+			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -109,7 +144,7 @@ type guardStructuralFrame struct {
 // The immediately preceding (not merely last successful) stored response controls
 // both post-navigation read sequencing and the source of any logged target.
 // Only scoped real credentialed tool receipt, paired to this exact invocation, counts.
-func guardPreviousFrame(ctx context.Context, tx *sql.Tx, store *controlStore, in stepInput) (frame guardScopedFrame, afterNav bool, err error) {
+func guardPreviousFrame(ctx context.Context, tx *sql.Tx, store *controlStore, in stepInput, expectedPackage string) (frame guardScopedFrame, afterNav bool, err error) {
 	var id string
 	var raw []byte
 	var finished int
@@ -160,7 +195,7 @@ func guardPreviousFrame(ctx context.Context, tx *sql.Tx, store *controlStore, in
 	if res.Screen != nil {
 		data = res.Screen
 	}
-	if !stable(data) || data.Current != settingsPkg || !generalSnapshot.MatchString(data.Snapshot) || data.Full != nil && !*data.Full || realJSON(data.Base) || realJSON(data.Chooser) || realJSON(data.Covered) || data.Settled != nil && !*data.Settled {
+	if !stable(data) || data.Current != expectedPackage || !generalSnapshot.MatchString(data.Snapshot) || data.Full != nil && !*data.Full || realJSON(data.Base) || realJSON(data.Chooser) || realJSON(data.Covered) || data.Settled != nil && !*data.Settled {
 		return frame, false, nil
 	}
 	var sf guardStructuralFrame
@@ -198,7 +233,7 @@ func guardPreviousFrame(ctx context.Context, tx *sql.Tx, store *controlStore, in
 		if generalRef.MatchString(x.Ref) {
 			refCounts[x.Ref]++
 		}
-		if safeGuardResource(x.Resource) {
+		if safeGuardResourceFor(x.Resource, expectedPackage) {
 			idCounts[x.Resource]++
 		}
 	}
@@ -208,11 +243,14 @@ func guardPreviousFrame(ctx context.Context, tx *sql.Tx, store *controlStore, in
 			role = "control"
 		}
 		entry := guardNode{role: role}
-		if safeGuardResource(x.Resource) && idCounts[x.Resource] == 1 {
+		if safeGuardResourceFor(x.Resource, expectedPackage) && idCounts[x.Resource] == 1 {
 			entry.resource = x.Resource
 			f.ids[x.Resource] = entry
 		}
 		if generalRef.MatchString(x.Ref) && refCounts[x.Ref] == 1 {
+			if expectedPackage != settingsPkg && safeGuardResourceFor(x.Resource, expectedPackage) {
+				entry.resource = x.Resource
+			}
 			f.refs[x.Ref] = entry
 		}
 	}

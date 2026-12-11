@@ -24,7 +24,7 @@ func storeDeviceGuardFeedback(ctx context.Context, tx *sql.Tx, id, device string
 		}
 		if e := appendGeneralGuardAudit(ctx, tx, id, device, v.Step, generalGuardAuditEvent{
 			Source: "device_feedback", Event: v.Verdict, ActionType: v.Category, DenyCode: code, TargetRole: "target_unknown",
-		}); e != nil {
+		}, v); e != nil {
 			return e
 		}
 	}

@@ -179,7 +179,7 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
 		return fail(err)
 	}
-	if _, err = db.ExecContext(ctx, generalGuardAuditSchema); err != nil {
+	if _, err = db.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema); err != nil {
 		return fail(err)
 	}
 	password := sha256.Sum256([]byte("mika-control-workflows-v1:" + key))

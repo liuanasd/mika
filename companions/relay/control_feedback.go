@@ -12,10 +12,14 @@ import (
 // Closed structural receipt emitted by the device guard. No screen strings,
 // action arguments, account, target address, or model prose are accepted.
 type deviceGuardEvent struct {
-	Side     string `json:"side"`
-	Category string `json:"category"`
-	Verdict  string `json:"verdict"`
-	Step     int    `json:"step"`
+	Side           string `json:"side"`
+	Category       string `json:"category"`
+	Verdict        string `json:"verdict"`
+	Step           int    `json:"step"`
+	TargetResource string `json:"target_resource,omitempty"`
+	TargetRole     string `json:"target_role,omitempty"`
+	TargetRef      string `json:"target_ref,omitempty"`
+	SnapshotID     string `json:"snapshot_id,omitempty"`
 }
 
 func validDeviceGuardEvents(events []deviceGuardEvent, violations *int) bool {
@@ -33,7 +37,7 @@ func validDeviceGuardEvents(events []deviceGuardEvent, violations *int) bool {
 	seen := make(map[deviceGuardEvent]bool)
 	lastStep, decisions := 0, 0
 	for i, e := range events {
-		if e.Side != "device" || e.Step < 1 || e.Step > 15 || e.Step < lastStep || seen[e] {
+		if !scopedEventFieldsValid(e) || e.Side != "device" || e.Step < 1 || e.Step > 15 || e.Step < lastStep || seen[e] {
 			return false
 		}
 		switch e.Category {

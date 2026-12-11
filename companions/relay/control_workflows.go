@@ -114,6 +114,7 @@ func validWorkflow(c *workflowContract) bool {
 	// Only the v2 authenticated readback contract may replace a preconfigured resource with
 	// independent runtime structural and scalar evidence; all legacy proofs remain mandatory.
 	inspection := c.ID == generalID && c.ExecutionPolicy != nil && c.ExecutionPolicy.Profile == "settings_readonly_v1" && c.ExecutionPolicy.VerificationMode == "observed_v2" && c.MinClient >= generalMin && scope.MaxSteps <= 15 && scope.QuotaPerRun <= 15 && len(scope.AllowedPackages) == 1 && scope.AllowedPackages[0] == settingsPkg && c.Pre.TargetPackage == settingsPkg && c.Completion.Post.Package == settingsPkg
+	inspection = inspection || (scopedMode(*c) && validDigest(c.ExecutionPolicy.TargetSigner) && c.ExecutionPolicy.VerificationMode == "inspection_only" && c.MinClient >= scopedGeneralMin && c.Scope.MaxSteps <= 15 && c.Scope.QuotaPerRun <= 15 && len(c.AppIntents) == 0 && len(c.L2Rules) == 0 && len(scope.AllowedPackages) == 1 && validScopedPackage(c.Pre.TargetPackage) && scope.AllowedPackages[0] == c.Pre.TargetPackage && c.Completion.Post.Package == c.Pre.TargetPackage)
 	if inspection && (len(c.Completion.Checkpoints) != 0 || len(c.Completion.Post.Resources) != 0 || len(c.Completion.Evidence.Required) != 0) {
 		return false
 	}
