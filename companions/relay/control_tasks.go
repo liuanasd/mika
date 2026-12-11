@@ -50,11 +50,13 @@ type taskReceipt struct {
 	Remaining int `json:"remaining_tasks"`
 }
 
-func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) error {
-	_, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED',
+const expireQueuedSQL = `UPDATE control_tasks SET status='FAILED',
 		terminal_source=CASE WHEN status='QUEUED' THEN 'relay_queue_expiry' ELSE 'relay_claim_expiry' END, terminal_at=?
 		WHERE device_id=? AND ((status='QUEUED' AND created_at<?) OR
-		(status IN ('RUNNING','PAUSED_FOR_HUMAN') AND claimed_at<?))`, now.Unix(), id, now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix())
+		(status IN ('RUNNING','PAUSED_FOR_HUMAN') AND claimed_at<?))`
+
+func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, expireQueuedSQL, now.Unix(), id, now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix())
 	return err
 }
 
@@ -276,6 +278,13 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlError(w, http.StatusBadRequest, "INVALID_CLAIM")
 		return
 	}
+	// Bind the read and transition to the same live credential and tenant as
+	// authentication. No identity field in the request body is authoritative.
+	if identity.owner || identity.id == "" || identity.tenant == "" ||
+		len(r.Header.Values("Authorization")) != 1 || len(r.Header.Values("X-Mika-Device-Fingerprint")) != 1 {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
 	ctx := r.Context()
 	now := c.now()
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -284,12 +293,29 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		return
 	}
 	defer tx.Rollback()
-	if err := expireQueued(ctx, tx, identity.id, now); err != nil {
+	// Start with a write, as the legacy path did, instead of upgrading a stale
+	// WAL read snapshot. This expiry is rolled back if the binding check fails.
+	if _, err = tx.ExecContext(ctx, expireQueuedSQL+" AND tenant_id=?", now.Unix(), identity.id,
+		now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix(), identity.tenant); err != nil {
 		controlStorageError(w)
 		return
 	}
-	task, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskFields+` FROM control_tasks WHERE device_id=?
-		AND (status='QUEUED' OR (status='RUNNING' AND claim_id=?))`, identity.id, input.RequestID))
+	var bound bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM control_devices d JOIN control_users u ON u.id=d.user_id
+		WHERE d.id=? AND d.tenant_id=? AND u.tenant_id=d.tenant_id AND d.revoked=0
+			AND d.token_hash=? AND d.fingerprint_hash=?)`,
+		identity.id, identity.tenant, digest(bearer(r)), digest(r.Header.Get("X-Mika-Device-Fingerprint"))).Scan(&bound)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if !bound {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
+	task, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskFields+` FROM control_tasks WHERE device_id=? AND tenant_id=?
+		AND (status='QUEUED' OR (status='RUNNING' AND claim_id=?))`, identity.id, identity.tenant, input.RequestID))
 	if errors.Is(err, sql.ErrNoRows) {
 		if tx.Commit() != nil {
 			controlStorageError(w)
@@ -325,8 +351,14 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		return
 	}
 	if task.Status == stateQueued {
-		if _, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status='RUNNING',claimed_at=?,claim_id=? WHERE id=?",
-			now.Unix(), input.RequestID, task.ID); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='RUNNING',claimed_at=?,claim_id=?
+			WHERE id=? AND device_id=? AND tenant_id=? AND status='QUEUED'`, now.Unix(), input.RequestID, task.ID, identity.id, identity.tenant)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n != 1 {
 			controlStorageError(w)
 			return
 		}

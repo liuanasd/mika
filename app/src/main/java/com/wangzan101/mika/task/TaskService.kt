@@ -222,11 +222,16 @@ class TaskService : Service() {
                 }
                 return START_NOT_STICKY
             }
-            ACTION_START -> try {
-                begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
-                messageId = intent.getStringExtra(EXTRA_MESSAGE_ID), brief = intent.getStringExtra(EXTRA_BRIEF),
-                executionMode = ExecutionMode.fromWire(intent.getStringExtra(EXTRA_EXECUTION_MODE)),
-                reservation = reservation)
+            ACTION_START, ACTION_START_CLOUD_CLAIM -> try {
+                val start = intent ?: return START_NOT_STICKY
+                // An older service Intent used ACTION_START with a reservation exclusively for a cloud claim.
+                val cloudDelivery = start.action == ACTION_START_CLOUD_CLAIM || reservation != null
+                if (!cloudDelivery || (application as com.wangzan101.mika.MikaApp).cloud.hasAssignment(reservation)) {
+                    begin(start.getStringExtra(EXTRA_GOAL).orEmpty(), start.getStringExtra(EXTRA_CONVERSATION),
+                        messageId = start.getStringExtra(EXTRA_MESSAGE_ID), brief = start.getStringExtra(EXTRA_BRIEF),
+                        executionMode = ExecutionMode.fromWire(start.getStringExtra(EXTRA_EXECUTION_MODE)),
+                        reservation = reservation, requiresCloudClaim = cloudDelivery)
+                }
             } finally { reservation?.let(::releaseStartReservation) }
             ACTION_ENQUEUE_FOLLOWUP -> {
                 val thread = intent.getStringExtra(EXTRA_CONVERSATION)
@@ -433,6 +438,7 @@ class TaskService : Service() {
         const val INPUT_TIMEOUT_MS = AgentLoop.DEFAULT_INPUT_TIMEOUT_MS
         const val INPUT_TIMEOUT_MINUTES = INPUT_TIMEOUT_MS / 60_000
         const val ACTION_START = "com.wangzan101.mika.task.START"
+        private const val ACTION_START_CLOUD_CLAIM = "com.wangzan101.mika.task.START_CLOUD_CLAIM"
         internal const val ACTION_WARMUP = "com.wangzan101.mika.task.WARMUP"
         internal const val ACTION_RELEASE_WARMUP = "com.wangzan101.mika.task.RELEASE_WARMUP"
         private const val WARMUP_MAX_MS = 120_000L
@@ -563,7 +569,7 @@ class TaskService : Service() {
         internal fun startReserved(context: Context, reservation: String, goal: String, conversationId: String,
             executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
             check(!FeatureFlags.get(context).quitRequested())
-            val intent = Intent(context, TaskService::class.java).setAction(ACTION_START)
+            val intent = Intent(context, TaskService::class.java).setAction(ACTION_START_CLOUD_CLAIM)
                 .apply { startExtras(goal, conversationId, null, null, executionMode).forEach { (k, v) -> putExtra(k, v) } }
                 .putExtra(EXTRA_START_RESERVATION, reservation)
             sendStart(context, intent)

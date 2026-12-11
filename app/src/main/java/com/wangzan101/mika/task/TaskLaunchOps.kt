@@ -71,7 +71,7 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null, messageId: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, triggerCondition: String? = null, workflowAttemptId: String? = null,
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
-    reservation: String? = null) {
+    reservation: String? = null, requiresCloudClaim: Boolean = false) {
     if (pausedBlocks()) {
         finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp = null)
         return
@@ -131,7 +131,8 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
     }
     startNew(newGoal, requestedConversation, provenance, triggerKey, triggerActionGoal, triggerThreadId, mcpExternalId,
         triggerCondition = triggerCondition, channelPeer = channelPeer, channelMessageId = channelMessageId, workflowAttemptId = workflowAttemptId,
-        brief = brief, preauthorizedCallNumber = preauthorizedCallNumber, executionMode = executionMode, reservation = reservation)
+        brief = brief, preauthorizedCallNumber = preauthorizedCallNumber, executionMode = executionMode,
+        reservation = reservation, requiresCloudClaim = requiresCloudClaim)
 }
 
 /**
@@ -152,10 +153,12 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     followUp: QueuedFollowUp? = null, triggerCondition: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, workflowAttemptId: String? = null,
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
-    reservation: String? = null) {
+    reservation: String? = null, requiresCloudClaim: Boolean = false) {
     val cloud = (application as com.wangzan101.mika.MikaApp).cloud
     // 全部交给云端：没有云端派单的发起不在手机本地执行，改为交给云端派单，由云端领单后带派单凭据启动。
     if (!cloud.hasAssignment(reservation)) {
+        // A cloud-claim delivery is not a new user instruction, even if its one-shot reservation expired.
+        if (requiresCloudClaim) return
         val goalForCloud = newGoal
         val queued = followUp
         scope.launch {

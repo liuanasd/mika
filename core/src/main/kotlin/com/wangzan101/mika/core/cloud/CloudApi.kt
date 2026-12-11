@@ -159,9 +159,12 @@ class CloudApi(
     }, auth = false)
 
     /** 已登记设备提交邀请码增加额度。 */
-    suspend fun topUp(invite: String): CloudDevice = read("auth/topup", buildJsonObject {
-        put("invite_code", invite.trim())
-    })
+    suspend fun topUp(invite: String): CloudDevice = topUp(invite, null)
+
+    suspend fun topUp(invite: String, expectedDeviceToken: String?): CloudDevice =
+        read("auth/topup", buildJsonObject {
+            put("invite_code", invite.trim())
+        }, expectedDeviceToken = expectedDeviceToken)
 
     /** 上传一条手机运行记录；云端按运行编号去重。 */
     suspend fun uploadRun(runId: String, run: JsonObject, events: String, metrics: JsonObject?) {
@@ -173,7 +176,10 @@ class CloudApi(
         })
     }
 
-    suspend fun device(): CloudDevice = read("auth/device")
+    suspend fun device(): CloudDevice = device(null)
+
+    suspend fun device(expectedDeviceToken: String?): CloudDevice =
+        read("auth/device", expectedDeviceToken = expectedDeviceToken)
 
     suspend fun latest(): CloudOta = read("app/latest", auth = false)
 
@@ -227,8 +233,11 @@ class CloudApi(
         return wire.decodeFromString<CloudTaskReceipt>(body).also { require(it.isValid() && it.taskId == taskId) }
     }
 
-    suspend fun claim(requestId: String): CloudAssignment? {
-        val body = exchange("tasks/claim", buildJsonObject { put("request_id", requestId) }) ?: return null
+    suspend fun claim(requestId: String): CloudAssignment? = claim(requestId, null)
+
+    suspend fun claim(requestId: String, expectedDeviceToken: String?): CloudAssignment? {
+        val body = exchange("tasks/claim", buildJsonObject { put("request_id", requestId) },
+            expectedDeviceToken = expectedDeviceToken) ?: return null
         return decodeLegacyClaim(body)
     }
 
@@ -241,8 +250,11 @@ class CloudApi(
         })
     }
 
-    suspend fun feedback(payload: CloudFeedback) {
-        exchange("telemetry/feedback", wire.encodeToJsonElement(CloudFeedback.serializer(), payload) as JsonObject)
+    suspend fun feedback(payload: CloudFeedback) = feedback(payload, null)
+
+    suspend fun feedback(payload: CloudFeedback, expectedDeviceToken: String?) {
+        exchange("telemetry/feedback", wire.encodeToJsonElement(CloudFeedback.serializer(), payload) as JsonObject,
+            expectedDeviceToken = expectedDeviceToken)
     }
 
     suspend fun step(taskId: String, role: String, messages: JsonArray, tools: JsonArray, targetAppVersion: String? = null): String = try {
@@ -262,10 +274,11 @@ class CloudApi(
         }
     }
 
-    private suspend inline fun <reified T> read(path: String, payload: JsonObject? = null, auth: Boolean = true): T =
-        wire.decodeFromString(checkNotNull(exchange(path, payload, auth)))
+    private suspend inline fun <reified T> read(path: String, payload: JsonObject? = null, auth: Boolean = true,
+        expectedDeviceToken: String? = null): T =
+        wire.decodeFromString(checkNotNull(exchange(path, payload, auth, expectedDeviceToken = expectedDeviceToken)))
 
-    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null, dashboardEntry: Boolean = false): String? {
+    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null, dashboardEntry: Boolean = false, expectedDeviceToken: String? = null): String? {
         val url = origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
         val request = Request.Builder().url(url.build())
@@ -277,7 +290,11 @@ class CloudApi(
                     clientVersion >= OBSERVED_MIN_VERSION -> "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY"
                     else -> GENERAL_CAPABILITY
                 })
-            request.header("Authorization", "Bearer ${token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")}")
+            val credential = token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")
+            if (expectedDeviceToken != null && credential != expectedDeviceToken) {
+                throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
+            }
+            request.header("Authorization", "Bearer $credential")
             request.header("X-Mika-Device-Fingerprint", fingerprint)
         }
         if (dashboardEntry && auth && path == "tasks/dispatch" && clientVersion >= 83) {

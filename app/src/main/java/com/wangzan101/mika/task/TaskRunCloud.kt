@@ -18,6 +18,8 @@ import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.core.supervise.DiagnosticsReader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -47,6 +49,7 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
         private set
 
     suspend fun prepare(pm: PackageManager, ph: RunPhone, gate: TaskGate): TaskState.Failed? {
+        currentCoroutineContext().ensureActive()
         if (workflow.scopedV3) {
             scopedDisplayLease = com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay.acquire()
             if (!withContext(Dispatchers.Main.immediate) {
@@ -57,7 +60,14 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
             }
         }
         val localGuard = CloudRunGuard(verifier,
-            observe = { ph.privatePhone.peek().takeIf { ph.phoneScreen.acquired } },
+            observe = {
+                currentCoroutineContext().ensureActive()
+                if (!ph.phoneScreen.acquired) null else {
+                    val observation = ph.privatePhone.peek()
+                    currentCoroutineContext().ensureActive()
+                    observation.takeIf { ph.phoneScreen.acquired }
+                }
+            },
             pause = { wait ->
                 val general = com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow)
                 // Scoped v83 binds the authenticated PAUSED transition to a real held event.
@@ -89,9 +99,15 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
             } catch (_: PackageManager.NameNotFoundException) { null }
         }
         if (workflow.preconditions.requiredResources.isEmpty() && workflow.preconditions.loginResources.isEmpty()) return null
+        currentCoroutineContext().ensureActive()
         if (ph.privatePhone.openApp(target) !is ActionResult.Ok) return localGuard.halt("TARGET_COULD_NOT_OPEN").state
-        ph.privatePhone.waitStable(1_500)
-        return verifier.preconditions(ph.privatePhone.peek())?.let { localGuard.halt(it).state }
+        currentCoroutineContext().ensureActive()
+        if (!ph.phoneScreen.acquired || !ph.privatePhone.waitStable(1_500))
+            return localGuard.halt("PRECONDITION_SCREEN_UNAVAILABLE").state
+        currentCoroutineContext().ensureActive()
+        val current = ph.privatePhone.peek()
+        currentCoroutineContext().ensureActive()
+        return verifier.preconditions(current)?.let { localGuard.halt(it).state }
     }
 
     fun watch(a: RunAssembly, state: kotlinx.coroutines.flow.StateFlow<TaskState>, manual: ManualControl) {

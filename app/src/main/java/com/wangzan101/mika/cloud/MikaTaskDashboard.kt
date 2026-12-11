@@ -58,6 +58,8 @@ private val Primary = Color(0xff285fe0)
 private val Tint = Color(0xffebf0ff)
 private val Line = Color(0xffdce4f0)
 private val CardShape = RoundedCornerShape(13.dp)
+// The cloud cancellation receipt has no device-fence acknowledgement.
+private const val CLOUD_CANCEL_RECEIPT = "云端已确认取消；这份回执不能确认手机已停止执行。"
 private enum class Section(val label: String, val icon: ImageVector) {
     Home("首页", MikaIcons.Home), History("历史", MikaIcons.Clock), Me("我的", MikaIcons.Person)
 }
@@ -161,6 +163,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                     SelectionContainer { Text("状态：${userStatus(item.status)}\n任务 ID：${item.taskId}\n本机收到：${whenText(item.receivedAtMs)}\n最后核对：${whenText(item.checkedAtMs)}" +
                         if (item.refreshUnavailable) "（暂时无法刷新）" else "") }
                     receiptSummary(item.publicSummary)?.let { Text(it) }
+                    if (item.status == "CANCELLED" && info != CLOUD_CANCEL_RECEIPT) Text(CLOUD_CANCEL_RECEIPT)
                     if (item.guardEvents.isNotEmpty()) {
                         Text(if (item.guardCount > item.guardEvents.size) "设备安全记录（最近 ${item.guardEvents.size} 条，共 ${item.guardCount} 条）"
                             else "设备安全记录（${item.guardEvents.size} 条）")
@@ -170,7 +173,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                         }
                     }
                     if (item.inProgress) {
-                        TextButton(onClick = { act("已停止") { app.cloud.stopTask(id) } }, enabled = !acting) { Text("停止任务") }
+                        TextButton(onClick = { act(CLOUD_CANCEL_RECEIPT) { app.cloud.stopTask(id) } }, enabled = !acting) { Text("停止任务") }
                     } else if (item.userFeedback == null) {
                         Text("这次结果符合你的预期吗？")
                         Row {
@@ -276,7 +279,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                             if (!pending) {
                                 pending = true
                                 scope.launch {
-                                    try { notice = app.cloud.stopTask(liveId)?.let(::cloudError) ?: "已停止任务。" }
+                                    try { notice = app.cloud.stopTask(liveId)?.let(::cloudError) ?: CLOUD_CANCEL_RECEIPT }
                                     finally { pending = false }
                                 }
                             }
@@ -349,7 +352,6 @@ private fun receiptSummary(summary: String?) = when (summary) {
     "READ_NOT_VERIFIED" -> "未获得足够证据，不能确认任务完成。"
     "SENSITIVE_ACTION_DENIED" -> "手机已阻止受限操作。"
     "HUMAN_ACTION_REQUIRED" -> "任务已暂停，等待你核对。"
-    "CANCELLED" -> "任务已取消。"
     else -> null
 }
 
@@ -368,7 +370,7 @@ private fun userStatus(status: String) = when (status) {
     "PAUSED_FOR_HUMAN" -> "等待你处理"
     "VERIFIED_DONE" -> "已验证完成"
     "PARTIAL_DONE" -> "部分完成"
-    "CANCELLED" -> "已取消"
+    "CANCELLED" -> "云端已取消"
     "FALSE_DONE" -> "未通过结果核验"
     "OUT_OF_SCOPE" -> "超出授权范围"
     else -> "未完成"

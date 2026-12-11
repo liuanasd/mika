@@ -85,12 +85,12 @@ func (c *controlPlane) optimizeNext(ctx context.Context) error {
 	if report.Status == stateVerified {
 		kind = "trajectory_fragment"
 	}
-	var clusterCount int
-	if err = c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_feedback
-		WHERE package_name=? AND target_app_version=? AND error_code=?`, report.Package, report.Version, report.Code).Scan(&clusterCount); err != nil {
-		return err
-	}
-	candidate, err := c.distill(ctx, report, workflowID, version, kind, clusterCount)
+	// This iteration selected exactly one feedback row. A matching package,
+	// version or error code is not permission to pool other tasks' evidence.
+	// Keep the planner payload shape, but expose only this report's cardinality
+	// until an independently authorized cohort projection exists.
+	const sourceReportCount = 1
+	candidate, err := c.distill(ctx, report, workflowID, version, kind, sourceReportCount)
 	if err != nil {
 		newStatus := "pending"
 		if attempts >= 3 {

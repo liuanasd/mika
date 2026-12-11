@@ -63,7 +63,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     val receipts = history.entries
     private val checkingHistory = AtomicBoolean()
     private val wake = Channel<Unit>(Channel.CONFLATED)
-    private val pending = ConcurrentHashMap<String, CloudAssignment>()
+    private data class PendingClaim(val owner: String, val epoch: Any, val expiresAtMs: Long, val assignment: CloudAssignment)
+    private class ClaimIdentity(val owner: String, val epoch: Any, val credential: String)
+    private val pending = ConcurrentHashMap<String, PendingClaim>()
     private val takeoverRequested = AtomicBoolean()
     private data class Active(val taskId: String, val runKey: String, val general: Boolean)
     private data class Hold(val runKey: String, val state: TaskState.Held, val token: Int, var used: Boolean = false)
@@ -77,6 +79,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     @Volatile private var ambiguousSubmit: IntentAttempt? = null
     private var claimRequestId: String? = null
     private var claimAmbiguousAt = 0L
+    private var claimRequestEpoch: Any? = null
+    private var identityEpoch = Any()
     private val fingerprints = Regex("[a-f0-9]{64}")
     private val fingerprint by lazy {
         val scopedId = Settings.Secure.getString(app.contentResolver, Settings.Secure.ANDROID_ID)
@@ -89,11 +93,25 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     init {
         app.appScope.launch(Dispatchers.IO) {
-            deviceToken = restoreToken()
+            val restored = restoreToken()
+            synchronized(this@MikaCloudRuntime) {
+                if (deviceToken == null && restored != null) setClaimCredential(restored)
+            }
             if (deviceToken != null) history.restoreCached(prefs.getString("receipt_scope", null))
             refresh()
             RunUploader.shared(app).flush(api) { deviceToken != null }
+            var accountRetryMs = 10_000L
+            var nextAccountRead = android.os.SystemClock.elapsedRealtime() + accountRetryMs
             while (isActive) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (deviceToken != null && state.value.device == null && now >= nextAccountRead) {
+                    refreshAccount()
+                    accountRetryMs = (accountRetryMs * 2).coerceAtMost(60_000L)
+                    nextAccountRead = android.os.SystemClock.elapsedRealtime() + accountRetryMs
+                } else if (state.value.device != null) {
+                    accountRetryMs = 10_000L
+                    nextAccountRead = now + accountRetryMs
+                }
                 if (canClaim()) takeNext()
                 withTimeoutOrNull(5_000) { wake.receive() }
                 RunUploader.shared(app).flush(api) { deviceToken != null }
@@ -103,20 +121,29 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     suspend fun activate(invite: String) = withContext(Dispatchers.IO) {
         try {
-            if (deviceToken != null) {
-                val topped = api.topUp(invite)
-                mutable.update { it.copy(device = topped, error = null) }
+            val (startingEpoch, credential) = synchronized(this@MikaCloudRuntime) { identityEpoch to deviceToken }
+            if (credential != null) {
+                val topped = api.topUp(invite, credential)
+                synchronized(this@MikaCloudRuntime) {
+                    if (startingEpoch !== identityEpoch) return@withContext
+                    setClaimOwner(topped.id)
+                    mutable.update { it.copy(device = topped, error = null) }
+                }
                 refresh()
                 wake.trySend(Unit)
                 return@withContext
             }
             val result = api.redeem(invite)
             val encrypted = cipher.encrypt(result.token.toByteArray())
-            check(prefs.edit().putString("device", Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                .putString("receipt_scope", CloudReceiptHistory.scopeKey(result.id)).commit())
-            deviceToken = result.token
-            history.bind(result.id)
-            mutable.update { it.copy(device = result.device(), error = null) }
+            synchronized(this@MikaCloudRuntime) {
+                if (startingEpoch !== identityEpoch) return@withContext
+                check(prefs.edit().putString("device", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                    .putString("receipt_scope", CloudReceiptHistory.scopeKey(result.id)).commit())
+                setClaimCredential(result.token)
+                setClaimOwner(result.id)
+                history.bind(result.id)
+                mutable.update { it.copy(device = result.device(), error = null) }
+            }
             refresh()
             wake.trySend(Unit)
             Unit
@@ -130,29 +157,43 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     suspend fun refresh() {
         val ota = attempt { api.latest() }
         if (ota != null) mutable.update { it.copy(ota = ota) }
-        val identity = deviceToken ?: return
+        refreshAccount()
+    }
+
+    private suspend fun refreshAccount() {
+        val (epoch, credential) = synchronized(this) {
+            identityEpoch to (deviceToken ?: return)
+        }
         try {
-            val account = api.device()
-            if (deviceToken != identity) return
-            history.bind(account.id)
-            val scope = CloudReceiptHistory.scopeKey(account.id)
-            if (prefs.getString("receipt_scope", null) != scope) prefs.edit().putString("receipt_scope", scope).apply()
-            // The handset needs an authenticated account, not a catalog, to submit a natural-language goal.
-            mutable.update { it.copy(device = account, error = null,
-                accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true) }
+            val account = api.device(credential)
+            synchronized(this) {
+                if (identityEpoch !== epoch) return
+                setClaimOwner(account.id)
+                history.bind(account.id)
+                val scope = CloudReceiptHistory.scopeKey(account.id)
+                if (prefs.getString("receipt_scope", null) != scope) prefs.edit().putString("receipt_scope", scope).apply()
+                // The handset needs an authenticated account, not a catalog, to submit a natural-language goal.
+                mutable.update { it.copy(device = account, error = null,
+                    accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true) }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: CloudHttpError) {
-            if (deviceToken != identity) return
-            if (e.status == 401) {
-                deviceToken = null
-                prefs.edit().remove("device").remove("receipt_scope").apply()
-                history.bind(null)
-                mutable.update { it.copy(device = null, error = e.code,
-                    accountVerifiedAtMs = null, accountReachable = false) }
-            } else mutable.update { it.copy(error = e.code, accountReachable = false) }
+            synchronized(this) {
+                if (identityEpoch !== epoch) return
+                if (e.status == 401) {
+                    setClaimCredential(null)
+                    setClaimOwner(null)
+                    prefs.edit().remove("device").remove("receipt_scope").apply()
+                    history.bind(null)
+                    mutable.update { it.copy(device = null, error = e.code,
+                        accountVerifiedAtMs = null, accountReachable = false) }
+                } else mutable.update { it.copy(error = e.code, accountReachable = false) }
+            }
         } catch (e: Exception) {
-            if (deviceToken == identity) mutable.update { it.copy(error = code(e), accountReachable = false) }
+            synchronized(this) {
+                if (identityEpoch === epoch) mutable.update { it.copy(error = code(e), accountReachable = false) }
+            }
         }
     }
 
@@ -267,10 +308,29 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
      */
     suspend fun handOffToCloud(goal: String): String? = submitIntent(goal)
 
-    fun hasAssignment(ticket: String?): Boolean = ticket != null && pending.containsKey(ticket)
+    // Only called under the runtime monitor. A new epoch also fences logout/re-login of the same owner.
+    private fun setClaimCredential(credential: String?) {
+        if (deviceToken != credential) identityEpoch = Any()
+        deviceToken = credential
+    }
+
+    private fun setClaimOwner(owner: String?) {
+        if (state.value.device?.id != owner) identityEpoch = Any()
+    }
+
+    private fun currentClaim(owner: String, epoch: Any): Boolean =
+        identityEpoch === epoch && deviceToken != null && state.value.device?.id == owner
+
+    private fun admissible(claim: PendingClaim): Boolean =
+        currentClaim(claim.owner, claim.epoch) && claim.assignment.taskId !in locallyStopped &&
+            android.os.SystemClock.elapsedRealtime() < claim.expiresAtMs
+
+    @Synchronized fun hasAssignment(ticket: String?): Boolean =
+        ticket?.let(pending::get)?.let(::admissible) == true
 
     @Synchronized fun accept(ticket: String?, runKey: String): CloudAssignment? =
-        ticket?.let(pending::remove)?.takeUnless { it.taskId in locallyStopped }?.also {
+        ticket?.let(pending::remove)?.takeIf(::admissible)?.assignment
+            ?.takeUnless { !canClaim() }?.also {
             takeoverRequested.set(false)
             active = Active(it.taskId, runKey, it.workflow.id == "general_explore")
             held = null
@@ -330,54 +390,80 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     private fun canClaim(): Boolean {
-        if (state.value.debugDirect || deviceToken == null || state.value.ota?.minVersionCode?.let { it > BuildConfig.VERSION_CODE } == true) return false
+        val current = state.value
+        if (current.debugDirect || deviceToken == null || current.device == null ||
+            current.ota?.minVersionCode?.let { it > BuildConfig.VERSION_CODE } == true) return false
         if (ScreenAccessibility.instance.value == null || FeatureFlags.get(app).quitRequested() || MikaPause.get(app).paused()) return false
         return app.getSystemService(PowerManager::class.java).isInteractive && !app.getSystemService(KeyguardManager::class.java).isDeviceLocked
     }
 
     private suspend fun takeNext() {
         val ticket = TaskService.reserveStart() ?: return
+        val expiresAt = android.os.SystemClock.elapsedRealtime() + 18_000L
         var assignment: CloudAssignment? = null
         var handed = false
+        var identity: ClaimIdentity? = null
         try {
-            val now = android.os.SystemClock.elapsedRealtime()
-            val request = claimRequestId?.takeIf { now - claimAmbiguousAt < 18_000 } ?: CloudApi.newRequestId().also {
-                claimRequestId = it
-                claimAmbiguousAt = now
+            val origin = synchronized(this) {
+                val owner = state.value.device?.id ?: return
+                val credential = deviceToken ?: return
+                ClaimIdentity(owner, identityEpoch, credential)
             }
-            // Keep the same request identity across a lost response while promptly releasing the local reservation.
-            val owner = state.value.device?.id
-            val identity = deviceToken
-            val response = withTimeoutOrNull(2_500) { listOf(api.claim(request)) } ?: return
+            identity = origin
+            val now = android.os.SystemClock.elapsedRealtime()
+            val request = claimRequestId?.takeIf { claimRequestEpoch === origin.epoch && now - claimAmbiguousAt < 18_000 }
+                ?: CloudApi.newRequestId().also {
+                    claimRequestId = it
+                    claimAmbiguousAt = now
+                    claimRequestEpoch = origin.epoch
+                }
+            // Preserve idempotency only within the authenticating session.
+            val response = withTimeoutOrNull(2_500) { listOf(api.claim(request, origin.credential)) } ?: return
             claimRequestId = null
             val claimed = response.single() ?: return
             assignment = claimed
             claimed.workflow.validate(BuildConfig.VERSION_CODE)
-            if (identity == deviceToken) history.record(owner, CloudTaskReceipt(claimed.taskId, claimed.workflow.id,
-                claimed.workflow.version, claimed.status))
-            check(canClaim())
-            pending[ticket] = claimed
+            val projected = PendingClaim(origin.owner, origin.epoch, expiresAt, claimed)
+            synchronized(this) {
+                if (!admissible(projected)) return
+                check(canClaim())
+                history.record(origin.owner, CloudTaskReceipt(claimed.taskId, claimed.workflow.id,
+                    claimed.workflow.version, claimed.status))
+                pending[ticket] = projected
+            }
             val conversation = ConversationStore.shared(app).newConversation()
             val goal = claimed.input.takeUnless { it == claimed.workflow.id || it.isBlank() } ?: "执行已授权任务"
-            withContext(Dispatchers.Main.immediate) {
-                TaskService.startReserved(app, ticket, goal, conversation, ExecutionMode.MainScreen)
+            handed = withContext(Dispatchers.Main.immediate) {
+                if (!hasAssignment(ticket)) false else {
+                    TaskService.startReserved(app, ticket, goal, conversation, ExecutionMode.MainScreen)
+                    true
+                }
             }
-            handed = true
+            if (!handed) return
             app.appScope.launch {
-                delay(18_000)
+                delay((expiresAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
                 val unclaimed = pending.remove(ticket) ?: return@launch
                 TaskService.releaseStartReservation(ticket)
-                report(failed(unclaimed, "LOCAL_ADMISSION_TIMEOUT"))
+                reportAdmissionFailure(unclaimed.assignment, origin, "LOCAL_ADMISSION_TIMEOUT")
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            assignment?.let { report(failed(it, "LOCAL_ADMISSION_FAILED")) }
+            val origin = identity
+            if (origin != null) assignment?.let { reportAdmissionFailure(it, origin, "LOCAL_ADMISSION_FAILED") }
         } finally {
             if (!handed) {
                 pending.remove(ticket)
                 TaskService.releaseStartReservation(ticket)
             }
+        }
+    }
+
+    private fun reportAdmissionFailure(item: CloudAssignment, origin: ClaimIdentity, reason: String) {
+        app.appScope.launch(Dispatchers.IO) {
+            if (!synchronized(this@MikaCloudRuntime) { currentClaim(origin.owner, origin.epoch) }) return@launch
+            // Do not send an old claim's failure under a later credential. If unreachable, Relay expiry owns reconciliation.
+            attempt { api.feedback(failed(item, reason), origin.credential) }
         }
     }
 
