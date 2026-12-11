@@ -87,7 +87,8 @@ internal class NativeRecoveryAdapter(
                     last.frame.windowId != d.windowId || last.frame.button != second.frame.button ||
                     last.frame.surface != Surface.SAFE_APP_OVERLAY || n.windowId != d.windowId ||
                     n.viewIdResourceName != d.resourceId || !validButton(n, second.frame.button!!.exactLabel) ||
-                    !n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return@guarded stop("RECOVERY_DISMISS_NOT_DELIVERED")
+                    !scopeActive() || !n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return@guarded stop("RECOVERY_DISMISS_NOT_DELIVERED")
+                if (!scopeActive()) return@guarded stop("RECOVERY_INACTIVE_OR_LOCKED")
                 Outcome.Dismissed(d.resourceId)
             }
             Surface.UNKNOWN -> {
@@ -127,7 +128,9 @@ internal class NativeRecoveryAdapter(
             ScreenAccessibility.windowGeneration() != d.generation || ScreenAccessibility.mainInteractionCount() != count ||
             !activity.enabled || !activity.exported || activity.packageName != targetPackage ||
             !osConfirmsExit(seenAt)) return stop("RECOVERY_HOME_CHANGED")
+        if (!scopeActive()) return stop("RECOVERY_INACTIVE_OR_LOCKED")
         svc.startActivity(Intent.makeMainActivity(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        if (!scopeActive()) return stop("RECOVERY_INACTIVE_OR_LOCKED")
         repeat(12) {
             delay(150)
             val f = sample(false)?.frame

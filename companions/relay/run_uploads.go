@@ -2,18 +2,14 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"regexp"
-	"strings"
-	"time"
 )
 
 // 手机本地运行记录上传。以 (device_id, run_id) 为幂等键，重复上传只存一次。
 // 本地记录没有云端工作流编号，单独存一类 local_run，并记录出现最多的应用包名。
-// 候选表要求工作流编号，所以蒸馏产物挂在当前启用的工作流下，版本记为 unknown；产物停在 candidate。
+// 本地记录不含服务端签发的任务归属、学习授权或结单证据，仅作存档，不据此生成工作流候选。
 
 const runUploadSchema = `
 CREATE TABLE IF NOT EXISTS control_run_uploads (
@@ -103,65 +99,23 @@ func summarizeRun(runText, events string) (string, string) {
 	return best, summary.Outcome
 }
 
-// distillUpload 把一条上传的本地记录蒸馏成 candidate。失败保留待处理并退避重试，三次后标 failed，不删除记录。
+// distillUpload consumes at most one legacy local_run per worker tick. The
+// device is authenticated for upload, not for choosing a workflow or declaring
+// a verified result. These rows have no server-bound task/tenant/purpose or
+// independently checked outcome. Never infer those from the last active
+// workflow, the app seen most often, a run ID, or the client's outcome string.
+// Keep the archived record, without reading its payload or contacting Planner.
+// Task-bound feedback continues through the separate optimizeNext path.
 func (c *controlPlane) distillUpload(ctx context.Context) (bool, error) {
-	var device, runID, pkg, outcome, runText string
-	var attempts int
-	err := c.store.db.QueryRowContext(ctx, `SELECT device_id,run_id,package_name,outcome,run_json,attempts
-		FROM control_run_uploads WHERE worker_status='pending' AND retry_at<=? ORDER BY stored_at LIMIT 1`, c.now().Unix()).
-		Scan(&device, &runID, &pkg, &outcome, &runText, &attempts)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	res, err := c.store.db.ExecContext(ctx, `UPDATE control_run_uploads
+		SET worker_status='ineligible'
+		WHERE worker_status='pending' AND kind='local_run' AND (device_id,run_id)=(
+			SELECT device_id,run_id FROM control_run_uploads
+			WHERE worker_status='pending' AND kind='local_run' AND retry_at<=?
+			ORDER BY stored_at,device_id,run_id LIMIT 1)`, c.now().Unix())
 	if err != nil {
 		return false, err
 	}
-	setStatus := func(status string) error {
-		_, err := c.store.db.ExecContext(ctx, "UPDATE control_run_uploads SET worker_status=? WHERE device_id=? AND run_id=?", status, device, runID)
-		return err
-	}
-	if pkg == "" || outcome == "" {
-		return true, setStatus("ineligible")
-	}
-	var workflowID string
-	var version int
-	err = c.store.db.QueryRowContext(ctx, "SELECT id,version FROM control_workflows WHERE active=1 AND id!='general_explore' ORDER BY activated_at DESC LIMIT 1").Scan(&workflowID, &version)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, setStatus("ineligible")
-	}
-	if err != nil {
-		return true, err
-	}
-	status := "FAILED"
-	kind := "l2_rule"
-	code := "LOCAL_RUN_" + strings.ToUpper(regexp.MustCompile(`[^A-Za-z0-9]`).ReplaceAllString(outcome, "_"))
-	if outcome == "succeeded" || outcome == "success" || outcome == "done" || outcome == "completed" {
-		status = stateVerified
-		kind = "trajectory_fragment"
-		code = ""
-	}
-	if len(code) > 64 {
-		code = code[:64]
-	}
-	report := feedbackReport{TaskID: runID, Status: status, Package: pkg, Version: "unknown", Code: code}
-	var summary struct {
-		Steps int `json:"steps"`
-	}
-	_ = json.Unmarshal([]byte(runText), &summary)
-	report.Diagnostics = map[string]float64{"steps": float64(summary.Steps)}
-	candidate, err := c.distill(ctx, report, workflowID, version, kind, 1)
-	source := "run:" + device + ":" + runID
-	if err == nil {
-		err = c.recordCandidate(ctx, source, candidate)
-	}
-	if err != nil {
-		next := "pending"
-		if attempts >= 3 {
-			next = "failed"
-		}
-		_, err = c.store.db.ExecContext(ctx, "UPDATE control_run_uploads SET worker_status=?,attempts=attempts+1,retry_at=? WHERE device_id=? AND run_id=?",
-			next, c.now().Add(time.Duration(attempts+1)*time.Minute).Unix(), device, runID)
-		return true, err
-	}
-	return true, setStatus("distilled")
+	n, err := res.RowsAffected()
+	return n == 1, err
 }

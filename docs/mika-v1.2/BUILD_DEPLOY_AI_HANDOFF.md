@@ -76,3 +76,6 @@ sha256sum "$ARTIFACT_DIR/mika-relay"
 ## VNext 并行批次 01 源码检查点
 - 最新已合并源码 [3dfe30f](https://github.com/liuanasd/mika/commit/3dfe30f975af6a82a00e9b73a6bc1545bce78a25)：[并行批次差异与待验](VNEXT_PARALLEL_BATCH_01.md)；Relay 另见 [领单租户隔离](P0_RELAY_CLAIM_TENANT_FENCE.md)。旧 `6cb2eaf` 仅是前一源码检查点，**两者都不是最终构建授权**。
 - 完整构建、Codex 全仓审查、真实真机验收均尚未执行。后续必须核对旧状态查询端点以及从 accept 后直到真实原生动作的 STOP/撤权，不能将本批局部加固作为隐私、租户、或已在途运行全链验收。
+
+## VNext 并行批次 02
+参见 [运行时撤权、状态读取与轨迹准入](VNEXT_PARALLEL_BATCH_02.md)，仍是开发候选；不是最终冻结 SHA。开发执行者按用户最新指示只做源码与汇报，不编译、不派单或部署；完整构建由另行指定执行者接手。实际触屏在途、未知对账与旧入口证明须独立审查。

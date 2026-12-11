@@ -267,6 +267,23 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	writeJSON(w, http.StatusCreated, taskReceipt{task, remaining - 1})
 }
 
+// These two checks are shared by v1 receipt and claim. Check the stored
+// credential inside the same transaction snapshot that reads the task.
+func hasControlDeviceBindingHeaders(r *http.Request, identity controlIdentity) bool {
+	return !identity.owner && identity.id != "" && identity.tenant != "" &&
+		len(r.Header.Values("Authorization")) == 1 && len(r.Header.Values("X-Mika-Device-Fingerprint")) == 1
+}
+
+func liveControlDeviceBinding(ctx context.Context, tx *sql.Tx, r *http.Request, identity controlIdentity) (bool, error) {
+	var bound bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM control_devices d JOIN control_users u ON u.id=d.user_id
+		WHERE d.id=? AND d.tenant_id=? AND u.tenant_id=d.tenant_id AND d.revoked=0
+			AND d.token_hash=? AND d.fingerprint_hash=?)`,
+		identity.id, identity.tenant, digest(bearer(r)), digest(r.Header.Get("X-Mika-Device-Fingerprint"))).Scan(&bound)
+	return bound, err
+}
+
 func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
 	var input struct {
 		RequestID string `json:"request_id"`
@@ -280,8 +297,7 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 	}
 	// Bind the read and transition to the same live credential and tenant as
 	// authentication. No identity field in the request body is authoritative.
-	if identity.owner || identity.id == "" || identity.tenant == "" ||
-		len(r.Header.Values("Authorization")) != 1 || len(r.Header.Values("X-Mika-Device-Fingerprint")) != 1 {
+	if !hasControlDeviceBindingHeaders(r, identity) {
 		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
 		return
 	}
@@ -300,12 +316,7 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlStorageError(w)
 		return
 	}
-	var bound bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM control_devices d JOIN control_users u ON u.id=d.user_id
-		WHERE d.id=? AND d.tenant_id=? AND u.tenant_id=d.tenant_id AND d.revoked=0
-			AND d.token_hash=? AND d.fingerprint_hash=?)`,
-		identity.id, identity.tenant, digest(bearer(r)), digest(r.Header.Get("X-Mika-Device-Fingerprint"))).Scan(&bound)
+	bound, err := liveControlDeviceBinding(ctx, tx, r, identity)
 	if err != nil {
 		controlStorageError(w)
 		return
@@ -511,7 +522,45 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		controlError(w, http.StatusBadRequest, "INVALID_TASK_ID")
 		return
 	}
-	task, err := scanTask(c.store.db.QueryRowContext(r.Context(), "SELECT "+taskFields+" FROM control_tasks WHERE id=? AND (? OR device_id=?)", taskID, identity.owner, identity.id))
+	// The v1 owner has an explicit read-only status grant. Do not let an
+	// ambiguous bearer turn a device receipt read into that grant.
+	if identity.owner {
+		token := bearer(r)
+		if len(r.Header.Values("Authorization")) != 1 || token == "" || !matches(token, c.ownerHash) || r.Header.Get("Origin") != "" {
+			controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+			return
+		}
+	} else if !hasControlDeviceBindingHeaders(r, identity) {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
+	ctx := r.Context()
+	tx, err := c.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	defer tx.Rollback()
+	// The task projection, embedded guard metadata and confirmation count must
+	// come from one snapshot. Never read task input or the request hash here.
+	const receiptSQL = "SELECT id,status,workflow_id,workflow_version FROM control_tasks WHERE id=?"
+	var row *sql.Row
+	if identity.owner {
+		row = tx.QueryRowContext(ctx, receiptSQL, taskID)
+	} else {
+		bound, err := liveControlDeviceBinding(ctx, tx, r, identity)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		if !bound {
+			controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+			return
+		}
+		row = tx.QueryRowContext(ctx, receiptSQL+" AND device_id=? AND tenant_id=?", taskID, identity.id, identity.tenant)
+	}
+	var task controlTask
+	err = row.Scan(&task.ID, &task.Status, &task.WorkflowID, &task.WorkflowVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
 		return
@@ -537,7 +586,7 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 	if task.WorkflowID == generalID {
 		var evs sql.NullString
 		var violations sql.NullInt64
-		e := c.store.db.QueryRowContext(r.Context(), `SELECT json_extract(report,'$.guard_events'),json_extract(report,'$.guard_violations') FROM control_feedback WHERE task_id=?`, task.ID).Scan(&evs, &violations)
+		e := tx.QueryRowContext(ctx, `SELECT json_extract(report,'$.guard_events'),json_extract(report,'$.guard_violations') FROM control_feedback WHERE task_id=?`, task.ID).Scan(&evs, &violations)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			controlStorageError(w)
 			return
@@ -551,7 +600,7 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		}
 		if task.Status == stateVerified && task.WorkflowVersion == 2 {
 			var confirmed int
-			if e := c.store.db.QueryRowContext(r.Context(), `SELECT count(*) FROM control_general_result_proposals WHERE task_id=? AND confirmed=1`, task.ID).Scan(&confirmed); e != nil || confirmed != 1 {
+			if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM control_general_result_proposals WHERE task_id=? AND confirmed=1`, task.ID).Scan(&confirmed); e != nil || confirmed != 1 {
 				controlStorageError(w)
 				return
 			}
@@ -560,6 +609,10 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		if len(events) > 0 && events[len(events)-1].Verdict == "HARD_DENY" {
 			summary = "SENSITIVE_ACTION_DENIED"
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		controlStorageError(w)
+		return
 	}
 	writeJSON(w, http.StatusOK, struct {
 		controlTask

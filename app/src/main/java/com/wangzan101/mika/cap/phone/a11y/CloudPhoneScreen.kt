@@ -26,7 +26,10 @@ import com.wangzan101.mika.core.device.access.AppAccessPolicy
 import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -45,11 +48,12 @@ internal class CloudPhoneScreen(
     private val generalSettingsIntents: Set<String>? = null,
     private val observedSettings: Boolean = false,
     private val scopedThirdParty: Boolean = false,
+    private val claimCurrent: () -> Boolean = { false },
 ) : ScreenPort {
     private val jobs = ScopedJobViews(context)
     private val recovery by lazy { NativeRecoveryAdapter(context, GeneralExploreBoundary.JOBS,
         GeneralExploreBoundary.JOBS_SIGNER, ScopedJobViews.VERSION,
-        scopeActive = { scopedThirdParty && allowed == setOf(GeneralExploreBoundary.JOBS) &&
+        scopeActive = { claimCurrent() && scopedThirdParty && allowed == setOf(GeneralExploreBoundary.JOBS) &&
             appAccess.current().denial(GeneralExploreBoundary.JOBS) == null }) }
     private var sawTarget = false
     private var lastScopedActionMs: Long? = null
@@ -68,10 +72,30 @@ internal class CloudPhoneScreen(
                              val observedAt: Long = SystemClock.elapsedRealtime())
     @Volatile private var offered: Frame? = null
 
-    private fun windows(): List<AccessibilityWindowInfo> = service?.windowsOn(Display.DEFAULT_DISPLAY).orEmpty()
-        .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.sortedByDescending { it.layer }
+    private fun requireClaim() {
+        if (!claimCurrent()) {
+            offered = null
+            throw CancellationException("CLOUD_CLAIM_INACTIVE")
+        }
+    }
 
-    fun foregroundPackage(): String? = windows().firstOrNull()?.root?.packageName?.toString()
+    // No lock spans an Android call. A handoff already made to the OS is not undone by STOP.
+    private suspend fun <T> whileClaimCurrent(call: suspend () -> T): T {
+        currentCoroutineContext().ensureActive()
+        requireClaim()
+        val value = call()
+        currentCoroutineContext().ensureActive()
+        requireClaim()
+        return value
+    }
+
+    private fun windows(): List<AccessibilityWindowInfo> {
+        requireClaim()
+        return service?.windowsOn(Display.DEFAULT_DISPLAY).orEmpty()
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.sortedByDescending { it.layer }
+    }
+
+    fun foregroundPackage(): String? = windows().firstOrNull()?.root?.packageName?.toString().also { requireClaim() }
 
     private val general get() = generalSettingsIntents != null
     private val trustedSystemSettings by lazy {
@@ -103,8 +127,8 @@ internal class CloudPhoneScreen(
                 other.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
         } == true
 
-    override suspend fun snapshot(): ScreenSnapshot = read(register = true)
-    override suspend fun peek(): ScreenSnapshot = read(register = false)
+    override suspend fun snapshot(): ScreenSnapshot = whileClaimCurrent { read(register = true) }
+    override suspend fun peek(): ScreenSnapshot = whileClaimCurrent { read(register = false) }
 
     private suspend fun read(register: Boolean): ScreenSnapshot = withContext(Dispatchers.Main.immediate) {
         if (scopedThirdParty) {
@@ -129,7 +153,9 @@ internal class CloudPhoneScreen(
             return@withContext ScreenSnapshot(id, pkg, emptyList(), width, height,
                 hasWindow = win != null && !(scopedThirdParty && !sawTarget))
         }
+        requireClaim()
         val result = ScreenReader.read(listOf(win), width, height)
+        requireClaim()
         val stable = result.topPackage == pkg && generation == ScreenAccessibility.windowGeneration() &&
             (!observedSettings || actualSettingsWindow(win)) && (!scopedThirdParty || scopedWindow(win))
         if (general && (result.passwordField || result.texts.any(GeneralExploreBoundary::isChallenge))) {
@@ -220,12 +246,16 @@ internal class CloudPhoneScreen(
         val frame = offered?.takeIf { it.id == expected.snapshotId && it.generation == ScreenAccessibility.windowGeneration() } ?: return null
         val current = windows().firstOrNull()?.takeIf { it.id == frame.windowId } ?: return null
         if (!allowedPackage(current.root?.packageName?.toString()) || frame.read.passwordField) return null
+        currentCoroutineContext().ensureActive()
+        requireClaim()
         val shot = service?.takeBoundWindowScreenshot(current.id) as? ScreenAccessibility.MainShot.Ok ?: return null
         val bitmap = shot.bitmap
         try {
+            requireClaim()
             if (frame.generation != ScreenAccessibility.windowGeneration() ||
                 ScreenReader.read(listOf(current), expected.width, expected.height).hash != frame.read.hash) return null
-            return withContext(Dispatchers.Default) {
+            val bytes = withContext(Dispatchers.Default) {
+                requireClaim()
                 val scale = (1080.0 / maxOf(bitmap.width, bitmap.height)).coerceAtMost(1.0)
                 val scaled = Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt().coerceAtLeast(1),
                     (bitmap.height * scale).toInt().coerceAtLeast(1), true)
@@ -237,6 +267,12 @@ internal class CloudPhoneScreen(
                     if (scaled !== bitmap) scaled.recycle()
                 }
             }
+            if (!claimCurrent()) {
+                bytes?.fill(0)
+                requireClaim()
+                return null
+            }
+            return bytes
         } finally {
             bitmap.recycle()
         }
@@ -263,7 +299,9 @@ internal class CloudPhoneScreen(
             it.generation == ScreenAccessibility.windowGeneration() } ?: return null
         val win = windows().firstOrNull()?.takeIf { it.id == f.windowId && scopedWindow(it) } ?: return null
         val old = f.read.entries.singleOrNull { it.element.ref == ref } ?: return null
+        requireClaim()
         val live = ScreenReader.read(listOf(win), context.resources.displayMetrics.widthPixels, context.resources.displayMetrics.heightPixels)
+        requireClaim()
         if (live.hash != f.read.hash || live.passwordField || live.texts.any(GeneralExploreBoundary::isChallenge)) return null
         val fresh = live.entries.singleOrNull { it.node == old.node && it.locator == old.locator } ?: return null
         val n = fresh.node
@@ -279,7 +317,7 @@ internal class CloudPhoneScreen(
         if (!scopedThirdParty) return@withContext null
         val live = scopedNode(ref.nativeRef, ref.nativeSnapshotId) ?: return@withContext null
         ScopedNodeTarget(live.node.viewIdResourceName ?: return@withContext null,
-            live.target.role, live.target.category, live.target.navigation)
+            live.target.role, live.target.category, live.target.navigation).also { requireClaim() }
     }
 
     override suspend fun tapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.Main.immediate) {
@@ -293,7 +331,7 @@ internal class CloudPhoneScreen(
                 jobs.jobRow(live.node) != row) return@withContext stale
             offered = null
             if (!consumeScopedAction()) return@withContext ActionResult.Failed("SCOPED_RATE_LIMIT")
-            return@withContext result(row.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            return@withContext result(whileClaimCurrent { row.performAction(AccessibilityNodeInfo.ACTION_CLICK) })
         }
         if (general) {
             if (!observedSettings) return@withContext stale
@@ -318,7 +356,7 @@ internal class CloudPhoneScreen(
         }
         val node = selected(ref, snapshotId) ?: return@withContext stale
         // Do not escalate a child's intent to a different clickable ancestor here.
-        result(node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        result(node.isClickable && whileClaimCurrent { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) })
     }
 
     override suspend fun tapXY(x: Int, y: Int): ActionResult = stale
@@ -328,7 +366,7 @@ internal class CloudPhoneScreen(
         val node = selected(ref, snapshotId) ?: return@withContext stale
         if (!node.isEditable || node.isPassword || text.length > 400) return@withContext stale
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
-        result(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+        result(whileClaimCurrent { node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) })
     }
 
     override suspend fun clearText(ref: String?, snapshotId: String?): ActionResult = typeText(ref, snapshotId, "")
@@ -349,38 +387,38 @@ internal class CloudPhoneScreen(
             if (!n.refresh() || !scopedWindow(win) || frame.generation != ScreenAccessibility.windowGeneration()) return@withContext stale
             offered = null
             if (!consumeScopedAction()) return@withContext ActionResult.Failed("SCOPED_RATE_LIMIT")
-            return@withContext result(n.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+            return@withContext result(whileClaimCurrent { n.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) })
         }
         val target = ref ?: offered?.read?.entries?.firstOrNull { it.element.scrollable }?.element?.ref ?: return@withContext stale
         val node = selected(target, snapshotId) ?: return@withContext stale
         if (general && (node.isEditable || node.isPassword ||
                 node.className?.toString()?.substringAfterLast('.') !in GENERAL_SCROLL_CONTAINERS)) return@withContext stale
-        result(node.isScrollable && node.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        result(node.isScrollable && whileClaimCurrent { node.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) })
     }
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult = withContext(Dispatchers.Main.immediate) {
         if (general) return@withContext stale
         if (!allowedPackage(foregroundPackage())) return@withContext stale
         val path = Path().apply { moveTo(x1.toFloat(), y1.toFloat()); lineTo(x2.toFloat(), y2.toFloat()) }
-        result(service?.gesture(Display.DEFAULT_DISPLAY, path, durationMs.coerceIn(180, 800)) == true)
+        result(whileClaimCurrent { service?.gesture(Display.DEFAULT_DISPLAY, path, durationMs.coerceIn(180, 800)) == true })
     }
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.Main.immediate) {
         if (general) return@withContext stale
-        result(allowedPackage(foregroundPackage()) && service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) == true)
+        result(allowedPackage(foregroundPackage()) && whileClaimCurrent { service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) == true })
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.Main.immediate) {
         if (general) return@withContext stale
         if (Build.VERSION.SDK_INT < 30 || keyCode != KeyEvent.KEYCODE_ENTER) return@withContext stale
         val node = selected(null, null)?.takeIf { it.isEditable && !it.isPassword } ?: return@withContext stale
-        result(node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
+        result(whileClaimCurrent { node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) })
     }
 
     override suspend fun openApp(packageName: String, cold: Boolean): ActionResult = withContext(Dispatchers.Main.immediate) {
         if (!allowedPackage(packageName) || cold) return@withContext stale
         if (scopedThirdParty && recovery.beforeRead() != NativeRecoveryAdapter.Outcome.Clear) return@withContext stale
-        if (foregroundPackage() == packageName) return@withContext ActionResult.Ok(changed = false)
+        if (foregroundPackage() == packageName) return@withContext ActionResult.Ok(changed = false).also { requireClaim() }
         val launch = context.packageManager.getLaunchIntentForPackage(packageName) ?: return@withContext unavailable
         if (scopedThirdParty && launch.component?.packageName != packageName) return@withContext stale
         if (scopedThirdParty && !consumeScopedAction()) return@withContext ActionResult.Failed("SCOPED_RATE_LIMIT")
@@ -422,16 +460,17 @@ internal class CloudPhoneScreen(
         try {
             // Do not clear the whole task. If the resolved Settings component is already
             // beneath another Settings page, bring that component (not just its task) forward.
-            val started = runCatching {
-                a11y.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-            }.isSuccess
+            val started = whileClaimCurrent {
+                runCatching { a11y.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)) }.isSuccess
+            }
             if (!started) return@coroutineScope ActionResult.Failed("CLOUD_INTENT_START_REJECTED")
             repeat(16) {
                 delay(150)
                 if (!allowedPackage(pkg) || service !== a11y) return@coroutineScope stale
                 val current = intentWindow()
                 if (landing.confirmed(current, matchedWindow)) {
+                    requireClaim()
                     return@coroutineScope ActionResult.Ok(changed = current != before)
                 }
             }
@@ -465,7 +504,7 @@ internal class CloudPhoneScreen(
 
     private suspend fun launch(intent: Intent, pkg: String): ActionResult {
         val a11y = service ?: return unavailable
-        val open = runCatching { a11y.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        val open = whileClaimCurrent { runCatching { a11y.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess }
         if (!open) return unavailable
         repeat(12) {
             delay(120)
@@ -477,6 +516,7 @@ internal class CloudPhoneScreen(
     override suspend fun waitStable(timeoutMs: Long): Boolean {
         val deadline = SystemClock.uptimeMillis() + timeoutMs.coerceIn(0, 3_000)
         do {
+            requireClaim()
             if (SystemClock.uptimeMillis() - ScreenAccessibility.lastEventUptimeMs(Display.DEFAULT_DISPLAY) >= 160) return true
             delay(50)
         } while (SystemClock.uptimeMillis() < deadline)
@@ -484,7 +524,7 @@ internal class CloudPhoneScreen(
     }
 
     override suspend fun listApps(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
-        launchableApps(context.packageManager, context.packageName).filter { allowedPackage(it.first) }
+        whileClaimCurrent { launchableApps(context.packageManager, context.packageName).filter { allowedPackage(it.first) } }
     }
 
     private fun result(delivered: Boolean) = if (delivered) ActionResult.Ok() else unavailable

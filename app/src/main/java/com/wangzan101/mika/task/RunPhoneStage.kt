@@ -62,7 +62,8 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     var afterTask by a::afterTask
     var accessGuard by a::accessGuard
     var smsPrivacy by a::smsPrivacy
-    val appAccess = (service.application as MikaApp).appAccess
+    val app = service.application as MikaApp
+    val appAccess = app.appAccess
     val metrics = phoneRuntime.mainScreenMetrics()
     // 在 App 里操作的节奏(设置 › 任务运行,未覆盖的 App 跟随全局;评测、真机验收按钩子覆盖,
     // 钩子设了档位时按应用覆盖不参与——评测要的是确定)
@@ -85,6 +86,7 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
         val completion = run.workflow.completion
         com.wangzan101.mika.cap.phone.a11y.CloudPhoneScreen(
             service, run.workflow.scope.allowedPackages, appAccess,
+            claimCurrent = { !stopPressed && app.cloud.isActiveClaimCurrent(run.assignment.taskId, key) },
             // Null is legacy; an empty set means general execution with no approved intents.
             generalSettingsIntents = if (com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(run.workflow))
                 com.wangzan101.mika.core.cloud.GeneralExploreBoundary.actions(run.workflow) else null,
@@ -97,10 +99,11 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     }
     val initialVp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
     val phoneScreen = LazyPhoneScreen(initialVp.width, initialVp.height,
-        listApps = { withContext(Dispatchers.IO) { launchableApps(service.packageManager, service.packageName) } },
+        // Do not fall back to whole-device inventory before a cloud task has acquired its scoped port.
+        listApps = { if (cloudPort != null) emptyList() else withContext(Dispatchers.IO) { launchableApps(service.packageManager, service.packageName) } },
         // 另一份用户里的 App 要问内置助手:助手已经连着才问,不为它去接
         appCopies = {
-            phoneServices.hub.shell.value?.let { s ->
+            if (cloudPort != null) emptyList() else phoneServices.hub.shell.value?.let { s ->
                 withContext(Dispatchers.IO) { runCatching { AppCopyReader.read(s, launchableApps(service.packageManager, service.packageName)) }.getOrNull() }
             }.orEmpty()
         },
@@ -109,7 +112,8 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
         canShareImage = true,
         canShareVideo = true,
         calendarBulkWriter = { events ->
-            withContext(Dispatchers.IO) { CalendarBulkWriter.insert(service, events) }
+            if (cloudPort != null) com.wangzan101.mika.core.screen.uistate.SystemActionResult(ActionResult.Failed("CLOUD_ACTION_UNAVAILABLE"))
+            else withContext(Dispatchers.IO) { CalendarBulkWriter.insert(service, events) }
         },
         initialScreenMode = {
             if (executionMode == com.wangzan101.mika.core.run.ExecutionMode.MainScreen) "main" else "virtual"

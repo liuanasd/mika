@@ -67,7 +67,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private class ClaimIdentity(val owner: String, val epoch: Any, val credential: String)
     private val pending = ConcurrentHashMap<String, PendingClaim>()
     private val takeoverRequested = AtomicBoolean()
-    private data class Active(val taskId: String, val runKey: String, val general: Boolean)
+    private data class Active(val taskId: String, val runKey: String, val general: Boolean, val owner: String, val epoch: Any)
     private data class Hold(val runKey: String, val state: TaskState.Held, val token: Int, var used: Boolean = false)
     private var held: Hold? = null
     private var nextHoldToken = 0
@@ -270,8 +270,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
         val row = receipts.value.firstOrNull { it.taskId == taskId && it.inProgress } ?: return@withContext "TASK_NOT_ACTIVE"
         val runKey = synchronized(this@MikaCloudRuntime) {
-            locallyStopped.add(taskId)
-            if (locallyStopped.size > 64) locallyStopped.remove(locallyStopped.first())
+            latchLocalStop(taskId)
             active?.takeIf { it.taskId == taskId }?.runKey
         }
         if (runKey != null) TaskService.cancel(app, runKey)
@@ -309,13 +308,30 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     suspend fun handOffToCloud(goal: String): String? = submitIntent(goal)
 
     // Only called under the runtime monitor. A new epoch also fences logout/re-login of the same owner.
+    private fun latchLocalStop(taskId: String): Boolean {
+        val first = locallyStopped.add(taskId)
+        if (locallyStopped.size > 64) locallyStopped.remove(locallyStopped.first())
+        return first
+    }
+
+    private fun retireClaimIdentity() {
+        identityEpoch = Any()
+        val run = active ?: return
+        if (!latchLocalStop(run.taskId)) return
+        // The synchronous local fence is authoritative. The service cancel only helps drain the run.
+        app.appScope.launch(Dispatchers.Main) {
+            val remains = synchronized(this@MikaCloudRuntime) { active?.runKey == run.runKey }
+            if (remains) runCatching { TaskService.cancel(app, run.runKey) }
+        }
+    }
+
     private fun setClaimCredential(credential: String?) {
-        if (deviceToken != credential) identityEpoch = Any()
+        if (deviceToken != credential) retireClaimIdentity()
         deviceToken = credential
     }
 
     private fun setClaimOwner(owner: String?) {
-        if (state.value.device?.id != owner) identityEpoch = Any()
+        if (state.value.device?.id != owner) retireClaimIdentity()
     }
 
     private fun currentClaim(owner: String, epoch: Any): Boolean =
@@ -328,13 +344,21 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     @Synchronized fun hasAssignment(ticket: String?): Boolean =
         ticket?.let(pending::get)?.let(::admissible) == true
 
-    @Synchronized fun accept(ticket: String?, runKey: String): CloudAssignment? =
-        ticket?.let(pending::remove)?.takeIf(::admissible)?.assignment
-            ?.takeUnless { !canClaim() }?.also {
-            takeoverRequested.set(false)
-            active = Active(it.taskId, runKey, it.workflow.id == "general_explore")
-            held = null
-        }
+    @Synchronized fun accept(ticket: String?, runKey: String): CloudAssignment? {
+        val claim = ticket?.let(pending::remove)?.takeIf(::admissible) ?: return null
+        if (!canClaim()) return null
+        val assignment = claim.assignment
+        takeoverRequested.set(false)
+        active = Active(assignment.taskId, runKey, assignment.workflow.id == "general_explore", claim.owner, claim.epoch)
+        held = null
+        return assignment
+    }
+
+    @Synchronized fun isActiveClaimCurrent(taskId: String, runKey: String? = null): Boolean {
+        val run = active ?: return false
+        return run.taskId == taskId && (runKey == null || run.runKey == runKey) &&
+            taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
+    }
 
     fun taskIdForRun(runKey: String): String? = active?.takeIf { it.runKey == runKey }?.taskId
 
@@ -349,7 +373,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     @Synchronized fun allowResume(runKey: String, addressed: Boolean, value: TaskState?, token: Int?): Boolean {
-        val run = active?.takeIf { it.runKey == runKey && it.general }
+        val activeRun = active?.takeIf { it.runKey == runKey }
+        if (activeRun != null && !isActiveClaimCurrent(activeRun.taskId, runKey)) return false
+        val run = activeRun?.takeIf { it.general }
         if (run == null) return token == null || value is TaskState.Held && (System.identityHashCode(value) and Int.MAX_VALUE) == token
         val wait = held ?: return false
         if (!addressed || run.taskId in locallyStopped || token == null || wait.used || wait.token != token ||
