@@ -72,3 +72,7 @@ sha256sum "$ARTIFACT_DIR/mika-relay"
 ## VNext 设计与首个源码检查点
 - 新的设计基线 [6958fe1](https://github.com/liuanasd/mika/commit/6958fe183333b16d2dee1ef5fb19bec1805f8639)：[端云重设计](MIKA_END_TO_END_REDESIGN.md)，采用远端模型提议、端侧最后闸、三类独立权威及兼容矩阵。
 - 当前最新代码提交 [6cb2eaf](https://github.com/liuanasd/mika/commit/6cb2eaf939391398a3baf0e6121e819ea38dcb81)：仅收紧旧 claim 的协议族、任务格式、状态和工作流身份；[未执行回归与迁移边界](P0_LEGACY_CLAIM_PROJECTION.md)。尚不具备最终源码签收 SHA，不能编译装机发布来补齐本次文档。以后依据实际最终 SHA 和审批确定集中全量构建范围。
+
+## VNext 并行批次 01 源码检查点
+- 最新已合并源码 [3dfe30f](https://github.com/liuanasd/mika/commit/3dfe30f975af6a82a00e9b73a6bc1545bce78a25)：[并行批次差异与待验](VNEXT_PARALLEL_BATCH_01.md)；Relay 另见 [领单租户隔离](P0_RELAY_CLAIM_TENANT_FENCE.md)。旧 `6cb2eaf` 仅是前一源码检查点，**两者都不是最终构建授权**。
+- 完整构建、Codex 全仓审查、真实真机验收均尚未执行。后续必须核对旧状态查询端点以及从 accept 后直到真实原生动作的 STOP/撤权，不能将本批局部加固作为隐私、租户、或已在途运行全链验收。
