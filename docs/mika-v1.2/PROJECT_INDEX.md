@@ -19,7 +19,7 @@
 | B03 | [SAFETY_POLICY_V1](SAFETY_POLICY_V1.md)、[LEGACY_ENTRY_HARDENING](LEGACY_ENTRY_HARDENING.md)、[LEGACY_CREDENTIAL_CLEANUP](LEGACY_CREDENTIAL_CLEANUP.md)、[NATIVE_BINDING_B033A](NATIVE_BINDING_B033A.md)、[PROMPT_TRUST_B033B](PROMPT_TRUST_B033B.md) |
 | B14 | [MODEL_GATEWAY_REQUIREMENTS](MODEL_GATEWAY_REQUIREMENTS.md)，仅需求输入；另见 [能力投影候选](B14_CAPABILITY_PROJECTION.md)，未接运行时 |
 ## 4. 当前已核验断点
-- 本轮最新交接见 [BUILD_DEPLOY_AI_HANDOFF](BUILD_DEPLOY_AI_HANDOFF.md)；完整构建集中到最终源码签收后，不自动发布。新增 [AUDIT-02A](AUDIT_FINDINGS_02A.md) 已完成两份主文档逐行对齐及入口审计增量；有源码文案整改，实际执行仲裁仍未接通。
+- 本轮最新交接见 [BUILD_DEPLOY_AI_HANDOFF](BUILD_DEPLOY_AI_HANDOFF.md)；完整构建集中到最终源码签收后，不自动发布。新增 [AUDIT-02A](AUDIT_FINDINGS_02A.md) 已完成两份主文档逐行对齐及入口审计增量；有源码文案整改，实际执行仲裁仍未接通。可同时核对 [AUDIT-02 需求与验收对照](AUDIT_02_TRACE_AND_QA.md)。
 - 当前进入需求基线审计 AUDIT-01（文档批次），B03.3c1暂缓。恢复先读 [AUDIT_FINDINGS_01](AUDIT_FINDINGS_01.md)、[REQUIREMENTS_TRACEABILITY](REQUIREMENTS_TRACEABILITY.md)、[QA_BASELINE](QA_BASELINE.md)、[DOC_REVIEW_REGISTER](DOC_REVIEW_REGISTER.md)。下一批 AUDIT-02；两份主文档差异已由 AUDIT-02A 核对，全量 Markdown/原 E 未齐，120 项未执行。
 - 当前业务批次 B03.3b（真实 SHA 读取当前 HEAD）；前序 [646b102](https://github.com/liuanasd/mika/commit/646b102f4df5b45be75c9d27947002d6788985e8) B03.3a 的66项独立测试已在 [3d1baa5](https://github.com/liuanasd/mika/commit/3d1baa532f56f198f93fca8d943365ae33f26acd) 实测补齐证据。
 - 本批新增纯 Kotlin 结构化提示词和关闭式门禁骨架，144项实际独立检查PASS；SafetyPolicy 适配与运行时未验证、未接入统一派发。详见 PROGRESS 和本批文档。

@@ -43,7 +43,7 @@ sha256sum "$ARTIFACT_DIR/mika-relay"
 `source_sha | clean_tree | ancestry_exit | artifact_sha/signing_pub_digest | command/exit | evidence IDs | actual QA status | backup/restore proof | approved scope | what changed | what remains blocked`
 
 ## 6. 下一位 AI 的第一个动作
-读取固定源码与本轮 [AUDIT-02A](AUDIT_FINDINGS_02A.md)，核对是否有后继业务修复与新授权。若仅收到交接链接、不具备最终源码签收 SHA，停在预检：不要用旧 v83 或候选分支打包冒充新版本，更不要提前改线上。部署前提供分阶段候选、回滚和验收回执，待明确批准。
+读取固定源码、本轮 [AUDIT-02A](AUDIT_FINDINGS_02A.md)和 [150 项需求追踪](AUDIT_02_TRACE_AND_QA.md)，核对是否有后继业务修复与新授权。若仅收到交接链接、不具备最终源码签收 SHA，停在预检：不要用旧 v83 或候选分支打包冒充新版本，更不要提前改线上。部署前提供分阶段候选、回滚和验收回执，待明确批准。
 
 ## 7. 本轮已提交的接续点（不是最终版本）
 
