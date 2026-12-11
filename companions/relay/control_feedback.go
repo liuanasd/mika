@@ -321,7 +321,12 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		(task_id,status,package_name,target_app_version,error_code,report,stored_at,worker_status) VALUES(?,?,?,?,?,?,?,?)`,
 		task.ID, report.Status, report.Package, report.Version, report.Code, string(raw), c.now().Unix(), workerStatus)
 	if err == nil {
-		_, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=?", finalStatus, task.ID)
+		if finalStatus == stateHuman {
+			_, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=?", finalStatus, task.ID)
+		} else {
+			// In particular, FAILED + code=CANCELLED records a device report, not a Relay timeout or a proven UI tap.
+			_, err = tx.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source='device_terminal_feedback',terminal_at=? WHERE id=?`, finalStatus, c.now().Unix(), task.ID)
+		}
 	}
 	if err != nil || tx.Commit() != nil {
 		controlStorageError(w)

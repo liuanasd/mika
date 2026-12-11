@@ -167,6 +167,15 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = ensureTenantSchema(ctx, db); err != nil {
 		return fail(err)
 	}
+	// Additive, nullable provenance: pre-upgrade terminal rows remain unknown.
+	// Only Relay writes these fields on the same update as the terminal transition.
+	if err = ensureColumn(ctx, db, "control_tasks", "terminal_source",
+		`TEXT CHECK(terminal_source IN ('authenticated_device_state','device_terminal_feedback','relay_queue_expiry','relay_claim_expiry','relay_hold_timeout'))`); err != nil {
+		return fail(err)
+	}
+	if err = ensureColumn(ctx, db, "control_tasks", "terminal_at", "INTEGER CHECK(terminal_at > 0)"); err != nil {
+		return fail(err)
+	}
 	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
 		return fail(err)
 	}

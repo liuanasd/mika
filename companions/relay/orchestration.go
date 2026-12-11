@@ -418,7 +418,7 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 			now.Unix(), id); err != nil {
 			return 0, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED' WHERE id=? AND status=?`, id, stateHuman); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED',terminal_source='relay_hold_timeout',terminal_at=? WHERE id=? AND status=?`, now.Unix(), id, stateHuman); err != nil {
 			return 0, err
 		}
 		payload, _ := json.Marshal(map[string]any{"task_id": id, "reason": "NEED_HUMAN_TIMEOUT"})

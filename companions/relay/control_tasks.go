@@ -50,9 +50,10 @@ type taskReceipt struct {
 }
 
 func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) error {
-	_, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED'
+	_, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED',
+		terminal_source=CASE WHEN status='QUEUED' THEN 'relay_queue_expiry' ELSE 'relay_claim_expiry' END, terminal_at=?
 		WHERE device_id=? AND ((status='QUEUED' AND created_at<?) OR
-		(status IN ('RUNNING','PAUSED_FOR_HUMAN') AND claimed_at<?))`, id, now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix())
+		(status IN ('RUNNING','PAUSED_FOR_HUMAN') AND claimed_at<?))`, now.Unix(), id, now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix())
 	return err
 }
 
@@ -330,7 +331,7 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	ctx := r.Context()
 	_, _ = circuitBreakExpiredHolds(ctx, c.store.db, c.now())
 	var owner, cur, workflowID string
-	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status,workflow_id FROM control_tasks WHERE id=?`, input.TaskID).Scan(&owner, &cur, &workflowID); err != nil {
+	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status,workflow_id FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?`, input.TaskID, identity.id, identity.tenant).Scan(&owner, &cur, &workflowID); err != nil {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 		return
 	}
@@ -340,7 +341,9 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	}
 	if owner == identity.id && input.Status == stateCancelled {
 		// Compare-and-swap: cancellation cannot overwrite a verified receipt, and a late terminal report cannot reopen it.
-		result, err := c.store.db.ExecContext(ctx, `UPDATE control_tasks SET status=? WHERE id=? AND device_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, stateCancelled, input.TaskID, identity.id)
+		// The device credential identifies the ingress, not a person tapping Stop.
+		result, err := c.store.db.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source='authenticated_device_state',terminal_at=?
+			WHERE id=? AND device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, stateCancelled, c.now().Unix(), input.TaskID, identity.id, identity.tenant)
 		if err != nil {
 			controlStorageError(w)
 			return
