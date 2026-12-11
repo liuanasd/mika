@@ -112,6 +112,7 @@ internal class RunPhone(
     val phoneScreen: LazyPhoneScreen,
     val accessedPhone: com.wangzan101.mika.core.screen.uistate.AppAccessScreenPort,
     val privatePhone: com.wangzan101.mika.core.cap.phone.sms.SmsPrivateScreen,
+    val cloudPort: com.wangzan101.mika.cap.phone.a11y.CloudPhoneScreen? = null,
 )
 
 internal class RunRecord(val sink: RunSink, val trace: RunTrace?)

@@ -89,6 +89,7 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
             generalSettingsIntents = if (com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(run.workflow))
                 com.wangzan101.mika.core.cloud.GeneralExploreBoundary.actions(run.workflow) else null,
             observedSettings = run.workflow.observedV2,
+            scopedThirdParty = run.workflow.scopedV3,
             completionPackage = completion.postconditions.packageName,
             completionResourceIds = completion.postconditions.requiredResources +
                 completion.checkpoints.map { it.resourceId },
@@ -122,7 +123,7 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     ).also { accessGuard = it }
     val privatePhone = com.wangzan101.mika.core.cap.phone.sms.SmsPrivateScreen(accessedPhone).also { smsPrivacy = it }
     afterTask = phoneScreen.afterTask
-    return RunPhone(appAccess, metrics, pace, shellUp, states, phoneScreen, accessedPhone, privatePhone)
+    return RunPhone(appAccess, metrics, pace, shellUp, states, phoneScreen, accessedPhone, privatePhone, cloudPort)
 }
 
 /**

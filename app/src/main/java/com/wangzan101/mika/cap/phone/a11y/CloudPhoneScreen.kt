@@ -19,6 +19,8 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.core.agent.AppIntentRouter
 import com.wangzan101.mika.core.cloud.CloudIntentLanding
 import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
+import com.wangzan101.mika.core.cloud.ScopedNodeRef
+import com.wangzan101.mika.core.cloud.ScopedNodeTarget
 import com.wangzan101.mika.core.cloud.CloudIntentWindow
 import com.wangzan101.mika.core.device.access.AppAccessPolicy
 import com.wangzan101.mika.core.screen.uistate.ActionResult
@@ -42,7 +44,14 @@ internal class CloudPhoneScreen(
     private val completionResourceIds: Set<String>,
     private val generalSettingsIntents: Set<String>? = null,
     private val observedSettings: Boolean = false,
+    private val scopedThirdParty: Boolean = false,
 ) : ScreenPort {
+    private val jobs = ScopedJobViews(context)
+    private val recovery by lazy { NativeRecoveryAdapter(context, GeneralExploreBoundary.JOBS,
+        GeneralExploreBoundary.JOBS_SIGNER, ScopedJobViews.VERSION,
+        scopeActive = { scopedThirdParty && allowed == setOf(GeneralExploreBoundary.JOBS) &&
+            appAccess.current().denial(GeneralExploreBoundary.JOBS) == null }) }
+    private var sawTarget = false
     private val service get() = ScreenAccessibility.instance.value
     override val screenMode = "main"
     private data class Frame(val id: String, val generation: Long, val windowId: Int, val read: ScreenRead,
@@ -71,12 +80,32 @@ internal class CloudPhoneScreen(
             (it.isFocused || it.isActive) } == true
 
     private fun allowedPackage(pkg: String?) = pkg != null && pkg != context.packageName && pkg in allowed &&
-        (!general || pkg == GeneralExploreBoundary.SETTINGS) && (!observedSettings || trustedSystemSettings) && appAccess.current().denial(pkg) == null
+        (!general || (!scopedThirdParty && pkg == GeneralExploreBoundary.SETTINGS) ||
+            (scopedThirdParty && allowed == setOf(GeneralExploreBoundary.JOBS) && pkg == GeneralExploreBoundary.JOBS && jobs.installed())) &&
+        (!observedSettings || trustedSystemSettings) && appAccess.current().denial(pkg) == null
+
+    private fun scopedWindow(w: AccessibilityWindowInfo): Boolean = scopedThirdParty &&
+        allowedPackage(w.root?.packageName?.toString()) && w.isFocused && w.isActive &&
+        w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+        service?.windowsOn(Display.DEFAULT_DISPLAY)?.none { other ->
+            other.id != w.id && other.layer >= w.layer && (other.isFocused || other.isActive ||
+                other.type == AccessibilityWindowInfo.TYPE_APPLICATION || other.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                other.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
+        } == true
 
     override suspend fun snapshot(): ScreenSnapshot = read(register = true)
     override suspend fun peek(): ScreenSnapshot = read(register = false)
 
     private suspend fun read(register: Boolean): ScreenSnapshot = withContext(Dispatchers.Main.immediate) {
+        if (scopedThirdParty) {
+            val recoveryState = recovery.beforeRead()
+            if (recoveryState is NativeRecoveryAdapter.Outcome.Stop) {
+                offered = null
+                return@withContext ScreenSnapshot(snapshotId(), foregroundPackage(), emptyList(), 1, 1,
+                    protected = true, captureError = recoveryState.code)
+            }
+            if (recoveryState != NativeRecoveryAdapter.Outcome.Clear) offered = null
+        }
         val win = windows().firstOrNull()
         val metrics = context.resources.displayMetrics
         val area = service?.overlays()?.area()
@@ -87,25 +116,41 @@ internal class CloudPhoneScreen(
         val id = snapshotId()
         if (win == null || !allowedPackage(pkg)) {
             if (register) offered = null
-            return@withContext ScreenSnapshot(id, pkg, emptyList(), width, height, hasWindow = win != null)
+            return@withContext ScreenSnapshot(id, pkg, emptyList(), width, height,
+                hasWindow = win != null && !(scopedThirdParty && !sawTarget))
         }
         val result = ScreenReader.read(listOf(win), width, height)
         val stable = result.topPackage == pkg && generation == ScreenAccessibility.windowGeneration() &&
-            (!observedSettings || actualSettingsWindow(win))
+            (!observedSettings || actualSettingsWindow(win)) && (!scopedThirdParty || scopedWindow(win))
         if (general && (result.passwordField || result.texts.any(GeneralExploreBoundary::isChallenge))) {
             // Detect challenges locally; neither credential values nor challenge content go in model input.
             offered = null
             return@withContext ScreenSnapshot(id, pkg, emptyList(), width, height, protected = true,
                 captureError = if (result.passwordField) "GENERAL_PROTECTED" else "GENERAL_HUMAN_CHALLENGE")
         }
+        if (scopedThirdParty && stable) sawTarget = true
         if (register) offered = if (stable) Frame(id, generation, win.id, result) else null
         val resourceCounts = if (observedSettings && stable) result.entries.groupingBy { it.node.viewIdResourceName }.eachCount() else emptyMap()
         val valueIds = mutableSetOf<String>()
-        val elements = result.entries.map { entry ->
+        val elements = result.entries.mapNotNull { entry ->
             val n = entry.node
             val idName = n.viewIdResourceName
             val el = entry.element.copy(resourceId = idName, className = n.className?.toString())
-            if (!observedSettings) el else {
+            if (scopedThirdParty) {
+                if (!stable || n.windowId != win.id || n.packageName?.toString() != pkg || !n.isVisibleToUser ||
+                    !n.isEnabled || n.isPassword || n.isEditable || n.isCheckable || el.secret || el.editable) return@mapNotNull null
+                val target = jobs.describe(n)
+                if (target == null) {
+                    if (!n.isScrollable || el.className?.substringAfterLast('.') !in GENERAL_SCROLL_CONTAINERS)
+                        return@mapNotNull null
+                    el.copy(name = "", role = "list", clickable = false, resourceId = null, placeholder = null)
+                } else {
+                    if (idName == null) return@mapNotNull null
+                    valueIds += idName
+                    el.copy(name = target.label, role = target.role, resourceId = idName, clickable = true,
+                        editable = false, placeholder = null, semanticNavigation = target.navigation, hint = false)
+                }
+            } else if (!observedSettings) el else {
                 val owned = stable && n.windowId == win.id && n.packageName?.toString() == pkg &&
                     n.isVisibleToUser && n.isEnabled && !n.isEditable && !n.isPassword && !n.isCheckable
                 val nav = if (owned) navigationFor(n) else null
@@ -122,13 +167,14 @@ internal class CloudPhoneScreen(
         val visible = if (!general) elements else if (!stable) emptyList() else elements.asSequence()
             .filterNot { it.secret || it.editable }
             .sortedByDescending { it.resourceId in completionResourceIds || (observedSettings && (it.semanticNavigation || it.resourceId in valueIds)) }
-            .take(48).map { if (observedSettings) it else it.copy(name = if (it.resourceId in completionResourceIds) it.name.take(96) else "",
+            .take(48).map { if (observedSettings || scopedThirdParty) it else it.copy(name = if (it.resourceId in completionResourceIds) it.name.take(96) else "",
                 placeholder = null) }.toList()
         ScreenSnapshot(id, pkg, visible, width, height, changedDuringRead = !stable, hasWindow = true,
             unreadableApp = pkg.takeUnless { result.hasAppWindow },
             trustedSettingsFrame = if (observedSettings && stable && result.hasAppWindow) "${win.id}:$generation:${result.hash}" else null,
-            modelResourceIds = (if (observedSettings) valueIds else completionResourceIds).takeIf {
-                (register || observedSettings) && stable && result.hasAppWindow && !result.passwordField && pkg == completionPackage
+            scopedNativeFrame = scopedThirdParty && stable && result.hasAppWindow,
+            modelResourceIds = (if (observedSettings || scopedThirdParty) valueIds else completionResourceIds).takeIf {
+                (register || observedSettings || scopedThirdParty) && stable && result.hasAppWindow && !result.passwordField && pkg == completionPackage
             }.orEmpty())
     }
 
@@ -196,7 +242,48 @@ internal class CloudPhoneScreen(
         return node?.takeIf { it.refresh() && it.isEnabled && it.isVisibleToUser && it.windowId == win.id }
     }
 
+    private data class LiveScoped(val frame: Frame, val win: AccessibilityWindowInfo, val node: AccessibilityNodeInfo,
+        val target: ScopedJobViews.Target)
+
+    /** Read two independently obtained full-tree fingerprints; a moving/recycled row, ref from
+     * an earlier offer, different focused window, another signer or stale bounds invalidates it. */
+    private fun scopedNode(ref: String, snapshotId: String): LiveScoped? {
+        if (recovery.isStopped()) return null
+        val f = offered?.takeIf { it.id == snapshotId && SystemClock.elapsedRealtime() - it.observedAt in 0..30_000 &&
+            it.generation == ScreenAccessibility.windowGeneration() } ?: return null
+        val win = windows().firstOrNull()?.takeIf { it.id == f.windowId && scopedWindow(it) } ?: return null
+        val old = f.read.entries.singleOrNull { it.element.ref == ref } ?: return null
+        val live = ScreenReader.read(listOf(win), context.resources.displayMetrics.widthPixels, context.resources.displayMetrics.heightPixels)
+        if (live.hash != f.read.hash || live.passwordField || live.texts.any(GeneralExploreBoundary::isChallenge)) return null
+        val fresh = live.entries.singleOrNull { it.node == old.node && it.locator == old.locator } ?: return null
+        val n = fresh.node
+        if (!n.refresh() || !n.isVisibleToUser || !n.isEnabled || n.isEditable || n.isPassword || n.isCheckable ||
+            n.windowId != win.id || n.packageName?.toString() != GeneralExploreBoundary.JOBS ||
+            n.viewIdResourceName != old.locator.resourceId || !scopedWindow(win) ||
+            f.generation != ScreenAccessibility.windowGeneration()) return null
+        val target = jobs.describe(n) ?: return null
+        return LiveScoped(f, win, n, target)
+    }
+
+    suspend fun attestScoped(ref: ScopedNodeRef): ScopedNodeTarget? = withContext(Dispatchers.Main.immediate) {
+        if (!scopedThirdParty) return@withContext null
+        val live = scopedNode(ref.nativeRef, ref.nativeSnapshotId) ?: return@withContext null
+        ScopedNodeTarget(live.node.viewIdResourceName ?: return@withContext null,
+            live.target.role, live.target.category, live.target.navigation)
+    }
+
     override suspend fun tapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (scopedThirdParty) {
+            val live = scopedNode(ref, snapshotId) ?: return@withContext stale
+            // There is deliberately NO actuator for a send/resume/payment/submit/delete proposal.
+            if (!live.target.navigation || live.target.category != null) return@withContext stale
+            val row = jobs.jobRow(live.node) ?: return@withContext stale
+            if (ScreenReader.hash(listOf(live.win)) != live.frame.read.hash ||
+                live.frame.generation != ScreenAccessibility.windowGeneration() || !scopedWindow(live.win) ||
+                jobs.jobRow(live.node) != row) return@withContext stale
+            offered = null
+            return@withContext result(row.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        }
         if (general) {
             if (!observedSettings) return@withContext stale
             val frame = offered?.takeIf { it.id == snapshotId &&
@@ -237,6 +324,21 @@ internal class CloudPhoneScreen(
 
     override suspend fun scroll(ref: String?, snapshotId: String?, down: Boolean): ActionResult = withContext(Dispatchers.Main.immediate) {
         if (general && (ref != null || snapshotId != null)) return@withContext stale
+        if (scopedThirdParty) {
+            // BOSS browsing scrolls only the reviewed native results list; no carousel, picker,
+            // system dialog or anonymous gesture, irrespective of what a remote model requests.
+            val frame = offered ?: return@withContext stale
+            val win = windows().firstOrNull()?.takeIf { scopedWindow(it) && it.id == frame.windowId } ?: return@withContext stale
+            if (SystemClock.elapsedRealtime() - frame.observedAt !in 0..30_000 ||
+                frame.generation != ScreenAccessibility.windowGeneration() || ScreenReader.hash(listOf(win)) != frame.read.hash) return@withContext stale
+            val n = win.root?.findAccessibilityNodeInfosByViewId(GeneralExploreBoundary.JOBS + ":id/rv_list")
+                ?.singleOrNull { it.isVisibleToUser && it.isEnabled && it.isScrollable &&
+                    it.windowId == win.id && it.packageName?.toString() == GeneralExploreBoundary.JOBS &&
+                    !it.isCheckable && !it.isEditable && it.className?.toString()?.endsWith("RecyclerView") == true } ?: return@withContext stale
+            if (!n.refresh() || !scopedWindow(win) || frame.generation != ScreenAccessibility.windowGeneration()) return@withContext stale
+            offered = null
+            return@withContext result(n.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        }
         val target = ref ?: offered?.read?.entries?.firstOrNull { it.element.scrollable }?.element?.ref ?: return@withContext stale
         val node = selected(target, snapshotId) ?: return@withContext stale
         if (general && (node.isEditable || node.isPassword ||
@@ -265,8 +367,10 @@ internal class CloudPhoneScreen(
 
     override suspend fun openApp(packageName: String, cold: Boolean): ActionResult = withContext(Dispatchers.Main.immediate) {
         if (!allowedPackage(packageName) || cold) return@withContext stale
+        if (scopedThirdParty && recovery.beforeRead() != NativeRecoveryAdapter.Outcome.Clear) return@withContext stale
         if (foregroundPackage() == packageName) return@withContext ActionResult.Ok(changed = false)
         val launch = context.packageManager.getLaunchIntentForPackage(packageName) ?: return@withContext unavailable
+        if (scopedThirdParty && launch.component?.packageName != packageName) return@withContext stale
         launch(launch, packageName)
     }
 

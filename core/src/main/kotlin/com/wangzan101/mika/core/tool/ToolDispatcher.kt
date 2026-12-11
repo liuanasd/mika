@@ -435,6 +435,7 @@ class ToolDispatcher internal constructor(
         set(v) { surfaces.captureTargets = v }
 
     /** 运行记录用:模型编号此刻对应的端口编号(界面一侧给的;没有为空)。 */
+    fun strictCloudRef(tool: String, args: JsonObject) = surfaces.strictCloudRef(registry.declared(tool), args)
     fun portRecord(tool: String, args: JsonObject): JsonObject = surfaces.portRecord(registry.declared(tool), args)
 
     /** 等此刻在用的那个地方稳定下来,最多 [timeoutMs];读不到状态也照常返回。 */

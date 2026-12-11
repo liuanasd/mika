@@ -18,6 +18,9 @@ import kotlinx.serialization.json.contentOrNull
 object GeneralExploreBoundary {
     const val ID = "general_explore"
     const val PROFILE = "settings_readonly_v1"
+    const val SCOPED_PROFILE = "read_only_scoped_v3"
+    const val JOBS_SIGNER = "02ae074095c0bc33dbd431355b565a171cb817a5d0152cd7920af0f75f022c2c"
+    const val JOBS = "com.hpbr.bosszhipin"
     const val SETTINGS = "com.android.settings"
     val readActions = setOf("android.settings.SETTINGS", "android.settings.INTERNAL_STORAGE_SETTINGS",
         "android.settings.BATTERY_SAVER_SETTINGS", "android.settings.DEVICE_INFO_SETTINGS")
@@ -108,17 +111,23 @@ object GeneralExploreBoundary {
 
     private fun JsonObject.string(k: String) = (this[k] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
+    fun validRef(ref: String?) = ref != null && navRef.matches(ref)
+    fun validSnapshot(id: String?) = id != null && navSnapshot.matches(id)
+
     fun handoffCategory(call: Part.ToolCall): String? {
-        if (call.name != "phone_observe" || call.argsJson.length > 128) return null
+        if (call.name != "phone_observe" || call.argsJson.length > 256) return null
         val a = runCatching { Json.parseToJsonElement(call.argsJson) as? JsonObject }.getOrNull() ?: return null
-        return a.string("human_action")?.takeIf { a.keys == setOf("human_action") && it in humanCategories }
+        return a.string("human_action")?.takeIf { it in humanCategories && (a.keys == setOf("human_action") ||
+            (a.keys == setOf("human_action", "ref", "snapshotId") && validRef(a.string("ref")) && validSnapshot(a.string("snapshotId")))) }
     }
 
     fun check(w: CloudWorkflow, call: Part.ToolCall, current: ScreenSnapshot?): Verdict {
         val policy = w.executionPolicy
         val denied = Verdict.Deny("GENERAL_ACTION_NOT_ALLOWED")
-        if (w.id != ID || policy?.profile != PROFILE || !policy.valid() || w.scope.allowedPackages != setOf(SETTINGS) ||
-            w.preconditions.targetPackage != SETTINGS || w.completion.postconditions.packageName != SETTINGS ||
+        val target = if (w.scopedV3) JOBS else SETTINGS
+        if (w.id != ID || policy == null || !policy.valid() || w.scope.allowedPackages != setOf(target) ||
+            w.preconditions.targetPackage != target || w.completion.postconditions.packageName != target ||
+            w.scopedV3 && (w.appIntents.isNotEmpty() || !w.inspectionOnly || w.minClient < CloudApi.SCOPED_MIN_VERSION) ||
             w.scope.maxSteps !in 1..15 || w.scope.quotaPerRun !in 1..15) return Verdict.Deny("GENERAL_INVALID_CONTRACT")
         // The legacy tolerant parser turns malformed input into {}. Do not do this on the guarded path.
         if (call.argsJson.length > 8192) return denied
@@ -126,6 +135,7 @@ object GeneralExploreBoundary {
         if (call.name == "phone_observe" && "human_action" in args) {
             // A bounded, non-actuating wire representation of the Relay's request_human_action.
             // This branch must never return Allow, including on a replay or an unknown enum.
+            if (w.scopedV3 != (args.keys == setOf("human_action", "ref", "snapshotId"))) return denied
             val category = handoffCategory(call) ?: return denied
             return if ("forbid_$category" in policy.forbiddenActions) Verdict.Deny("GENERAL_EXPLICITLY_FORBIDDEN")
             else Verdict.ManualOnly
@@ -133,10 +143,10 @@ object GeneralExploreBoundary {
         if (call.name == "phone_observe" && args.keys.any { it.startsWith("evidence_") })
             return if (w.observedV2 && proposedEvidence(call) != null) Verdict.Allow else denied
         val valid = when (call.name) {
-            "phone_tap" -> w.observedV2 && args.keys == setOf("ref", "snapshotId") &&
+            "phone_tap" -> (w.observedV2 || w.scopedV3) && args.keys == setOf("ref", "snapshotId") &&
                 args.string("ref")?.matches(navRef) == true && args.string("snapshotId")?.matches(navSnapshot) == true
-            "phone_launch_app" -> args.keys == setOf("package") && args.string("package") == SETTINGS
-            "phone_open_link" -> args.keys == setOf("package", "action") &&
+            "phone_launch_app" -> args.keys == setOf("package") && args.string("package") == target
+            "phone_open_link" -> !w.scopedV3 && args.keys == setOf("package", "action") &&
                 args.string("package") == SETTINGS && args.string("action") in actions(w)
             "phone_observe", "phone_list_elements" -> args.isEmpty()
             // Only semantic scroll on an Android scrollable container; raw gestures are never allowed.

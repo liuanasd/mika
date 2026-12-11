@@ -107,7 +107,7 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
         }
         if (ref != null) {
             // A cloud Settings navigation can never be relocated, softened to coordinates, or replayed.
-            if (phone && ctx.lastSnapshot?.trustedSettingsFrame != null) {
+            if (phone && (ctx.lastSnapshot?.trustedSettingsFrame != null || ctx.lastSnapshot?.scopedNativeFrame == true)) {
                 val snap = ctx.lastSnapshot ?: return refExpired(Feedback["ref_expired"], "settings_frame_stale")
                 if (input.o.keys != setOf("ref", "snapshotId") || snap.snapshotId != ref.second ||
                     snap.elements.singleOrNull { it.ref == ref.first }?.semanticNavigation != true)

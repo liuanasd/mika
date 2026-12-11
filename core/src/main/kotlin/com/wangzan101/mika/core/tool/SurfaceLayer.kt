@@ -36,6 +36,7 @@ internal interface SurfaceLayer {
     var captureTargets: Boolean
 
     /** 运行记录用:模型编号此刻对应的端口编号;没有为空。 */
+    fun strictCloudRef(tool: AgentTool?, args: JsonObject): com.wangzan101.mika.core.cloud.ScopedNodeRef? = null
     fun portRecord(tool: AgentTool?, args: JsonObject): JsonObject
 
     /** 模型此刻还看得到哪些读取(按编号)。 */

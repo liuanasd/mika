@@ -31,10 +31,12 @@ import kotlinx.serialization.json.doubleOrNull
 
 internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignment: CloudAssignment) {
     val workflow = assignment.workflow
-    val models = CloudStepModels(runtime.api, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2)
+    val models = CloudStepModels(runtime.api, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2 || workflow.scopedV3)
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
     private var cloudPaused = false
+    private var deliveredHold: com.wangzan101.mika.core.cloud.CloudGuardEvent? = null
+    private var scopedDisplayLease: AutoCloseable? = null
     private var reportVersion = "unknown"
     private var completionVersion: String? = null
     private var preflightError = ""
@@ -44,19 +46,24 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
         private set
 
     suspend fun prepare(pm: PackageManager, ph: RunPhone, gate: TaskGate): TaskState.Failed? {
+        if (workflow.scopedV3) scopedDisplayLease = com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay.acquire()
         val localGuard = CloudRunGuard(verifier,
             observe = { ph.privatePhone.peek().takeIf { ph.phoneScreen.acquired } },
             pause = { wait ->
                 val general = com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow)
-                if (general) syncState(true)
+                // Scoped v83 binds the authenticated PAUSED transition to a real held event.
+                // The watcher sends it after the native guard records the pre-action target.
+                if (general && !workflow.scopedV3) syncState(true)
                 gate.pauseForUser(if (general) "任务已暂停，没有执行写操作。请核对当前页面；如非本意请停止。继续后只会重新读屏。"
-                    else "请在当前应用处理需要手动完成的步骤，再点「继续任务」。", wait)
+                    else "请在当前应用处理需要手动完成的步骤，再点「继续任务」。", wait,
+                    onHeld = { if (workflow.scopedV3) syncState(true) })
                 // Held stays published until the guard re-reads the real page. The state watcher
                 // clears PAUSED_FOR_HUMAN only after the next valid Running state, not on click.
                 if (!general) syncState(false)
             },
             manualPause = { runtime.takePauseRequest(assignment.taskId) },
             switchModel = models::useFastForNextRequest,
+            nativeTarget = { ref -> ph.cloudPort?.attestScoped(ref) },
         ).also { guard = it }
         val target = workflow.preconditions.targetPackage
         val info = withContext(Dispatchers.IO) {
@@ -89,10 +96,11 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
 
     suspend fun syncState(paused: Boolean) {
         sync.withLock {
-            if (paused == cloudPaused) return@withLock
+            val receipt = if (workflow.scopedV3 && paused) guard?.currentHold else null
+            if (paused == cloudPaused && (receipt == null || receipt == deliveredHold)) return@withLock
             try {
-                val accepted = withTimeoutOrNull(3_500) { runtime.api.setPaused(assignment.taskId, paused); true }
-                if (accepted == true) cloudPaused = paused
+                val accepted = withTimeoutOrNull(3_500) { runtime.api.setPaused(assignment.taskId, paused, receipt); true }
+                if (accepted == true) { cloudPaused = paused; deliveredHold = receipt }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) { }
@@ -122,6 +130,7 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
     }
 
     fun finish(end: TaskState?) {
+        scopedDisplayLease?.close(); scopedDisplayLease = null
         runtime.finishActive(assignment.taskId)
         val result = verifier.terminal(end is TaskState.Succeeded)
         val status = if (result == CloudOutcome.VERIFIED_DONE && completionVersion == null) CloudOutcome.PARTIAL_DONE else result

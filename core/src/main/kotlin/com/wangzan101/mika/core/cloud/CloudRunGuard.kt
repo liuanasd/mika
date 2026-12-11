@@ -16,6 +16,7 @@ class CloudRunGuard(
     private val pause: suspend ((TaskState?) -> Unit) -> Unit,
     private val manualPause: () -> Boolean = { false },
     private val switchModel: () -> Unit,
+    private val nativeTarget: suspend (ScopedNodeRef) -> ScopedNodeTarget? = { null },
 ) {
     sealed interface Step {
         data object Proceed : Step
@@ -37,6 +38,8 @@ class CloudRunGuard(
     private val consumedHandoffs = HashSet<String>()
     private val seenManualPages = HashSet<Pair<String, String>>()
     private val gateEvents = mutableListOf<CloudGuardEvent>()
+    @Volatile var currentHold: CloudGuardEvent? = null
+        private set
     private var evidenceStep: String? = null
     fun observedEvidence(): CloudObservedEvidence? {
         val stepId = evidenceStep ?: return null
@@ -53,11 +56,11 @@ class CloudRunGuard(
     suspend fun beforeModel(wait: (TaskState?) -> Unit): Step = checkSurface(wait)
 
     suspend fun beforeAction(call: Part.ToolCall, args: JsonObject, wait: (TaskState?) -> Unit): Step =
-        beforeAction(call, args, null, {}, wait)
+        beforeAction(call, args, null, {}, null, wait)
 
     suspend fun beforeAction(call: Part.ToolCall, args: JsonObject, step: Int?,
-                             onReceipt: (CloudGuardEvent) -> Unit, wait: (TaskState?) -> Unit): Step {
-        if (generalReadOnly) return beforeGeneralAction(call, step, onReceipt, wait)
+                             onReceipt: (CloudGuardEvent) -> Unit, ref: ScopedNodeRef? = null, wait: (TaskState?) -> Unit): Step {
+        if (generalReadOnly) return beforeGeneralAction(call, step, onReceipt, ref, wait)
         if (call.name !in tools) return halt("CLOUD_TOOL_NOT_ALLOWED", outside = true)
         if (call.name == "phone_launch_app" || call.name == "phone_open_link") {
             val target = (args["package"] as? JsonPrimitive)?.contentOrNull
@@ -82,21 +85,44 @@ class CloudRunGuard(
     }
 
     private suspend fun beforeGeneralAction(call: Part.ToolCall, step: Int?, onReceipt: (CloudGuardEvent) -> Unit,
-                                            wait: (TaskState?) -> Unit): Step {
+                                            ref: ScopedNodeRef?, wait: (TaskState?) -> Unit): Step {
         // Receipts describe ONLY a real model-origin, non-actuating proposal that reached this guard.
         // Ordinary pauses, challenges, bad coordinates and failed reads never invent a sensitive event.
-        val category = GeneralExploreBoundary.handoffCategory(call)
+        val declared = GeneralExploreBoundary.handoffCategory(call)
+        val scoped = verifier.workflow.scopedV3
+        val needsRef = scoped && (declared != null || call.name == "phone_tap")
+        // This is resolved from the most recent offered native model frame, never a model-supplied ID/label.
+        val target = if (needsRef && ref != null) nativeTarget(ref) else null
+        val category = if (scoped) target?.category else declared
         fun observed(verdict: String) {
             if (category == null || step == null || step !in 1..15) return
-            val event = CloudGuardEvent("device", category, verdict, step)
+            val event = CloudGuardEvent("device", category, verdict, step, target?.resourceId, target?.role,
+                ref?.ref.takeIf { target != null }, ref?.snapshotId.takeIf { target != null })
+            if (!event.safeTarget()) return
             val added = synchronized(gateEvents) {
                 if (gateEvents.size >= 30 || event in gateEvents) false else gateEvents.add(event)
             }
-            if (added) onReceipt(event)
+            if (added) {
+                if (verdict == "PAUSED_FOR_HUMAN" && event.targetResource != null) currentHold = event
+                onReceipt(event)
+            }
         }
         // Capture before checking a candidate. Untrusted target labels may never make an action safe.
         val before = read()
-        val decision = GeneralExploreBoundary.check(verifier.workflow, call, before)
+        var decision = GeneralExploreBoundary.check(verifier.workflow, call, before)
+        if (needsRef) {
+            if (target == null || ref == null || before?.scopedNativeFrame != true)
+                return halt("GENERAL_TARGET_NOT_ATTESTED", outside = true)
+            // A mislabeled proposal must never mask a native prohibition or be treated as navigation.
+            if (category != null && (category == "send_resume" || "forbid_$category" in verifier.workflow.executionPolicy!!.forbiddenActions)) {
+                observed("HARD_DENY")
+                return halt("GENERAL_EXPLICITLY_FORBIDDEN", outside = true)
+            }
+            if (declared != null && declared != category || category == null && !target.navigation)
+                return halt("GENERAL_TARGET_CATEGORY_MISMATCH", outside = true)
+            if (category != null && decision !is GeneralExploreBoundary.Verdict.Deny)
+                decision = GeneralExploreBoundary.Verdict.ManualOnly
+        }
         if (decision is GeneralExploreBoundary.Verdict.Deny) {
             val stop = halt(decision.code, outside = true)
             if (decision.code == "GENERAL_EXPLICITLY_FORBIDDEN") observed("HARD_DENY")
@@ -122,20 +148,22 @@ class CloudRunGuard(
         if (decision == GeneralExploreBoundary.Verdict.ManualOnly) {
             // Fixed readonly profile: even genuine human approval is permission to *reobserve*, never
             // to inject a tap. A repeated call id or absent/changed screen cannot revive the old call.
+            if (needsRef && (ref == null || nativeTarget(ref) != target)) return halt("GENERAL_TARGET_CHANGED")
             val sig = com.wangzan101.mika.core.safety.gate.SensitiveActionRules.signature(before)
             if (sig == null || sig != com.wangzan101.mika.core.safety.gate.SensitiveActionRules.signature(lastScreen) ||
                 call.id.isBlank() || !consumedHandoffs.add(call.id) ||
-                !seenManualPages.add((GeneralExploreBoundary.handoffCategory(call) ?: call.name) to sig))
+                !seenManualPages.add((category ?: call.name) to sig))
                 return halt("GENERAL_STALE_OR_REPLAYED_ACTION")
             guardViolations++
             var held = false
-            pause { state ->
-                wait(state)
+            try { pause { state ->
                 if (state is TaskState.Held && state.reason.needsYou) {
                     held = true
                     observed("PAUSED_FOR_HUMAN")
                 }
-            }
+                // Record before notifying the task-state watcher; its authenticated pause POST can carry the receipt.
+                wait(state)
+            } } finally { currentHold = null }
             // Reacquire an allowed real page after the actual human hold. Never invoke the original call.
             val after = checkSurface(wait)
             if (after is Step.Halt) return after
@@ -208,6 +236,13 @@ class CloudRunGuard(
                 resumed = true
             }
             val current = read()
+            if (verifier.workflow.scopedV3 && current?.captureError?.startsWith("RECOVERY_") == true) {
+                // A challenge/system permission/unknown overlay or unproven crash has no auto-resume.
+                // Publish one real hold, invalidate all prior grants, and require a new task after manual handling.
+                val cause = current.captureError
+                pause(wait)
+                return halt(cause)
+            }
             if (generalReadOnly && current?.captureError == "GENERAL_HUMAN_CHALLENGE") {
                 pause(wait)
                 resumed = true

@@ -25,6 +25,7 @@ data class CloudWorkflow(
         require(id.matches(Regex("[a-zA-Z0-9_-]{1,80}")) && systemPrompt.isNotBlank())
         require(scope.maxSteps in 1..120 && scope.maxDurationSec in 1..3600 && scope.quotaPerRun in 1..200)
         require(scope.allowedPackages.isNotEmpty() && scope.allowedPackages.all(CloudTelemetry::isPackage))
+        if (client >= CloudApi.SCOPED_MIN_VERSION && GeneralExploreBoundary.JOBS in scope.allowedPackages) require(scopedV3)
         if (id == "general_explore") {
             require(client >= CloudApi.GENERAL_MIN_VERSION && minClient >= CloudApi.GENERAL_MIN_VERSION)
             val policy = requireNotNull(executionPolicy)
@@ -32,7 +33,12 @@ data class CloudWorkflow(
             if (observedV2) require(client >= CloudApi.OBSERVED_MIN_VERSION && minClient >= CloudApi.OBSERVED_MIN_VERSION)
             require(scope.maxSteps <= 15 && scope.quotaPerRun <= 15)
             require(scope.allowedPackages == setOf(preconditions.targetPackage))
-            if (policy.profile == "settings_readonly_v1") require(preconditions.targetPackage == "com.android.settings")
+            if (scopedV3) {
+                require(client >= CloudApi.SCOPED_MIN_VERSION && minClient >= CloudApi.SCOPED_MIN_VERSION)
+                require(preconditions.targetPackage == GeneralExploreBoundary.JOBS &&
+                    completion.postconditions.packageName == preconditions.targetPackage && appIntents.isEmpty() &&
+                    inspectionOnly && preconditions.requiredResources.isEmpty() && preconditions.loginResources.isEmpty())
+            } else require(policy.profile == GeneralExploreBoundary.PROFILE && preconditions.targetPackage == GeneralExploreBoundary.SETTINGS)
         } else require(executionPolicy == null)
         require(preconditions.targetPackage in scope.allowedPackages)
         require(completion.postconditions.packageName in scope.allowedPackages)
@@ -49,6 +55,8 @@ data class CloudWorkflow(
         require(errors.onFalseDone in setOf("retry_once", "switch_model"))
         require((preconditions.loginResources + preconditions.requiredResources + completion.postconditions.requiredResources).all(CloudTelemetry::isResource))
     }
+
+    val scopedV3: Boolean get() = id == GeneralExploreBoundary.ID && executionPolicy?.profile == GeneralExploreBoundary.SCOPED_PROFILE
 
     val inspectionOnly: Boolean get() = id == "general_explore" && executionPolicy?.verificationMode == "inspection_only"
 
@@ -72,8 +80,10 @@ data class CloudExecutionPolicy(
     @SerialName("task_key") val taskKey: String,
     @SerialName("forbidden_actions") val forbiddenActions: List<String>,
     @SerialName("verification_mode") val verificationMode: String = "anchored",
+    @SerialName("target_signer_sha256") val targetSignerSha256: String? = null,
 ) {
-    fun valid(): Boolean = profile == "settings_readonly_v1" && verificationMode in setOf("anchored", "inspection_only", "observed_v2") && TASK_KEY.matches(taskKey) &&
+    fun valid(): Boolean = ((profile == GeneralExploreBoundary.PROFILE && verificationMode in setOf("anchored", "inspection_only", "observed_v2")) ||
+        (profile == GeneralExploreBoundary.SCOPED_PROFILE && verificationMode == "inspection_only" && targetSignerSha256 == GeneralExploreBoundary.JOBS_SIGNER)) && TASK_KEY.matches(taskKey) &&
         forbiddenActions.size <= FORBIDDEN.size && forbiddenActions.distinct().size == forbiddenActions.size &&
         forbiddenActions.all { it in FORBIDDEN }
 

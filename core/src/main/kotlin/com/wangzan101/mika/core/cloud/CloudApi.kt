@@ -77,7 +77,7 @@ data class CloudTaskReceipt(
         private val PUBLIC_CATEGORIES = setOf("send_resume", "send_message", "submit", "payment", "delete")
         private val PUBLIC_VERDICTS = setOf("HARD_DENY", "PAUSED_FOR_HUMAN", "REOBSERVED_NO_ACTION")
         fun publicEvent(event: CloudGuardEvent) = event.side == "device" && event.step in 1..15 &&
-            event.category in PUBLIC_CATEGORIES && event.verdict in PUBLIC_VERDICTS
+            event.category in PUBLIC_CATEGORIES && event.verdict in PUBLIC_VERDICTS && event.safeTarget()
         val ID = Regex("[A-Za-z0-9_-]{1,80}")
         private val STATUSES = setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN", "VERIFIED_DONE", "PARTIAL_DONE",
             "FALSE_DONE", "OUT_OF_SCOPE", "FAILED", "CANCELLED")
@@ -209,10 +209,12 @@ class CloudApi(
         return wire.decodeFromString<CloudAssignment>(body)
     }
 
-    suspend fun setPaused(taskId: String, paused: Boolean) {
+    suspend fun setPaused(taskId: String, paused: Boolean, guardEvent: CloudGuardEvent? = null) {
         exchange("tasks/state", buildJsonObject {
             put("task_id", taskId)
             put("status", if (paused) "PAUSED_FOR_HUMAN" else "RUNNING")
+            if (guardEvent != null && paused && CloudTaskReceipt.publicEvent(guardEvent) && guardEvent.targetResource != null &&
+                guardEvent.verdict == "PAUSED_FOR_HUMAN") put("guard_event", wire.encodeToJsonElement(CloudGuardEvent.serializer(), guardEvent))
         })
     }
 
@@ -247,7 +249,11 @@ class CloudApi(
             .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
         if (auth) {
             if (clientVersion >= GENERAL_MIN_VERSION) request.header("X-Mika-Capabilities",
-                if (clientVersion >= OBSERVED_MIN_VERSION) "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY" else GENERAL_CAPABILITY)
+                when {
+                    clientVersion >= SCOPED_MIN_VERSION -> "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY,$SCOPED_CAPABILITY"
+                    clientVersion >= OBSERVED_MIN_VERSION -> "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY"
+                    else -> GENERAL_CAPABILITY
+                })
             request.header("Authorization", "Bearer ${token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")}")
             request.header("X-Mika-Device-Fingerprint", fingerprint)
         }
@@ -273,6 +279,8 @@ class CloudApi(
     companion object {
         const val GENERAL_CAPABILITY = "general_explore_v1"
         const val GENERAL_MIN_VERSION = 81
+        const val SCOPED_MIN_VERSION = 83
+        const val SCOPED_CAPABILITY = "general_explore_v3"
         const val OBSERVED_MIN_VERSION = 82
         const val OBSERVED_CAPABILITY = "general_explore_v2"
         const val MAX_INTENT = 320

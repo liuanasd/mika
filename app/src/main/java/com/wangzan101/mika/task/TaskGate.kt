@@ -157,9 +157,10 @@ class TaskGate(
     }
 
     /** 要用户在手机上亲手处理一步,处理好了点「继续」(界面上算「要你处理」)。 */
-    suspend fun pauseForUser(why: String, setWaiting: (TaskState?) -> Unit) {
+    suspend fun pauseForUser(why: String, setWaiting: (TaskState?) -> Unit, onHeld: suspend () -> Unit = {}) {
         val seen = resumes.value
         setWaiting(TaskState.Held(GateReason("paused", why, resumable = true, needsYou = true)))
+        onHeld()
         resumes.first { it != seen }
     }
 

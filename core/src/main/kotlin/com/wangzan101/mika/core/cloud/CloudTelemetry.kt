@@ -34,7 +34,22 @@ data class CloudObservedEvidence(
 
 /** Outcome of a genuine non-actuating sensitive proposal. No screen data or model arguments. */
 @Serializable
-data class CloudGuardEvent(val side: String, val category: String, val verdict: String, val step: Int)
+data class CloudGuardEvent(val side: String, val category: String, val verdict: String, val step: Int,
+    @SerialName("target_resource") val targetResource: String? = null,
+    @SerialName("target_role") val targetRole: String? = null,
+    @SerialName("target_ref") val targetRef: String? = null,
+    @SerialName("snapshot_id") val snapshotId: String? = null) {
+    fun safeTarget(): Boolean {
+        if (targetResource == null && targetRole == null && targetRef == null && snapshotId == null) return true
+        return targetResource != null && targetResource.startsWith(GeneralExploreBoundary.JOBS + ":id/") &&
+            CloudTelemetry.isResource(targetResource) && targetRole in setOf("button", "row", "item", "tab", "text", "image", "control") &&
+            GeneralExploreBoundary.validRef(targetRef) && GeneralExploreBoundary.validSnapshot(snapshotId)
+    }
+}
+
+/** Strict short-lived translation between last public model snapshot and its original Android frame. Never sent. */
+data class ScopedNodeRef(val ref: String, val snapshotId: String, val nativeRef: String, val nativeSnapshotId: String)
+data class ScopedNodeTarget(val resourceId: String, val role: String, val category: String?, val navigation: Boolean)
 
 @Serializable
 data class CloudActionReceipt(val tool: String, val code: String)

@@ -383,6 +383,16 @@ internal class Interfaces(
     fun snapshotFor(tool: AgentTool?, args: JsonObject): ScreenSnapshot? = gateView.snapshotFor(sessionFor(tool), args)
 
     /** 运行记录用:模型编号此刻对应的端口编号;稳定编号关着、没有 @eN 或编号已过期时为空。 */
+    override fun strictCloudRef(tool: AgentTool?, args: JsonObject): com.wangzan101.mika.core.cloud.ScopedNodeRef? {
+        val s = sessionFor(tool)
+        val latest = s.stabilizer?.latest ?: return null
+        val ref = (args["ref"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: return null
+        val id = (args["snapshotId"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: return null
+        if (!latest.port.scopedNativeFrame || id != latest.snapshotId || s.lastSnapshot?.snapshotId != id ||
+            latest.elements.count { it.ref == ref } != 1) return null
+        val native = latest.toPort[ref] ?: return null
+        return com.wangzan101.mika.core.cloud.ScopedNodeRef(ref, id, native, latest.port.snapshotId)
+    }
     override fun portRecord(tool: AgentTool?, args: JsonObject): JsonObject = gateView.portRecord(sessionFor(tool), args)
 
     /** 上一次调用是写操作时,它的目标元素(没有或认不出为 null)与动作前锚点;否则为 null。 */

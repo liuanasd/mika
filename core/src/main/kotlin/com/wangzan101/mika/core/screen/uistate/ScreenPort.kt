@@ -100,6 +100,8 @@ data class ScreenSnapshot(
     val modelResourceIds: Set<String> = emptySet(),
     /** Local-only stability identity for an observed trusted platform Settings window; never serialized. */
     val trustedSettingsFrame: String? = null,
+    /** Locally derived flag, not a wire capability or reusable click approval. */
+    val scopedNativeFrame: Boolean = false,
 )
 
 /**
