@@ -47,6 +47,29 @@ data class CloudAssignment(
     val status: String = "",
 )
 
+/** The legacy claim endpoint is not a v2 transport. Validate before creating any execution ticket. */
+internal fun decodeLegacyClaim(body: String): CloudAssignment {
+    val invalid = "INVALID_CLAIM_PROJECTION"
+    val wire = CloudWorkflow.wire
+    val root = try {
+        wire.parseToJsonElement(body) as? JsonObject
+    } catch (_: IllegalArgumentException) {
+        null
+    } ?: throw IllegalArgumentException(invalid)
+
+    // Keep unrelated additive v1 fields forward-compatible without accepting a v2 envelope.
+    require("protocol_major" !in root && "protocol_minor" !in root) { invalid }
+    val claim = try {
+        wire.decodeFromJsonElement(CloudAssignment.serializer(), root)
+    } catch (_: IllegalArgumentException) {
+        throw IllegalArgumentException(invalid)
+    }
+    require(CloudTaskReceipt.ID.matches(claim.taskId) && claim.status == "RUNNING") { invalid }
+    require("workflow_id" !in root || root["workflow_id"] == JsonPrimitive(claim.workflow.id)) { invalid }
+    require("workflow_version" !in root || root["workflow_version"] == JsonPrimitive(claim.workflow.version)) { invalid }
+    return claim
+}
+
 /** Strictly the public task projection: never carry the input, prompt, token or feedback body into device history. */
 @Serializable
 data class CloudTaskReceipt(
@@ -206,7 +229,7 @@ class CloudApi(
 
     suspend fun claim(requestId: String): CloudAssignment? {
         val body = exchange("tasks/claim", buildJsonObject { put("request_id", requestId) }) ?: return null
-        return wire.decodeFromString<CloudAssignment>(body)
+        return decodeLegacyClaim(body)
     }
 
     suspend fun setPaused(taskId: String, paused: Boolean, guardEvent: CloudGuardEvent? = null) {

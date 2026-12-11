@@ -5,6 +5,7 @@
 最新文档入口：[交付总索引](DOCUMENTATION_CLOSEOUT.md)。原 E 缺件已按用户指示用 [新编 E-v2](APPENDIX_E_V2_CLOUD_REDESIGN.md)补充设计；原件历史对照未关闭，不要求再凭空复原。无新增代码、测试或部署。
 
 ## 当前检查点
+- M1 第一个源码候选：[v1 领取投影拒绝错配](P0_LEGACY_CLAIM_PROJECTION.md)，按收到的有效状态、任务格式及出现时的外层工作流字段收紧；不启用 v2。新增回归未运行，完整编译仍按最终集中执行。下一项：设备身份代次围栏与入口检查。
 - 原始快照：0a6c8d77580945da497fa43308f9a59312000abf（0.6.3/83），保持不变。
 - 本轮源码候选 `1b08822ab890d01dfbca7eb07071a902a6c76425`：旧提示词永久禁止资金等敏感动作，明确本期第三方写关闭，并增加一条定向回归；未接通真实执行门禁，测试未跑。此前 B03.3b 候选保持，后续纯文档提交见 Git HEAD。
 - B00：CODE_COMMITTED / ANDROID_BUILD_NOT_RUN / DEVICE_NOT_RUN。7文件：ApkIntegrity、ApkUpdater、AutomaticUpdates、UpdateDownloadControls、两个语言资源、ApkReleaseIdentityTest。之前聊天报告独立 Kotlin 核心逻辑15项测试通过，本轮未重跑、未取得原始输出，不计正式 Android/QA 验收。缺少真实编译、升级迁移、在途任务停止、签名/版本和元数据新鲜性等验证；归 B09。
