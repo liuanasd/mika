@@ -8,7 +8,6 @@ import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
 import com.wangzan101.mika.core.safety.gate.PendingAction
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -19,33 +18,29 @@ import kotlinx.coroutines.flow.update
  * 1. 手机操作助手不可用 → 暂停,等它恢复且用户点「继续」;
  * 2. 任务被挪到主屏(用户在主屏打开了这个 App)→ 暂停,用户点「继续」后才把它挪回虚拟屏;
  *    Mika 不自己判断用户是否用完,避免在用户眼前把 App 抽走;
- * 3. 屏幕熄灭或锁屏 → 定时任务及另行授权的微信任务尝试唤醒/解锁，其他任务等待解锁；亮屏并解锁后自动继续。
+ * 3. 屏幕熄灭或锁屏 → 所有手机任务等待用户手动解锁；不调用解锁辅助，恢复后必须重观。
  * 这三条只在这一步用的是手机(phone 为 true)时才查:网页、沙箱上的步骤不需要助手,不会被挪到主屏,
  * 也不碰主屏(网页在 App 自己的私有虚拟屏上),熄屏、锁屏时照常开始和继续。
  * 另外,用户在浏览器页上亲手摸了借给任务的页面([onUserOnPage])→ 不论哪种屏都先停下,用户点「继续」再接着做。
  * 不碰界面的步骤(模型推理、读屏)不经过这里,照常进行。
  */
+@Suppress("UNUSED_PARAMETER")
 class TaskGate(
     private val locked: StateFlow<Boolean>,
     private val shellAvailable: StateFlow<Boolean>,
     /** 写操作前同步重读系统锁屏状态，避免熄屏广播尚未处理时放行。 */
     private val refreshLocked: (() -> Unit)? = null,
-    /** 无人值守任务遇到锁屏时调用;返回解锁状态,返回前必须按系统状态刷新 [locked]。 */
-    private val unattendedUnlock: (suspend () -> String)? = null,
-    private val unlockFailureMessage: () -> String = { tr(R.string.trigger_unlock_failed) },
-    /** 本地授权(本机存着的解锁授权)的任务:解锁失败后允许转为等用户手动解锁,而不是失败收尾。 */
-    private val recoverUnlockFailure: () -> Boolean = { false },
-    /** 转为等用户手动解锁时告知一句(带不含凭据的状态码),好发提醒。 */
-    private val onRecoveryFailure: (String) -> Unit = {},
-    /** 定时任务开跑时遇到锁屏故障，可以继续等本人解锁，不丢弃已经认领的时段。 */
-    private val waitForUserAtStart: Boolean = false,
+    // Legacy named parameters retained for source compatibility only. Never invoked.
+    unattendedUnlock: (suspend () -> String)? = null,
+    unlockFailureMessage: () -> String = { tr(R.string.trigger_unlock_failed) },
+    recoverUnlockFailure: () -> Boolean = { false },
+    onRecoveryFailure: (String) -> Unit = {},
+    waitForUserAtStart: Boolean = false,
     private val moveBack: suspend () -> Boolean,
 ) {
     private val movedAway = MutableStateFlow(false)
     private val userOnPage = MutableStateFlow(false)
     private val resumes = MutableStateFlow(0)
-    /** 任务是否已经至少做过一步(关卡放通过一次):开局那次解锁不算「中途锁屏」。 */
-    private var hasPassed = false
     /** 发现被挪走那一刻的点击计数:之后点的「继续」都算数,哪怕 Agent 还没走到 gate。 */
     @Volatile private var resumesAtMove = 0
 
@@ -100,11 +95,10 @@ class TaskGate(
     }
 
     /**
-     * 返回 true 表示这次等待期间发生过锁屏周期(任务已开始之后):调用方据此作废按旧屏幕准备好的动作,
-     * 先重读现在的屏幕。开局的第一次解锁不算。
+     * 返回 true 表示等待过系统解锁（包括首次等待）；调用方必须作废旧动作并重读屏幕。
      */
     suspend fun pass(phone: () -> Boolean = { true }, setWaiting: (TaskState?) -> Unit): Boolean {
-        var recoveredMidRun = false
+        var needsReobservation = false
         while (true) {
             refreshLocked?.invoke()
             val onPhone = phone()
@@ -116,10 +110,26 @@ class TaskGate(
                 onPhone && !shellAvailable.value -> {
                     pauseUntilResume(SHELL_DOWN, setWaiting)
                 }
+                onPhone && locked.value -> {
+                    // Every observed lock cycle invalidates a prepared screen action, including the first.
+                    needsReobservation = true
+                    setWaiting(TaskState.Held(LOCKED))
+                    locked.first { !it }
+                }
                 onPhone && movedAway.value -> {
                     pauseUntilResume(MOVED_AWAY, setWaiting, seen = resumesAtMove)
                     try {
-                        while (shellAvailable.value && !moveBack()) pauseUntilResume(MOVE_BACK_FAILED, setWaiting)
+                        while (shellAvailable.value) {
+                            refreshLocked?.invoke()
+                            if (locked.value) {
+                                needsReobservation = true
+                                setWaiting(TaskState.Held(LOCKED))
+                                locked.first { !it }
+                                continue
+                            }
+                            if (moveBack()) break
+                            pauseUntilResume(MOVE_BACK_FAILED, setWaiting)
+                        }
                     } catch (e: TargetAppRestoreFailed) {
                         movedAway.value = false
                         setWaiting(null)
@@ -127,30 +137,9 @@ class TaskGate(
                     }
                     if (shellAvailable.value) movedAway.value = false
                 }
-                onPhone && locked.value -> {
-                    recoveredMidRun = recoveredMidRun || hasPassed
-                    setWaiting(TaskState.Held(LOCKED))
-                    if (unattendedUnlock == null) {
-                        locked.first { !it }
-                    } else {
-                        val status = try { unattendedUnlock.invoke() }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { refreshLocked?.invoke(); "internal_error" }
-                        // 只认刷新后的系统状态。允许恢复时留在原任务，等系统确认本人已解锁。
-                        if (locked.value) {
-                            // 已开始的本地授权任务不杀、也不重复注入凭据:转为等用户手动解锁
-                            if ((!hasPassed && !waitForUserAtStart) || !recoverUnlockFailure()) {
-                                throw UnattendedLockException(unlockFailureMessage(), status)
-                            }
-                            onRecoveryFailure(status)
-                            locked.first { !it }
-                        }
-                    }
-                }
                 else -> {
-                    hasPassed = true
                     setWaiting(null)
-                    return recoveredMidRun
+                    return needsReobservation
                 }
             }
         }

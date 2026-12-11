@@ -342,65 +342,8 @@ internal suspend fun TaskRun.moveBackTarget(ph: RunPhone, fromMainOnly: Boolean 
 internal suspend fun TaskRun.assembleGate(ph: RunPhone): TaskGate {
     val shellUp = ph.shellUp
     val states = ph.states
-    val app = service.application as MikaApp
-    // 微信只使用当前绑定会话的独立授权；仍保留 Channel 来源及原有确认/接管规则。
-    // 界面任务跟着本机开关走、电脑任务跟着远程开关走(判定每次重查);定时任务远程/本机两个开关任一即可。
-    val unlockAuthorized = taskUnlockAuthorization(provenance.origin, channelPeer,
-        localUnlockEnabled = { app.deviceAccess.settings.localEnabled },
-        remoteUnlockEnabled = { app.deviceAccess.settings.enabled }) { peer ->
-        app.wechat.store.canUnlock(peer)
-    }
-    // 本机任务(界面/定时)在本机开关开着时走本机分流;远程来源永远走远程分流
-    fun useLocalUnlock() = (provenance.origin == RunOrigin.Ui || provenance.origin == RunOrigin.Trigger) &&
-        app.deviceAccess.settings.localEnabled
-    var unlockWasLocal = false
-    val taskGate = TaskGate(states.locked, shellUp,
-        refreshLocked = states::refresh,
-        unattendedUnlock = unlockAuthorized?.let { authorized ->
-            {
-                // 回锁走无障碍的全局动作、守卫走通知;两样都不在就立不住「锁回去」的义务,不去解锁。
-                // 熄屏一夜后无障碍服务可能正断开重连或在自动修复:和接手机时同一个有界等待,等不到照旧不解锁
-                if (AccessibilityRepair.awaitService(ScreenAccessibility.instance,
-                        phoneServices.recovery.accessibilityRepair.phase, A11Y_WAIT_MS) == null) {
-                    states.refresh()
-                    "accessibility_unavailable"
-                } else if (!service.startUnlockGuard()) {
-                    states.refresh()
-                    "notification_unavailable"
-                } else {
-                    unlockWasLocal = useLocalUnlock()
-                    val result = try {
-                        if (unlockWasLocal) app.deviceAccess.access.unlockLocal(authorized)
-                        else app.deviceAccess.access.unlock(authorized)
-                    } catch (e: CancellationException) {
-                        // 取消后系统仍可能完成已注入的输入:换常驻警告,提醒用户检查锁屏
-                        service.notifyRelockFailed()
-                        throw e
-                    } catch (e: Exception) {
-                        service.notifyRelockFailed()
-                        throw e
-                    }
-                    // 真的解开了才挂上回锁义务;本来就没锁(用户在用)的,摘掉刚挂的守卫
-                    if (result.performedUnlock) service.noteTaskUnlock() else service.clearUnlockGuardIfSafe()
-                    states.refresh()
-                    Log.i(TAG, "${provenance.origin} unlock finished: ${result.status}")
-                    result.status
-                }
-            }
-        },
-        // 本地授权(本机存着的授权)的任务解锁失败后不杀:转为等用户手动解锁
-        recoverUnlockFailure = { unlockAuthorized != null },
-        waitForUserAtStart = provenance.origin == RunOrigin.Trigger,
-        onRecoveryFailure = { status -> service.notifyUnlockRecoveryNeeded(conversationId, status) },
-        unlockFailureMessage = {
-            tr(when {
-                provenance.origin == RunOrigin.Channel -> R.string.wechat_unlock_failed
-                // 界面任务只有本机分流;定时任务按这次实际走的分流给指引
-                provenance.origin == RunOrigin.Ui || unlockWasLocal -> R.string.device_local_unlock_failed
-                else -> R.string.trigger_unlock_failed
-            })
-        },
-    ) {
+    // No automatic unlock callback is installed. TaskGate waits for real system state.
+    val taskGate = TaskGate(states.locked, shellUp, refreshLocked = states::refresh) {
         moveBackTarget(ph)
     }
     gate = taskGate

@@ -6,7 +6,7 @@ import java.security.MessageDigest
 import java.util.UUID
 
 enum class SensitiveReason(val humanOnly: Boolean = false) {
-    PAYMENT(true), CREDENTIAL(true), PROTECTED_SCREEN(true), DESTRUCTIVE, ACCOUNT_SECURITY, OUTBOUND_BULK,
+    PAYMENT(true), CREDENTIAL(true), PROTECTED_SCREEN(true), DESTRUCTIVE(true), ACCOUNT_SECURITY(true), OUTBOUND_BULK(true),
 }
 enum class PendingActionStatus { AWAITING_HUMAN, CLAIMED, REOBSERVE, CANCELLED }
 enum class HumanRelease { APPROVE_ORIGINAL, HANDLED_OR_REOBSERVE, DENIED, UNAVAILABLE }
@@ -52,19 +52,19 @@ class SensitiveActionGate(
         return action
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun resolve(action: PendingAction, release: HumanRelease, currentSig: String?): GateResolution {
         require(action.runId == runId)
         val state = when {
             now() >= action.expiresAt || release == HumanRelease.DENIED || release == HumanRelease.UNAVAILABLE ->
                 PendingActionStatus.CANCELLED
-            release == HumanRelease.APPROVE_ORIGINAL && !action.reason.humanOnly &&
-                action.beforeSig != null && action.beforeSig == currentSig -> PendingActionStatus.CLAIMED
+            // No classified sensitive action can execute the original frozen call.
             else -> PendingActionStatus.REOBSERVE
         }
         if (!store.putIf(action.id, PendingActionStatus.AWAITING_HUMAN, action.copy(status = state)))
             return GateResolution.UNAVAILABLE
         return when (state) {
-            PendingActionStatus.CLAIMED -> GateResolution.EXECUTE_ONCE
+            PendingActionStatus.CLAIMED -> GateResolution.UNAVAILABLE // Historical state only.
             PendingActionStatus.REOBSERVE -> GateResolution.REOBSERVE
             PendingActionStatus.CANCELLED -> if (release == HumanRelease.UNAVAILABLE && now() < action.expiresAt)
                 GateResolution.UNAVAILABLE else GateResolution.CANCELLED
@@ -74,8 +74,8 @@ class SensitiveActionGate(
 
     val journalsActions: Boolean get() = journal != null
 
-    suspend fun claimJournal(kind: SensitiveReason, pageSig: String, target: String): String? =
-        journal?.claim(runId, kind, digest("sensitive:v1:${kind.name}:$pageSig:${target.length}:$target"))
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun claimJournal(kind: SensitiveReason, pageSig: String, target: String): String? = null
 
     suspend fun markOutcomeUnknown(key: String) {
         journal?.markOutcomeUnknown(runId, key)

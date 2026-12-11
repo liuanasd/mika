@@ -14,19 +14,16 @@ internal class McpDeviceTools(private val device: DeviceAccess) {
         put("required", buildJsonArray {}); put("additionalProperties", false)
     }
     val tools = listOf(
-        McpTaskTools.Tool(STATE, "Read phone screen/lock state and whether local remote-unlock permission is enabled. No credentials are returned.", schema, true),
-        McpTaskTools.Tool(WAKE, "Wake the main phone screen. Requires the phone's remote wake/unlock setting. Does not unlock it.", schema, false),
-        McpTaskTools.Tool(UNLOCK, "Wake and unlock the phone using only permission and credentials configured locally on the phone. " +
-            "Call before mika_run_task, or when a task is paused because the phone is locked. A failed credential attempt blocks further attempts until reconfigured on the phone. " +
-            "Cannot approve payments or bypass authentication.", schema, false),
+        McpTaskTools.Tool(STATE, "Read phone screen and lock state. Automated unlock is disabled.", schema, true),
+        McpTaskTools.Tool(WAKE, "Wake the main phone screen with the existing remote wake permission. Does not unlock it.", schema, false),
     )
 
     suspend fun call(name: String, args: JsonObject): JsonObject {
-        if (args.isNotEmpty()) throw McpTaskTools.ToolError("Device tools accept no arguments; configure credentials on the phone.")
+        if (args.isNotEmpty()) throw McpTaskTools.ToolError("Device tools accept no arguments; unlock the phone manually.")
         val r = when (name) {
             STATE -> device.state()
             WAKE -> device.wake()
-            UNLOCK -> device.unlock()
+            UNLOCK -> throw McpTaskTools.ToolError("Automatic device unlock is prohibited. Unlock the phone manually.")
             else -> throw McpTaskTools.ToolError("Unknown tool: $name")
         }
         return r.toJson()

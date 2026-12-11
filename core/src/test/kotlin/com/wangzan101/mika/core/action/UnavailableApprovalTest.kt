@@ -64,12 +64,12 @@ class UnavailableApprovalTest {
         assertTrue(result is ActionOutcome.Refused)
         val refusal = result as ActionOutcome.Refused
         assertEquals("approval_unavailable", refusal.code)
-        assertEquals("确认支付", refusal.hit?.matched)
+        assertEquals("PAYMENT", refusal.hit?.matched)
         assertEquals(refusal.content, reported)
         assertEquals("approval_unavailable", reported!!["error"]!!.jsonPrimitive.content)
         assertEquals("false", reported!!["executed"]!!.jsonPrimitive.content)
         assertEquals(0, screen.taps)
-        assertEquals(1, events.filterIsInstance<RunEvent.Approval>().size)
+        assertEquals(0, events.filterIsInstance<RunEvent.Approval>().size)
         assertEquals(1, events.filterIsInstance<RunEvent.ToolResult>().size)
     }
 

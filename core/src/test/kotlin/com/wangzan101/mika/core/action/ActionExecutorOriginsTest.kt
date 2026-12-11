@@ -40,8 +40,8 @@ class ActionExecutorOriginsTest(private val label: String, private val action: I
     private val events = mutableListOf<RunEvent>()
     private val sink = object : RunSink { override fun event(e: RunEvent) { events += e } }
 
-    private suspend fun setup(): Pair<OneButton, ActionExecutor> {
-        val screen = OneButton(label)
+    private suspend fun setup(button: String = label): Pair<OneButton, ActionExecutor> {
+        val screen = OneButton(button)
         val tools = toolDispatcher(screen)
         tools.execute(Part.ToolCall("o", "phone_observe", "{}"))
         return screen to ActionExecutor(tools, OperationGuards(), ConfirmationGate(), gate = {}, recorder = ActionRecorder(sink))
@@ -51,20 +51,17 @@ class ActionExecutorOriginsTest(private val label: String, private val action: I
         val (screen, executor) = setup()
         val out = executor.run(Part.ToolCall("c1", "phone_tap", """{"ref":"@e1","snapshotId":"s1"}"""), origin)
         out as ActionOutcome.Refused
-        assertEquals("confirmation_required", out.code)
-        assertEquals(action, out.hit?.action)
-        assertEquals(label, out.hit?.matched)
-        assertTrue("没有执行", screen.taps.isEmpty())
-        val confirmations = events.filterIsInstance<RunEvent.Confirmation>().map { it.copy(atMs = 0) }
-        assertEquals(listOf(RunEvent.Confirmation(0, action.name, label, null, null, "required")), confirmations)
-        // 没执行的动作不记成执行结果;模型单步的拦下说明本身就是交给模型的结果,照常记一条
+        assertEquals("approval_unavailable", out.code)
+        assertEquals("PAYMENT", out.hit?.matched)
+        assertTrue("no action dispatched", screen.taps.isEmpty())
+        assertTrue(events.none { it is RunEvent.Confirmation })
         val results = events.filterIsInstance<RunEvent.ToolResult>()
-        assertTrue(results.all { it.changed == null && it.callId == "c1" && "confirmation_required" in it.resultJson })
+        assertTrue(results.all { it.changed == null && it.callId == "c1" && "approval_unavailable" in it.resultJson })
         assertEquals(if (origin.policy.recordsRefusal) 1 else 0, results.size)
     }
 
     @Test fun ordinaryActionRunsAndIsRecordedTheSameWay() = runTest {
-        val (screen, executor) = setup()
+        val (screen, executor) = setup("Open item")
         val out = executor.run(Part.ToolCall("c2", "phone_tap", """{"ref":"@e2","snapshotId":"s1"}"""), origin)
         assertTrue("$out", out is ActionOutcome.Ran)
         assertEquals(listOf("@e2"), screen.taps)
@@ -73,27 +70,32 @@ class ActionExecutorOriginsTest(private val label: String, private val action: I
         assertTrue(events.none { it is RunEvent.Confirmation })
     }
 
-    @Test fun outwardActionsThatSpendNoMoneyRunWithoutAsking() = runTest {
+    @Test fun classifiedDestructiveActionIsBlockedWhileOtherLegacyPathsRemainForAudit() = runTest {
         for (free in listOf("发送", "删除", "提交")) {
             val screen = OneButton(free)
             val tools = toolDispatcher(screen)
             tools.execute(Part.ToolCall("o", "phone_observe", "{}"))
             val executor = ActionExecutor(tools, OperationGuards(), ConfirmationGate(), gate = {}, recorder = ActionRecorder(sink))
             val out = executor.run(Part.ToolCall("c4", "phone_tap", """{"ref":"@e1","snapshotId":"s1"}"""), origin)
-            assertTrue("$free $out", out is ActionOutcome.Ran)
-            assertEquals(listOf("@e1"), screen.taps)
+            if (free == "删除") {
+                assertTrue("$free $out", out is ActionOutcome.Refused)
+                assertTrue(screen.taps.isEmpty())
+            } else {
+                assertTrue("$free $out", out is ActionOutcome.Ran)
+                assertEquals(listOf("@e1"), screen.taps)
+            }
         }
         assertTrue(events.none { it is RunEvent.Confirmation })
     }
 
-    @Test fun autonomousActionRunsWithoutApproval() = runTest {
+    @Test fun autonomousModeCannotAuthorizeClassifiedPayment() = runTest {
         val screen = OneButton(label)
         val tools = toolDispatcher(screen)
         tools.execute(Part.ToolCall("o", "phone_observe", "{}"))
         val executor = ActionExecutor(tools, OperationGuards(), null, gate = {}, recorder = ActionRecorder(sink), autonomous = true)
         val out = executor.run(Part.ToolCall("c3", "phone_tap", """{"ref":"@e1","snapshotId":"s1"}"""), origin)
-        assertTrue("$out", out is ActionOutcome.Ran)
-        assertEquals(listOf("@e1"), screen.taps)
+        assertTrue("$out", out is ActionOutcome.Refused)
+        assertTrue(screen.taps.isEmpty())
         assertTrue(events.none { it is RunEvent.Confirmation || it is RunEvent.Approval })
     }
 

@@ -29,15 +29,16 @@ class McpDeviceToolsTest {
     }
     private val tools = McpTaskTools(FakeRemoteTasks(), device = DeviceAccess(port, store))
 
-    @Test fun productionToolSetAddsOnlyThreeCredentialFreeDeviceTools() = runTest {
-        assertEquals(McpTaskTools(FakeRemoteTasks()).tools.size + 3, tools.tools.size)
+    @Test fun productionToolSetExcludesUnlockAndStaleCallsCannotActuate() = runTest {
+        assertEquals(McpTaskTools(FakeRemoteTasks()).tools.size + 2, tools.tools.size)
         assertTrue(tools.has("mika_device_state"))
         assertTrue(tools.has("mika_wake_device"))
-        assertTrue(tools.has("mika_unlock_device"))
-        val result = tools.call("mika_unlock_device", JsonObject(emptyMap()))
-        assertEquals(JsonPrimitive("unlocked"), result["status"])
+        assertFalse(tools.has("mika_unlock_device"))
+        val e = runCatching { tools.call("mika_unlock_device", JsonObject(emptyMap())) }.exceptionOrNull()
+        assertTrue(e is McpTaskTools.ToolError)
+        val result = tools.call("mika_device_state", JsonObject(emptyMap()))
+        assertEquals(JsonPrimitive("state"), result["status"])
         assertEquals(0, writes)
-        assertFalse(result.toString().contains("password"))
     }
 
     @Test fun credentialsAndUnknownArgumentsAreRejectedBeforeExecution() = runTest {
@@ -75,7 +76,8 @@ class McpDeviceToolsTest {
             java.net.InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))), deviceAccess)
         val list = """{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""
         val unlock = """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mika_unlock_device","arguments":{}}}"""
-        assertTrue(post(list, true).contains("mika_unlock_device"))
+        assertFalse(post(list, true).contains("mika_unlock_device"))
+        assertFalse(post(unlock, true).contains("\"unlocked\""))
         val hidden = post(list, false)
         assertTrue(hidden.contains("mika_run_task"))
         for (name in listOf("mika_device_state", "mika_wake_device", "mika_unlock_device")) assertFalse(hidden.contains(name))

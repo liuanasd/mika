@@ -12,12 +12,13 @@
 - B02.2：WIRE_CANDIDATE_CODE_COMMITTED，新增两端严格 wire 校验、8种消息、ACK/Phase 转移、共享135条用例；两端各135新增+56回归实际通过。未接入生产、完整工程未测。
 - B02.3：REFS_CONTRACT_CODE_COMMITTED，新增四种引用/连续ACK消息、可信范围摘要、引用匹配、能力协商与方向、事件游标；两端各144新增+191回归通过。B02最小候选完成，生产ICD尚未冻结。
 - B03.1：SAFETY_POLICY_CODE_COMMITTED，双端隔离永久禁令、固定工具映射、可信来源/绑定/页面/范围/Fence、提示词信任域；各234新增+335前序共享场景通过。未接入旧工具执行，不代表硬闸已在生产生效。
-- B03.2–B27：NOT_STARTED（正式执行功能须过门禁）。
+- B03.2：LEGACY_ENTRY_HARDENING_CODE_COMMITTED；实际关闭已定位公共服务、Android专用端口、Binder专用解锁、MCP解锁、任务回调及已分类敏感动作原确认放行；9业务+9相关测试文件改动。Kotlin隔离229场景PASS；前序569共享场景两端回归PASS。完整Gradle/Android/真机未测，未形成全入口永久硬闸。
+- B03.2b–B27：NOT_STARTED（正式执行功能须过门禁）。
 - B14 用户追加需求：MODEL_GATEWAY_REQUIREMENTS.md 已登记动态反代 API 注册/增删/停用/能力与密钥管理、热生效及管理接口交付；仅设计输入，未实现，不改变 B03.2 顺序。
-- NEXT：B03.2 旧版实际自动解锁与敏感确认入口只收紧改造；先核对真实调用者/测试，关闭已定位的AI自主解锁及永久敏感动作普通确认放行，保持手动解锁恢复，不新增权限。B03.3再补可信工具适配器/Prompt Compiler及全入口强制门禁；保留B01阻塞，不重复B03.1。
+- NEXT：B03.2b 旧锁屏凭据配置/设置UI/本地存储生命周期及远程状态标记清理，核对helper ABI、旧文案与相关测试；不读取/披露真实秘密、不擅自删除真实数据、不开放权限。B03.3再补可信绑定/Prompt Compiler/全入口门禁，B01发布阻塞保留。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
-- 本次新增隔离端云合同代码/测试/文档；不改既有运行时、VPS、APK或 CI 配置。部署由用户另安排AI，当前负责端云源码和交付。
+- 本次修改已定位旧版 Kotlin 实际运行入口及测试；无 Go 业务、VPS、APK、权限或 CI 配置变更。部署由用户另安排AI，当前负责端云源码和交付。
 
 ## 每批追加记录模板
 批次及子编号 / 当前状态 / 真实父提交与业务提交（若同一提交更新记录则以后读回补记，避免自引用）/ 需求与接口 / 改动文件 / 测试命令和实际输出 / 证据路径 / 未测及阻塞 / 回退 / 下一批。只记录已执行事实。任何新会话先读本文件，再读取真实 HEAD 和差异。
@@ -65,3 +66,9 @@
 - 文件：SafetyPolicy.kt、SafetyPolicyTest.kt、safety_policy.go、safety_policy_test.go、fixtures/safety-policy-v1.tsv、SAFETY_POLICY_V1.md、PROGRESS.md（7文件）。
 - 实际验证：Go1.23.2 GO111MODULE=off 隔离子包及 Kotlin1.9.0/JRE21 独立编译直接运行测试体，56+135+144+234=569共享场景各PASS；Go额外非法值测试PASS。5个新源码/测试/fixture blob 与本地原件一致；补丁应用与逐文件对比PASS。未运行完整Gradle/JUnit、Android、Go服务、实际设备或正式QA。
 - 当前只返回 CANDIDATE_ONLY；无真实页面分类、可信绑定适配、prompt compiler、执行许可或生产强制门禁。设置候选只覆盖可信 Settings 当前页/目标，非Settings冷启动与第三方入口暂拒绝。下一批 B03.2 优先旧实际入口只收紧，不增加权限。部署、生产网络、APK及CI未改。回退 git revert 本批提交，原始快照不变。
+
+## B03.2 执行记录
+- 审查基线：ef317cf92e5a4cc6f1f66d32ed38148e020b10fa；最新父提交：d7a60d1173b65f019df9cfc98681a8c82111de72。并发 B14 文档变更经 compare/树比对无业务冲突，保留。
+- SAFE-05–07：9个业务文件及9个测试文件改动，已定位专用自动解锁入口关闭，手动解锁恢复需重观，分类敏感动作原确认禁用、缺省 gate 不放行。见 LEGACY_ENTRY_HARDENING.md。
+- 实际验证：Kotlin1.9.0/JRE21独立逻辑编译（TaskGate外部类型替身及CAS兼容扩展、SensitiveActionGate仅gate部分），来源规范化 Git blob cbf398d5a9abef218308a1841209d4153a93f67d 核对一致；132 DeviceAccess +10 TaskUnlockPolicy +81 SensitiveActionGate +6 TaskGate =229场景PASS。前序Kotlin已构建jar重新执行569、Go1.23.2隔离go test -count=1 569共享场景PASS。仓库完整JUnit、ActionExecutor/MCP集成、Android/Go服务构建、真机及正式QA NOT_RUN。
+- 旧设置凭据生命周期/通用工具/跨入口安全/隐私与最终派发仍未完成。下一 B03.2b。不得声称旧版所有路径已安全，未发布或部署。

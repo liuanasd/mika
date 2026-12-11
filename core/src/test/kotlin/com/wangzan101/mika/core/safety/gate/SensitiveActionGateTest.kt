@@ -22,12 +22,37 @@ class SensitiveActionGateTest {
         listOf(0, 0, 2, 2), null, true, false, false)
     private fun screen(element: UiElement = element()) = ScreenSnapshot("ephemeral", "test.example", listOf(element), 4, 4)
 
-    @Test fun onlyExplicitReleaseOnSamePageClaimsOriginalOnce() {
-        val p = action()
-        assertEquals(PendingActionStatus.AWAITING_HUMAN, store.rows[p.id]?.status)
-        assertEquals(GateResolution.EXECUTE_ONCE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+    @Test fun noSensitiveReasonCanReleaseOriginalEvenWithExactApproval() {
+        for (reason in SensitiveReason.entries) {
+            assertTrue(reason.humanOnly)
+            for (release in HumanRelease.entries) {
+                for (sig in listOf("pageA", "pageB", null)) {
+                    val p = action(reason)
+                    val expected = when (release) {
+                        HumanRelease.DENIED -> GateResolution.CANCELLED
+                        HumanRelease.UNAVAILABLE -> GateResolution.UNAVAILABLE
+                        else -> GateResolution.REOBSERVE
+                    }
+                    assertEquals(expected, gate.resolve(p, release, sig))
+                    assertNotEquals(PendingActionStatus.CLAIMED, store.rows[p.id]?.status)
+                    assertEquals(GateResolution.UNAVAILABLE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
+                }
+            }
+        }
+    }
+
+    @Test fun historicalClaimedRecordCannotReopen() {
+        val p = action(SensitiveReason.ACCOUNT_SECURITY)
+        assertTrue(store.putIf(p.id, PendingActionStatus.AWAITING_HUMAN, p.copy(status = PendingActionStatus.CLAIMED)))
         assertEquals(GateResolution.UNAVAILABLE, gate.resolve(p, HumanRelease.APPROVE_ORIGINAL, "pageA"))
-        assertEquals(PendingActionStatus.CLAIMED, store.rows[p.id]?.status)
+    }
+
+    @Test fun classifiedSensitiveActionCannotClaimJournal() = kotlinx.coroutines.runBlocking {
+        val guarded = SensitiveActionGate("r", Store(), journal = object : SensitiveActionJournal {
+            override suspend fun claim(runId: String, kind: SensitiveReason, targetDigest: String): String? = error("sensitive claim is prohibited")
+            override suspend fun markOutcomeUnknown(runId: String, key: String) = Unit
+        })
+        for (reason in SensitiveReason.entries) assertNull(guarded.claimJournal(reason, "page", "target"))
     }
 
     @Test fun pageChangeNeverReplays() {

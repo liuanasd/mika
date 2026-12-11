@@ -307,7 +307,7 @@ class ActionExecutor(
         }
         // Inspect the current text tree before configurable/legacy approval. This runs for script and replay too.
         val hardGate = tools.sensitiveGate
-        val hardAim = if (hardGate != null && writing && !offScreen && !tools.composite(call.name) &&
+        val hardAim = if (writing && !offScreen && !tools.composite(call.name) &&
             (ClassifiedRisk.changesState(verb) || verb == Verb.Swipe)) {
             tools.interfaces.actionTarget(tools.declared(call.name), args)
         } else null
@@ -321,6 +321,23 @@ class ActionExecutor(
                 .joinToString(" ") { it.name + " " + it.placeholder.orEmpty() }
             SensitiveActionRules.classify(fresh ?: aimed, element ?: priorElement, hit, context)
         } else null
+        // Known sensitive operations must not fall through to ordinary approval when a gate is absent.
+        if (hardGate == null && hardReason != null) {
+            // Keep the old refusal code for replay/batch consumers, but never suggest ordinary approval.
+            val hit = Irreversible(IrrevAction.other, hardReason.name)
+            val content = buildJsonObject {
+                put("ok", false); put("error", "approval_unavailable"); put("executed", false)
+                put("message", "This restricted action was not run. The user must handle it manually; do not retry or seek approval to run the original action.")
+                put("recoverable", false); put("counts_as_failure", false)
+                put("action", hit.action.name); put("matched", hit.matched)
+            }
+            if (origin.policy.recordsRefusal) {
+                followUp.refused(content)
+                recorder.result(origin.step, call.name, tools.verb(call.name), content, tools.portRecord(call.name, args),
+                    null, null, 0, origin.policy.source, call.id)
+            }
+            return ActionOutcome.Refused("approval_unavailable", content, before, hit)
+        }
         if (hardGate != null && hardReason != null) {
             val pending = hardGate.open(origin.step, SensitiveActionRules.signature(fresh), hardReason)
             val outcome = try {
@@ -345,8 +362,8 @@ class ActionExecutor(
                     sensitiveCancelled = true
                     return ActionOutcome.Cancelled(before)
                 }
-                GateResolution.EXECUTE_ONCE -> Unit
-                GateResolution.REOBSERVE, GateResolution.UNAVAILABLE -> {
+                // Historical EXECUTE_ONCE is never an authorization in this version.
+                GateResolution.EXECUTE_ONCE, GateResolution.REOBSERVE, GateResolution.UNAVAILABLE -> {
                     val result = buildJsonObject {
                         put("ok", false); put("executed", false); put("counts_as_failure", false)
                         put("error", if (outcome == GateResolution.REOBSERVE) "sensitive_action_reobserve" else "sensitive_action_approval_unavailable")

@@ -36,11 +36,11 @@ class SensitiveActionExecutorTest {
 
     private val records = mutableMapOf<String, PendingAction>()
     private suspend fun execute(
-        screen: Screen, journal: SensitiveActionJournal? = null, onAsk: (ConfirmationRequest) -> String?,
+        screen: Screen, journal: SensitiveActionJournal? = null, withGate: Boolean = true, onAsk: (ConfirmationRequest) -> String?,
     ): ActionOutcome {
         val tools = toolDispatcher(screen)
         tools.execute(Part.ToolCall("observe", "phone_observe", "{}"))
-        tools.sensitiveGate = SensitiveActionGate("r", object : PendingActionStore {
+        if (withGate) tools.sensitiveGate = SensitiveActionGate("r", object : PendingActionStore {
             override fun putIf(id: String, expected: PendingActionStatus?, value: PendingAction): Boolean {
                 if (records[id]?.status != expected) return false
                 records[id] = value
@@ -56,15 +56,15 @@ class SensitiveActionExecutorTest {
             })
     }
 
-    @Test fun autonomousModeStillAsksAndOnlyExactPageCanRun() = runTest {
+    @Test fun autonomousModeStillAsksButCannotDispatchClassifiedSensitiveAction() = runTest {
         val screen = Screen("Delete item")
         execute(screen) {
             assertEquals(0, screen.taps)
             assertNotNull(it.hardPending)
             "explicit"
         }
-        assertEquals(1, screen.taps)
-        assertEquals(PendingActionStatus.CLAIMED, records.values.single().status)
+        assertEquals(0, screen.taps)
+        assertEquals(PendingActionStatus.REOBSERVE, records.values.single().status)
     }
 
     @Test fun changedPageWhileWaitingDoesNotDispatchOriginal() = runTest {
@@ -81,18 +81,33 @@ class SensitiveActionExecutorTest {
         assertEquals(PendingActionStatus.REOBSERVE, records.values.single().status)
     }
 
-    @Test fun pageChangedWhileClaimingWalIsNeverDispatched() = runTest {
+    @Test fun sensitiveConfirmationCannotClaimWalOrDispatch() = runTest {
         val screen = Screen("Delete item")
         var unknown = false
         execute(screen, journal = object : SensitiveActionJournal {
             override suspend fun claim(runId: String, kind: SensitiveReason, targetDigest: String): String {
-                screen.label = "Delete everything"
-                return targetDigest
+                error("sensitive approval must never claim a journal action")
             }
             override suspend fun markOutcomeUnknown(runId: String, key: String) { unknown = true }
         }) { "explicit" }
         assertEquals(0, screen.taps)
-        assertTrue(unknown)
+        assertFalse(unknown)
+    }
+
+    @Test fun missingGateCannotAuthorizePaymentOrAccountSecurity() = runTest {
+        for (label in listOf("确认支付", "Change your password")) {
+            val screen = Screen(label)
+            val out = execute(screen, withGate = false) { error("no ordinary approval for a restricted action") }
+            assertTrue(out is ActionOutcome.Refused)
+            assertEquals(0, screen.taps)
+        }
+    }
+
+    @Test fun accountSecurityCannotRunAfterExplicitApproval() = runTest {
+        val screen = Screen("Change your password")
+        execute(screen) { "explicit" }
+        assertEquals(0, screen.taps)
+        assertEquals(PendingActionStatus.REOBSERVE, records.values.single().status)
     }
 
     @Test fun refusedApprovalCancelsWithoutDispatch() = runTest {
