@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mika:contract:model-capability-summary:v0",
+  "title": "Restricted model capability summary (unwired candidate; authorized management reader only)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "provider_handle",
+    "model_handle",
+    "configuration_revision",
+    "lifecycle",
+    "assigned_roles",
+    "failure_domain_handle",
+    "quota_scope_handle",
+    "capability_status",
+    "evidence",
+    "last_outcome",
+    "retry_not_before"
+  ],
+  "properties": {
+    "kind": {
+      "const": "MODEL_CAPABILITY_SUMMARY_V0"
+    },
+    "provider_handle": {
+      "type": "string",
+      "minLength": 35,
+      "maxLength": 35,
+      "pattern": "^pr_[0-9a-f]{32}$"
+    },
+    "model_handle": {
+      "type": "string",
+      "minLength": 35,
+      "maxLength": 35,
+      "pattern": "^mo_[0-9a-f]{32}$"
+    },
+    "configuration_revision": {
+      "$ref": "#/$defs/revision"
+    },
+    "lifecycle": {
+      "enum": [
+        "DRAFT",
+        "ENABLED",
+        "DISABLED",
+        "DRAINING",
+        "REVOKED"
+      ]
+    },
+    "assigned_roles": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "FAST",
+          "PLANNER",
+          "VISION"
+        ]
+      }
+    },
+    "failure_domain_handle": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 35,
+          "maxLength": 35,
+          "pattern": "^fd_[0-9a-f]{32}$"
+        }
+      ]
+    },
+    "quota_scope_handle": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 35,
+          "maxLength": 35,
+          "pattern": "^qu_[0-9a-f]{32}$"
+        }
+      ]
+    },
+    "capability_status": {
+      "$ref": "#/$defs/capSet"
+    },
+    "evidence": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/evidence"
+        }
+      ]
+    },
+    "last_outcome": {
+      "enum": [
+        "UNKNOWN",
+        "OK",
+        "LIMITED",
+        "AUTH_DENIED",
+        "UNAVAILABLE",
+        "INVALID_OUTPUT",
+        "TIMEOUT",
+        "POLICY_DENIED"
+      ]
+    },
+    "retry_not_before": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/epochSeconds"
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "capability_status": {
+            "anyOf": [
+              {
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "enum": [
+                      "VERIFIED",
+                      "DEGRADED"
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "vision"
+                ],
+                "properties": {
+                  "vision": {
+                    "enum": [
+                      "VERIFIED",
+                      "DEGRADED"
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "tools"
+                ],
+                "properties": {
+                  "tools": {
+                    "enum": [
+                      "VERIFIED",
+                      "DEGRADED"
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "json_output"
+                ],
+                "properties": {
+                  "json_output": {
+                    "enum": [
+                      "VERIFIED",
+                      "DEGRADED"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "evidence": {
+            "$ref": "#/$defs/evidence"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "epochSeconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 253402300799
+    },
+    "proofState": {
+      "enum": [
+        "UNKNOWN",
+        "VERIFIED",
+        "DEGRADED"
+      ]
+    },
+    "capSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "vision",
+        "tools",
+        "json_output"
+      ],
+      "properties": {
+        "text": {
+          "$ref": "#/$defs/proofState"
+        },
+        "vision": {
+          "$ref": "#/$defs/proofState"
+        },
+        "tools": {
+          "$ref": "#/$defs/proofState"
+        },
+        "json_output": {
+          "$ref": "#/$defs/proofState"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evidence_handle",
+        "evaluated_revision",
+        "observed_at",
+        "expires_at"
+      ],
+      "properties": {
+        "evidence_handle": {
+          "type": "string",
+          "minLength": 35,
+          "maxLength": 35,
+          "pattern": "^ev_[0-9a-f]{32}$"
+        },
+        "evaluated_revision": {
+          "$ref": "#/$defs/revision"
+        },
+        "observed_at": {
+          "$ref": "#/$defs/epochSeconds"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/epochSeconds"
+        }
+      }
+    }
+  }
+}
