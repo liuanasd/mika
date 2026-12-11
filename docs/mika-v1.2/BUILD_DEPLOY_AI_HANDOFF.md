@@ -53,7 +53,7 @@ sha256sum "$ARTIFACT_DIR/mika-relay"
 | 需求与调用链审计 | [9fc94fa](https://github.com/liuanasd/mika/commit/9fc94fa9ef571dcf0f95daea6c5419b197a4b698) | 已补两份主稿差异和 P0 链路；原 E、旧宿主与运行时实证仍开放 |
 | 云端 B14 | [f2d4bfa](https://github.com/liuanasd/mika/commit/f2d4bfa827231b9e2e53e9f335800f1b0faed070) | 静态读取投影 schema 与验收追踪，没有管理 API、部署或模型调用 |
 
-最后一次远端代码改动是 `1b08822ab890d01dfbca7eb07071a902a6c76425`；其后为文档/静态契约。最终源码尚未签收，本文件截至当前不是编译/上线指令。当前分支尚未完成 B03.3c–B27，真机验收仍 NOT_RUN。
+此表是上一交接点，不代表最新代码；新的源码检查点见末节。最终源码尚未签收，本文件截至当前不是编译/上线指令。当前分支尚未完成 B03.3c–B27，真机验收仍 NOT_RUN。
 
 ### 额外入口风险（审查发现，未部署修复）
 旧领取收据解析容忍未知扩展；v2 协议头不得混入 v1 后被宽松解析。下一批先列真实兼容样本，再实施保留普通扩展、拒绝协议头和冲突身份/版本的定向修补，另行解决任务票绑定凭据代次的问题。不要在未验证旧设备前擅自启用全量字段严格相等。
@@ -68,3 +68,7 @@ sha256sum "$ARTIFACT_DIR/mika-relay"
 4. **执行顺序。** 逐项实现 → Codex 独立全仓审核及整改、重审 → 锁定最终代码 SHA → 一次集中执行完整构建 → 在用户授权的真实设备/线上范围逐项验收 → 交付需求证据矩阵、Codex 审核范围/结论、版本与产物摘要，并单独请求部署批准。编译、报告、真机、生产发布是独立门禁。凡仍缺关键功能、现场证据或 Codex 覆盖，标 NO-GO，不触发发布。
 
 文档总入口：[DOCUMENTATION_CLOSEOUT](DOCUMENTATION_CLOSEOUT.md)。新增 [E-v2 云端设计](APPENDIX_E_V2_CLOUD_REDESIGN.md)、[25 项现场验收](APPENDIX_E_V2_QA.md)和[最终证据签收](FINAL_EVIDENCE_SIGNOFF.md)，全为设计/登记；不能作开始构建、发布或部署的授权。
+
+## VNext 设计与首个源码检查点
+- 新的设计基线 [6958fe1](https://github.com/liuanasd/mika/commit/6958fe183333b16d2dee1ef5fb19bec1805f8639)：[端云重设计](MIKA_END_TO_END_REDESIGN.md)，采用远端模型提议、端侧最后闸、三类独立权威及兼容矩阵。
+- 当前最新代码提交 [6cb2eaf](https://github.com/liuanasd/mika/commit/6cb2eaf939391398a3baf0e6121e819ea38dcb81)：仅收紧旧 claim 的协议族、任务格式、状态和工作流身份；[未执行回归与迁移边界](P0_LEGACY_CLAIM_PROJECTION.md)。尚不具备最终源码签收 SHA，不能编译装机发布来补齐本次文档。以后依据实际最终 SHA 和审批确定集中全量构建范围。
