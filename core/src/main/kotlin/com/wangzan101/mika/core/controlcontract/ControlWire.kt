@@ -5,7 +5,7 @@ import java.security.MessageDigest
 /** Restricted ASCII JSON profile, not a general-purpose JSON parser or an authorization boundary. */
 object ControlWire {
     const val MAX_BYTES = 16384
-    enum class Kind { HELLO, HELLO_ACK, LEASE_REQUEST, LEASE_GRANT, COMMAND, COMMAND_ACK, ACTION_RECEIPT, ERROR }
+    enum class Kind { HELLO, HELLO_ACK, LEASE_REQUEST, LEASE_GRANT, COMMAND, COMMAND_ACK, ACTION_RECEIPT, ERROR, OBSERVATION_REF, STEP_PROPOSAL, REVISION_REF, EVENT_ACK }
     enum class Code { E_WIRE_SIZE, E_WIRE_SYNTAX, E_WIRE_SCHEMA, E_VERSION, E_CAPABILITY, E_AUTH, E_SCOPE,
         E_STALE_FENCE, E_STOPPED, E_CONTROL_OFFLINE, E_LEASE, E_NOT_RUNNING, E_DEVICE_CONTROL, E_ACTION_PENDING,
         E_ACTION_UNKNOWN, E_REPLAY_CONFLICT, E_PRIVACY_BLOCKED, E_PERMISSION_LOST, E_STORAGE_UNAVAILABLE,
@@ -46,6 +46,30 @@ object ControlWire {
         } catch (e: Reject) { Result.Rejected(e.code) }
     }
 
+    /** Reference matching only. All three inputs must be read from authenticated/trusted records by the caller.
+     * targetPackage is resolved by the local trusted locator, never a model-supplied package or permission. */
+    fun matchesProposal(proposal: ByteArray, observation: ByteArray, revision: ByteArray,
+                        manifest: ControlReferences.ScopeManifest, targetPackage: String): Boolean {
+        fun payload(raw: ByteArray, kind: Kind): Map<String, Any>? {
+            val e = (decode(raw) as? Result.Accepted)?.envelope ?: return null
+            if (e.kind != kind) return null
+            return Parser(e.canonical).parse().obj()["payload"].obj()
+        }
+        val p = payload(proposal, Kind.STEP_PROPOSAL) ?: return false
+        val o = payload(observation, Kind.OBSERVATION_REF) ?: return false
+        val r = payload(revision, Kind.REVISION_REF) ?: return false
+        val f = p["fence"].obj(); val rs = r["scope"].obj()
+        val digest = ControlReferences.scopeDigest(manifest) ?: return false
+        return f == o["fence"] && p["geometry_revision"] == o["geometry_revision"] &&
+            p["observation_digest"] == o["observation_digest"] && p["revision_digest"] == r["revision_digest"] &&
+            scopeKeys.filter { it != "lease_epoch" }.all { f[it] == rs[it] } &&
+            (rs["lease_epoch"] == 0L || rs["lease_epoch"] == f["lease_epoch"]) &&
+            f["scope_digest"] == digest && f["tenant_id"] == manifest.tenantId && f["device_id"] == manifest.deviceId &&
+            f["task_id"] == manifest.taskId && f["task_revision"] == manifest.taskRevision && f["auth_epoch"] == manifest.authEpoch &&
+            f["policy_epoch"] == manifest.policyEpoch && r["acceptance_digest"] == manifest.acceptanceDigest &&
+            p["verb"] in manifest.allowedVerbs && targetPackage in manifest.packages
+    }
+
     private fun validate(kind: Kind, p: Map<String, Any>) {
         when (kind) {
             Kind.HELLO -> {
@@ -54,12 +78,12 @@ object ControlWire {
                 val min = p.num("min_minor", 0, 65535).toInt(); val max = p.num("max_minor", 0, 65535).toInt()
                 val offered = p.caps("offered"); val required = p.caps("required")
                 if (min > max || min > ControlContract.MINOR || max < ControlContract.MINOR) throw Reject(Code.E_VERSION)
-                if (!ControlContract.compatible(ControlContract.MAJOR, min, max, offered, required)) throw Reject(Code.E_CAPABILITY)
+                if (!ControlContract.compatible(ControlContract.MAJOR, min, max, offered, required - ControlReferences.CAPABILITY) || !offered.containsAll(required)) throw Reject(Code.E_CAPABILITY)
             }
             Kind.HELLO_ACK -> {
                 p.keysExactly("hello_id", "hello_digest", "selected", "boot_id")
                 p.id("hello_id"); p.hash("hello_digest"); p.id("boot_id")
-                if (p.caps("selected") != baseline) throw Reject(Code.E_CAPABILITY)
+                if (p.caps("selected") !in setOf(baseline, baseline + ControlReferences.CAPABILITY)) throw Reject(Code.E_CAPABILITY)
             }
             Kind.LEASE_REQUEST -> {
                 p.keysExactly("scope", "mode")
@@ -95,15 +119,37 @@ object ControlWire {
                 val state = p.oneOf("state", ControlContract.Action.entries.map { it.name }.toSet())
                 val evidence = state in setOf("NOT_DISPATCHED", "VERIFIED_EFFECT", "VERIFIED_NO_EFFECT")
                 requireSchema(p.keys == setOf("fence", "action_id", "device_seq", "state", "record_ref") + if (evidence) setOf("evidence_ref") else emptySet())
-                val f = p["fence"].obj(); requireSchema(f.keys == fullFenceKeys)
-                scope(f.filterKeys { it in scopeKeys }); for (k in listOf("policy_epoch", "inference_epoch", "privacy_epoch")) f.num(k)
-                f.id("observation_id"); f.hash("scope_digest")
+                validateFence(p["fence"].obj())
                 p.id("action_id"); p.num("device_seq"); p.id("record_ref"); if (evidence) p.id("evidence_ref")
+            }
+            Kind.OBSERVATION_REF -> {
+                p.keysExactly("fence", "geometry_revision", "record_ref", "observation_digest")
+                validateFence(p["fence"].obj()); p.num("geometry_revision"); p.id("record_ref"); p.hash("observation_digest")
+            }
+            Kind.STEP_PROPOSAL -> {
+                p.keysExactly("fence", "geometry_revision", "step_id", "proposal_id", "observation_digest", "revision_digest", "verb", "target_ref")
+                validateFence(p["fence"].obj()); p.num("geometry_revision"); p.id("step_id"); p.id("proposal_id")
+                p.hash("observation_digest"); p.hash("revision_digest"); p.oneOf("verb", ControlReferences.verbs); p.id("target_ref")
+            }
+            Kind.REVISION_REF -> {
+                p.keysExactly("scope", "revision_ref", "revision_digest", "acceptance_digest")
+                scope(p["scope"].obj(), allowZero = true); p.id("revision_ref"); p.hash("revision_digest"); p.hash("acceptance_digest")
+            }
+            Kind.EVENT_ACK -> {
+                p.keysExactly("tenant_id", "device_id", "boot_id", "service_epoch", "through_seq", "prefix_digest")
+                p.id("tenant_id"); requireSchema(p.str("tenant_id") !in setOf("default", "global")); p.id("device_id"); p.id("boot_id")
+                p.num("service_epoch"); val seq = p.num("through_seq", 0); p.hash("prefix_digest")
+                requireSchema((seq == 0L) == (p.str("prefix_digest") == ControlReferences.EMPTY_PREFIX))
             }
             Kind.ERROR -> {
                 p.keysExactly("related_id", "code"); p.id("related_id"); p.oneOf("code", Code.entries.map { it.name }.toSet())
             }
         }
+    }
+    private fun validateFence(f: Map<String, Any>) {
+        requireSchema(f.keys == fullFenceKeys)
+        scope(f.filterKeys { it in scopeKeys }); for (k in listOf("policy_epoch", "inference_epoch", "privacy_epoch")) f.num(k)
+        f.id("observation_id"); f.hash("scope_digest")
     }
     private fun scope(s: Map<String, Any>, claim: Boolean = false, allowZero: Boolean = false) {
         requireSchema(s.keys == scopeKeys)

@@ -10,8 +10,9 @@
 - B01.2：AUDIT_RECORDED，HIGH_RISK_ENTRY_AUDIT.md 已登记 MIG-23–35、B01-R11–18 和 B02 契约输入。静态准备完成；B01 整体验收仍 OPEN/BLOCKED，未核验入口/SBOM/签名/构建不得启用或发布。
 - B02.1：CONTRACT_CODE_COMMITTED（本次提交，未接入运行时）。新增 Kotlin/Go 纯合同类型、共享fixture、ICD文档；两端各56项独立样例PASS（Go子包实测、Kotlin独立编译与直接运行fixture体，未跑完整Gradle/JUnit）。B02整体未冻结。
 - B02.2：WIRE_CANDIDATE_CODE_COMMITTED，新增两端严格 wire 校验、8种消息、ACK/Phase 转移、共享135条用例；两端各135新增+56回归实际通过。未接入生产、完整工程未测。
-- B02.3–B27：NOT_STARTED（正式执行功能须过门禁）。
-- NEXT：B02.3 补 StepProposal/观察与修订引用、事件连续 ACK schema、可信 scope 规范化边界、方向/错误映射与兼容迁移表，完成 B02 最小候选；保持隔离，保留 B01 阻塞，不重复 B02.1/B02.2。
+- B02.3：REFS_CONTRACT_CODE_COMMITTED，新增四种引用/连续ACK消息、可信范围摘要、引用匹配、能力协商与方向、事件游标；两端各144新增+191回归通过。B02最小候选完成，生产ICD尚未冻结。
+- B03–B27：NOT_STARTED（正式执行功能须过门禁）。
+- NEXT：B03.1 永久财产安全与可信工具信任域的隔离最小策略；先查真实工具注册/执行及组合入口，编写确定性拒绝默认与负例。保持既有生产入口不变直至具备完整安全门禁；保留B01阻塞，不重复B02。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
 - 本次新增隔离端云合同代码/测试/文档；不改既有运行时、VPS、APK或 CI 配置。部署由用户另安排AI，当前负责端云源码和交付。
@@ -47,3 +48,11 @@
 - 实际测试：Go 1.23.2 隔离包 GO111MODULE=off go test -v . 新135/旧56；Kotlin 1.9.0/JRE21 纯逻辑编译及直接运行共享测试体，新增135/回归56；均PASS。Kotlin未跑完整Gradle/JUnit。五个新源码/测试/fixture blob与本地原件一致。未执行部署、真机、完整Go服务、正式QA。
 - 本批只检查消息形状和纯状态图，不负责认证、权限、真实事务、证据、握手绑定或执行；控制接口尚未注册。B02整体仍未冻结，B01发布阻塞保留。
 - 回退：git revert 本批提交；保持原始快照与已提交的前序候选。
+
+## B02.3 执行记录
+- 父提交：853814d63dddf1f9ed3a222167131d366d8e5917
+- ICD-10–13：OBSERVATION_REF/STEP_PROPOSAL/REVISION_REF/EVENT_ACK、refs_v1 双端能力与方向、可信范围摘要、引用匹配、连续事件与ACK候选检查。见 CONTROL_REFS_V2.md。
+- 文件：两端 wire 实现更新、ControlReferences.kt/references.go、两端 References 测试、control-refs-v2.tsv、CONTROL_REFS_V2.md 与 PROGRESS.md（9文件）。
+- 实际验证：Go1.23.2隔离子包、Kotlin1.9.0/JRE21独立编译与直接执行测试体，两端分别56+135+144=335条PASS；完整Gradle/JUnit、Go服务/数据库/真机/正式QA未运行。未部署，不接入执行路径。
+- scope摘要及引用匹配仅校验一致性；不是授权、当前真实观察、证据验证或动作许可。事件游标和ACK不是耐久账本；认证、持久事务、信任边界与数据schema由后续批次实现。B02最小候选完成，未冻结完整生产ICD。
+- 回退：git revert 本批提交；不改变原快照或生产配置。

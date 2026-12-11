@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"reflect"
 	"regexp"
 	"strconv"
 )
@@ -16,14 +17,18 @@ const MaxWireBytes = 16384
 type WireKind string
 
 const (
-	Hello         WireKind = "HELLO"
-	HelloAck      WireKind = "HELLO_ACK"
-	LeaseRequest  WireKind = "LEASE_REQUEST"
-	LeaseGrant    WireKind = "LEASE_GRANT"
-	Command       WireKind = "COMMAND"
-	CommandAck    WireKind = "COMMAND_ACK"
-	ActionReceipt WireKind = "ACTION_RECEIPT"
-	WireError     WireKind = "ERROR"
+	Hello          WireKind = "HELLO"
+	HelloAck       WireKind = "HELLO_ACK"
+	LeaseRequest   WireKind = "LEASE_REQUEST"
+	LeaseGrant     WireKind = "LEASE_GRANT"
+	Command        WireKind = "COMMAND"
+	CommandAck     WireKind = "COMMAND_ACK"
+	ActionReceipt  WireKind = "ACTION_RECEIPT"
+	WireError      WireKind = "ERROR"
+	ObservationRef WireKind = "OBSERVATION_REF"
+	StepProposal   WireKind = "STEP_PROPOSAL"
+	RevisionRef    WireKind = "REVISION_REF"
+	EventAck       WireKind = "EVENT_ACK"
 )
 
 type WireCode string
@@ -94,6 +99,46 @@ func DecodeWire(raw []byte) (WireEnvelope, WireCode) {
 	}
 	h := sha256.Sum256(canonical)
 	return WireEnvelope{WireKind(kind), root["message_id"].(string), string(canonical), hex.EncodeToString(h[:])}, ""
+}
+
+// MatchesProposal checks reference equality only. Inputs must be authenticated/trusted records;
+// targetPackage must be resolved by the trusted local locator, not the model.
+func MatchesProposal(proposal, observation, revision []byte, manifest ScopeManifest, targetPackage string) bool {
+	payload := func(raw []byte, kind WireKind) map[string]any {
+		e, code := DecodeWire(raw)
+		if code != "" || e.Kind != kind {
+			return nil
+		}
+		d := json.NewDecoder(bytes.NewReader([]byte(e.Canonical)))
+		d.UseNumber()
+		v, ok := wireValue(d, 0)
+		if !ok {
+			return nil
+		}
+		return v.(map[string]any)["payload"].(map[string]any)
+	}
+	p, o, r := payload(proposal, StepProposal), payload(observation, ObservationRef), payload(revision, RevisionRef)
+	if p == nil || o == nil || r == nil {
+		return false
+	}
+	f := p["fence"].(map[string]any)
+	rs := r["scope"].(map[string]any)
+	digest, ok := ScopeDigest(manifest)
+	if !ok {
+		return false
+	}
+	if !reflect.DeepEqual(f, o["fence"]) || p["geometry_revision"] != o["geometry_revision"] || p["observation_digest"] != o["observation_digest"] || p["revision_digest"] != r["revision_digest"] {
+		return false
+	}
+	for _, k := range scopeKeys {
+		if k != "lease_epoch" && f[k] != rs[k] {
+			return false
+		}
+	}
+	if rs["lease_epoch"] != int64(0) && rs["lease_epoch"] != f["lease_epoch"] {
+		return false
+	}
+	return f["scope_digest"] == digest && f["tenant_id"] == manifest.TenantID && f["device_id"] == manifest.DeviceID && f["task_id"] == manifest.TaskID && f["task_revision"] == manifest.TaskRevision && f["auth_epoch"] == manifest.AuthEpoch && f["policy_epoch"] == manifest.PolicyEpoch && r["acceptance_digest"] == manifest.AcceptanceDigest && contains(manifest.AllowedVerbs, p["verb"].(string)) && contains(manifest.Packages, targetPackage)
 }
 
 var unsignedNumber = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
@@ -241,6 +286,21 @@ func scopeField(p map[string]any, claim, allowZero bool) bool {
 	m, ok := p["scope"].(map[string]any)
 	return ok && scope(m, claim, allowZero)
 }
+func fenceField(p map[string]any) bool {
+	f, ok := p["fence"].(map[string]any)
+	return ok && validFenceMap(f)
+}
+func validFenceMap(f map[string]any) bool {
+	s := map[string]any{}
+	fk := append(append([]string{}, scopeKeys...), "policy_epoch", "inference_epoch", "privacy_epoch", "observation_id", "scope_digest")
+	if !exact(f, fk...) {
+		return false
+	}
+	for _, k := range scopeKeys {
+		s[k] = f[k]
+	}
+	return scope(s, false, false) && counter(f, "policy_epoch") && counter(f, "inference_epoch") && counter(f, "privacy_epoch") && idField(f, "observation_id") && hashField(f, "scope_digest")
+}
 func validateWire(kind WireKind, p map[string]any) WireCode {
 	switch kind {
 	case Hello:
@@ -257,7 +317,16 @@ func validateWire(kind WireKind, p map[string]any) WireCode {
 		if min > max || min > Minor || max < Minor {
 			return WireVersion
 		}
-		if !Compatible(Major, int(min), int(max), o, r) {
+		baseRequired := []string{}
+		for _, v := range r {
+			if !contains(o, v) {
+				return WireCapability
+			}
+			if v != RefsCapability {
+				baseRequired = append(baseRequired, v)
+			}
+		}
+		if !Compatible(Major, int(min), int(max), o, baseRequired) {
 			return WireCapability
 		}
 	case HelloAck:
@@ -269,7 +338,7 @@ func validateWire(kind WireKind, p map[string]any) WireCode {
 			return WireSchema
 		}
 		base := RequiredCapabilities()
-		if len(s) != len(base) {
+		if len(s) != len(base) && !(len(s) == len(base)+1 && contains(s, RefsCapability)) {
 			return WireCapability
 		}
 		for _, v := range base {
@@ -341,17 +410,30 @@ func validateWire(kind WireKind, p map[string]any) WireCode {
 		if !ok || !exact(p, keys...) || !idField(p, "action_id") || !counter(p, "device_seq") || !idField(p, "record_ref") {
 			return WireSchema
 		}
-		s := map[string]any{}
-		fk := append(append([]string{}, scopeKeys...), "policy_epoch", "inference_epoch", "privacy_epoch", "observation_id", "scope_digest")
-		if !exact(f, fk...) {
+		if !validFenceMap(f) {
 			return WireSchema
 		}
-		for _, k := range scopeKeys {
-			s[k] = f[k]
-		}
-		if !scope(s, false, false) || !counter(f, "policy_epoch") || !counter(f, "inference_epoch") || !counter(f, "privacy_epoch") || !idField(f, "observation_id") || !hashField(f, "scope_digest") {
+	case ObservationRef:
+		if !exact(p, "fence", "geometry_revision", "record_ref", "observation_digest") || !fenceField(p) || !counter(p, "geometry_revision") || !idField(p, "record_ref") || !hashField(p, "observation_digest") {
 			return WireSchema
 		}
+	case StepProposal:
+		if !exact(p, "fence", "geometry_revision", "step_id", "proposal_id", "observation_digest", "revision_digest", "verb", "target_ref") || !fenceField(p) || !counter(p, "geometry_revision") || !idField(p, "step_id") || !idField(p, "proposal_id") || !hashField(p, "observation_digest") || !hashField(p, "revision_digest") || !idField(p, "target_ref") {
+			return WireSchema
+		}
+		if _, ok := one(p, "verb", refVerbs...); !ok {
+			return WireSchema
+		}
+	case RevisionRef:
+		if !exact(p, "scope", "revision_ref", "revision_digest", "acceptance_digest") || !scopeField(p, false, true) || !idField(p, "revision_ref") || !hashField(p, "revision_digest") || !hashField(p, "acceptance_digest") {
+			return WireSchema
+		}
+	case EventAck:
+		seq, ok := number(p, "through_seq", 0, MaxCounter)
+		if !ok || !exact(p, "tenant_id", "device_id", "boot_id", "service_epoch", "through_seq", "prefix_digest") || !idField(p, "tenant_id") || p["tenant_id"] == "default" || p["tenant_id"] == "global" || !idField(p, "device_id") || !idField(p, "boot_id") || !counter(p, "service_epoch") || !hashField(p, "prefix_digest") || ((seq == 0) != (p["prefix_digest"] == EmptyPrefix)) {
+			return WireSchema
+		}
+
 	case WireError:
 		if !exact(p, "related_id", "code") || !idField(p, "related_id") {
 			return WireSchema
