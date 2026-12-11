@@ -44,7 +44,7 @@ internal class NativeRecoveryAdapter(
     private val policy by lazy { NativeRecovery(targetPackage, targetSignerSha256, rules, home) }
     private var targetSeenWall: Long? = null
     private var targetSeenInteractions = -1L
-    private var stopped: String? = null
+    @Volatile private var stopped: String? = null
 
     sealed interface Outcome {
         data object Clear : Outcome
@@ -57,7 +57,7 @@ internal class NativeRecoveryAdapter(
     private data class Live(val frame: NativeRecovery.Frame, val node: AccessibilityNodeInfo? = null)
     private fun now() = SystemClock.elapsedRealtime()
     private fun stop(code: String): Outcome.Stop = Outcome.Stop(code).also { stopped = code }
-    private fun eligible() = taskEpoch != null && GuardedMainDisplay.guardedEpoch() == taskEpoch && scopeActive() &&
+    private fun eligible() = stopped == null && taskEpoch != null && GuardedMainDisplay.guardedEpoch() == taskEpoch && scopeActive() &&
         ctx.getSystemService(PowerManager::class.java)?.isInteractive == true &&
         ctx.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
 
@@ -283,6 +283,9 @@ internal class NativeRecoveryAdapter(
                 if (challenge.containsMatchIn(s)) return Inspection(Surface.CAPTCHA_OR_RISK_CONTROL, modal, true)
                 if (login.containsMatchIn(s)) return Inspection(Surface.LOGIN_OR_PERMISSION, modal, true)
                 if (payment.containsMatchIn(s)) return Inspection(Surface.PAYMENT_OR_ACCOUNT, modal, true)
+                // A likely dismiss affordance can only make this LESS permissive: without a
+                // reviewed root/control pair, an inline overlay stops instead of gaining a tap.
+                if (n.isClickable && s.length <= 16 && s.toString() in likelyOverlayLabels) modal = true
             }
             if (n.childCount > MAX_NODES - visited - queue.size) return Inspection(null, modal, false)
             for (i in 0 until n.childCount) {
@@ -313,8 +316,9 @@ internal class NativeRecoveryAdapter(
 
     private companion object {
         const val MAX_NODES = 384
-        val challenge = Regex("captcha|verify you are human|human verification|security verification|access restricted|risk.control|too many requests|人机验证|滑块|安全验证|点选验证|人脸识别|人脸验证|操作频繁|访问频繁|账号异常|账户异常|账号风控|环境异常|验证码", RegexOption.IGNORE_CASE)
-        val login = Regex("password|passcode|permissioncontroller|request permission|sign in to continue|log in to continue|登录后继续|请先登录|请输入密码|登录验证|需要授权|权限申请|授权访问", RegexOption.IGNORE_CASE)
-        val payment = Regex("payment.confirm|confirm payment|enter your pin|付款码|确认付款|立即支付|支付密码|注销账号|账户安全校验|确认删除", RegexOption.IGNORE_CASE)
+        val likelyOverlayLabels = setOf("跳过", "跳过广告", "关闭广告", "稍后再说", "暂不更新", "以后再说", "Skip ad", "Not now")
+        val challenge = Regex("captcha|verify you are human|human verification|security verification|verify your identity|slide to verify|access restricted|risk.control|too many requests|人机验证|滑块|安全验证|点选验证|人脸识别|人脸验证|操作频繁|访问频繁|账号异常|账户异常|账号风控|风险校验|行为验证|账户受限|环境异常|验证码", RegexOption.IGNORE_CASE)
+        val login = Regex("password|passcode|permissioncontroller|request permission|sign in to continue|log in to continue|登录后继续|请先登录|请登录|扫码登录|一键登录|登录验证|账号登录|手机号登录|请输入密码|隐私授权|需要授权|权限申请|授权访问", RegexOption.IGNORE_CASE)
+        val payment = Regex("payment.confirm|confirm payment|enter your pin|付款码|确认付款|立即支付|支付密码|支付确认|转账确认|注销账号|账户安全校验|确认删除|删除后无法恢复", RegexOption.IGNORE_CASE)
     }
 }
