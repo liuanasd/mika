@@ -32,7 +32,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.R
-import com.wangzan101.mika.cloud.BetaHome
+import com.wangzan101.mika.cloud.CloudAccessSettings
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.sandbox.SandboxState
 import com.wangzan101.mika.cap.web.WebProxy
@@ -200,9 +200,9 @@ fun SettingsScreen(
     val onProblem: (Problem) -> Unit = { p -> StatusCopy.directFix(p)?.let(::fix) ?: run { explaining = p } }
 
     val context = LocalContext.current
-    var betaSettings by rememberSaveable { mutableStateOf(false) }
-    if (betaSettings) {
-        BetaHome(startInSettings = true, onBack = { betaSettings = false })
+    var cloudSettings by rememberSaveable { mutableStateOf(false) }
+    if (cloudSettings) {
+        CloudAccessSettings(onBack = { cloudSettings = false })
         return
     }
     val recommendedTasks = remember { (context.applicationContext as com.wangzan101.mika.MikaApp).recommendedTasks }
@@ -340,7 +340,7 @@ fun SettingsScreen(
                 ?: roles.mainGroup?.let { id -> groups.firstOrNull { it.id == id }?.name },
             onBack = onBack, onProblem = onProblem, onOpenModels = onOpenModels,
             onOpenPhoneOps = { page = SettingsPage.PhoneOps },
-            onOpenBeta = { betaSettings = true },
+            onOpenCloud = { cloudSettings = true },
             onOpenCalls = { page = SettingsPage.Calls },
             wechatState = wechatState, wechatBound = wechat.store.account() != null,
             onOpenWechat = { page = SettingsPage.Wechat },
@@ -596,7 +596,7 @@ internal fun SettingsContent(
     onProblem: (Problem) -> Unit,
     onOpenModels: () -> Unit,
     onOpenPhoneOps: () -> Unit = {},
-    onOpenBeta: (() -> Unit)? = null,
+    onOpenCloud: (() -> Unit)? = null,
     onOpenCalls: () -> Unit = {},
     wechatState: WechatConnectionState = WechatConnectionState.NeedsBinding,
     wechatBound: Boolean = false,
@@ -674,8 +674,8 @@ internal fun SettingsContent(
 
         GroupLabel(stringResource(R.string.settings_capabilities))
         GroupCard {
-            onOpenBeta?.let { ListRow(MikaIcons.Spark, "免费公测", first = true, onClick = it) { RowChevron() } }
-            ListRow(MikaIcons.Phone, stringResource(R.string.settings_phone_ops), first = onOpenBeta == null, onClick = onOpenPhoneOps) {
+            onOpenCloud?.let { ListRow(MikaIcons.Spark, "云端接入", first = true, onClick = it) { RowChevron() } }
+            ListRow(MikaIcons.Phone, stringResource(R.string.settings_phone_ops), first = onOpenCloud == null, onClick = onOpenPhoneOps) {
                 PhoneOpsPill(status)
                 RowChevron()
             }

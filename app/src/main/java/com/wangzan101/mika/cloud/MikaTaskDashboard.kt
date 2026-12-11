@@ -1,0 +1,346 @@
+package com.wangzan101.mika.cloud
+
+import android.app.Activity
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleStartEffect
+import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.core.agent.TaskState
+import com.wangzan101.mika.core.run.record.RunSummary
+import com.wangzan101.mika.record.RunStore
+import com.wangzan101.mika.ui.theme.MikaIcons
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private val Page = Color(0xfff3f8fb)
+private val Ink = Color(0xff17202a)
+private val Muted = Color(0xff58677e)
+private val Primary = Color(0xff285fe0)
+private val Tint = Color(0xffebf0ff)
+private val Line = Color(0xffdce4f0)
+private val CardShape = RoundedCornerShape(13.dp)
+private enum class Section(val label: String, val icon: ImageVector) {
+    Home("首页", MikaIcons.Home), History("历史", MikaIcons.Clock), Me("我的", MikaIcons.Person)
+}
+
+@Composable
+internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () -> Unit, onRun: (String) -> Unit) {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        // The dashboard is intentionally light even if the rest of the app uses a dark theme.
+        val window = (view.context as? Activity)?.window
+        val bars = window?.let { WindowCompat.getInsetsController(it, view) }
+        val oldStatus = bars?.isAppearanceLightStatusBars
+        val oldNavigation = bars?.isAppearanceLightNavigationBars
+        bars?.isAppearanceLightStatusBars = true
+        bars?.isAppearanceLightNavigationBars = true
+        onDispose {
+            if (oldStatus != null) bars.isAppearanceLightStatusBars = oldStatus
+            if (oldNavigation != null) bars.isAppearanceLightNavigationBars = oldNavigation
+        }
+    }
+    var section by rememberSaveable { mutableStateOf(Section.Home) }
+    var draft by rememberSaveable { mutableStateOf("") }
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var chooser by rememberSaveable { mutableStateOf(false) }
+    var access by rememberSaveable { mutableStateOf(false) }
+    var detail by rememberSaveable { mutableStateOf<String?>(null) }
+    var pending by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+    var revision by remember { mutableIntStateOf(0) }
+    var notice by rememberSaveable { mutableStateOf<String?>(null) }
+    val state by app.cloud.state.collectAsState()
+    val task by app.taskState.state.collectAsState()
+    val busy by app.taskState.busy.collectAsState()
+    val accessible by ScreenAccessibility.instance.collectAsState()
+    val receipts by app.cloud.receipts.collectAsState()
+    val scope = rememberCoroutineScope()
+    val device = state.device
+    val catalog = state.workflows.map { it.id }
+    LifecycleStartEffect(Unit) { revision++; onStopOrDispose { } }
+    LaunchedEffect(revision, device?.id) {
+        refreshing = true
+        try {
+            app.cloud.refresh()
+        } finally { refreshing = false }
+    }
+    LaunchedEffect(catalog) { if (selected !in catalog) selected = null }
+    LaunchedEffect(section, revision, device?.id) {
+        if (device != null) app.cloud.refreshReceipts()
+    }
+    val localRuns by produceState<List<RunSummary>>(emptyList(), section, revision, busy) {
+        if (section == Section.History) value = withContext(Dispatchers.IO) { RunStore(app).list() }
+    }
+    fun accepted(sent: String) {
+        if (draft == sent) draft = ""
+        chooser = false
+        selected = null
+        notice = "云端已受理，等待设备领取。受理不代表任务已完成。"
+    }
+    val canSend = state.accountReachable == true && !refreshing && !pending && cloudSubmissionReady(selected, catalog, draft,
+        device?.remaining ?: 0, accessible != null, busy, state.ota.requiresUpgrade())
+    fun start() {
+        if (pending) return
+        notice = null
+        if (device == null) { access = true; return }
+        val id = selected
+        if (id == null) { chooser = true; return }
+        if (!canSend) return
+        val sent = draft
+        pending = true
+        scope.launch {
+            try {
+                val result = app.cloud.submit(id, sent)
+                if (result == null) accepted(sent) else notice = cloudError(result)
+            } finally { pending = false }
+        }
+    }
+    BackHandler(enabled = !access && !chooser && detail == null && section != Section.Home) { section = Section.Home }
+    if (access) {
+        CloudAccessSettings(onBack = { access = false; revision++ })
+        return
+    }
+    if (chooser) CloudWorkflowDialog(app, selected, draft, { draft = it }, { chooser = false },
+        onAccess = { chooser = false; access = true }, onAccepted = ::accepted)
+    detail?.let { id ->
+        val item = receipts.find { it.taskId == id }
+        AlertDialog(onDismissRequest = { detail = null }, title = { Text("云端任务回执") },
+            text = { SelectionContainer { Text(if (item == null) "此回执当前不可用。"
+                else "${item.workflowId}\n版本：${item.workflowVersion}\n状态：${item.status}\n任务 ID：${item.taskId}\n本机收到：${whenText(item.receivedAtMs)}\n状态核对：${if (item.refreshUnavailable) "暂不可用，显示上次状态" else whenText(item.checkedAtMs)}") } },
+            confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } })
+    }
+
+    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.White, Page, Color(0xffeef5f8)))).statusBarsPadding().imePadding()) {
+        key(section) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(if (section == Section.Home) "Mika" else section.label, color = Ink, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
+                        Text(if (section == Section.Home) "AI 手机助手" else if (section == Section.History) "任务与运行回执" else "设备与偏好", color = Muted, fontSize = 13.sp)
+                    }
+                    Surface(onClick = { access = true }, shape = CircleShape, color = Color(0xfff5f9fd),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Line)) {
+                        Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(MikaIcons.Chart, null, Modifier.size(19.dp), tint = Primary)
+                            Spacer(Modifier.width(7.dp))
+                            Column {
+                                Text(device?.let { (if (state.accountReachable == true) "今日免费额度：" else "上次额度：") + "${it.remaining} / ${it.quota}" } ?: "云端接入",
+                                    color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                if (device != null && device.quota > 0) {
+                                    Spacer(Modifier.height(3.dp))
+                                    Box(Modifier.width(94.dp).height(3.dp).clip(CircleShape).background(Line)) {
+                                        Box(Modifier.fillMaxHeight().fillMaxWidth((device.remaining.toFloat() / device.quota).coerceIn(0f, 1f))
+                                            .background(Brush.horizontalGradient(listOf(Primary, Color(0xff43bfc9)))))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (section == Section.Home) {
+                item {
+                    Panel {
+                        Row(Modifier.fillMaxWidth().clickable { access = true }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("本机设备：" + Build.MODEL.ifBlank { "Android" }, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                val connected = !refreshing && state.accountReachable == true && device != null
+                                Text(when {
+                                    refreshing -> "正在核验云端连接"
+                                    device == null -> "设备待授权"
+                                    !connected -> "设备已授权 · 连接待核验"
+                                    else -> "● 云端已连接 · " + if (accessible != null) "无障碍已就绪" else "无障碍未就绪"
+                                }, color = if (connected) Color(0xff16704f) else Muted, fontSize = 12.sp)
+                            }
+                            Text("连接状态", color = Muted, fontSize = 12.sp)
+                            Icon(MikaIcons.Chevron, null, Modifier.size(17.dp), tint = Muted)
+                        }
+                    }
+                }
+                item {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("你想让 Mika 帮你操作什么？", color = Ink, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                        Panel {
+                            Column {
+                                BasicTextField(draft, { draft = it; notice = null }, Modifier.fillMaxWidth()
+                                    .padding(14.dp).heightIn(min = 74.dp).semantics { contentDescription = "任务要求" },
+                                    textStyle = TextStyle(color = Ink, fontSize = 16.sp), cursorBrush = SolidColor(Primary),
+                                    maxLines = 5, enabled = !pending, decorationBox = { inner ->
+                                        Box { if (draft.isEmpty()) Text("输入任务要求，例如你想查询的事项…", color = Muted, fontSize = 15.sp); inner() }
+                                    })
+                                HorizontalDivider(color = Line)
+                                Row(Modifier.fillMaxWidth().background(Color(0xfff5f9fd)).padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = { chooser = true }, enabled = !pending) {
+                                        Icon(MikaIcons.Route, null, Modifier.size(19.dp), tint = Muted)
+                                        Spacer(Modifier.width(5.dp)); Text("选工作流", color = Muted, fontSize = 12.sp)
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    Button(onClick = ::start,
+                                        enabled = !pending && draft.length <= CLOUD_INPUT_LIMIT && (selected == null || canSend),
+                                        shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = Primary)) {
+                                        Icon(MikaIcons.Play, null, Modifier.size(15.dp)); Spacer(Modifier.width(5.dp))
+                                        Text(if (pending) "正在提交…" else "开始执行", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                        if (draft.length > CLOUD_INPUT_LIMIT) Text("要求超过 $CLOUD_INPUT_LIMIT 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
+                        if (catalog.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(catalog.take(4), key = { it }) { id ->
+                                Surface(onClick = { selected = id; notice = null }, enabled = !pending, shape = CircleShape,
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, if (id == selected) Primary else Line),
+                                    color = if (id == selected) Tint else Color.White) {
+                                    Text((if (selected == id) "✓  " else "") + id,
+                                        Modifier.widthIn(max = 196.dp).padding(horizontal = 10.dp, vertical = 7.dp),
+                                        color = if (id == selected) Primary else Ink, fontSize = 12.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                        selected?.takeIf { it !in catalog.take(4) }?.let { Text("已选工作流：$it", color = Muted, fontSize = 12.sp) }
+                        val message = notice ?: when {
+                            busy -> "设备有任务在运行或等待处理。"
+                            device != null && device.remaining <= 0 -> "今日额度不足，请在云端接入中查看。"
+                            device != null && accessible == null -> "需先开启无障碍服务。"
+                            state.error != null -> cloudError(state.error!!)
+                            else -> null
+                        }
+                        message?.let { Text(it, color = Muted, fontSize = 13.sp) }
+                    }
+                }
+                if (busy || task !is TaskState.Idle) item { CloudTaskStatus(task, busy) }
+                item { Heading("常用指令", "全部工作流") { chooser = true } }
+                if (catalog.isEmpty()) item {
+                    Panel { Text(if (device == null) "设备授权后可查看可用工作流。" else "目前没有此设备可用的工作流。",
+                        Modifier.padding(16.dp), color = Muted, fontSize = 14.sp) }
+                }
+                items(catalog.take(6).chunked(3)) { pair ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        for (id in pair) Surface(onClick = { selected = id; chooser = true }, modifier = Modifier.weight(1f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Line), color = Color.White, shape = RoundedCornerShape(16.dp)) {
+                            Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(MikaIcons.Route, null, Modifier.size(20.dp), tint = Primary)
+                                Text(id, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold)
+                                Text("云端工作流", fontSize = 11.sp, color = Muted)
+                            }
+                        }
+                        repeat(3 - pair.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+            if (section != Section.Me) {
+                item { Heading(if (section == Section.Home) "最近任务" else "云端回执",
+                    if (section == Section.Home) "全部历史" else "刷新") { if (section == Section.Home) section = Section.History else revision++ } }
+                val entries = if (section == Section.Home) receipts.take(3) else receipts
+                if (entries.isEmpty()) item { Panel { Text("暂无本机收到的云端回执。", Modifier.padding(16.dp), color = Muted, fontSize = 14.sp) } }
+                items(entries, key = { "receipt:" + it.taskId }) { r ->
+                    ActionRow(MikaIcons.Clock, r.workflowId, "${r.status} · ${whenText(r.receivedAtMs)}" + if (r.refreshUnavailable) " · 状态待刷新" else "") { detail = r.taskId }
+                }
+                if (section == Section.Home) item {
+                    Surface(shape = RoundedCornerShape(10.dp), color = Tint, modifier = Modifier.fillMaxWidth()) {
+                        Text("提示：用自然语言写下需求，选择对应的云端工作流后开始执行。",
+                            Modifier.padding(horizontal = 12.dp, vertical = 9.dp), color = Muted, fontSize = 12.sp)
+                    }
+                }
+                if (section == Section.History && localRuns.isNotEmpty()) {
+                    item { Heading("本机运行记录") }
+                    items(localRuns, key = { "local:" + it.id }) { r ->
+                        ActionRow(MikaIcons.Doc, r.goal.ifBlank { r.id }, (r.judged ?: r.outcome ?: "无终态") + " · " + whenText(r.startedAtMs)) { onRun(r.id) }
+                    }
+                }
+            } else {
+                item { Heading("设备与账户") }
+                item { ActionRow(MikaIcons.Phone, "云端接入", "授权、任务额度、权限、进度与更新") { access = true } }
+                item { ActionRow(MikaIcons.Gear, "Mika 设置", "现有设置与偏好") { onSettings() } }
+                item { ActionRow(MikaIcons.Apps, "更多功能", "会话、计划、记忆与工具") { onMore() } }
+            }
+        }
+        }
+        Surface(color = Color.White, tonalElevation = 1.dp, shadowElevation = 3.dp) {
+            Row(Modifier.fillMaxWidth().navigationBarsPadding().heightIn(min = 65.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                for (s in Section.entries) {
+                    val color = if (s == section) Primary else Muted
+                    TextButton(onClick = { section = s }, modifier = Modifier.weight(1f)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(s.icon, null, Modifier.size(20.dp), tint = color)
+                            Text(s.label, color = color, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun whenText(ms: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(ms))
+
+@Composable
+private fun Panel(content: @Composable () -> Unit) = Surface(modifier = Modifier.fillMaxWidth(), shape = CardShape,
+    color = Color.White, border = androidx.compose.foundation.BorderStroke(1.dp, Line), content = content)
+
+@Composable
+private fun Badge(icon: ImageVector, fg: Color, bg: Color) {
+    Box(Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)).background(bg), contentAlignment = Alignment.Center) {
+        Icon(icon, null, Modifier.size(23.dp), tint = fg)
+    }
+}
+
+@Composable
+private fun Heading(title: String, action: String? = null, onAction: () -> Unit = {}) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        if (action != null) TextButton(onClick = onAction) { Text(action, color = Primary, fontSize = 12.sp) }
+    }
+}
+
+@Composable
+private fun ActionRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+    Panel {
+        Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Badge(icon, Primary, Tint)
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                Text(title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(MikaIcons.Chevron, null, tint = Muted, modifier = Modifier.size(18.dp))
+        }
+    }
+}

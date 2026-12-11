@@ -61,39 +61,33 @@ import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.ui.components.PageBackground
 import kotlinx.coroutines.launch
 
+/** Only a mandatory upgrade replaces the existing Mika pages. Device access is a settings page. */
 @Composable
-internal fun BetaHomeGate(content: @Composable () -> Unit) {
+internal fun CloudUpdateGate(content: @Composable () -> Unit) {
     val app = LocalContext.current.applicationContext as MikaApp
     val state by app.cloud.state.collectAsState()
-    if (state.debugDirect && !state.ota.requiresUpgrade()) content() else BetaHome()
+    if (state.ota.requiresUpgrade()) CloudAccessSettings(onBack = null) else content()
 }
 
 @Composable
-internal fun BetaHome(startInSettings: Boolean = false, onBack: (() -> Unit)? = null) {
-    val context = LocalContext.current
-    val app = context.applicationContext as MikaApp
+internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
+    val app = LocalContext.current.applicationContext as MikaApp
     val cloud = app.cloud
     val state by cloud.state.collectAsState()
     val task by app.taskState.state.collectAsState()
     val activeTask by app.taskState.busy.collectAsState()
     val accessibility by ScreenAccessibility.instance.collectAsState()
-    var settings by rememberSaveable { mutableStateOf(startInSettings) }
+    val forced = state.ota.requiresUpgrade()
     var invite by remember { mutableStateOf("") }
-    var input by remember { mutableStateOf("") }
-    var selected by remember { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun submit(action: suspend () -> Unit) {
         if (pending) return
         pending = true
-        scope.launch {
-            try { action() } finally { pending = false }
-        }
+        scope.launch { try { action() } finally { pending = false } }
     }
-    fun back() { if (onBack != null) onBack() else settings = false }
 
-    val forced = state.ota.requiresUpgrade()
-    BackHandler(enabled = settings && !forced, onBack = ::back)
+    if (onBack != null) BackHandler(enabled = !forced, onBack = onBack)
     PageBackground(Modifier.fillMaxSize()) {
         Column(
             Modifier.statusBarsPadding().navigationBarsPadding().imePadding().fillMaxSize()
@@ -102,96 +96,43 @@ internal fun BetaHome(startInSettings: Boolean = false, onBack: (() -> Unit)? = 
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(if (settings && !forced) "接入设置" else "Mika · 暂时免费", style = MaterialTheme.typography.headlineSmall)
-                if (!forced) {
-                    TextButton(onClick = { if (settings) back() else settings = true }) {
-                        Text(if (settings) "返回" else "设置")
-                    }
-                }
+                Text(if (forced) "需要更新" else "云端接入", style = MaterialTheme.typography.headlineSmall)
+                if (!forced && onBack != null) TextButton(onClick = onBack) { Text("返回") }
             }
-            if (forced || settings) {
-                BetaUpdateCard(ota = state.ota, forced = forced, checking = pending,
-                    onRefresh = { submit { cloud.refresh() } })
-            }
-            if (!forced && settings) {
-                BetaPermissions(accessibility != null)
-            }
-            if (!forced && !settings) {
-                if (state.ota?.versionCode?.let { it > BuildConfig.VERSION_CODE } == true) {
-                    TextButton(onClick = { settings = true }) { Text("有可用更新") }
-                }
+            if (!forced) {
                 val device = state.device
-                if (device == null) {
-                    BetaCard("正在连接云端") {
-                        Text("暂时免费，需使用授权邀请码激活设备。")
-                        OutlinedTextField(invite, { invite = it.take(96) }, Modifier.fillMaxWidth(),
-                            label = { Text("授权邀请码") }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                            visualTransformation = PasswordVisualTransformation())
-                        Button(onClick = {
-                            val code = invite.trim()
-                            submit {
-                                cloud.activate(code)
-                                if (cloud.state.value.error == null) invite = ""
-                            }
-                        }, enabled = !pending && invite.isNotBlank()) { Text("激活设备") }
-                        TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) { Text("重新连接") }
+                BetaCard(if (device == null) "激活设备" else "设备与额度") {
+                    Text(if (device == null) "使用授权邀请码连接此设备。"
+                        else "今日任务余额：${device.remaining} / ${device.quota}")
+                    if (device != null && device.remaining <= 0)
+                        Text("今日额度已用完，可等待次日恢复或使用邀请码增加额度。")
+                    OutlinedTextField(invite, { invite = it.take(96) }, Modifier.fillMaxWidth(),
+                        label = { Text(if (device == null) "授权邀请码" else "邀请码（增加额度）") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        visualTransformation = PasswordVisualTransformation())
+                    Button(onClick = {
+                        val code = invite.trim()
+                        submit {
+                            cloud.activate(code)
+                            if (cloud.state.value.error == null) invite = ""
+                        }
+                    }, enabled = !pending && invite.isNotBlank()) { Text(if (device == null) "激活设备" else "增加额度") }
+                    TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) {
+                        Text(if (device == null) "重新连接" else "刷新额度与工作流")
                     }
-                    BetaPermissions(accessibility != null)
-                } else {
-                    BetaCard("今日免费任务剩余 ${device.remaining} / ${device.quota}") {
-                        when {
-                            accessibility == null -> Text("先开启 Mika 无障碍服务，即可运行任务。")
-                            state.workflows.isEmpty() -> Text("当前暂无可用工作流。")
-                        }
-                        for (workflow in state.workflows) {
-                            val title = if (workflow.id == "system_device_info") "读取设备信息"
-                                else workflow.id.replace('_', ' ')
-                            TextButton(onClick = { selected = workflow.id }, enabled = !pending && !activeTask) {
-                                Text(if (selected == workflow.id) "已选中 · $title" else title)
-                            }
-                        }
-                        if (selected != null) {
-                            OutlinedTextField(input, { input = it.take(MAX_TASK_INPUT) }, Modifier.fillMaxWidth(),
-                                label = { Text("补充要求（可选）") }, maxLines = 3)
-                            Button(onClick = {
-                                val id = selected ?: return@Button
-                                val details = input
-                                submit { cloud.submit(id, details) }
-                            }, enabled = accessibility != null && !activeTask && !pending && device.remaining > 0 &&
-                                state.workflows.any { it.id == selected }) {
-                                Text(if (pending) "正在提交" else "开始任务")
-                            }
-                        }
-                        if (device.remaining <= 0) Text("今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。")
-                        OutlinedTextField(invite, { invite = it.take(96) }, Modifier.fillMaxWidth(),
-                            label = { Text("邀请码（增加额度）") }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                            visualTransformation = PasswordVisualTransformation())
-                        Button(onClick = {
-                            val code = invite.trim()
-                            submit {
-                                cloud.activate(code)
-                                if (cloud.state.value.error == null) invite = ""
-                            }
-                        }, enabled = !pending && invite.isNotBlank()) {
-                            Text(if (pending) "正在提交" else "增加额度")
-                        }
-                        TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) { Text("刷新额度与工作流") }
-                    }
-                    BetaTaskStatus(task, activeTask)
-                    if (accessibility == null) BetaPermissions(false)
                 }
+                BetaPermissions(accessibility != null)
+                CloudTaskStatus(task, activeTask)
             }
-            state.error?.let {
-                Text(betaError(it), color = MaterialTheme.colorScheme.error)
-            }
+            BetaUpdateCard(ota = state.ota, forced = forced, checking = pending,
+                onRefresh = { submit { cloud.refresh() } })
+            state.error?.let { Text(cloudError(it), color = MaterialTheme.colorScheme.error) }
         }
     }
 }
 
 @Composable
-private fun BetaTaskStatus(task: TaskState, active: Boolean) {
+internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
     val context = LocalContext.current
     val app = context.applicationContext as MikaApp
     val runKey = app.taskState.shownRun?.key
@@ -313,8 +254,8 @@ private fun BetaUpdateCard(ota: CloudOta?, forced: Boolean, checking: Boolean, o
     BetaCard(if (forced) "升级后继续使用" else "应用更新") {
         Text("当前版本 ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
         when {
-            ota == null -> Text("尚未获取到公测版本信息。")
-            ota.versionCode <= BuildConfig.VERSION_CODE && !forced -> Text("已是当前公测版本")
+            ota == null -> Text("尚未获取到版本信息。")
+            ota.versionCode <= BuildConfig.VERSION_CODE && !forced -> Text("已是最新版本")
             release == null -> Text("更新包信息不完整，请刷新后重试。")
             else -> {
                 Text("可更新到 ${ota.versionName}（${ota.versionCode}）")
@@ -326,7 +267,7 @@ private fun BetaUpdateCard(ota: CloudOta?, forced: Boolean, checking: Boolean, o
     }
 }
 
-private fun CloudOta?.requiresUpgrade() = this?.minVersionCode?.let { it > BuildConfig.VERSION_CODE } == true
+internal fun CloudOta?.requiresUpgrade() = this?.minVersionCode?.let { it > BuildConfig.VERSION_CODE } == true
 
 private fun CloudOta.asBetaRelease(): ReleaseInfo? {
     if (versionCode <= BuildConfig.VERSION_CODE || versionName.isBlank()) return null
@@ -346,7 +287,10 @@ private fun BetaCard(title: String, content: @Composable () -> Unit) {
     }
 }
 
-private fun betaError(code: String): String = when (code) {
+internal fun cloudError(code: String): String = when (code) {
+    "TEACHING_IN_PROGRESS" -> "当前正在教学，未提交新任务。"
+    "MIKA_PAUSED" -> "Mika 已暂停，未提交新任务。"
+    "NO_CLOUD_WORKFLOW" -> "此工作流已不可用，请刷新后重新选择。"
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
     "DEVICE_NOT_READY" -> "请解锁设备并检查无障碍服务是否在线。"
     "QUOTA_EXCEEDED", "DAILY_QUOTA_EXHAUSTED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"

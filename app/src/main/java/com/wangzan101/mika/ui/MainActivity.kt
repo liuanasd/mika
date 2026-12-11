@@ -49,7 +49,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.lifecycleScope
 import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
-import com.wangzan101.mika.cloud.BetaHomeGate
+import com.wangzan101.mika.cloud.CloudUpdateGate
 import com.wangzan101.mika.R
 import com.wangzan101.mika.about.Diagnostics
 import com.wangzan101.mika.about.DiagnosticsCollector
@@ -241,7 +241,7 @@ class MainActivity : ComponentActivity() {
             MikaTheme(dark = dark, reduceMotion = animationsOff(this)) {
                 // 在输入框外面点一下或拖动就收起键盘,全 App 统一
                 KeyboardDismissArea(Modifier.fillMaxSize()) {
-                    BetaHomeGate {
+                    CloudUpdateGate {
                         MikaRoot(
                             store, monitor, ::perform, requestedConversation, { requestedConversation = null },
                             requestedCalls, requestedCallHistoryId, { requestedCalls = false; requestedCallHistoryId = null },
@@ -617,8 +617,9 @@ private fun MikaRoot(
 ) {
     val context = LocalContext.current
     var focusedCallHistoryId by remember { mutableStateOf<String?>(null) }
-    val personalStart = remember { FeatureFlags.get(context).personalStart() }
-    val nav = rememberNavStack(if (personalStart && requestedConversation == null) Route.Personal else Route.Chat)
+    val nav = rememberNavStack(Route.Chat)
+    // Chat is the navigation root; only an explicit conversation target may display the legacy detail view.
+    var viewingConversation by rememberSaveable { mutableStateOf(false) }
     var filesFromDrawer by rememberSaveable { mutableStateOf(false) }
     var filesConversation by rememberSaveable { mutableStateOf<String?>(null) }
     // 从设置页「重新配对」进来时先回到配对一步
@@ -684,6 +685,7 @@ private fun MikaRoot(
             persona = { com.wangzan101.mika.frontdesk.deskPersona(app) },
             openConversation = { id ->
                 app.chat.openConversation(id)
+                viewingConversation = true
                 nav.reset()
             },
             // 运行过程压在通话页上面,返回就回到通话页
@@ -695,6 +697,7 @@ private fun MikaRoot(
             // 通话记录里点一条:到聊天里那一通开头(通话接着通,顶上有「通话中」那条)
             openCallRecord = { id, callId ->
                 app.chat.openConversationAt(id, com.wangzan101.mika.chat.ui.ChatTarget.Call(callId))
+                viewingConversation = true
                 nav.reset()
             },
             liveRun = { id -> app.taskState.runs.value.firstOrNull { it.conversationId == id }?.runId?.value },
@@ -717,6 +720,7 @@ private fun MikaRoot(
             if (requestedConversation == "personal-main") nav.show(Route.Personal)
             else {
                 app.chat.openConversation(requestedConversation)
+                viewingConversation = true
                 nav.reset()
             }
             onConversationOpened()
@@ -745,7 +749,7 @@ private fun MikaRoot(
                 rejected = sharedDraft.rejected,
                 overLimit = sharedDraft.overLimit,
             )
-            if (accepted) nav.reset()
+            if (accepted) { viewingConversation = true; nav.reset() }
             onSharedDraftOpened(accepted, draft)
         }
     }
@@ -815,12 +819,14 @@ private fun MikaRoot(
         }
     }
     LaunchedEffect(Unit) {
-        if (onboarding == null && requestedConversation == null && nav.current != Route.Personal) {
+        // Cloud dispatch does not require a locally configured model. All original setup pages remain accessible.
+        if (app.cloud.state.value.debugDirect && onboarding == null && requestedConversation == null && nav.current != Route.Personal) {
             Onboarding.start(onboardingInputs())?.let(::goOnboarding)
         }
     }
     val phoneSetupNeed by phoneSetup.needed.collectAsState()
     // 页面有自己的返回处理时(设置页里的子页、侧栏)由它们先接;这里只管退回上一页
+    BackHandler(enabled = nav.current == Route.Chat && viewingConversation && !nav.canGoBack) { viewingConversation = false }
     BackHandler(enabled = nav.canGoBack) { nav.back() }
     val back: () -> Unit = { nav.back() }
     // 各页离开组合树时保留列表位置和输入内容:还在返回栈里的页按返回原样恢复,出栈的页丢掉、下次进来从头开始;
@@ -864,8 +870,8 @@ private fun MikaRoot(
                 onStopOrDispose {}
             }
             // 聊天页看得见时,前台的汇报说在对话里;离开或退到后台就交回兜底(通知)
-            LifecycleStartEffect(route) {
-                app.chat.pageShown(route == Route.Chat)
+            LifecycleStartEffect(route, viewingConversation) {
+                app.chat.pageShown(route == Route.Chat && viewingConversation)
                 onStopOrDispose { app.chat.pageShown(false) }
             }
             Box(Modifier.fillMaxSize()) {
@@ -876,11 +882,16 @@ private fun MikaRoot(
                             runtime = app.personal,
                             voice = app.voice,
                             onOpenDrawer = openDrawer,
-                            onOpenTask = { id -> app.chat.openPersonalTask(id); nav.reset() },
+                            onOpenTask = { id -> app.chat.openPersonalTask(id); viewingConversation = true; nav.reset() },
                             memoryRuntime = memoryRuntime,
                             onModels = { nav.push(Route.Models) },
                             onPickSpeech = { nav.push(Route.SpeechModel) },
                             onOpenVoicePacks = { nav.push(Route.VoicePacks) },
+                        ) else if (!viewingConversation) com.wangzan101.mika.cloud.MikaTaskDashboard(
+                            app = app,
+                            onSettings = { nav.push(Route.Settings) },
+                            onMore = openDrawer,
+                            onRun = { runId = it; nav.push(Route.Run) },
                         ) else ChatScreen(
                             vm = app.chat,
                             check = check,
@@ -920,6 +931,7 @@ private fun MikaRoot(
                             openMcp = { nav.push(Route.Mcp) },
                             onEnterSleepMode = { sleepModeActive = true },
                             openMonitor = { nav.push(Route.Monitor) },
+                            onNewTaskHome = { viewingConversation = false },
                         )
                     }
                     var installUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -1024,12 +1036,12 @@ private fun MikaRoot(
         Route.Files -> com.wangzan101.mika.ui.components.PlainListTheme { FileLibraryScreen(app.chat, filesConversation, filesFromDrawer, onBack = back, onAdded = { id ->
             app.chat.openConversation(id)
             val opened = app.chat.ui.value.conversationId == id
-            if (opened) nav.reset()
+            if (opened) { viewingConversation = true; nav.reset() }
             opened
         }, onOpenSource = { id, target ->
             app.chat.openConversationAt(id, target)
             val opened = app.chat.ui.value.conversationId == id
-            if (opened) nav.reset()
+            if (opened) { viewingConversation = true; nav.reset() }
             opened
         }) }
         Route.Memory -> com.wangzan101.mika.ui.components.PlainListTheme {
@@ -1101,6 +1113,7 @@ private fun MikaRoot(
         }
         Route.Plans -> com.wangzan101.mika.ui.components.PlainListTheme { PlansScreen(context, onBack = back, onOpenConversation = {
             app.chat.openConversation(it)
+            viewingConversation = true
             nav.reset()
         }) }
         Route.Teach -> TeachScreen(
@@ -1109,6 +1122,7 @@ private fun MikaRoot(
         )
         Route.Screens -> ScreensScreen(app.taskState, onBack = back, onOpenConversation = {
             app.chat.openConversation(it)
+            viewingConversation = true
             nav.reset()
         })
         Route.Calls -> CallSettingsScreen(app.calls, onBack = back, initialHistoryCallId = focusedCallHistoryId,
@@ -1143,7 +1157,10 @@ private fun MikaRoot(
                 updateAvailable = AboutCopy.drawerDot(updateState),
                 reopen = nav.reopenDrawer,
                 onReopened = nav::drawerReopened,
-                onRegularChat = nav::reset,
+                onRegularChat = {
+                    viewingConversation = app.chat.ui.value.exchanges.isNotEmpty() || app.chat.ui.value.input.isNotBlank()
+                    nav.reset()
+                },
                 resetKey = nav.resetSerial,
                 onPersonal = { nav.show(Route.Personal) },
                 onPlans = { openFromSidebar(Route.Plans) },

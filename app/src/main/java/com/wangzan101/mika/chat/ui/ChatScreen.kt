@@ -166,6 +166,7 @@ fun ChatScreen(
     onEnterSleepMode: (() -> Unit)? = null,
     /** 右上角 ⋯ 里的「运行与资源监控」。 */
     openMonitor: (() -> Unit)? = null,
+    onNewTaskHome: () -> Unit = {},
 ) {
     val checklistStore = checklists ?: (LocalContext.current.applicationContext as? MikaApp)?.savedChecklists
     val workflowRuntime = workflows ?: (LocalContext.current.applicationContext as? MikaApp)?.workflows
@@ -517,7 +518,7 @@ fun ChatScreen(
                             if (!adaptive.hasNavigation || screenDocked) {
                                 TopBarIcon(MikaIcons.Menu, stringResource(R.string.chat_menu), "chat-menu", badge = others.isNotEmpty(), onClick = onOpenDrawer)
                             }
-                            TopBarIcon(MikaIcons.New, stringResource(R.string.chat_new), "chat-new") { vm.newConversation() }
+                            TopBarIcon(MikaIcons.New, stringResource(R.string.chat_new), "chat-new") { vm.newConversation(); onNewTaskHome() }
                         }
                     }
                     GlassSurface(backdrop = null, modifier = Modifier.align(Alignment.Center), shape = TopBarShape) {
@@ -535,7 +536,7 @@ fun ChatScreen(
                             }
                             ChatMoreMenu(
                                 null,
-                                onNew = { vm.newConversation() },
+                                onNew = { vm.newConversation(); onNewTaskHome() },
                                 onRecords = { showRecords = true },
                                 onTasks = { showTasks = true },
                                 onCallSettings = openCallSettings,

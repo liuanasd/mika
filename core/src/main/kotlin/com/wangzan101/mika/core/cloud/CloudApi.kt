@@ -44,7 +44,25 @@ data class CloudAssignment(
     @SerialName("task_id") val taskId: String,
     val input: String = "",
     val workflow: CloudWorkflow,
+    val status: String = "",
 )
+
+/** Strictly the public task projection: never carry the input, prompt, token or feedback body into device history. */
+@Serializable
+data class CloudTaskReceipt(
+    @SerialName("task_id") val taskId: String,
+    @SerialName("workflow_id") val workflowId: String,
+    @SerialName("workflow_version") val workflowVersion: Int,
+    val status: String,
+) {
+    fun isValid() = ID.matches(taskId) && ID.matches(workflowId) && workflowVersion > 0 && status in STATUSES
+
+    companion object {
+        val ID = Regex("[A-Za-z0-9_-]{1,80}")
+        private val STATUSES = setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN", "VERIFIED_DONE", "PARTIAL_DONE",
+            "FALSE_DONE", "OUT_OF_SCOPE", "FAILED", "CANCELLED")
+    }
+}
 
 @Serializable
 data class CloudWorkflowList(val workflows: List<CloudWorkflow>)
@@ -119,11 +137,25 @@ class CloudApi(
     suspend fun latest(): CloudOta = read("app/latest", auth = false)
 
     suspend fun dispatch(id: String, input: String, requestId: String = newRequestId()) {
-        exchange("tasks/dispatch", buildJsonObject {
+        dispatchReceipt(id, input, requestId)
+    }
+
+    /** Null means an accepted POST lacked a usable receipt (not a failed POST or permission to send it again). */
+    suspend fun dispatchReceipt(id: String, input: String, requestId: String = newRequestId()): CloudTaskReceipt? {
+        val body = exchange("tasks/dispatch", buildJsonObject {
             put("workflow_id", id)
             put("request_id", requestId)
             put("input", input)
-        })
+        }) ?: return null
+        return runCatching { wire.decodeFromString<CloudTaskReceipt>(body) }.getOrNull()
+            ?.takeIf { it.isValid() && it.workflowId == id }
+    }
+
+    /** Authenticated per-device GET of a known ID only; never enumerate other users or tasks. */
+    suspend fun taskStatus(taskId: String): CloudTaskReceipt {
+        require(CloudTaskReceipt.ID.matches(taskId))
+        val body = checkNotNull(exchange("tasks/status", null, taskId = taskId))
+        return wire.decodeFromString<CloudTaskReceipt>(body).also { require(it.isValid() && it.taskId == taskId) }
     }
 
     suspend fun claim(requestId: String): CloudAssignment? {
@@ -162,8 +194,10 @@ class CloudApi(
     private suspend inline fun <reified T> read(path: String, payload: JsonObject? = null, auth: Boolean = true): T =
         wire.decodeFromString(checkNotNull(exchange(path, payload, auth)))
 
-    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true): String? {
-        val request = Request.Builder().url(origin.newBuilder().addPathSegments("api/v1/$path").build())
+    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null): String? {
+        val url = origin.newBuilder().addPathSegments("api/v1/$path")
+        if (taskId != null) url.addQueryParameter("task_id", taskId)
+        val request = Request.Builder().url(url.build())
             .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
         if (auth) {
             request.header("Authorization", "Bearer ${token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")}")

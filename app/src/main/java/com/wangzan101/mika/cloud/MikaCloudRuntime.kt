@@ -14,6 +14,7 @@ import com.wangzan101.mika.core.cloud.CloudAssignment
 import com.wangzan101.mika.core.cloud.CloudDevice
 import com.wangzan101.mika.core.cloud.CloudFeedback
 import com.wangzan101.mika.core.cloud.CloudHttpError
+import com.wangzan101.mika.core.cloud.CloudTaskReceipt
 import com.wangzan101.mika.core.cloud.CloudOta
 import com.wangzan101.mika.core.cloud.CloudOutcome
 import com.wangzan101.mika.core.cloud.CloudWorkflow
@@ -47,15 +48,22 @@ internal data class BetaState(
     val debugDirect: Boolean = false,
     val workflows: List<CloudWorkflow> = emptyList(),
     val error: String? = null,
+    val accountVerifiedAtMs: Long? = null,
+    val accountReachable: Boolean? = null,
 )
 
-/** Only encrypted device credentials and the local-debug preference outlive this process. */
+/** Credentials remain encrypted. Separate per-device history stores only bounded server receipt metadata. */
 internal class MikaCloudRuntime(private val app: MikaApp) {
     private val prefs = app.getSharedPreferences("public-beta", Context.MODE_PRIVATE)
     private val cipher = KeystoreKeyCipher("mika-public-beta-device")
     // 本地模型不再受支持：忽略已保存的 debug_direct，始终走云端。
     private val mutable = MutableStateFlow(BetaState(debugDirect = false))
     val state = mutable.asStateFlow()
+    private val receiptPrefs = app.getSharedPreferences("cloud-task-receipts-v1", Context.MODE_PRIVATE)
+    private val history = CloudReceiptHistory({ receiptPrefs.getString(it, null) },
+        { owner, value -> receiptPrefs.edit().putString(owner, value).apply() })
+    val receipts = history.entries
+    private val checkingHistory = AtomicBoolean()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val pending = ConcurrentHashMap<String, CloudAssignment>()
     private val takeoverRequested = AtomicBoolean()
@@ -75,6 +83,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     init {
         app.appScope.launch(Dispatchers.IO) {
             deviceToken = restoreToken()
+            if (deviceToken != null) history.restoreCached(prefs.getString("receipt_scope", null))
             refresh()
             RunUploader.shared(app).flush(api) { deviceToken != null }
             while (isActive) {
@@ -96,8 +105,10 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             }
             val result = api.redeem(invite)
             val encrypted = cipher.encrypt(result.token.toByteArray())
-            check(prefs.edit().putString("device", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
+            check(prefs.edit().putString("device", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString("receipt_scope", CloudReceiptHistory.scopeKey(result.id)).commit())
             deviceToken = result.token
+            history.bind(result.id)
             mutable.update { it.copy(device = result.device(), error = null) }
             refresh()
             wake.trySend(Unit)
@@ -112,38 +123,87 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     suspend fun refresh() {
         val ota = attempt { api.latest() }
         if (ota != null) mutable.update { it.copy(ota = ota) }
-        if (deviceToken == null) return
+        val identity = deviceToken ?: return
         try {
             val account = api.device()
+            if (deviceToken != identity) return
+            history.bind(account.id)
+            val scope = CloudReceiptHistory.scopeKey(account.id)
+            if (prefs.getString("receipt_scope", null) != scope) prefs.edit().putString("receipt_scope", scope).apply()
             // List metadata carries only IDs and numerical boundaries to the UI. Claim fetches a fresh version.
             val workflows = api.workflows().map { it.copy(systemPrompt = "", appIntents = emptyList(), rules = emptyList()) }
-            mutable.update { it.copy(device = account, workflows = workflows, error = null) }
+            if (deviceToken != identity) return
+            mutable.update { it.copy(device = account, workflows = workflows, error = null,
+                accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: CloudHttpError) {
+            if (deviceToken != identity) return
             if (e.status == 401) {
                 deviceToken = null
-                prefs.edit().remove("device").apply()
-                mutable.update { it.copy(device = null, workflows = emptyList(), error = e.code) }
-            } else mutable.update { it.copy(error = e.code) }
+                prefs.edit().remove("device").remove("receipt_scope").apply()
+                history.bind(null)
+                mutable.update { it.copy(device = null, workflows = emptyList(), error = e.code,
+                    accountVerifiedAtMs = null, accountReachable = false) }
+            } else mutable.update { it.copy(error = e.code, accountReachable = false) }
         } catch (e: Exception) {
-            mutable.update { it.copy(error = code(e)) }
+            if (deviceToken == identity) mutable.update { it.copy(error = code(e), accountReachable = false) }
         }
     }
 
-    suspend fun submit(workflow: String, input: String) {
-        if (!canClaim()) {
-            mutable.update { it.copy(error = "DEVICE_NOT_READY") }
-            return
-        }
+    /** Refresh only nonterminal IDs already witnessed by this device, never list unknown tasks. */
+    suspend fun refreshReceipts() = withContext(Dispatchers.IO) {
+        val owner = state.value.device?.id ?: return@withContext
+        if (!checkingHistory.compareAndSet(false, true)) return@withContext
         try {
-            api.dispatch(workflow, input)
+            val live = receipts.value.filter { it.inProgress }.take(5)
+            live.forEachIndexed { index, entry ->
+                if (index != 0) delay(300)
+                if (state.value.device?.id == owner) refreshReceipt(owner, entry.taskId)
+            }
+        } finally { checkingHistory.set(false) }
+    }
+
+    private suspend fun refreshReceipt(owner: String?, id: String) {
+        if (owner == null || state.value.device?.id != owner) return
+        val attemptedAt = System.currentTimeMillis()
+        try {
+            history.record(owner, api.taskStatus(id), attemptedAt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            history.unavailable(owner, id, attemptedAt)
+        }
+    }
+
+    /** Returns the dispatch outcome, not the result of a subsequent account/catalog refresh. */
+    suspend fun submit(workflow: String, input: String): String? {
+        val block = when {
+            app.teachReady && app.teach.blocksTasks() -> "TEACHING_IN_PROGRESS"
+            MikaPause.get(app).paused() -> "MIKA_PAUSED"
+            app.taskState.busy.value -> "DEVICE_BUSY"
+            !canClaim() -> "DEVICE_NOT_READY"
+            workflow.isBlank() || state.value.workflows.none { it.id == workflow } -> "NO_CLOUD_WORKFLOW"
+            else -> null
+        }
+        if (block != null) {
+            mutable.update { it.copy(error = block) }
+            return block
+        }
+        return try {
+            val owner = state.value.device?.id
+            val identity = deviceToken
+            api.dispatchReceipt(workflow, input)?.let { if (identity == deviceToken) history.record(owner, it) }
             wake.trySend(Unit)
-            refresh()
+            // The POST was accepted. Account/catalog readback must not turn it into a failed submission.
+            app.appScope.launch(Dispatchers.IO) { refresh() }
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            mutable.update { it.copy(error = code(e)) }
+            val error = code(e)
+            mutable.update { it.copy(error = error) }
+            error
         }
     }
 
@@ -197,7 +257,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         app.appScope.launch(Dispatchers.IO) {
             repeat(4) { attempt ->
                 try {
+                    val owner = state.value.device?.id
                     api.feedback(feedback)
+                    // The server may store a human hold instead of the feedback's reported terminal.
+                    // Observe the status endpoint; never derive VERIFIED_DONE or FAILED from local outcome.
+                    refreshReceipt(owner, feedback.taskId)
                     refresh()
                     return@launch
                 } catch (e: CancellationException) {
@@ -227,11 +291,15 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 claimAmbiguousAt = now
             }
             // Keep the same request identity across a lost response while promptly releasing the local reservation.
+            val owner = state.value.device?.id
+            val identity = deviceToken
             val response = withTimeoutOrNull(2_500) { listOf(api.claim(request)) } ?: return
             claimRequestId = null
             val claimed = response.single() ?: return
             assignment = claimed
             claimed.workflow.validate(BuildConfig.VERSION_CODE)
+            if (identity == deviceToken) history.record(owner, CloudTaskReceipt(claimed.taskId, claimed.workflow.id,
+                claimed.workflow.version, claimed.status))
             check(canClaim())
             pending[ticket] = claimed
             val conversation = ConversationStore.shared(app).newConversation()
