@@ -106,6 +106,17 @@ internal class Tap(f: ScreenFamily) : ScreenTool(f, "tap") {
             )
         }
         if (ref != null) {
+            // A cloud Settings navigation can never be relocated, softened to coordinates, or replayed.
+            if (phone && ctx.lastSnapshot?.trustedSettingsFrame != null) {
+                val snap = ctx.lastSnapshot ?: return refExpired(Feedback["ref_expired"], "settings_frame_stale")
+                if (input.o.keys != setOf("ref", "snapshotId") || snap.snapshotId != ref.second ||
+                    snap.elements.singleOrNull { it.ref == ref.first }?.semanticNavigation != true)
+                    return refExpired(Feedback["ref_expired"], "settings_frame_stale")
+                return ctx.withPortRef(ref) { r ->
+                    val targetRef = requireNotNull(r)
+                    ctx.action(ctx.screen.tapRef(targetRef.first, targetRef.second))
+                }
+            }
             if (LOCATED_REF.matches(ref.first)) return tapLocated(ref.first, ref.second, twice, ctx)
             if (input.str("snapshotId") == null) return ctx.withPortRef(ref) { r ->
                 val (portRef, portSnapshot) = requireNotNull(r)

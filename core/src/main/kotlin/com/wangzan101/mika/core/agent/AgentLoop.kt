@@ -1112,6 +1112,11 @@ class AgentLoop(
                 emit(RunEvent.State(now(), "sensitive_guard", "side=${receipt.side} category=${receipt.category} verdict=${receipt.verdict} step=${receipt.step}"))
             }) { _state.value = it ?: TaskState.Running(step, note) }) {
                 is com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Halt -> return check.state
+                com.wangzan101.mika.core.cloud.CloudRunGuard.Step.EvidenceRead -> {
+                    // Do not send the internal evidence envelope to any generic phone tool.
+                    history += calls.results(Part.ToolResult(first.id, "Native readback matched. Give the verified scalar in your final answer without further actions.", isError = false))
+                    return null
+                }
                 com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Reobserve -> {
                     val notice = com.wangzan101.mika.core.cloud.CloudRunGuard.RESUMED
                     history += calls.results(Part.ToolResult(first.id, notice, isError = true))

@@ -31,7 +31,7 @@ import kotlinx.serialization.json.doubleOrNull
 
 internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignment: CloudAssignment) {
     val workflow = assignment.workflow
-    val models = CloudStepModels(runtime.api, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow))
+    val models = CloudStepModels(runtime.api, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2)
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
     private var cloudPaused = false
@@ -141,7 +141,8 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
             guard?.evidenceNodes().orEmpty(), verifier.checkpoints,
             counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), actions.toList(),
             guardViolations = guard?.takeIf { it.generalReadOnly }?.guardViolations,
-            guardEvents = guard?.takeIf { it.generalReadOnly }?.sensitiveReceipts().orEmpty()))
+            guardEvents = guard?.takeIf { it.generalReadOnly }?.sensitiveReceipts().orEmpty(),
+            observedEvidence = guard?.takeIf { status == CloudOutcome.VERIFIED_DONE }?.observedEvidence()))
     }
 
     companion object {

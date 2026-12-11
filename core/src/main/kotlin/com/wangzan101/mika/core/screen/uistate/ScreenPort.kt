@@ -52,6 +52,8 @@ data class UiElement(
     val searchField: Boolean = false,
     val states: Set<String> = emptySet(),
     val className: String? = null,
+    /** A trusted native Settings menu row can open an OS information page. Not ACTION_CLICK. */
+    val semanticNavigation: Boolean = false,
 ) {
     /** 无名字且不可交互的节点对模型没有信息量。 */
     val meaningful: Boolean get() = name.isNotBlank() || clickable || editable || scrollable
@@ -96,6 +98,8 @@ data class ScreenSnapshot(
     val captureError: String? = null,
     /** Contract-allowed resource IDs to retain in compact model-visible output. */
     val modelResourceIds: Set<String> = emptySet(),
+    /** Local-only stability identity for an observed trusted platform Settings window; never serialized. */
+    val trustedSettingsFrame: String? = null,
 )
 
 /**

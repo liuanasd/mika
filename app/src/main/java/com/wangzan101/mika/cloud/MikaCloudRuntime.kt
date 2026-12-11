@@ -169,6 +169,12 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         } finally { checkingHistory.set(false) }
     }
 
+    /** Refresh explicitly opened receipt, even if terminal; no task discovery or other-device access. */
+    suspend fun refreshKnownReceipt(id: String) = withContext(Dispatchers.IO) {
+        val owner = state.value.device?.id ?: return@withContext
+        if (receipts.value.any { it.taskId == id }) refreshReceipt(owner, id)
+    }
+
     private suspend fun refreshReceipt(owner: String?, id: String) {
         if (owner == null || state.value.device?.id != owner) return
         val attemptedAt = System.currentTimeMillis()

@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -40,10 +41,12 @@ internal class CloudPhoneScreen(
     private val completionPackage: String,
     private val completionResourceIds: Set<String>,
     private val generalSettingsIntents: Set<String>? = null,
+    private val observedSettings: Boolean = false,
 ) : ScreenPort {
     private val service get() = ScreenAccessibility.instance.value
     override val screenMode = "main"
-    private data class Frame(val id: String, val generation: Long, val windowId: Int, val read: ScreenRead)
+    private data class Frame(val id: String, val generation: Long, val windowId: Int, val read: ScreenRead,
+                             val observedAt: Long = SystemClock.elapsedRealtime())
     @Volatile private var offered: Frame? = null
 
     private fun windows(): List<AccessibilityWindowInfo> = service?.windowsOn(Display.DEFAULT_DISPLAY).orEmpty()
@@ -52,8 +55,23 @@ internal class CloudPhoneScreen(
     fun foregroundPackage(): String? = windows().firstOrNull()?.root?.packageName?.toString()
 
     private val general get() = generalSettingsIntents != null
+    private val trustedSystemSettings by lazy {
+        val pkg = GeneralExploreBoundary.SETTINGS
+        runCatching {
+            val pm = context.packageManager
+            val app = pm.getApplicationInfo(pkg, 0)
+            app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0 &&
+                pm.checkSignatures(pkg, "android") == PackageManager.SIGNATURE_MATCH
+        }.getOrDefault(false)
+    }
+    private fun actualSettingsWindow(w: AccessibilityWindowInfo): Boolean = trustedSystemSettings &&
+        w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive && w.isFocused &&
+        w.root?.packageName?.toString() == GeneralExploreBoundary.SETTINGS &&
+        service?.windowsOn(Display.DEFAULT_DISPLAY)?.none { it.id != w.id && it.layer >= w.layer &&
+            (it.isFocused || it.isActive) } == true
+
     private fun allowedPackage(pkg: String?) = pkg != null && pkg != context.packageName && pkg in allowed &&
-        (!general || pkg == GeneralExploreBoundary.SETTINGS) && appAccess.current().denial(pkg) == null
+        (!general || pkg == GeneralExploreBoundary.SETTINGS) && (!observedSettings || trustedSystemSettings) && appAccess.current().denial(pkg) == null
 
     override suspend fun snapshot(): ScreenSnapshot = read(register = true)
     override suspend fun peek(): ScreenSnapshot = read(register = false)
@@ -72,7 +90,8 @@ internal class CloudPhoneScreen(
             return@withContext ScreenSnapshot(id, pkg, emptyList(), width, height, hasWindow = win != null)
         }
         val result = ScreenReader.read(listOf(win), width, height)
-        val stable = result.topPackage == pkg && generation == ScreenAccessibility.windowGeneration()
+        val stable = result.topPackage == pkg && generation == ScreenAccessibility.windowGeneration() &&
+            (!observedSettings || actualSettingsWindow(win))
         if (general && (result.passwordField || result.texts.any(GeneralExploreBoundary::isChallenge))) {
             // Detect challenges locally; neither credential values nor challenge content go in model input.
             offered = null
@@ -80,21 +99,62 @@ internal class CloudPhoneScreen(
                 captureError = if (result.passwordField) "GENERAL_PROTECTED" else "GENERAL_HUMAN_CHALLENGE")
         }
         if (register) offered = if (stable) Frame(id, generation, win.id, result) else null
+        val resourceCounts = if (observedSettings && stable) result.entries.groupingBy { it.node.viewIdResourceName }.eachCount() else emptyMap()
+        val valueIds = mutableSetOf<String>()
         val elements = result.entries.map { entry ->
-            entry.element.copy(resourceId = entry.node.viewIdResourceName, className = entry.node.className?.toString())
+            val n = entry.node
+            val idName = n.viewIdResourceName
+            val el = entry.element.copy(resourceId = idName, className = n.className?.toString())
+            if (!observedSettings) el else {
+                val owned = stable && n.windowId == win.id && n.packageName?.toString() == pkg &&
+                    n.isVisibleToUser && n.isEnabled && !n.isEditable && !n.isPassword && !n.isCheckable
+                val nav = if (owned) navigationFor(n) else null
+                val scalar = if (owned && idName != null && resourceCounts[idName] == 1 &&
+                    GeneralExploreBoundary.safeResource(idName) && n.className?.toString() == "android.widget.TextView" &&
+                    !n.isClickable && !n.isLongClickable && !el.hint && !el.editable && !el.secret &&
+                    !riskContext(n)) GeneralExploreBoundary.normalizedScalar(n.text?.toString().orEmpty()) else null
+                if (scalar != null) valueIds += idName!!
+                // Never expose arbitrary native UI text or account data, even for a voluntary model read.
+                el.copy(name = scalar ?: nav?.let { n.text.toString().trim() }.orEmpty(), placeholder = null,
+                    semanticNavigation = nav != null)
+            }
         }
-        // Navigation uses explicit system intents, never labels or coordinates. Only reviewed
-        // completion resources can contribute screen text. Keep identifiers for structural receipts.
         val visible = if (!general) elements else if (!stable) emptyList() else elements.asSequence()
             .filterNot { it.secret || it.editable }
-            .sortedByDescending { it.resourceId in completionResourceIds }
-            .take(48).map { it.copy(name = if (it.resourceId in completionResourceIds) it.name.take(96) else "",
+            .sortedByDescending { it.resourceId in completionResourceIds || (observedSettings && (it.semanticNavigation || it.resourceId in valueIds)) }
+            .take(48).map { if (observedSettings) it else it.copy(name = if (it.resourceId in completionResourceIds) it.name.take(96) else "",
                 placeholder = null) }.toList()
         ScreenSnapshot(id, pkg, visible, width, height, changedDuringRead = !stable, hasWindow = true,
             unreadableApp = pkg.takeUnless { result.hasAppWindow },
-            modelResourceIds = completionResourceIds.takeIf {
-                register && stable && result.hasAppWindow && !result.passwordField && pkg == completionPackage
+            trustedSettingsFrame = if (observedSettings && stable && result.hasAppWindow) "${win.id}:$generation:${result.hash}" else null,
+            modelResourceIds = (if (observedSettings) valueIds else completionResourceIds).takeIf {
+                (register || observedSettings) && stable && result.hasAppWindow && !result.passwordField && pkg == completionPackage
             }.orEmpty())
+    }
+
+    /** Navigation destinations are native *capabilities*, not tasks, and never invoke ACTION_CLICK.
+     * Only the actual platform Settings title node supplies semantics; a model label/coordinate cannot.
+     */
+    private fun navigationFor(n: AccessibilityNodeInfo): String? {
+        if (n.className?.toString() != "android.widget.TextView" || n.childCount != 0 ||
+            n.packageName?.toString() != GeneralExploreBoundary.SETTINGS ||
+            n.viewIdResourceName !in SETTINGS_MENU_TITLES || n.isEditable || n.isPassword || n.isCheckable ||
+            !n.isEnabled || !n.isVisibleToUser || n.isLongClickable || riskContext(n)) return null
+        val text = n.text?.toString()?.trim()?.takeIf { it.length in 1..40 } ?: return null
+        return NATIVE_DESTINATIONS[text.lowercase(java.util.Locale.ROOT)]?.takeIf { it in generalSettingsIntents.orEmpty() }
+    }
+
+    /** An editable item, switch, prompt, admin, login, payment or unknown class is never an actionable target. */
+    private fun riskContext(n: AccessibilityNodeInfo): Boolean {
+        var p: AccessibilityNodeInfo? = n
+        var depth = 0
+        while (p != null && depth++ < 5) {
+            if (p.isEditable || p.isPassword || p.isCheckable ||
+                RISK_ID.containsMatchIn(p.viewIdResourceName.orEmpty()) ||
+                RISK_CLASS.containsMatchIn(p.className?.toString().orEmpty())) return true
+            p = p.parent
+        }
+        return false
     }
 
     override suspend fun screenshotPng(): ByteArray? = null
@@ -137,7 +197,27 @@ internal class CloudPhoneScreen(
     }
 
     override suspend fun tapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.Main.immediate) {
-        if (general) return@withContext stale
+        if (general) {
+            if (!observedSettings) return@withContext stale
+            val frame = offered?.takeIf { it.id == snapshotId &&
+                SystemClock.elapsedRealtime() - it.observedAt in 0..30_000 &&
+                it.generation == ScreenAccessibility.windowGeneration() } ?: return@withContext stale
+            val win = windows().firstOrNull()?.takeIf { it.id == frame.windowId && actualSettingsWindow(it) } ?: return@withContext stale
+            val original = frame.read.entries.singleOrNull { it.element.ref == ref } ?: return@withContext stale
+            val oldTitle = original.element.name.trim()
+            val target = selected(ref, snapshotId) ?: return@withContext stale
+            val action = navigationFor(target) ?: return@withContext stale
+            if (oldTitle != target.text?.toString()?.trim() || target.windowId != win.id ||
+                original.locator.resourceId != target.viewIdResourceName ||
+                frame.read.entries.count { navigationFor(it.node) == action } != 1 ||
+                ScreenReader.hash(listOf(win)) != frame.read.hash || frame.generation != ScreenAccessibility.windowGeneration() ||
+                !actualSettingsWindow(win)) return@withContext stale
+            // Consume the observed capability. An OEM might attach arbitrary effects to its row click;
+            // launch the resolved official read-only page instead, never click or perform a raw gesture.
+            offered = null
+            val opened = openLink(action, null, GeneralExploreBoundary.SETTINGS)
+            return@withContext if (opened is ActionResult.Ok) opened.copy(hint = "通过已核验的系统页面入口打开；未执行控件点击。") else opened
+        }
         val node = selected(ref, snapshotId) ?: return@withContext stale
         // Do not escalate a child's intent to a different clickable ancestor here.
         result(node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -293,6 +373,15 @@ internal class CloudPhoneScreen(
     private fun result(delivered: Boolean) = if (delivered) ActionResult.Ok() else unavailable
 
     private companion object {
+        val SETTINGS_MENU_TITLES = setOf("android:id/title", "com.android.settings:id/title",
+            "com.android.settings:id/preference_title", "com.android.settings:id/settings_title")
+        val RISK_ID = Regex("password|credential|payment|billing|wallet|account|auth|permission|admin|switch|check_box|dialog|captcha|login|delete|reset", RegexOption.IGNORE_CASE)
+        val RISK_CLASS = Regex("EditText|Switch|CheckBox|Toggle|Spinner|SeekBar|ProgressBar|RadioButton|Button|WebView|Dialog", RegexOption.IGNORE_CASE)
+        val NATIVE_DESTINATIONS = mapOf("存储" to "android.settings.INTERNAL_STORAGE_SETTINGS", "存储空间" to "android.settings.INTERNAL_STORAGE_SETTINGS",
+            "运行内存与存储空间" to "android.settings.INTERNAL_STORAGE_SETTINGS", "storage" to "android.settings.INTERNAL_STORAGE_SETTINGS",
+            "关于手机" to "android.settings.DEVICE_INFO_SETTINGS", "关于设备" to "android.settings.DEVICE_INFO_SETTINGS",
+            "about phone" to "android.settings.DEVICE_INFO_SETTINGS", "about device" to "android.settings.DEVICE_INFO_SETTINGS",
+            "省电模式" to "android.settings.BATTERY_SAVER_SETTINGS", "battery saver" to "android.settings.BATTERY_SAVER_SETTINGS")
         val GENERAL_SCROLL_CONTAINERS = setOf("RecyclerView", "ListView", "ScrollView", "NestedScrollView")
         val stale = ActionResult.Failed("CLOUD_STALE_OR_PROHIBITED_TARGET")
         val unavailable = ActionResult.Failed("CLOUD_ACTION_UNAVAILABLE")

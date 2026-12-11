@@ -29,6 +29,7 @@ data class CloudWorkflow(
             require(client >= CloudApi.GENERAL_MIN_VERSION && minClient >= CloudApi.GENERAL_MIN_VERSION)
             val policy = requireNotNull(executionPolicy)
             require(policy.valid() && systemPrompt == "CLOUD_MANAGED" && rules.isEmpty())
+            if (observedV2) require(client >= CloudApi.OBSERVED_MIN_VERSION && minClient >= CloudApi.OBSERVED_MIN_VERSION)
             require(scope.maxSteps <= 15 && scope.quotaPerRun <= 15)
             require(scope.allowedPackages == setOf(preconditions.targetPackage))
             if (policy.profile == "settings_readonly_v1") require(preconditions.targetPackage == "com.android.settings")
@@ -36,8 +37,8 @@ data class CloudWorkflow(
         require(preconditions.targetPackage in scope.allowedPackages)
         require(completion.postconditions.packageName in scope.allowedPackages)
         val checkpointIds = completion.checkpoints.map(CloudCheckpoint::id)
-        if (inspectionOnly) {
-            // An unknown read target has no fabricated evidence. Displaying the package alone can never verify it.
+        if (inspectionOnly || observedV2) {
+            // Zero preseeded evidence. For v2 only a newly captured, locally attested current result can verify.
             require(checkpointIds.isEmpty() && completion.postconditions.requiredResources.isEmpty() &&
                 completion.evidence.required.isEmpty())
         } else {
@@ -50,6 +51,8 @@ data class CloudWorkflow(
     }
 
     val inspectionOnly: Boolean get() = id == "general_explore" && executionPolicy?.verificationMode == "inspection_only"
+
+    val observedV2: Boolean get() = id == "general_explore" && executionPolicy?.verificationMode == "observed_v2"
 
     fun routes(): List<AppIntentRouter.Route> = appIntents.filter {
         AppIntentRouter.isSafe(it) && it.packageName in scope.allowedPackages &&
@@ -70,7 +73,7 @@ data class CloudExecutionPolicy(
     @SerialName("forbidden_actions") val forbiddenActions: List<String>,
     @SerialName("verification_mode") val verificationMode: String = "anchored",
 ) {
-    fun valid(): Boolean = profile == "settings_readonly_v1" && verificationMode in setOf("anchored", "inspection_only") && TASK_KEY.matches(taskKey) &&
+    fun valid(): Boolean = profile == "settings_readonly_v1" && verificationMode in setOf("anchored", "inspection_only", "observed_v2") && TASK_KEY.matches(taskKey) &&
         forbiddenActions.size <= FORBIDDEN.size && forbiddenActions.distinct().size == forbiddenActions.size &&
         forbiddenActions.all { it in FORBIDDEN }
 
@@ -147,6 +150,25 @@ class WorkflowVerifier(val workflow: CloudWorkflow) {
     private val stops = patterns(workflow.errors.hardStops)
     private val cooldown = patterns(workflow.errors.sleep)
     private var attemptedCorrection = false
+    // Transient only: never put arbitrary screen labels or values in receipts, files, exceptions or logs.
+    private var observedCandidate: Pair<String, String>? = null
+    private var observedVerified: Pair<String, String>? = null
+    val verifiedObservedResource: String? get() = observedVerified?.first
+    val verifiedObservedValue: String? get() = observedVerified?.second
+    val observedValueKind: String? get() = verifiedObservedValue?.let(GeneralExploreBoundary::scalarKind)
+
+    /** Called by the native guard only after two independent consistent reads of a real eligible value.
+     * Returning false must not be treated as a new attestation or replace an earlier candidate. */
+    fun attestObserved(resource: String, normalizedValue: String): Boolean {
+        if (!workflow.observedV2 || outcome == CloudOutcome.OUT_OF_SCOPE || observedVerified != null ||
+            !resource.startsWith(workflow.preconditions.targetPackage + ":id/") || !CloudTelemetry.isResource(resource) ||
+            normalizedValue.length !in 1..80 || GeneralExploreBoundary.scalarKind(normalizedValue) == null) return false
+        val item = resource to normalizedValue
+        val old = observedCandidate
+        if (old != null && old != item) return false
+        observedCandidate = item
+        return true
+    }
     var outcome: CloudOutcome? = null
         private set
 
@@ -185,11 +207,17 @@ class WorkflowVerifier(val workflow: CloudWorkflow) {
         return null
     }
 
-    fun verifyDone(snapshot: ScreenSnapshot?): CompletionCheck {
+    fun verifyDone(snapshot: ScreenSnapshot?, answer: String = ""): CompletionCheck {
         val screenStop = inspect(snapshot)
         val missing = buildList {
             val post = workflow.completion.postconditions
             if (screenStop != null || snapshot == null || !snapshot.reliable() || snapshot.packageName != post.packageName) add("post_conditions.package_name")
+            if (workflow.observedV2) {
+                val item = observedCandidate
+                if (snapshot?.captureError != null || item == null ||
+                    GeneralExploreBoundary.observedScalar(snapshot, item.first) != item.second) add("observed.current_read")
+                if (item == null || !GeneralExploreBoundary.answerContainsScalar(answer, item.second)) add("observed.answer")
+            }
             val resources = snapshot?.resources().orEmpty()
             post.requiredResources.filterNot(resources::contains).forEach { add("post_conditions.$it") }
             workflow.completion.checkpoints.filterNot { it.id in earned }.forEach { add("checkpoint.${it.id}") }
@@ -200,6 +228,7 @@ class WorkflowVerifier(val workflow: CloudWorkflow) {
             return CompletionCheck.Inspected
         }
         if (missing.isEmpty() && !workflow.inspectionOnly && outcome != CloudOutcome.OUT_OF_SCOPE) {
+            if (workflow.observedV2) observedVerified = checkNotNull(observedCandidate)
             outcome = CloudOutcome.VERIFIED_DONE
             return CompletionCheck.Verified
         }
@@ -211,7 +240,7 @@ class WorkflowVerifier(val workflow: CloudWorkflow) {
     }
 
     fun terminal(success: Boolean): CloudOutcome = when {
-        outcome == CloudOutcome.VERIFIED_DONE && (!success || workflow.inspectionOnly) -> CloudOutcome.PARTIAL_DONE
+        outcome == CloudOutcome.VERIFIED_DONE && (!success || workflow.inspectionOnly || workflow.observedV2 && observedVerified == null) -> CloudOutcome.PARTIAL_DONE
         outcome != null -> checkNotNull(outcome)
         earned.isNotEmpty() -> CloudOutcome.PARTIAL_DONE
         else -> CloudOutcome.FAILED

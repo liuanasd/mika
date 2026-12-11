@@ -18,12 +18,14 @@ import kotlinx.serialization.json.JsonArray
 class CloudStepModels internal constructor(
     private val appVersion: AtomicReference<String?> = AtomicReference(),
     private val treeOnly: Boolean = false,
+    private val observedNavigation: Boolean = false,
     private val step: suspend (role: String, messages: JsonArray, tools: JsonArray) -> String,
 ) {
-    constructor(api: CloudApi, taskId: String, treeOnly: Boolean = false) : this(api, taskId, AtomicReference(), treeOnly)
+    constructor(api: CloudApi, taskId: String, treeOnly: Boolean = false, observedNavigation: Boolean = false) :
+        this(api, taskId, AtomicReference(), treeOnly, observedNavigation)
 
-    private constructor(api: CloudApi, taskId: String, version: AtomicReference<String?>, treeOnly: Boolean) : this(
-        version, treeOnly, { role, messages, tools -> api.step(taskId, role, messages, tools, version.get()) },
+    private constructor(api: CloudApi, taskId: String, version: AtomicReference<String?>, treeOnly: Boolean, observedNavigation: Boolean) : this(
+        version, treeOnly, observedNavigation, { role, messages, tools -> api.step(taskId, role, messages, tools, version.get()) },
     )
 
     fun targetVersion(version: String) { appVersion.set(version) }
@@ -59,7 +61,9 @@ class CloudStepModels internal constructor(
                 else -> defaultRole
             }
             val codec = if (role == StepRole.Vision) imageWire else textWire
-            val offered = tools.filter { it.name in (if (treeOnly) GeneralExploreBoundary.allowedTools else ALLOWED_TOOLS) }.distinctBy { it.name }
+            val ceiling = if (!treeOnly) ALLOWED_TOOLS else if (observedNavigation)
+                GeneralExploreBoundary.navigationTools else GeneralExploreBoundary.allowedTools
+            val offered = tools.filter { it.name in ceiling }.distinctBy { it.name }
             val result = step(role.wire, JsonArray(history.flatMap { codec.serialize(it, replayReasoning = false) }),
                 JsonArray(offered.map(codec::toolJson)))
             val reply = try {

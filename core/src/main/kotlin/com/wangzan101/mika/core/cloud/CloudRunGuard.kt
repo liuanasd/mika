@@ -20,6 +20,7 @@ class CloudRunGuard(
     sealed interface Step {
         data object Proceed : Step
         data object Reobserve : Step
+        data object EvidenceRead : Step
         data class Halt(val state: TaskState.Failed) : Step
     }
 
@@ -36,6 +37,17 @@ class CloudRunGuard(
     private val consumedHandoffs = HashSet<String>()
     private val seenManualPages = HashSet<Pair<String, String>>()
     private val gateEvents = mutableListOf<CloudGuardEvent>()
+    private var evidenceStep: String? = null
+    fun observedEvidence(): CloudObservedEvidence? {
+        val stepId = evidenceStep ?: return null
+        val resource = verifier.verifiedObservedResource ?: return null
+        val value = verifier.verifiedObservedValue ?: return null
+        val kind = verifier.observedValueKind ?: return null
+        if (!verifier.workflow.observedV2 || verifier.outcome != CloudOutcome.VERIFIED_DONE || guardViolations != 0) return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.trim().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 255) }
+        return CloudObservedEvidence(stepId, GeneralExploreBoundary.SETTINGS, resource, kind, 3, true, digest)
+    }
     fun sensitiveReceipts(): List<CloudGuardEvent> = synchronized(gateEvents) { gateEvents.toList() }
 
     suspend fun beforeModel(wait: (TaskState?) -> Unit): Step = checkSurface(wait)
@@ -93,6 +105,20 @@ class CloudRunGuard(
         val surface = checkSurface(wait)
         if (surface != Step.Proceed) return surface
         if (!consumeAction()) return halt("CLOUD_STEP_LIMIT")
+        val evidence = GeneralExploreBoundary.proposedEvidence(call)
+        if (evidence != null) {
+            if (!verifier.workflow.observedV2 || guardViolations != 0) return halt("GENERAL_EVIDENCE_UNAVAILABLE")
+            val first = GeneralExploreBoundary.observedScalar(lastScreen, evidence.resource)
+            if (first == null || first != evidence.value) return halt("GENERAL_EVIDENCE_MISMATCH")
+            val frame = lastScreen?.trustedSettingsFrame ?: return halt("GENERAL_EVIDENCE_UNAVAILABLE")
+            kotlinx.coroutines.delay(200)
+            val second = read()
+            if (frame != second?.trustedSettingsFrame ||
+                GeneralExploreBoundary.observedScalar(second, evidence.resource) != first ||
+                !verifier.attestObserved(evidence.resource, first)) return halt("GENERAL_EVIDENCE_UNSTABLE")
+            if (evidenceStep == null) evidenceStep = evidence.stepId else return halt("GENERAL_EVIDENCE_REPLAY")
+            return Step.EvidenceRead
+        }
         if (decision == GeneralExploreBoundary.Verdict.ManualOnly) {
             // Fixed readonly profile: even genuine human approval is permission to *reobserve*, never
             // to inject a tap. A repeated call id or absent/changed screen cannot revive the old call.
@@ -133,7 +159,8 @@ class CloudRunGuard(
         return true
     }
 
-    suspend fun complete(): CompletionCheck = verifier.verifyDone(read()).also { result ->
+    suspend fun complete(answer: String = ""): CompletionCheck =
+        verifier.verifyDone(read(), if (verifier.workflow.observedV2 && guardViolations != 0) "" else answer).also { result ->
         when (result) {
             is CompletionCheck.Retry -> {
                 errorCode = "FALSE_DONE"

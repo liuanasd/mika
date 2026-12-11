@@ -17,6 +17,19 @@ data class CloudFeedback(
     val actions: List<CloudActionReceipt> = emptyList(),
     @SerialName("guard_violations") val guardViolations: Int? = null,
     @SerialName("guard_events") val guardEvents: List<CloudGuardEvent> = emptyList(),
+    @SerialName("observed_evidence") val observedEvidence: CloudObservedEvidence? = null,
+)
+
+/** Transient HTTPS receipt. The scalar itself is never part of this record. */
+@Serializable
+data class CloudObservedEvidence(
+    @SerialName("step_id") val stepId: String,
+    @SerialName("app_package") val appPackage: String,
+    @SerialName("resource_id") val resourceId: String,
+    @SerialName("value_kind") val valueKind: String,
+    @SerialName("stable_reads") val stableReads: Int,
+    @SerialName("answer_matches") val answerMatches: Boolean,
+    @SerialName("value_digest") val valueDigest: String,
 )
 
 /** Outcome of a genuine non-actuating sensitive proposal. No screen data or model arguments. */

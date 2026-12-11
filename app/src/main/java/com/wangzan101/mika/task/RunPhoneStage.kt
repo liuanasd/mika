@@ -88,6 +88,7 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
             // Null is legacy; an empty set means general execution with no approved intents.
             generalSettingsIntents = if (com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(run.workflow))
                 com.wangzan101.mika.core.cloud.GeneralExploreBoundary.actions(run.workflow) else null,
+            observedSettings = run.workflow.observedV2,
             completionPackage = completion.postconditions.packageName,
             completionResourceIds = completion.postconditions.requiredResources +
                 completion.checkpoints.map { it.resourceId },

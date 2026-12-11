@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cloud
 
+import com.wangzan101.mika.core.cloud.CloudGuardEvent
 import com.wangzan101.mika.core.cloud.CloudTaskReceipt
 import com.wangzan101.mika.core.cloud.CloudUserRating
 import com.wangzan101.mika.core.cloud.CloudWorkflow
@@ -20,10 +21,15 @@ internal data class CloudReceiptEntry(
     val checkedAtMs: Long,
     val refreshUnavailable: Boolean = false,
     val userFeedback: String? = null,
+    val publicSummary: String? = null,
+    val guardEvents: List<CloudGuardEvent> = emptyList(),
+    val guardCount: Int = 0,
 ) {
     val inProgress: Boolean get() = status in setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN")
     fun valid() = CloudTaskReceipt(taskId, workflowId, workflowVersion, status).isValid() &&
-        receivedAtMs > 0 && checkedAtMs >= receivedAtMs &&
+        receivedAtMs > 0 && checkedAtMs >= receivedAtMs && guardCount in guardEvents.size..30 &&
+        guardEvents.all { CloudTaskReceipt.publicEvent(it) } &&
+        (publicSummary == null || CloudTaskReceipt(taskId, workflowId, workflowVersion, status, publicSummary).publicSummary == publicSummary) &&
         (userFeedback == null || CloudUserRating.entries.any { it.wireValue == userFeedback })
 }
 
@@ -65,8 +71,13 @@ internal class CloudReceiptHistory(
                 observedAtMs < old.checkedAtMs || (!old.inProgress && old.status != data.status) ||
                 (old.status != "QUEUED" && data.status == "QUEUED"))) return
         val observed = observedAtMs.coerceAtLeast(1)
+        val previous = old?.takeIf { it.status == data.status }
+        val events = data.publicGuardEvents
         val entry = CloudReceiptEntry(data.taskId, data.workflowId, data.workflowVersion, data.status,
-            old?.receivedAtMs ?: observed, observed, userFeedback = old?.userFeedback)
+            old?.receivedAtMs ?: observed, observed, userFeedback = old?.userFeedback,
+            publicSummary = data.publicSummary ?: previous?.publicSummary,
+            guardEvents = events.ifEmpty { previous?.guardEvents.orEmpty() },
+            guardCount = if (events.isEmpty()) previous?.guardCount ?: 0 else events.size)
         replace(entry)
     }
 
@@ -89,7 +100,8 @@ internal class CloudReceiptHistory(
             .sortedByDescending { it.receivedAtMs }.take(LIMIT)
         current.value = updated
         // A full disk cannot turn an accepted task back into a failure and invite duplicate dispatch.
-        runCatching { write(k, CloudWorkflow.wire.encodeToString(updated)) }
+        // Retain all live events while the app is open, and only the three newest per task in the bounded offline history.
+        runCatching { write(k, CloudWorkflow.wire.encodeToString(updated.map { it.copy(guardEvents = it.guardEvents.takeLast(3)) })) }
     }
 
     companion object {

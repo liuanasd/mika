@@ -23,6 +23,72 @@ object GeneralExploreBoundary {
         "android.settings.BATTERY_SAVER_SETTINGS", "android.settings.DEVICE_INFO_SETTINGS")
     val allowedTools = setOf("phone_launch_app", "phone_open_link", "phone_observe", "phone_list_elements",
         "phone_scroll", "end_not_done")
+    val navigationTools = allowedTools + "phone_tap"
+    private val navRef = Regex("@e[1-9][0-9]{0,3}")
+    private val navSnapshot = Regex("p[1-9][0-9]{0,6}")
+    private val receiptId = Regex("[A-Za-z0-9_-]{1,80}")
+
+    data class EvidenceProposal(val resource: String, val value: String, val stepId: String)
+    fun proposedEvidence(call: Part.ToolCall): EvidenceProposal? {
+        if (call.name != "phone_observe" || call.argsJson.length > 512) return null
+        val a = runCatching { Json.parseToJsonElement(call.argsJson) as? JsonObject }.getOrNull() ?: return null
+        if (a.keys != setOf("evidence_resource", "evidence_value", "evidence_step_id")) return null
+        val resource = a.string("evidence_resource") ?: return null
+        val value = a.string("evidence_value") ?: return null
+        val stepId = a.string("evidence_step_id") ?: return null
+        return EvidenceProposal(resource, value, stepId).takeIf {
+            safeResource(resource) && receiptId.matches(stepId) && scalarKind(value) != null
+        }
+    }
+    fun safeResource(resource: String): Boolean = resource.startsWith("$SETTINGS:id/") &&
+        CloudTelemetry.isResource(resource) &&
+        !privateAnchor.containsMatchIn(resource.substringAfter(":id/"))
+    private val privateAnchor = Regex("account|imei|meid|serial|ssid|address|addressbook|credential|phone_number|identity|auth|captcha|privacy|user_name|username|password|passcode|carrier|payment|wallet|android_id|fingerprint|contact", RegexOption.IGNORE_CASE)
+    // These are scalar *data types*, not goal aliases or a workflow/target-page registry.
+    private val quantity = Regex("""(?i)([0-9]{1,4}(?:\.[0-9]{1,3})?)\s*(B|KiB|MiB|GiB|TiB|KB|MB|GB|TB|%|mAh|Hz|kHz|MHz|GHz|°C|K|ms)""")
+    private val version = Regex("""[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,3}""")
+    private val date = Regex("""(20[0-9]{2})[-年]([0-9]{1,2})[-月]([0-9]{1,2})日?""")
+    private val statuses = setOf("开启", "关闭", "已开启", "已关闭", "启用", "停用", "启用中", "已禁用", "未启用", "On", "Off", "Enabled", "Disabled")
+    private val publicAffix = Regex("""(?i)^(?:剩余存储空间|可用存储空间|可用空间|剩余空间|总容量|已用空间|可用|剩余|已用|容量|available|free|used|total)\s*[:：]?\s*|\s*(?:可用空间|剩余空间|可用|剩余|已用|available|free|used|total)$""")
+    /** Only public, bounded scalar types; never accept a bare identifier, URI, long number or arbitrary prose. */
+    fun normalizedScalar(raw: String): String? {
+        val input = raw.trim().takeIf { it.length in 1..64 } ?: return null
+        val s = publicAffix.replace(input, "").trim()
+        quantity.matchEntire(s)?.let {
+            val unit = it.groupValues[2].lowercase(java.util.Locale.ROOT)
+            val fixed = units[unit] ?: return null
+            return it.groupValues[1] + (if (fixed == "%") "" else " ") + fixed
+        }
+        if (version.matches(s)) return s
+        date.matchEntire(s)?.let {
+            return runCatching { java.time.LocalDate.of(it.groupValues[1].toInt(), it.groupValues[2].toInt(), it.groupValues[3].toInt()).toString() }.getOrNull()
+        }
+        return s.takeIf(statuses::contains)
+    }
+    private val units = listOf("B", "KiB", "MiB", "GiB", "TiB", "KB", "MB", "GB", "TB", "%", "mAh", "Hz", "kHz", "MHz", "GHz", "°C", "K", "ms").associateBy { it.lowercase(java.util.Locale.ROOT) }
+    fun scalarKind(v: String): String? {
+        if (normalizedScalar(v) != v) return null
+        return when {
+            quantity.matches(v) -> "quantity"
+            version.matches(v) -> "version"
+            date.matches(v) -> "date"
+            v in statuses -> "status"
+            else -> null
+        }
+    }
+    fun observedScalar(s: ScreenSnapshot?, resource: String): String? {
+        if (s == null || s.packageName != SETTINGS || s.trustedSettingsFrame == null || !s.hasWindow ||
+            s.changedDuringRead || s.protected || s.captureError != null || s.unreadableApp != null ||
+            !safeResource(resource) || resource !in s.modelResourceIds) return null
+        val el = s.elements.singleOrNull { it.resourceId == resource } ?: return null
+        if (el.className != "android.widget.TextView" || el.secret || el.editable || el.clickable ||
+            el.hint || el.semanticNavigation) return null
+        return el.name.takeIf { scalarKind(it) != null }
+    }
+    fun answerContainsScalar(answer: String, normalizedValue: String): Boolean {
+        if (answer.length !in 1..1024 || scalarKind(normalizedValue) == null) return false
+        return Regex("(?<![0-9A-Za-z.])" + Regex.escape(normalizedValue) + "(?![0-9A-Za-z.])").containsMatchIn(answer)
+    }
     private val challenge = Regex("滑块验证|滑动验证|人机验证|安全验证|请输入验证码|验证码登录|captcha|verify you are human", RegexOption.IGNORE_CASE)
     fun isChallenge(label: String) = challenge.containsMatchIn(label.take(180))
     private val humanCategories = setOf("send_resume", "send_message", "submit", "payment", "delete")
@@ -64,7 +130,11 @@ object GeneralExploreBoundary {
             return if ("forbid_$category" in policy.forbiddenActions) Verdict.Deny("GENERAL_EXPLICITLY_FORBIDDEN")
             else Verdict.ManualOnly
         }
+        if (call.name == "phone_observe" && args.keys.any { it.startsWith("evidence_") })
+            return if (w.observedV2 && proposedEvidence(call) != null) Verdict.Allow else denied
         val valid = when (call.name) {
+            "phone_tap" -> w.observedV2 && args.keys == setOf("ref", "snapshotId") &&
+                args.string("ref")?.matches(navRef) == true && args.string("snapshotId")?.matches(navSnapshot) == true
             "phone_launch_app" -> args.keys == setOf("package") && args.string("package") == SETTINGS
             "phone_open_link" -> args.keys == setOf("package", "action") &&
                 args.string("package") == SETTINGS && args.string("action") in actions(w)

@@ -174,8 +174,12 @@ internal suspend fun AgentLoop.conclude(task: String, answer: String, step: Int,
             }
             else -> Unit
         }
-        when (val proof = policy.complete()) {
-            com.wangzan101.mika.core.cloud.CompletionCheck.Verified -> return TaskState.Succeeded(answer, verified = true)
+        when (val proof = policy.complete(answer)) {
+            com.wangzan101.mika.core.cloud.CompletionCheck.Verified -> {
+                // Present only the exact native-attested scalar for open-ended reads, not extra model claims.
+                val verifiedAnswer = policy.verifier.verifiedObservedValue?.let { "当前页面显示：$it" } ?: answer
+                return TaskState.Succeeded(verifiedAnswer, verified = true)
+            }
             com.wangzan101.mika.core.cloud.CompletionCheck.Inspected ->
                 return TaskState.Failed("已查看当前页面，但无法独立核验这项结果。", FailKind.GaveUp)
             is com.wangzan101.mika.core.cloud.CompletionCheck.Retry -> {

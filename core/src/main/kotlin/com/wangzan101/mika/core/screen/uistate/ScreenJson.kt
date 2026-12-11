@@ -67,6 +67,7 @@ object ScreenJson {
                 put("role", e.role)
                 put("name", name)
                 if (isContractAnchor(e)) e.resourceId?.let { put("resourceId", it) }
+                if (e.semanticNavigation && s.trustedSettingsFrame != null) put("navigation", "system_information_page")
                 put("center", buildJsonObject { put("x", normalize(e.centerX, s.width)); put("y", normalize(e.centerY, s.height)) })
                 if (isInteractive && e.bounds.size == 4) {
                     put("size", JsonArray(listOf(JsonPrimitive(e.bounds[2] - e.bounds[0]), JsonPrimitive(e.bounds[3] - e.bounds[1]))))

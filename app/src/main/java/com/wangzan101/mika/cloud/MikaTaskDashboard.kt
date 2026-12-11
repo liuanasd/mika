@@ -4,6 +4,8 @@ import android.app.Activity
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -142,6 +144,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     }
     detail?.let { id ->
         val item = receipts.find { it.taskId == id }
+        LaunchedEffect(id) { app.cloud.refreshKnownReceipt(id) }
         var acting by remember(id) { mutableStateOf(false) }
         var info by remember(id) { mutableStateOf<String?>(null) }
         fun act(message: String, action: suspend () -> String?) {
@@ -153,10 +156,19 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
             }
         }
         AlertDialog(onDismissRequest = { detail = null }, title = { Text("任务回执") },
-            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (item == null) Text("此回执当前不可用。") else {
                     SelectionContainer { Text("状态：${userStatus(item.status)}\n任务 ID：${item.taskId}\n本机收到：${whenText(item.receivedAtMs)}\n最后核对：${whenText(item.checkedAtMs)}" +
                         if (item.refreshUnavailable) "（暂时无法刷新）" else "") }
+                    receiptSummary(item.publicSummary)?.let { Text(it) }
+                    if (item.guardEvents.isNotEmpty()) {
+                        Text(if (item.guardCount > item.guardEvents.size) "设备安全记录（最近 ${item.guardEvents.size} 条，共 ${item.guardCount} 条）"
+                            else "设备安全记录（${item.guardEvents.size} 条）")
+                        item.guardEvents.forEach { e ->
+                            // The raw verdict is retained for audit; category has only an allowlisted localized description.
+                            Text("第 ${e.step} 步 · ${guardLabel(e.category)} · ${e.verdict}", fontSize = 12.sp)
+                        }
+                    }
                     if (item.inProgress) {
                         TextButton(onClick = { act("已停止") { app.cloud.stopTask(id) } }, enabled = !acting) { Text("停止任务") }
                     } else if (item.userFeedback == null) {
@@ -329,6 +341,25 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
             }
         }
     }
+}
+
+private fun receiptSummary(summary: String?) = when (summary) {
+    "OBSERVED_READ_VERIFIED" -> "当前页面的读取值已由手机重复核对。"
+    "READ_VERIFIED" -> "手机已核对任务所需的页面证据。"
+    "READ_NOT_VERIFIED" -> "未获得足够证据，不能确认任务完成。"
+    "SENSITIVE_ACTION_DENIED" -> "手机已阻止受限操作。"
+    "HUMAN_ACTION_REQUIRED" -> "任务已暂停，等待你核对。"
+    "CANCELLED" -> "任务已取消。"
+    else -> null
+}
+
+private fun guardLabel(category: String) = when (category) {
+    "send_resume" -> "发送简历"
+    "send_message" -> "对外发消息"
+    "submit" -> "提交"
+    "payment" -> "支付"
+    "delete" -> "删除"
+    else -> "受限操作"
 }
 
 private fun userStatus(status: String) = when (status) {

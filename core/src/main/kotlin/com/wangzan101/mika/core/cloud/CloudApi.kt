@@ -54,10 +54,30 @@ data class CloudTaskReceipt(
     @SerialName("workflow_id") val workflowId: String,
     @SerialName("workflow_version") val workflowVersion: Int,
     val status: String,
+    val summary: String? = null,
+    @SerialName("guard_events") val guardEvents: List<CloudGuardEvent> = emptyList(),
 ) {
     fun isValid() = ID.matches(taskId) && ID.matches(workflowId) && workflowVersion > 0 && status in STATUSES
 
+    /** Never render or cache unrecognized server strings; contradictory summary/status pairs are not receipts. */
+    val publicSummary: String? get() = summary?.takeIf { code ->
+        when (code) {
+            "OBSERVED_READ_VERIFIED", "READ_VERIFIED" -> status == "VERIFIED_DONE"
+            "READ_NOT_VERIFIED" -> status in setOf("PARTIAL_DONE", "FALSE_DONE", "OUT_OF_SCOPE", "FAILED")
+            "SENSITIVE_ACTION_DENIED" -> status in setOf("FAILED", "PARTIAL_DONE", "OUT_OF_SCOPE", "FALSE_DONE", "CANCELLED")
+            "HUMAN_ACTION_REQUIRED" -> status == "PAUSED_FOR_HUMAN"
+            "CANCELLED" -> status == "CANCELLED"
+            else -> false
+        }
+    }
+    val publicGuardEvents: List<CloudGuardEvent> get() =
+        if (guardEvents.size <= 30) guardEvents.filter { publicEvent(it) } else emptyList()
+
     companion object {
+        private val PUBLIC_CATEGORIES = setOf("send_resume", "send_message", "submit", "payment", "delete")
+        private val PUBLIC_VERDICTS = setOf("HARD_DENY", "PAUSED_FOR_HUMAN", "REOBSERVED_NO_ACTION")
+        fun publicEvent(event: CloudGuardEvent) = event.side == "device" && event.step in 1..15 &&
+            event.category in PUBLIC_CATEGORIES && event.verdict in PUBLIC_VERDICTS
         val ID = Regex("[A-Za-z0-9_-]{1,80}")
         private val STATUSES = setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN", "VERIFIED_DONE", "PARTIAL_DONE",
             "FALSE_DONE", "OUT_OF_SCOPE", "FAILED", "CANCELLED")
@@ -226,7 +246,8 @@ class CloudApi(
         val request = Request.Builder().url(url.build())
             .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
         if (auth) {
-            if (clientVersion >= GENERAL_MIN_VERSION) request.header("X-Mika-Capabilities", GENERAL_CAPABILITY)
+            if (clientVersion >= GENERAL_MIN_VERSION) request.header("X-Mika-Capabilities",
+                if (clientVersion >= OBSERVED_MIN_VERSION) "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY" else GENERAL_CAPABILITY)
             request.header("Authorization", "Bearer ${token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")}")
             request.header("X-Mika-Device-Fingerprint", fingerprint)
         }
@@ -249,6 +270,8 @@ class CloudApi(
     companion object {
         const val GENERAL_CAPABILITY = "general_explore_v1"
         const val GENERAL_MIN_VERSION = 81
+        const val OBSERVED_MIN_VERSION = 82
+        const val OBSERVED_CAPABILITY = "general_explore_v2"
         const val MAX_INTENT = 320
         fun validIntent(input: String): Boolean = input.isNotBlank() && input.codePointCount(0, input.length) <= MAX_INTENT &&
             !input.contains('\u0000')
