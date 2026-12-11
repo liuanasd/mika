@@ -23,6 +23,15 @@ import com.wangzan101.mika.core.testing.WEB_TOOLS
 import com.wangzan101.mika.core.testing.SANDBOX_TOOLS
 
 class SystemPromptTest {
+    @Test fun lockedProtocolSeparatesPermanentDenialsFromHumanTakeover() {
+        val rules = SystemPrompt.lockedCoreProtocol()
+        assertTrue("永久禁止 AI 执行" in rules)
+        assertTrue("禁止请求或使用普通确认放行" in rules)
+        assertTrue("本期第三方写操作关闭" in rules)
+        assertTrue("立即停止自动操作" in rules)
+        assertFalse("涉及以下高危操作时，必须触发确认门禁" in rules)
+    }
+
     /** 手机一组展开后的几段:L0 身份与总规则 + 交给用户的规矩 + 手机一段。 */
     private fun rules() = SystemPrompt.identity() + "\n\n" + SystemPrompt.read("handover") + "\n\n" + SystemPrompt.read("phone")
     private fun flat() = rules().replace(Regex("\\s+"), " ")
