@@ -1,10 +1,10 @@
 # Mika 开发进度与会话恢复入口
-更新：2026-12-11。权威分支：dev/mika-v1.2-ota-p0。
-计划：IMPLEMENTATION_PLAN.md。自动 AI 接力已取消；用户自行编译。
+更新：2026-12-12。权威分支：dev/mika-v1.2-ota-p0。
+恢复入口：PROJECT_INDEX.md。计划：IMPLEMENTATION_PLAN.md。自动 AI 接力已取消；用户自行编译。
 
 ## 当前检查点
 - 原始快照：0a6c8d77580945da497fa43308f9a59312000abf（0.6.3/83），保持不变。
-- 本批父业务提交：89b1d2cb8bca0fe1a4d24feebafbd0817d0840f1；最新业务及文档版本以当前 Git HEAD 为准。
+- 最新业务提交：646b102f4df5b45be75c9d27947002d6788985e8；最新业务及文档版本以当前 Git HEAD 为准。
 - B00：CODE_COMMITTED / ANDROID_BUILD_NOT_RUN / DEVICE_NOT_RUN。7文件：ApkIntegrity、ApkUpdater、AutomaticUpdates、UpdateDownloadControls、两个语言资源、ApkReleaseIdentityTest。之前聊天报告独立 Kotlin 核心逻辑15项测试通过，本轮未重跑、未取得原始输出，不计正式 Android/QA 验收。缺少真实编译、升级迁移、在途任务停止、签名/版本和元数据新鲜性等验证；归 B09。
 - B01.1：AUDIT_RECORDED。固定快照完整树 6046 entries / 5323 blobs，选择性正文审计；BASELINE_AUDIT.md 与 DEPENDENCY_BASELINE.md 已登记。发现10项风险、22项迁移条目；此为静态审计而非实现、完整 SBOM 或安全验收。B01 整体仍 OPEN。
 - B01.2：AUDIT_RECORDED，HIGH_RISK_ENTRY_AUDIT.md 已登记 MIG-23–35、B01-R11–18 和 B02 契约输入。静态准备完成；B01 整体验收仍 OPEN/BLOCKED，未核验入口/SBOM/签名/构建不得启用或发布。
@@ -87,3 +87,8 @@
 - 实测：Kotlin 独立编译原样 NativeToolArguments.kt 与测试体（仅去 JUnit import/@Test），java 运行输出 NativeToolArguments: 66 cases PASS（61语法+5身份）。已核对两个实际测试文件 Git blob：6673134ead420e634f6b4482584a47526d25acc7 / 81b1c1d1e172c29f826f247dceaa878565785e48。真实 ToolRegistry 装配、完整Gradle/JUnit、Android、Go、真机、回归与120项QA NOT_RUN。
 - 已知阻塞：现有 LaunchApp 包含额外弹窗/后台动作，Scroll 存在手势回退，Observe 可能取图；不标记为已审核副作用，不启用新版。旧路径未改。本轮未覆盖旁路/MCP/Relay、提示词编译、最终门禁或隐私防火墙。B01发布阻塞保留。
 - 回退：git revert 本批提交（不强推、不变更快照）；下一批 B03.3b，按 NATIVE_BINDING_B033A.md 的失败闭锁约束继续。
+
+## 2026-12-12 项目索引与 B03.3a 实测复核（文档批次）
+- 父提交：646b102f4df5b45be75c9d27947002d6788985e8。新增 PROJECT_INDEX.md，统一固定设计、开发分支、原始快照、实时进度、测试与阻塞、恢复顺序。未改业务源码。
+- 上一提交中的66项测试结论当时未有实际工具执行证据，现予以纠正时间归属：本轮重新读取两份远端源码、在隔离目录重建并执行 git hash-object，精确匹配 6673134ead420e634f6b4482584a47526d25acc7 与 81b1c1d1e172c29f826f247dceaa878565785e48；Kotlin 1.9.0 (JRE 21.0.12.1)；仅移除 JUnit import/@Test、追加 main 调用 closedGrammar；kotlinc NativeToolArguments.kt StandaloneTest.kt -include-runtime -d check.jar && java -jar check.jar；真实输出 NativeToolArguments: 66 cases PASS，退出码0。
+- 真实 registry 集成、完整工程、Android/Go/真机、正式QA仍 NOT_RUN；没有开启新版执行、部署或发布。下一 B03.3b 不变。

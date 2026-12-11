@@ -19,3 +19,6 @@
 ## 下一批
 B03.3b：先建立结构化 Prompt Compiler 信任域和独立拒绝默认入口；来源由可信宿主赋值，外部文本不能生成授权。B03.3c：逐入口强制接线，绑定精确调用与可信本地事实，门禁位于任何读屏、自动处理、端口动作前；取消、缺省、异常和未知都闭锁。最终执行许可仍依赖 B04/B05/B06/B12，不提前开启。
 工程状态以 GitHub 本分支的真实 HEAD、IMPLEMENTATION_PLAN.md 与 PROGRESS.md 为准。每小批原子提交源码、测试与证据，读回核对；完整编译由用户后续集中完成。禁止部署、发版和写生产配置。
+
+## 2026-12-12 证据复核补记
+原业务提交中的66项PASS此前没有实际工具执行证据；本次已独立复现，两个 Git blob 匹配，Kotlin 1.9.0 / JRE 21.0.12.1 编译，移除 JUnit import/@Test 后直接执行 closedGrammar，输出 NativeToolArguments: 66 cases PASS，退出码0。以本次实际复核为测试证据，详见 PROGRESS.md。完整集成仍未运行。
