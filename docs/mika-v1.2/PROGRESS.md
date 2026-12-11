@@ -11,8 +11,9 @@
 - B02.1：CONTRACT_CODE_COMMITTED（本次提交，未接入运行时）。新增 Kotlin/Go 纯合同类型、共享fixture、ICD文档；两端各56项独立样例PASS（Go子包实测、Kotlin独立编译与直接运行fixture体，未跑完整Gradle/JUnit）。B02整体未冻结。
 - B02.2：WIRE_CANDIDATE_CODE_COMMITTED，新增两端严格 wire 校验、8种消息、ACK/Phase 转移、共享135条用例；两端各135新增+56回归实际通过。未接入生产、完整工程未测。
 - B02.3：REFS_CONTRACT_CODE_COMMITTED，新增四种引用/连续ACK消息、可信范围摘要、引用匹配、能力协商与方向、事件游标；两端各144新增+191回归通过。B02最小候选完成，生产ICD尚未冻结。
-- B03–B27：NOT_STARTED（正式执行功能须过门禁）。
-- NEXT：B03.1 永久财产安全与可信工具信任域的隔离最小策略；先查真实工具注册/执行及组合入口，编写确定性拒绝默认与负例。保持既有生产入口不变直至具备完整安全门禁；保留B01阻塞，不重复B02。
+- B03.1：SAFETY_POLICY_CODE_COMMITTED，双端隔离永久禁令、固定工具映射、可信来源/绑定/页面/范围/Fence、提示词信任域；各234新增+335前序共享场景通过。未接入旧工具执行，不代表硬闸已在生产生效。
+- B03.2–B27：NOT_STARTED（正式执行功能须过门禁）。
+- NEXT：B03.2 旧版实际自动解锁与敏感确认入口只收紧改造；先核对真实调用者/测试，关闭已定位的AI自主解锁及永久敏感动作普通确认放行，保持手动解锁恢复，不新增权限。B03.3再补可信工具适配器/Prompt Compiler及全入口强制门禁；保留B01阻塞，不重复B03.1。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
 - 本次新增隔离端云合同代码/测试/文档；不改既有运行时、VPS、APK或 CI 配置。部署由用户另安排AI，当前负责端云源码和交付。
@@ -56,3 +57,10 @@
 - 实际验证：Go1.23.2隔离子包、Kotlin1.9.0/JRE21独立编译与直接执行测试体，两端分别56+135+144=335条PASS；完整Gradle/JUnit、Go服务/数据库/真机/正式QA未运行。未部署，不接入执行路径。
 - scope摘要及引用匹配仅校验一致性；不是授权、当前真实观察、证据验证或动作许可。事件游标和ACK不是耐久账本；认证、持久事务、信任边界与数据schema由后续批次实现。B02最小候选完成，未冻结完整生产ICD。
 - 回退：git revert 本批提交；不改变原快照或生产配置。
+
+## B03.1 执行记录
+- 父提交：783fcd86ab99df90de77c5b2920b109b15e8cc2a
+- SAFE-01–04：实际工具/执行器/MCP/解锁/云端白名单抽查；隔离永久禁令、可信来源、原生绑定、受控 Settings 候选、B02范围与Fence、提示词信任域。见 SAFETY_POLICY_V1.md。
+- 文件：SafetyPolicy.kt、SafetyPolicyTest.kt、safety_policy.go、safety_policy_test.go、fixtures/safety-policy-v1.tsv、SAFETY_POLICY_V1.md、PROGRESS.md（7文件）。
+- 实际验证：Go1.23.2 GO111MODULE=off 隔离子包及 Kotlin1.9.0/JRE21 独立编译直接运行测试体，56+135+144+234=569共享场景各PASS；Go额外非法值测试PASS。5个新源码/测试/fixture blob 与本地原件一致；补丁应用与逐文件对比PASS。未运行完整Gradle/JUnit、Android、Go服务、实际设备或正式QA。
+- 当前只返回 CANDIDATE_ONLY；无真实页面分类、可信绑定适配、prompt compiler、执行许可或生产强制门禁。设置候选只覆盖可信 Settings 当前页/目标，非Settings冷启动与第三方入口暂拒绝。下一批 B03.2 优先旧实际入口只收紧，不增加权限。部署、生产网络、APK及CI未改。回退 git revert 本批提交，原始快照不变。
