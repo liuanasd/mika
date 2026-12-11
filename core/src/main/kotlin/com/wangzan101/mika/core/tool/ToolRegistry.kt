@@ -25,6 +25,18 @@ internal class ToolRegistry(
         if (dynamic(tool)) tool.takeIf { it.available(ctx) } else tools[name]
     }
 
+    /**
+     * B03.3a: identity + strict raw argument shape only. The canonical objects are the
+     * compiled PhoneGroup instances, not registry declarations or model-supplied metadata.
+     * A match is a candidate, never REVIEWED_NATIVE or an execution permit by itself.
+     */
+    fun nativeCandidate(name: String, rawArguments: String): NativeToolArguments.Kind? {
+        val kind = NativeToolArguments.Kind.values().singleOrNull { it.wireName == name } ?: return null
+        val canonical = com.wangzan101.mika.core.cap.phone.PhoneGroup.tools.singleOrNull { it.name == kind.wireName }
+        val actual = this[name] ?: return null
+        return kind.takeIf { NativeToolArguments.bound(it, canonical, actual, rawArguments) }
+    }
+
     /** 按名字查工具的声明(风险、判定目标……),本任务没提供的也查得到;不认识的为 null。 */
     fun declared(name: String): AgentTool? = declared[name]
 

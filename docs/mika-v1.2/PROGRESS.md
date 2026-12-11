@@ -14,9 +14,10 @@
 - B03.1：SAFETY_POLICY_CODE_COMMITTED，双端隔离永久禁令、固定工具映射、可信来源/绑定/页面/范围/Fence、提示词信任域；各234新增+335前序共享场景通过。未接入旧工具执行，不代表硬闸已在生产生效。
 - B03.2：LEGACY_ENTRY_HARDENING_CODE_COMMITTED；实际关闭已定位公共服务、Android专用端口、Binder专用解锁、MCP解锁、任务回调及已分类敏感动作原确认放行；9业务+9相关测试文件改动。Kotlin隔离229场景PASS；前序569共享场景两端回归PASS。完整Gradle/Android/真机未测，未形成全入口永久硬闸。
 - B03.2b：LEGACY_CREDENTIAL_UI_CLEANUP_CANDIDATE，旧凭据不读取/不保存、仅用户确认清理、亮屏授权每进程默认关闭、远程旧解锁标记固定拒绝；23项存储/状态隔离检查PASS，完整JUnit/Android/UI/接口联调未测。
-- B03.3–B27：NOT_STARTED（正式执行功能须过门禁）。
+- B03.3a：NATIVE_BINDING_ARGUMENT_CANDIDATE_COMMITTED；六个原生工具候选、实际注册实例引用比较、严格受限参数语法；独立66项PASS，实际 registry 装配与运行时未测、未接入派发。B03.3整体OPEN。
+- B03.3b–B27：NOT_STARTED（正式执行功能须过门禁）。
 - B14 用户追加需求：MODEL_GATEWAY_REQUIREMENTS.md 已登记动态反代 API 注册/增删/停用/能力与密钥管理、热生效及管理接口交付；仅设计输入，未实现，不改变 B03.2 顺序。
-- NEXT：B03.3 可信工具实际绑定、参数和 Prompt Compiler 信任域；统一入口门禁与失败闭锁，分小批实施。B03.2b候选代码已提交，旧 helper 实际替换、其他旧文案/调用者、备份/密钥及完整构建仍待验收；B01发布阻塞保留。
+- NEXT：B03.3b Prompt Compiler 信任域与统一入口拒绝默认骨架；B03.3c 全入口接线与失败闭锁，先检查间接动作、真实事实与旧版兼容，禁止启用尚未验收的新版执行。B03.2b候选代码已提交，旧 helper 实际替换、其他旧文案/调用者、备份/密钥及完整构建仍待验收；B01发布阻塞保留。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
 - 本次修改已定位旧版 Kotlin 实际运行入口及测试；无 Go 业务、VPS、APK、权限或 CI 配置变更。部署由用户另安排AI，当前负责端云源码和交付。
@@ -79,3 +80,10 @@
 - 旧锁屏凭据读取、保存、授权与 UI 收紧；只保留显式本地确认后的指定旧文件清理；独立远程 wake 改进程内显式授权，默认关闭，旧授权不继承。旧远程 enabled/credential_configured/attempt_blocked 固定 false，新增 wake_enabled 与 unlock_enabled=false，去除旧凭据细节。见 LEGACY_CREDENTIAL_CLEANUP.md。
 - 实测 Kotlin1.9.0/JRE21，DeviceAccess.kt、DeviceAccessSettings.kt 实际源文件独立编译，KeyCipher 接口替身，虚拟系统端口与临时合成文件共23项检查通过；两个实际源码blob与本地原件核对。JSON/UI/资源/仓库JUnit仅源码审查，完整Android/真实设备/服务未测。未执行真实清理、发布或部署。
 - 尚未核验所有其他语言旧文案、导出/备份/旧密钥生命周期、旧 helper 实际替换和全入口权限。下一 B03.3；保留 B14 模型动态管理要求。
+
+## B03.3a 执行记录
+- 父提交：df647f10b1caa01dc3b193dd41bfc625732be43a；权威工作分支不变。用户要求所有持久工程状态（源码、测试、证据、进度、下一步）保存在 GitHub；完整编译后续集中执行，不部署、不发版、不启动CI。
+- SAFE-08：ToolRegistry.nativeCandidate 从编译期 PhoneGroup 对象和实际可用实例作引用比较；拒绝同名替身，严格原始参数验证。匹配仅候选，不能签发 REVIEWED_NATIVE、执行许可或隐私事实。详见 NATIVE_BINDING_B033A.md。
+- 实测：Kotlin 独立编译原样 NativeToolArguments.kt 与测试体（仅去 JUnit import/@Test），java 运行输出 NativeToolArguments: 66 cases PASS（61语法+5身份）。已核对两个实际测试文件 Git blob：6673134ead420e634f6b4482584a47526d25acc7 / 81b1c1d1e172c29f826f247dceaa878565785e48。真实 ToolRegistry 装配、完整Gradle/JUnit、Android、Go、真机、回归与120项QA NOT_RUN。
+- 已知阻塞：现有 LaunchApp 包含额外弹窗/后台动作，Scroll 存在手势回退，Observe 可能取图；不标记为已审核副作用，不启用新版。旧路径未改。本轮未覆盖旁路/MCP/Relay、提示词编译、最终门禁或隐私防火墙。B01发布阻塞保留。
+- 回退：git revert 本批提交（不强推、不变更快照）；下一批 B03.3b，按 NATIVE_BINDING_B033A.md 的失败闭锁约束继续。
