@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +23,11 @@ import (
 )
 
 func main() {
+	// This is Go-managed memory, not an RSS/cgroup cap. Leave an explicit
+	// operator GOMEMLIMIT untouched; do not modify the 64 MiB service limit.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(44 << 20)
+	}
 	listen := flag.String("listen", "127.0.0.1:8787", "HTTP address behind a TLS reverse proxy")
 	public := flag.String("public-url", "", "public HTTPS origin, without a path")
 	legacyPublic := flag.String("legacy-public-url", "", "previous paired-device HTTPS origin")
@@ -91,6 +97,7 @@ func main() {
 		g.control = newControlPlane(control, owner, base, *ota, newStepUpstream(strings.TrimSpace(string(upstream))))
 		go g.control.runWorker(ctx)
 	}
+	log.Printf("runtime_budget go_memory_limit_bytes=%d run_active=%d run_waiting=%d feedback_active=%d feedback_waiting=%d run_bytes=%d feedback_bytes=%d", debug.SetMemoryLimit(-1), runActiveSlots, runWaitingSlots, feedbackActiveSlots, feedbackWaitingSlots, runUploadBodyMax, feedbackBodyMax)
 	srv := &http.Server{Addr: *listen, Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {
 		<-ctx.Done()

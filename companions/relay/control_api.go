@@ -19,15 +19,17 @@ import (
 )
 
 type controlPlane struct {
-	store     *controlStore
-	ownerHash string
-	redeemKey []byte
-	otaDir    string
-	publicURL string
-	now       func() time.Time
-	upstream  *stepUpstream
-	limitsMu  sync.Mutex
-	limits    map[string]limitEntry
+	store           *controlStore
+	ownerHash       string
+	redeemKey       []byte
+	otaDir          string
+	publicURL       string
+	now             func() time.Time
+	upstream        *stepUpstream
+	limitsMu        sync.Mutex
+	limits          map[string]limitEntry
+	runIngress      telemetryLane
+	feedbackIngress telemetryLane
 }
 
 type controlIdentity struct {
@@ -43,6 +45,7 @@ func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstr
 	return &controlPlane{
 		store: store, ownerHash: digest(owner), redeemKey: []byte(owner), otaDir: otaDir, publicURL: publicURL,
 		now: time.Now, upstream: upstream, limits: make(map[string]limitEntry),
+		runIngress: newTelemetryLane(runActiveSlots, runWaitingSlots), feedbackIngress: newTelemetryLane(feedbackActiveSlots, feedbackWaitingSlots),
 	}
 }
 
@@ -57,11 +60,20 @@ func decodeControl(w http.ResponseWriter, r *http.Request, size int64, dst any) 
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, size))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(dst); err != nil || decoder.Decode(new(any)) != io.EOF {
-		controlError(w, http.StatusBadRequest, "INVALID_REQUEST")
+	err := decoder.Decode(dst)
+	if err == nil {
+		// Reject trailing data without allocating a second arbitrary JSON object.
+		_, err = decoder.Token()
+		if err == io.EOF {
+			return true
+		}
+	}
+	if r.URL.Path == "/api/v1/telemetry/feedback" {
+		telemetryJSONError(w, err)
 		return false
 	}
-	return true
+	controlError(w, http.StatusBadRequest, "INVALID_REQUEST")
+	return false
 }
 
 func controlRoute(path string) bool {
@@ -172,11 +184,11 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	case "/api/v1/agent/step":
 		c.agentStep(w, r, identity)
 	case "/api/v1/telemetry/feedback":
-		c.feedback(w, r, identity)
+		c.feedbackIngress.serve(w, r, feedbackBodyMax, func() { c.feedback(w, r, identity) })
 	case "/api/v1/auth/topup":
 		c.topup(w, r, identity)
 	case "/api/v1/telemetry/runs":
-		c.uploadRun(w, r, identity)
+		c.runIngress.serve(w, r, runUploadBodyMax, func() { c.uploadRun(w, r, identity) })
 	case "/api/v1/admin/invites":
 		c.createInvite(w, r)
 	case "/api/v1/admin/workflows":

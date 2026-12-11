@@ -29,40 +29,27 @@ CREATE TABLE IF NOT EXISTS control_run_uploads (
 
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 
-type runUpload struct {
-	RunID   string          `json:"run_id"`
-	Run     json.RawMessage `json:"run"`
-	Events  string          `json:"events"`
-	Metrics json.RawMessage `json:"metrics,omitempty"`
-}
-
 func (c *controlPlane) uploadRun(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
-	var input runUpload
-	if !decodeControl(w, r, 4<<20, &input) {
+	input, ok := decodeRunFields(w, r)
+	if !ok {
 		return
 	}
-	if !runIDPattern.MatchString(input.RunID) || len(input.Run) == 0 || !json.Valid(input.Run) {
+	if !runIDPattern.MatchString(input.id) || input.run == "" {
 		controlError(w, http.StatusBadRequest, "INVALID_RUN_UPLOAD")
 		return
 	}
-	runText := scrubUpload(string(input.Run))
-	events := scrubUpload(input.Events)
-	metrics := ""
-	if len(input.Metrics) > 0 && string(input.Metrics) != "null" {
-		metrics = scrubUpload(string(input.Metrics))
-	}
-	pkg, outcome := summarizeRun(runText, events)
+	pkg, outcome := summarizeRun(input.run, input.events)
 	ctx := r.Context()
 	_, err := c.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO control_run_uploads
 		(device_id,run_id,package_name,outcome,run_json,events,metrics,stored_at) VALUES(?,?,?,?,?,?,?,?)`,
-		identity.id, input.RunID, pkg, outcome, runText, events, metrics, c.now().Unix())
+		identity.id, input.id, pkg, outcome, input.run, input.events, input.metrics, c.now().Unix())
 	if err != nil {
 		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 		return
 	}
 	var stored int
-	_ = c.store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM control_run_uploads WHERE device_id=? AND run_id=?", identity.id, input.RunID).Scan(&stored)
-	writeJSON(w, http.StatusOK, map[string]any{"run_id": input.RunID, "stored": stored == 1})
+	_ = c.store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM control_run_uploads WHERE device_id=? AND run_id=?", identity.id, input.id).Scan(&stored)
+	writeJSON(w, http.StatusOK, map[string]any{"run_id": input.id, "stored": stored == 1})
 }
 
 var (
@@ -74,10 +61,18 @@ var (
 
 // scrubUpload 在云端再做一遍脱敏：密钥、令牌、手机号、邮箱、身份证号。
 func scrubUpload(s string) string {
-	s = uploadSecret.ReplaceAllString(s, "[已脱敏]")
-	s = uploadEmail.ReplaceAllString(s, "[邮箱已脱敏]")
-	s = uploadIDCard.ReplaceAllString(s, "${1}[证件号已脱敏]${3}")
-	s = uploadPhone.ReplaceAllString(s, "${1}[手机号已脱敏]${3}")
+	if uploadSecret.MatchString(s) {
+		s = uploadSecret.ReplaceAllString(s, "[已脱敏]")
+	}
+	if uploadEmail.MatchString(s) {
+		s = uploadEmail.ReplaceAllString(s, "[邮箱已脱敏]")
+	}
+	if uploadIDCard.MatchString(s) {
+		s = uploadIDCard.ReplaceAllString(s, "${1}[证件号已脱敏]${3}")
+	}
+	if uploadPhone.MatchString(s) {
+		s = uploadPhone.ReplaceAllString(s, "${1}[手机号已脱敏]${3}")
+	}
 	return s
 }
 
@@ -90,13 +85,19 @@ func summarizeRun(runText, events string) (string, string) {
 	_ = json.Unmarshal([]byte(runText), &summary)
 	counts := map[string]int{}
 	best, bestN := "", 0
-	for _, m := range packageInEvents.FindAllStringSubmatch(events, -1) {
-		if m[1] == "com.wangzan101.mika" {
+	for {
+		idx := packageInEvents.FindStringSubmatchIndex(events)
+		if idx == nil {
+			break
+		}
+		name := events[idx[2]:idx[3]]
+		events = events[idx[1]:]
+		if name == "com.wangzan101.mika" {
 			continue
 		}
-		counts[m[1]]++
-		if counts[m[1]] > bestN {
-			best, bestN = m[1], counts[m[1]]
+		counts[name]++
+		if counts[name] > bestN {
+			best, bestN = name, counts[name]
 		}
 	}
 	return best, summary.Outcome
@@ -104,11 +105,11 @@ func summarizeRun(runText, events string) (string, string) {
 
 // distillUpload 把一条上传的本地记录蒸馏成 candidate。失败保留待处理并退避重试，三次后标 failed，不删除记录。
 func (c *controlPlane) distillUpload(ctx context.Context) (bool, error) {
-	var device, runID, pkg, outcome, runText, events string
+	var device, runID, pkg, outcome, runText string
 	var attempts int
-	err := c.store.db.QueryRowContext(ctx, `SELECT device_id,run_id,package_name,outcome,run_json,events,attempts
+	err := c.store.db.QueryRowContext(ctx, `SELECT device_id,run_id,package_name,outcome,run_json,attempts
 		FROM control_run_uploads WHERE worker_status='pending' AND retry_at<=? ORDER BY stored_at LIMIT 1`, c.now().Unix()).
-		Scan(&device, &runID, &pkg, &outcome, &runText, &events, &attempts)
+		Scan(&device, &runID, &pkg, &outcome, &runText, &attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

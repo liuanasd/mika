@@ -202,7 +202,7 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		feedbackReport
 		UserFeedback string `json:"user_feedback,omitempty"`
 	}
-	if !decodeControl(w, r, 64<<10, &wire) {
+	if !decodeControl(w, r, feedbackBodyMax, &wire) {
 		return
 	}
 	report := wire.feedbackReport
