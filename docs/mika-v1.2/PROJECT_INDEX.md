@@ -1,5 +1,7 @@
 # Mika 项目唯一恢复索引 / PROJECT_INDEX
 更新：2026-12-12。本文是入口，不代替真实 HEAD 或 PROGRESS.md。
+**完整文档入口：[交付总索引](DOCUMENTATION_CLOSEOUT.md)。** 新 [附录 E-v2](APPENDIX_E_V2_CLOUD_REDESIGN.md) 已按用户指示重编，原 E 仍是历史缺件；[120 项执行登记](QA_EXECUTION_REGISTER.tsv)与[25 项新增现场规程](APPENDIX_E_V2_QA.md)均未执行。
+
 ## 1. 恢复顺序
 1. 读取本索引、[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)、[PROGRESS.md](PROGRESS.md)。
 2. 查询 GitHub 权威分支 dev/mika-v1.2-ota-p0 的真实 HEAD；核对上次业务提交、文件及并行变更。

@@ -2,6 +2,8 @@
 更新：2026-12-12。权威分支：dev/mika-v1.2-ota-p0。
 恢复入口：PROJECT_INDEX.md。计划：IMPLEMENTATION_PLAN.md。不启用自动接力；按用户最新安排集中一次性完整编译，部署由用户另行授权给指定 AI。交接：[BUILD_DEPLOY_AI_HANDOFF](BUILD_DEPLOY_AI_HANDOFF.md)。
 
+最新文档入口：[交付总索引](DOCUMENTATION_CLOSEOUT.md)。原 E 缺件已按用户指示用 [新编 E-v2](APPENDIX_E_V2_CLOUD_REDESIGN.md)补充设计；原件历史对照未关闭，不要求再凭空复原。无新增代码、测试或部署。
+
 ## 当前检查点
 - 原始快照：0a6c8d77580945da497fa43308f9a59312000abf（0.6.3/83），保持不变。
 - 本轮源码候选 `1b08822ab890d01dfbca7eb07071a902a6c76425`：旧提示词永久禁止资金等敏感动作，明确本期第三方写关闭，并增加一条定向回归；未接通真实执行门禁，测试未跑。此前 B03.3b 候选保持，后续纯文档提交见 Git HEAD。
