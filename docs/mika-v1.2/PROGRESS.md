@@ -9,8 +9,9 @@
 - B01.1：AUDIT_RECORDED。固定快照完整树 6046 entries / 5323 blobs，选择性正文审计；BASELINE_AUDIT.md 与 DEPENDENCY_BASELINE.md 已登记。发现10项风险、22项迁移条目；此为静态审计而非实现、完整 SBOM 或安全验收。B01 整体仍 OPEN。
 - B01.2：AUDIT_RECORDED，HIGH_RISK_ENTRY_AUDIT.md 已登记 MIG-23–35、B01-R11–18 和 B02 契约输入。静态准备完成；B01 整体验收仍 OPEN/BLOCKED，未核验入口/SBOM/签名/构建不得启用或发布。
 - B02.1：CONTRACT_CODE_COMMITTED（本次提交，未接入运行时）。新增 Kotlin/Go 纯合同类型、共享fixture、ICD文档；两端各56项独立样例PASS（Go子包实测、Kotlin独立编译与直接运行fixture体，未跑完整Gradle/JUnit）。B02整体未冻结。
-- B02.2–B27：NOT_STARTED（正式执行功能须过门禁）。
-- NEXT：B02.2 严格JSON wire envelope、协商/命令/回执schema、错误码、状态转移及共享wire正负fixture；保持隔离、不接生产入口；不重复B02.1，保留B01阻塞。
+- B02.2：WIRE_CANDIDATE_CODE_COMMITTED，新增两端严格 wire 校验、8种消息、ACK/Phase 转移、共享135条用例；两端各135新增+56回归实际通过。未接入生产、完整工程未测。
+- B02.3–B27：NOT_STARTED（正式执行功能须过门禁）。
+- NEXT：B02.3 补 StepProposal/观察与修订引用、事件连续 ACK schema、可信 scope 规范化边界、方向/错误映射与兼容迁移表，完成 B02 最小候选；保持隔离，保留 B01 阻塞，不重复 B02.1/B02.2。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
 - 本次新增隔离端云合同代码/测试/文档；不改既有运行时、VPS、APK或 CI 配置。部署由用户另安排AI，当前负责端云源码和交付。
@@ -38,3 +39,11 @@
 - 测试实际输出：Go 1.23.2 隔离子包（GO111MODULE=off）TestSharedFixtures 56 PASS；Kotlin 1.9.0/JRE21 编译纯逻辑，测试文件仅移除JUnit import及@Test注解后直接runFixtures，输出 Kotlin shared fixtures passed: 56。五个源码/测试/fixture blob散列与本地原件一致。完整Gradle/JUnit、完整Go模块、生产联调、真机与120项正式QA NOT_RUN。
 - 安全边界：MATCH_ONLY不是实际授权，未实现真实数据库/租约、派发仲裁、证据核验或wire codec；没有修改生产运行路径。回退仅git revert本批提交，保持原快照及OTA候选。
 - NEXT B02.2，详细设计/发布仍未冻结。
+
+## B02.2 执行记录
+- 父提交：4168fab43f07a493a830dfed9bd6d17527eea02d
+- ICD-07–09：受限ASCII JSON、16KiB、8种消息、规范化SHA-256、拒绝码、ACK阶段与任务Phase状态图。命令控制允许无租约(lease_epoch=0)，但实际动作收据要求正租约。
+- 文件：CONTROL_WIRE_V2.md、fixtures/control-wire-v2.tsv、ControlWire.kt、ControlWireTest.kt、wire.go、wire_test.go、PROGRESS.md。
+- 实际测试：Go 1.23.2 隔离包 GO111MODULE=off go test -v . 新135/旧56；Kotlin 1.9.0/JRE21 纯逻辑编译及直接运行共享测试体，新增135/回归56；均PASS。Kotlin未跑完整Gradle/JUnit。五个新源码/测试/fixture blob与本地原件一致。未执行部署、真机、完整Go服务、正式QA。
+- 本批只检查消息形状和纯状态图，不负责认证、权限、真实事务、证据、握手绑定或执行；控制接口尚未注册。B02整体仍未冻结，B01发布阻塞保留。
+- 回退：git revert 本批提交；保持原始快照与已提交的前序候选。
