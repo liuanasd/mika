@@ -8,8 +8,8 @@ import org.junit.Test
 
 class DeviceAccessTest {
     private class Store(override val enabled: Boolean, override val localEnabled: Boolean) : DeviceAccessStore {
-        override val credentialConfigured = true
-        override val attemptBlocked = false
+        override val credentialConfigured: Boolean get() = error("must not read legacy metadata")
+        override val attemptBlocked: Boolean get() = error("must not read legacy metadata")
         override fun credential(): DeviceCredential? = error("must never load a lock-screen credential")
         override fun beginAttempt(credential: DeviceCredential): Boolean = error("must never reserve an unlock attempt")
         override fun beginLocalAttempt(): Boolean = error("must never reserve a local unlock")
@@ -112,6 +112,34 @@ class DeviceAccessTest {
             assertFalse(r.toJson().containsKey("detected_kind"))
             assertFalse(r.toJson().containsKey("keyguard_diagnostics"))
             assertFalse(r.toJson().containsKey("message"))
+            assertEquals("false", r.toJson()["enabled"].toString())
+            assertEquals("false", r.toJson()["unlock_enabled"].toString())
+            assertEquals("false", r.toJson()["credential_configured"].toString())
+            assertEquals("false", r.toJson()["attempt_blocked"].toString())
+            assertEquals(r.enabled.toString(), r.toJson()["wake_enabled"].toString())
         }
+    }
+    @Test fun legacyResultCannotExposeSecretMetadata() {
+        val json = DeviceAccessResult("state", null, true, true, true,
+            storedKind = CredentialKind.Pin, detectedKind = CredentialKind.Password,
+            keyguardDiagnostics = listOf("synthetic")).toJson()
+        assertEquals("false", json["enabled"].toString())
+        assertEquals("true", json["wake_enabled"].toString())
+        assertEquals("false", json["unlock_enabled"].toString())
+        assertEquals("false", json["credential_configured"].toString())
+        assertEquals("false", json["attempt_blocked"].toString())
+        assertFalse(json.containsKey("stored_kind"))
+        assertFalse(json.containsKey("detected_kind"))
+        assertFalse(json.containsKey("keyguard_diagnostics"))
+    }
+
+    @Test fun wakePermissionIsRecheckedBeforeDispatch() = runBlocking {
+        var reads = 0
+        val store = object : DeviceAccessStore by Store(true, false) {
+            override val enabled: Boolean get() = ++reads == 1
+        }
+        val p = Port()
+        assertEquals("disabled", DeviceAccess(p, store).wake().status)
+        assertEquals(0, p.wakes)
     }
 }

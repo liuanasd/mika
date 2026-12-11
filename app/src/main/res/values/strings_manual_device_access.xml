@@ -1,0 +1,16 @@
+<resources>
+    <string name="device_manual_group">Phone lock safety</string>
+    <string name="device_manual_title">Manual unlock only</string>
+    <string name="device_manual_note">Phone actions wait for you to unlock the device. Mika must observe the screen again before continuing.</string>
+    <string name="device_wake_group">Remote wake only</string>
+    <string name="device_wake_title">Allow remote screen wake</string>
+    <string name="device_wake_note">Off on every app process restart. Allows an authorized computer to wake the screen, never to unlock it.</string>
+    <string name="device_legacy_title">Legacy lock-screen data</string>
+    <string name="device_legacy_present">Old local data may remain. Mika does not read or decrypt it.</string>
+    <string name="device_legacy_absent">No known old lock-screen data file.</string>
+    <string name="device_legacy_remove">Remove old lock-screen data</string>
+    <string name="device_legacy_confirm_title">Remove old local data?</string>
+    <string name="device_legacy_confirm_note">Only Mika’s old lock-screen data files will be removed. Your Android screen lock and ordinary account credentials will not change.</string>
+    <string name="device_legacy_confirm">Confirm removal</string>
+    <string name="device_legacy_operation_failed">Operation not completed. Check local storage and try again.</string>
+</resources>

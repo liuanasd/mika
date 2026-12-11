@@ -77,6 +77,7 @@ class DeviceAccess(private val port: DeviceAccessPort, private val store: Device
         prepare(local = false) { true }?.let { return@withLock it }
         val before = read() ?: return@withLock result("device_unavailable")
         if (before.interactive) return@withLock result("awake", before)
+        if (!store.enabled) return@withLock result("disabled", before)
         if (!port.wake()) return@withLock result("wake_failed", read())
         val after = await { it.interactive }
         result(if (after?.interactive == true) "awake" else "wake_failed", after)
@@ -116,8 +117,6 @@ class DeviceAccess(private val port: DeviceAccessPort, private val store: Device
         while (s != null && !done(s) && waited < waitMs) { delay(pollMs); waited += pollMs; s = read() }
         return s
     }
-    private fun result(status: String, s: DeviceState? = null, storedKind: CredentialKind? = null, detectedKind: CredentialKind? = null,
-        keyguardDiagnostics: List<String> = emptyList(), performedUnlock: Boolean = false) =
-        DeviceAccessResult(status, s, store.enabled, store.credentialConfigured, store.attemptBlocked, storedKind, detectedKind,
-            keyguardDiagnostics, performedUnlock)
+    private fun result(status: String, s: DeviceState? = null) =
+        DeviceAccessResult(status, s, store.enabled, credentialConfigured = false, attemptBlocked = false)
 }
