@@ -102,7 +102,7 @@ internal fun BetaHome(startInSettings: Boolean = false, onBack: (() -> Unit)? = 
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(if (settings && !forced) "公测设置" else "Mika 免费公测", style = MaterialTheme.typography.headlineSmall)
+                Text(if (settings && !forced) "接入设置" else "Mika · 暂时免费", style = MaterialTheme.typography.headlineSmall)
                 if (!forced) {
                     TextButton(onClick = { if (settings) back() else settings = true }) {
                         Text(if (settings) "返回" else "设置")
@@ -123,7 +123,18 @@ internal fun BetaHome(startInSettings: Boolean = false, onBack: (() -> Unit)? = 
                 val device = state.device
                 if (device == null) {
                     BetaCard("正在连接云端") {
-                        Text("首次使用会自动登记设备并领取免费额度，不需要邀请码。")
+                        Text("暂时免费，需使用授权邀请码激活设备。")
+                        OutlinedTextField(invite, { invite = it.take(96) }, Modifier.fillMaxWidth(),
+                            label = { Text("授权邀请码") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                            visualTransformation = PasswordVisualTransformation())
+                        Button(onClick = {
+                            val code = invite.trim()
+                            submit {
+                                cloud.activate(code)
+                                if (cloud.state.value.error == null) invite = ""
+                            }
+                        }, enabled = !pending && invite.isNotBlank()) { Text("激活设备") }
                         TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) { Text("重新连接") }
                     }
                     BetaPermissions(accessibility != null)

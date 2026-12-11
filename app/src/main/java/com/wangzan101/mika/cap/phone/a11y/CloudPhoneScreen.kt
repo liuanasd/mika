@@ -36,6 +36,8 @@ internal class CloudPhoneScreen(
     private val context: Context,
     private val allowed: Set<String>,
     override val appAccess: AppAccessPolicy,
+    private val completionPackage: String,
+    private val completionResourceIds: Set<String>,
 ) : ScreenPort {
     private val service get() = ScreenAccessibility.instance.value
     override val screenMode = "main"
@@ -71,7 +73,10 @@ internal class CloudPhoneScreen(
         ScreenSnapshot(id, pkg, result.entries.map { entry ->
             entry.element.copy(resourceId = entry.node.viewIdResourceName, className = entry.node.className?.toString())
         }, width, height, changedDuringRead = !stable, hasWindow = true,
-            unreadableApp = pkg.takeUnless { result.hasAppWindow })
+            unreadableApp = pkg.takeUnless { result.hasAppWindow },
+            modelResourceIds = completionResourceIds.takeIf {
+                register && stable && result.hasAppWindow && !result.passwordField && pkg == completionPackage
+            }.orEmpty())
     }
 
     override suspend fun screenshotPng(): ByteArray? = null

@@ -40,7 +40,16 @@ if git -C "$ROOT" merge-base --is-ancestor "$FORBIDDEN" HEAD 2>/dev/null; then
 else
   pass "1-forbidden-ancestor ($FORBIDDEN not ancestor)"
 fi
-if [[ "$ANDROID_COUNT" -eq 0 ]]; then
+if [[ -n "${ACCEPTANCE_EXPECTED_ANDROID_DIFF_FILE:-}" ]]; then
+  expected="$ACCEPTANCE_EXPECTED_ANDROID_DIFF_FILE"
+  actual="$LOGDIR/android-diff-$STAMP.txt"
+  grep -E '^(app|core|baseline-profile)/|\.kt$|\.kts$|AndroidManifest\.xml' "$DIFF_LIST" | grep -vE 'companions/' | LC_ALL=C sort -u > "$actual" || true
+  if [[ -f "$expected" ]] && diff -u <(LC_ALL=C sort -u "$expected") "$actual" >> "$SUMMARY"; then
+    pass "1-android-diff-matches-explicit-allowlist ($ANDROID_COUNT)"
+  else
+    fail "1-android-diff-allowlist" "unexpected paths or missing reviewed allowlist (see $actual)"
+  fi
+elif [[ "$ANDROID_COUNT" -eq 0 ]]; then
   pass "1-android-diff-count=0"
 else
   fail "1-android-diff-count" "Android files changed: $ANDROID_COUNT (see $DIFF_LIST)"

@@ -44,7 +44,15 @@ object ScreenJson {
         if (indexed.isEmpty() || maxElements <= 0 || maxChars <= 2) return JsonArray(emptyList()) to indexed.size
         val interactive = indexed.filter { (_, e) -> e.clickable || e.editable || e.scrollable || e.hint }
         val passive = indexed.filterNot { (_, e) -> e.clickable || e.editable || e.scrollable || e.hint }
-        val prioritized = (interactive + passive).take(maxElements)
+        val safeAnchorIds = if (!s.protected && !s.changedDuringRead && s.captureError == null && s.hasWindow && s.unreadableApp == null) {
+            s.modelResourceIds
+        } else {
+            emptySet()
+        }
+        fun isContractAnchor(e: UiElement): Boolean = !e.editable && !e.hint && !e.secret && e.resourceId in safeAnchorIds &&
+            s.packageName?.let { pkg -> e.resourceId?.startsWith("$pkg:id/") } == true
+        val anchors = indexed.filter { (_, e) -> isContractAnchor(e) }
+        val prioritized = (anchors + interactive + passive).distinctBy { it.index }.take(maxElements)
 
         // Interactable elements get the budget first. Restore screen order after selection.
         val selected = ArrayList<Pair<Int, kotlinx.serialization.json.JsonObject>>(prioritized.size)
@@ -58,6 +66,7 @@ object ScreenJson {
                 put("ref", e.ref)
                 put("role", e.role)
                 put("name", name)
+                if (isContractAnchor(e)) e.resourceId?.let { put("resourceId", it) }
                 put("center", buildJsonObject { put("x", normalize(e.centerX, s.width)); put("y", normalize(e.centerY, s.height)) })
                 if (isInteractive && e.bounds.size == 4) {
                     put("size", JsonArray(listOf(JsonPrimitive(e.bounds[2] - e.bounds[0]), JsonPrimitive(e.bounds[3] - e.bounds[1]))))

@@ -62,6 +62,27 @@ class ToolDispatcherDiffTest {
         assertEquals("@e1", elements.first().jsonObject.s("ref"))
     }
 
+    @Test fun compactPhoneReadPreservesVerifiedContractAnchorAndValueWithinBudget() = runTest {
+        val anchor = "com.example.settings:id/read_only_value"
+        val noise = UiElement("@extra", "button", "Other", 20, 40, listOf(0, 0, 30, 60),
+            "com.example.settings:id/unrelated", true, true, false)
+        val element = noise.copy(ref = "@e2", role = "text", name = "Test model", resourceId = anchor, clickable = false, editable = false)
+        val snap = ScreenSnapshot("p1", "com.example.settings", listOf(noise, element), 1080, 2400,
+            modelResourceIds = setOf(anchor))
+        val compact = com.wangzan101.mika.core.screen.uistate.ScreenJson
+        val selected = compact.elementsCompact(snap, maxElements = 1, maxChars = 200).first.single().jsonObject
+        assertEquals("Test model", selected.s("name"))
+        assertEquals(anchor, selected.s("resourceId"))
+        assertNull(compact.elementsCompact(snap.copy(modelResourceIds = emptySet()), maxElements = 2).first[1]
+            .jsonObject["resourceId"])
+        for (invalid in listOf(snap.copy(protected = true), snap.copy(changedDuringRead = true),
+            snap.copy(unreadableApp = "com.example.settings"), snap.copy(packageName = "com.other"),
+            snap.copy(elements = listOf(element.copy(editable = true))),
+            snap.copy(elements = listOf(element.copy(secret = true))))) {
+            assertTrue(compact.elementsCompact(invalid).first.none { it.jsonObject["resourceId"] != null })
+        }
+    }
+
     @Test fun tapResultCarriesScreenDiff() = runTest {
         val s = ListScreen(ten, ten.filter { it != "项3" } + "新的")
         val d = toolDispatcher(s, inlineScreen = true)

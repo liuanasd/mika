@@ -94,6 +94,8 @@ data class ScreenSnapshot(
     val opened: OpenedElsewhere? = null,
     /** 画面不可用但不是已证实的防截屏;见上方 [captureError] 说明。 */
     val captureError: String? = null,
+    /** Contract-allowed resource IDs to retain in compact model-visible output. */
+    val modelResourceIds: Set<String> = emptySet(),
 )
 
 /**
