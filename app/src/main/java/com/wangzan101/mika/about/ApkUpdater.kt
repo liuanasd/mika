@@ -1,6 +1,7 @@
 package com.wangzan101.mika.about
 
 import android.app.DownloadManager
+import android.content.SharedPreferences
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -44,9 +45,25 @@ class ApkUpdater(
     /** 这一份由 Mika 自己下载。 */
     private val viaApp: Boolean get() = prefs.getBoolean("viaApp", false)
 
+    private fun matchesRelease(release: ReleaseInfo): Boolean =
+        ApkIntegrity.releaseKey(release)?.let { it == prefs.getString("releaseKey", null) } == true
+
+    private fun SharedPreferences.Editor.recordRelease(release: ReleaseInfo): SharedPreferences.Editor =
+        putString("url", release.apkUrl).putString("releaseKey", requireNotNull(ApkIntegrity.releaseKey(release)))
+
     @Synchronized
-    fun state(release: ReleaseInfo): ApkDownloadState =
-        if (prefs.getString("url", null) != release.apkUrl) ApkDownloadState() else recorded()
+    fun state(release: ReleaseInfo): ApkDownloadState {
+        if (!matchesRelease(release)) return ApkDownloadState()
+        val status = recorded()
+        if (status.phase != DownloadPhase.Ready) return status
+        return try {
+            verifyApk(requireNotNull(file), release)
+            status
+        } catch (_: Exception) {
+            runCatching { cancel() }
+            ApkDownloadState(DownloadPhase.Failed)
+        }
+    }
 
     /** 记下的那个下载任务现在的状态;系统里查不到这个任务算失败。 */
     private fun recorded(): ApkDownloadState {
@@ -70,6 +87,7 @@ class ApkUpdater(
     @Synchronized
     /** 自动下载传入当前 Wi-Fi，手动下载沿用系统默认网络。 */
     fun download(release: ReleaseInfo, wifi: Network? = null) {
+        ApkIntegrity.requireCompleteMetadata(release)
         val official = requireNotNull(release.apkUrl)
         val beta = release.betaVersionCode != null
         val sources = if (beta) {
@@ -85,7 +103,7 @@ class ApkUpdater(
         val proxy = net.proxyFor(Uri.parse(official).host.orEmpty())
         // 下载的「身份」始终是官方地址:镜像开关或顺序变了,已经下好的同一份包不用重下。
         // 「暂停」不算在途:系统下载器有时会卡在暂停不自动恢复,再点下载就取消重下,给用户一个手动续上的口子。
-        if (prefs.getString("url", null) == official && state(release).phase in
+        if (matchesRelease(release) && state(release).phase in
             listOf(DownloadPhase.Downloading, DownloadPhase.Ready)) return
         cancel()
         val folder = directory
@@ -96,7 +114,7 @@ class ApkUpdater(
         val target = File(folder, "update-${UUID.randomUUID()}.apk")
         // 镜像可能不止一个,要在一次任务里逐个换;系统下载器做不到,所以开了镜像就由 Mika 自己下。
         if (beta || wifi != null || proxy != null || sources.size > 1) {
-            check(prefs.edit().putBoolean("viaApp", true).putString("url", official).putString("file", target.name).commit()) { "could not save download" }
+            check(prefs.edit().putBoolean("viaApp", true).recordRelease(release).putString("file", target.name).commit()) { "could not save download" }
             proxied.start(sources, target, wifi, allowRedirects = !beta, expectedSize = release.apkSize ?: -1) {
                 verifyApk(it, release)
             }
@@ -110,10 +128,15 @@ class ApkUpdater(
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
             .setDestinationUri(Uri.fromFile(target))
         val id = manager.enqueue(request)
-        if (!prefs.edit().putLong("id", id).putString("url", url).putString("file", target.name).commit()) {
+        if (!prefs.edit().putLong("id", id).recordRelease(release).putString("file", target.name).commit()) {
             manager.remove(id)
             error("could not save download")
         }
+    }
+
+    @Synchronized
+    fun cancel(release: ReleaseInfo) {
+        if (matchesRelease(release)) cancel()
     }
 
     @Synchronized
@@ -142,7 +165,8 @@ class ApkUpdater(
      */
     @Synchronized
     fun installIntent(release: ReleaseInfo): Intent {
-        check(state(release).phase == DownloadPhase.Ready)
+        ApkIntegrity.requireCompleteMetadata(release)
+        check(matchesRelease(release) && recorded().phase == DownloadPhase.Ready)
         if (release.betaVersionCode != null) ApkIntegrity.requireBetaMetadata(release)
         else ApkIntegrity.requireOfficialUrl(requireNotNull(release.apkUrl))
         val target = requireNotNull(file)

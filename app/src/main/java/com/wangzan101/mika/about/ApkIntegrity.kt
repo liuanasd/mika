@@ -25,6 +25,21 @@ internal object ApkIntegrity {
     private val betaApkName = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,94}\\.apk")
     private val requiredDigest = Regex("sha256:[0-9a-fA-F]{64}")
 
+    fun hasCompleteMetadata(release: ReleaseInfo): Boolean =
+        !release.apkUrl.isNullOrBlank() && release.version.isNotBlank() &&
+            release.apkSize?.let { it > 0 } == true && release.apkDigest?.matches(requiredDigest) == true &&
+            (release.betaVersionCode == null || release.betaVersionCode > 0)
+
+    fun requireCompleteMetadata(release: ReleaseInfo) = corruptUnless(hasCompleteMetadata(release))
+
+    // A reusable URL is not an artifact identity.
+    fun releaseKey(release: ReleaseInfo): String? {
+        if (!hasCompleteMetadata(release)) return null
+        val fields = listOf(requireNotNull(release.apkUrl), release.version, release.apkSize.toString(),
+            requireNotNull(release.apkDigest).lowercase(), release.betaVersionCode?.toString().orEmpty())
+        return sha256(fields.joinToString("") { "${it.length}:$it" }.toByteArray(Charsets.UTF_8))
+    }
+
     fun requireOfficialUrl(url: String) = DownloadUrls.requireRelease(url, ".apk")
 
     fun requireBetaUrl(url: String) {

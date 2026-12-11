@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.about.ApkDownloadState
+import com.wangzan101.mika.about.ApkIntegrity
 import com.wangzan101.mika.about.ApkRejected
 import com.wangzan101.mika.about.DownloadPhase
 import com.wangzan101.mika.about.ReleaseInfo
@@ -42,11 +43,19 @@ internal fun UpdateDownloadControls(release: ReleaseInfo) {
     val context = LocalContext.current
     val app = context.applicationContext as MikaApp
     val updater = app.apkUpdater
+    val artifactKey = ApkIntegrity.releaseKey(release)
+    if (artifactKey == null) {
+        Text(stringResource(R.string.about_update_metadata_missing),
+            Modifier.padding(top = 12.dp), style = MikaType.Body, color = MikaTheme.colors.ink2)
+        MikaButton(stringResource(R.string.about_update_refresh_metadata), { app.updates.checkInBackground() },
+            Modifier.fillMaxWidth().padding(top = 10.dp), kind = ButtonKind.Tonal)
+        return
+    }
     val scope = rememberCoroutineScope()
-    var state by remember(release.apkUrl) { mutableStateOf(ApkDownloadState()) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<Int?>(null) }
-    var refresh by remember { mutableIntStateOf(0) }
+    var state by remember(artifactKey) { mutableStateOf(ApkDownloadState()) }
+    var busy by remember(artifactKey) { mutableStateOf(false) }
+    var error by remember(artifactKey) { mutableStateOf<Int?>(null) }
+    var refresh by remember(artifactKey) { mutableIntStateOf(0) }
 
     fun run(action: suspend () -> Unit) {
         if (busy) return
@@ -78,11 +87,10 @@ internal fun UpdateDownloadControls(release: ReleaseInfo) {
         context.startActivity(intent)
     }
 
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        if (context.packageManager.canRequestPackageInstalls()) install()
-    }
+    // Permission settings do not constitute consent to install.
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
 
-    LaunchedEffect(release.apkUrl, refresh) {
+    LaunchedEffect(artifactKey, refresh) {
         try {
             do {
                 state = withContext(Dispatchers.IO) { updater.state(release) }
@@ -100,7 +108,7 @@ internal fun UpdateDownloadControls(release: ReleaseInfo) {
         onDownload = { run { withContext(Dispatchers.IO) { updater.download(release) } } },
         onCancel = {
             run {
-                withContext(Dispatchers.IO) { updater.cancel() }
+                withContext(Dispatchers.IO) { updater.cancel(release) }
                 app.automaticUpdates.dismiss(release)
             }
         },

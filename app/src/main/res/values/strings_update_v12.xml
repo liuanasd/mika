@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="about_update_metadata_missing">Update verification information is incomplete. Refresh before downloading.</string>
+    <string name="about_update_refresh_metadata">Refresh update details</string>
+</resources>

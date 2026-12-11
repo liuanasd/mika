@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="about_update_metadata_missing">更新包校验信息不完整。请重新检查更新后再下载。</string>
+    <string name="about_update_refresh_metadata">重新检查更新</string>
+</resources>
