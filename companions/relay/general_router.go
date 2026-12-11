@@ -362,14 +362,8 @@ func generalUserProjection(resp *modelResponse, previous string) {
 	}
 	m := &resp.Choices[0].Message
 	if len(m.ToolCalls) == 0 {
-		var text string
-		_ = json.Unmarshal(m.Content, &text)
 		out := "未取得可独立核验的结果。"
-		for _, prefix := range []string{"当前页面显示：", "当前页面显示:", "读到：", "读取结果：", "结果："} {
-			text = strings.TrimPrefix(strings.TrimSpace(text), prefix)
-		}
-		text = strings.TrimSuffix(strings.TrimSpace(text), "。")
-		if validPublicScalar(previous) && strings.TrimSpace(text) == previous {
+		if emittedObservedScalar(m.Content, previous) {
 			out = "当前页面显示：" + previous
 		}
 		m.Content, _ = json.Marshal(out)
@@ -381,32 +375,118 @@ func generalUserProjection(resp *modelResponse, previous string) {
 		m.ToolCalls[0].Function.Arguments = `{"message":"未能在当前已授权的只读范围内核验所请求的结果。"}`
 	}
 }
-func previousGeneralProposal(ctx context.Context, tx *sql.Tx, store *controlStore, task string) (generalResultProposal, error) {
+func emittedObservedScalar(raw json.RawMessage, previous string) bool {
+	if !validPublicScalar(previous) {
+		return false
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	// Retain wire-compatible harmless labels, never accept an embedded or different number.
+	for _, prefix := range []string{"当前页面显示：", "当前页面显示:", "读到：", "读取结果：", "结果："} {
+		if strings.HasPrefix(text, prefix) {
+			text = strings.TrimSpace(strings.TrimPrefix(text, prefix))
+			break
+		}
+	}
+	return strings.TrimSpace(strings.TrimSuffix(text, "。")) == previous
+}
+
+const nativeGeneralReadACK = "Native readback matched. Give the verified scalar in your final answer without further actions."
+
+var errGeneralAck = errors.New("required evidence readback is absent, stale or mismatched")
+var errFinalReplyExpected = errors.New("tool-free final reply expected")
+var errFinalValueMismatch = errors.New("final reply did not contain the exact bound public scalar")
+
+func tailReadACK(ms []modelMessage) (modelMessage, bool) {
+	if len(ms) == 0 {
+		return modelMessage{}, false
+	}
+	last := ms[len(ms)-1]
+	var ack string
+	return last, last.Role == "tool" && last.ToolCallID != "" && len(last.ToolCalls) == 0 && json.Unmarshal(last.Content, &ack) == nil && ack == nativeGeneralReadACK
+}
+func boundReadACK(ms []modelMessage, real modelToolCall, step string, p generalResultProposal) bool {
+	last, ok := tailReadACK(ms)
+	if !ok || len(ms) < 2 || last.ToolCallID != real.ID {
+		return false
+	}
+	assistant := ms[len(ms)-2]
+	if assistant.Role != "assistant" || len(assistant.ToolCalls) != 1 || visibleResponseText(assistant.Content) {
+		return false
+	}
+	call := assistant.ToolCalls[0]
+	if call.ID != real.ID || call.Type != "function" || call.Function.Name != "phone_observe" {
+		return false
+	}
+	var a map[string]string
+	if json.Unmarshal([]byte(call.Function.Arguments), &a) != nil || len(a) != 3 || a["evidence_step_id"] != step || a["evidence_resource"] != p.resource || a["evidence_value"] != p.value {
+		return false
+	}
+	// Reject reused IDs / earlier replies, including a clipped or interleaved conversation.
+	for _, m := range ms[:len(ms)-2] {
+		if m.ToolCallID == real.ID {
+			return false
+		}
+		for _, c := range m.ToolCalls {
+			if c.ID == real.ID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Called only inside the authenticated RUNNING claim transaction, after reserving
+// its current step. Never look through intervening unfinished/failed actions for
+// an older attractive result; never trust a user message resembling a native ACK.
+func previousGeneralProposal(ctx context.Context, tx *sql.Tx, store *controlStore, in stepInput) (generalResultProposal, error) {
+	none := func() (generalResultProposal, error) {
+		if _, ok := tailReadACK(in.Messages); ok {
+			return generalResultProposal{}, errGeneralAck
+		}
+		return generalResultProposal{}, nil
+	}
 	var raw []byte
 	var step string
-	e := tx.QueryRowContext(ctx, `SELECT s.step_id,s.response FROM control_steps s WHERE s.task_id=? AND s.finished=1 ORDER BY s.rowid DESC LIMIT 1`, task).Scan(&step, &raw)
+	var finished int
+	e := tx.QueryRowContext(ctx, `SELECT step_id,response,finished FROM control_steps WHERE task_id=? AND step_id<>? ORDER BY rowid DESC LIMIT 1`, in.TaskID, in.StepID).Scan(&step, &raw, &finished)
 	if errors.Is(e, sql.ErrNoRows) {
-		return generalResultProposal{}, nil
+		return none()
 	}
 	if e != nil {
 		return generalResultProposal{}, e
 	}
 	n := store.aead.NonceSize()
-	if len(raw) <= n {
-		return generalResultProposal{}, nil
+	if finished != 1 || len(raw) <= n {
+		return none()
 	}
-	clear, e := store.aead.Open(nil, raw[:n], raw[n:], stepAAD(stepInput{TaskID: task, StepID: step}))
+	clear, e := store.aead.Open(nil, raw[:n], raw[n:], stepAAD(stepInput{TaskID: in.TaskID, StepID: step}))
 	if e != nil {
 		return generalResultProposal{}, e
 	}
 	prop, ok := cachedGeneralProposal(clear, step)
 	if !ok {
-		return generalResultProposal{}, nil
+		return none()
 	}
-	var bound bool
-	e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_general_result_proposals WHERE task_id=? AND step_id=? AND app_package=? AND resource_id=?)`, task, step, settingsPkg, prop.resource).Scan(&bound)
-	if e != nil || !bound {
+	var resp modelResponse
+	if json.Unmarshal(clear, &resp) != nil || !boundReadACK(in.Messages, resp.Choices[0].Message.ToolCalls[0], step, prop) {
+		return generalResultProposal{}, errGeneralAck
+	}
+	var seal []byte
+	e = tx.QueryRowContext(ctx, `SELECT a.scalar_seal FROM control_general_result_proposals p JOIN control_general_observation_atoms a USING (task_id,step_id,app_package,resource_id) JOIN control_tasks t ON t.id=p.task_id JOIN control_general_routes r ON r.task_id=t.id
+ WHERE p.task_id=? AND p.step_id=? AND p.app_package=? AND p.resource_id=? AND p.confirmed=0 AND t.status='RUNNING' AND r.resume_read=0 AND r.guard_violations=0 AND r.human_holds=0
+ AND NOT EXISTS (SELECT 1 FROM control_human_holds h WHERE h.task_id=t.id AND h.resume_observe_pending=1)`, in.TaskID, step, settingsPkg, prop.resource).Scan(&seal)
+	if errors.Is(e, sql.ErrNoRows) {
+		return generalResultProposal{}, errGeneralAck
+	}
+	if e != nil {
 		return generalResultProposal{}, e
+	}
+	if !sameObservedDigest(store, seal, in.TaskID, step, settingsPkg, prop.resource, digest(prop.value)) {
+		return generalResultProposal{}, errGeneralAck
 	}
 	return prop, nil
 }

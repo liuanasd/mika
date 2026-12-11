@@ -46,6 +46,12 @@ func providerRefused(raw json.RawMessage) bool {
 
 func stepFailureCode(e error) string {
 	switch {
+	case errors.Is(e, errFinalReplyExpected):
+		return "FINAL_REPLY_EXPECTED"
+	case errors.Is(e, errFinalValueMismatch):
+		return "FINAL_VALUE_MISMATCH"
+	case errors.Is(e, errGeneralAck):
+		return "OBSERVED_READBACK_NOT_CONFIRMED"
 	case errors.Is(e, errGeneralAction):
 		return "GENERAL_ACTION_DENIED"
 	case errors.Is(e, errRecoveryTime):

@@ -80,6 +80,7 @@ type stepInput struct {
 type modelRequest struct {
 	// Server-only selection from the existing signed workflow, never marshaled.
 	generalMode           bool
+	generalFinalOnly      bool
 	generalObservedValue  string
 	generalAllowedActions []string
 	generalForbids        []string
@@ -161,6 +162,14 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	}
 	message := &normalized.Choices[0].Message
 	message.Role = "assistant"
+	if spec.generalFinalOnly {
+		if len(message.ToolCalls) != 0 {
+			return normalized, errFinalReplyExpected
+		}
+		if !emittedObservedScalar(message.Content, spec.generalObservedValue) {
+			return normalized, errFinalValueMismatch
+		}
+	}
 	if !validMessageContent(message.Content, false) || len(message.ToolCalls) > 4 {
 		return normalized, errors.New("invalid action response")
 	}
@@ -317,7 +326,11 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	} else if force, forceErr := consumeForcedObserve(ctx, c.store.db, input.TaskID); forceErr == nil && force {
 		// After NEED_HUMAN resume, VPS forces exactly one phone_observe before
 		// continuing. No model call; phone protocol unchanged.
-		response = forcedPhoneObserveResponse()
+		if request.generalFinalOnly {
+			err = errGeneralAck
+		} else {
+			response = forcedPhoneObserveResponse()
+		}
 	} else if !request.generalMode && goldenFastEnabled(ctx, c.store.db) {
 		offered := map[string]bool{}
 		for _, tool := range input.Tools {
@@ -331,7 +344,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	} else {
 		response, err = c.upstream.chatPhoneStep(ctx, request, recoveryCutoff)
 	}
-	if err == nil && request.onTargetPage && len(response.Choices) > 0 {
+	if err == nil && !request.generalFinalOnly && request.onTargetPage && len(response.Choices) > 0 {
 		// Skip open-link guard when we already forced phone_observe.
 		forced := len(response.Choices[0].Message.ToolCalls) == 1 && response.Choices[0].Message.ToolCalls[0].Function.Name == "phone_observe"
 		if !forced {
@@ -510,7 +523,10 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	var lastObserved generalResultProposal
 	var freshRead bool
 	if err == nil && task.WorkflowID == generalID {
-		if lastObserved, err = previousGeneralProposal(ctx, tx, c.store, task.ID); err != nil {
+		if lastObserved, err = previousGeneralProposal(ctx, tx, c.store, input); err != nil {
+			if errors.Is(err, errGeneralAck) {
+				return fail(http.StatusConflict, "OBSERVED_READBACK_NOT_CONFIRMED")
+			}
 			return storage()
 		}
 		err = recordGeneralStepEvidence(ctx, tx, c.store, contract, input)
@@ -577,10 +593,17 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		}
 		generalMode = true
 		forbidden = policy.Forbidden
-		input.Tools = genericTools(input.Tools)
+		if lastObserved.value != "" {
+			// This one model turn is a text verdict only. Never pass the full historical tools to
+			// an upstream that invents another finish call, or substitute a synthetic final.
+			input.Tools = nil
+			messages = []modelMessage{stringMessage("system", "The authenticated handset matched your preceding read proposal and returned its native acknowledgement. This turn has NO tools. Author only the exact public scalar in the following data as the final answer, preserving every decimal, space and unit. Do not repeat the proposal, invoke a tool, add a label or infer a new value."), stringMessage("user", lastObserved.value)}
+		} else {
+			input.Tools = genericTools(input.Tools)
+		}
 	}
 	request = modelRequest{
-		generalMode: generalMode, generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
+		generalMode: generalMode, generalFinalOnly: lastObserved.value != "", generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
 		Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
 		onTargetPage: onTarget, useCanary: useCanary, recoveryModel: recovery,
 		workflowID: contract.ID, appPackage: ruleScope.app, pageAnchor: ruleScope.anchor,
