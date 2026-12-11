@@ -132,8 +132,6 @@ class CloudApi(
 
     suspend fun device(): CloudDevice = read("auth/device")
 
-        .filter { it.minClient <= clientVersion }
-
     suspend fun latest(): CloudOta = read("app/latest", auth = false)
 
     suspend fun dispatch(id: String, input: String, requestId: String = newRequestId()) {
