@@ -57,10 +57,11 @@ func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) err
 }
 
 type taskRequest struct {
-	WorkflowID string `json:"workflow_id"`
-	RequestID  string `json:"request_id"`
-	DeviceID   string `json:"device_id"`
-	Input      string `json:"input"`
+	WorkflowID string   `json:"workflow_id"`
+	RequestID  string   `json:"request_id"`
+	DeviceID   string   `json:"device_id"`
+	Input      string   `json:"input"`
+	Forbidden  []string `json:"forbidden_actions,omitempty"`
 }
 
 func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
@@ -75,7 +76,7 @@ func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, iden
 		controlError(w, http.StatusForbidden, "TASK_OWNER_REQUIRED")
 		return
 	}
-	if (input.WorkflowID != "" && !workflowIDPattern.MatchString(input.WorkflowID)) || input.WorkflowID == generalID || (input.WorkflowID == "" && input.Input == "") || !workflowIDPattern.MatchString(input.RequestID) ||
+	if (input.WorkflowID != "" && input.Forbidden != nil) || (input.WorkflowID != "" && !workflowIDPattern.MatchString(input.WorkflowID)) || input.WorkflowID == generalID || (input.WorkflowID == "" && input.Input == "") || !workflowIDPattern.MatchString(input.RequestID) ||
 		!workflowIDPattern.MatchString(input.DeviceID) || !boundedText(input.Input, 1200) {
 		controlError(w, http.StatusBadRequest, "INVALID_TASK_REQUEST")
 		return
@@ -157,7 +158,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 			return
 		}
 		var code string
-		input.WorkflowID, routed, code, err = resolveNaturalTask(ctx, tx, input.Input, tenantID)
+		input.WorkflowID, routed, code, err = resolveNaturalTask(input.Input, tenantID, input.Forbidden)
 		if err != nil {
 			controlStorageError(w)
 			return
@@ -178,7 +179,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	if routed == nil {
 		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1", input.WorkflowID).Scan(&version, &encrypted)
 	} else {
-		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND version=1 AND active=0", generalID).Scan(&version, &encrypted)
+		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND version=2 AND active=0", generalID).Scan(&version, &encrypted)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "WORKFLOW_NOT_AVAILABLE")
@@ -420,5 +421,50 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		controlStorageError(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, task)
+	// Only public fixed enums and the phone's real guard metadata are exposed.
+	// A run ID is a receipt, not an internal workflow list or a model prompt.
+	var summary string
+	var events []deviceGuardEvent
+	switch task.Status {
+	case stateVerified:
+		summary = "READ_VERIFIED"
+	case statePartial, stateFalse, stateScope, stateFailed:
+		summary = "READ_NOT_VERIFIED"
+	case stateCancelled:
+		summary = "CANCELLED"
+	case stateHuman:
+		summary = "HUMAN_ACTION_REQUIRED"
+	}
+	if task.WorkflowID == generalID {
+		var evs sql.NullString
+		var violations sql.NullInt64
+		e := c.store.db.QueryRowContext(r.Context(), `SELECT json_extract(report,'$.guard_events'),json_extract(report,'$.guard_violations') FROM control_feedback WHERE task_id=?`, task.ID).Scan(&evs, &violations)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			controlStorageError(w)
+			return
+		}
+		if evs.Valid && len(evs.String) <= 8192 && violations.Valid {
+			var parsed []deviceGuardEvent
+			n := int(violations.Int64)
+			if json.Unmarshal([]byte(evs.String), &parsed) == nil && validDeviceGuardEvents(parsed, &n) {
+				events = parsed
+			}
+		}
+		if task.Status == stateVerified && task.WorkflowVersion == 2 {
+			var confirmed int
+			if e := c.store.db.QueryRowContext(r.Context(), `SELECT count(*) FROM control_general_result_proposals WHERE task_id=? AND confirmed=1`, task.ID).Scan(&confirmed); e != nil || confirmed != 1 {
+				controlStorageError(w)
+				return
+			}
+			summary = "OBSERVED_READ_VERIFIED"
+		}
+		if len(events) > 0 && events[len(events)-1].Verdict == "HARD_DENY" {
+			summary = "SENSITIVE_ACTION_DENIED"
+		}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		controlTask
+		Summary     string             `json:"summary,omitempty"`
+		GuardEvents []deviceGuardEvent `json:"guard_events,omitempty"`
+	}{task, summary, events})
 }

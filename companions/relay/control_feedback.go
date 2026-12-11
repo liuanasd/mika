@@ -65,16 +65,17 @@ func validDeviceGuardEvents(events []deviceGuardEvent, violations *int) bool {
 }
 
 type feedbackReport struct {
-	TaskID          string             `json:"task_id"`
-	GuardViolations *int               `json:"guard_violations,omitempty"`
-	GuardEvents     []deviceGuardEvent `json:"guard_events,omitempty"`
-	Status          string             `json:"status"`
-	Package         string             `json:"package_name"`
-	Version         string             `json:"target_app_version"`
-	Code            string             `json:"error_code"`
-	Checkpoints     []string           `json:"checkpoints"`
-	Diagnostics     map[string]float64 `json:"diagnostics"`
-	Nodes           []struct {
+	TaskID           string                    `json:"task_id"`
+	GuardViolations  *int                      `json:"guard_violations,omitempty"`
+	GuardEvents      []deviceGuardEvent        `json:"guard_events,omitempty"`
+	ObservedEvidence *observedTerminalEvidence `json:"observed_evidence,omitempty"`
+	Status           string                    `json:"status"`
+	Package          string                    `json:"package_name"`
+	Version          string                    `json:"target_app_version"`
+	Code             string                    `json:"error_code"`
+	Checkpoints      []string                  `json:"checkpoints"`
+	Diagnostics      map[string]float64        `json:"diagnostics"`
+	Nodes            []struct {
 		Resource string `json:"resource_id"`
 		Class    string `json:"class_name"`
 		Label    string `json:"label,omitempty"`
@@ -104,6 +105,9 @@ func validCandidateHint(value string) bool {
 }
 
 func validFeedback(report *feedbackReport) bool {
+	if report.ObservedEvidence != nil && !validObservedTerminal(report.ObservedEvidence, *report) {
+		return false
+	}
 	if !validDeviceGuardEvents(report.GuardEvents, report.GuardViolations) {
 		return false
 	}
@@ -155,6 +159,10 @@ func feedbackMatches(report feedbackReport, workflow workflowContract) bool {
 		return false
 	}
 
+	dynamic := workflow.ID == "general_explore" && workflow.ExecutionPolicy != nil && workflow.ExecutionPolicy.VerificationMode == "observed_v2"
+	if report.ObservedEvidence != nil && !dynamic || dynamic && report.Status == stateVerified && report.ObservedEvidence == nil {
+		return false
+	}
 	allowed := make(map[string]bool)
 	observed := make(map[string]bool)
 	resources := make(map[string]bool)
@@ -202,7 +210,7 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		// A rating is a separate, idempotent message. Never accept a terminal
 		// transition, evidence, free text or diagnostics through this path.
 		if report.Status != "" || report.Package != "" || report.Version != "" || report.Code != "" ||
-			report.GuardViolations != nil || report.GuardEvents != nil || report.Nodes != nil || report.Actions != nil || report.Checkpoints != nil || report.Diagnostics != nil {
+			report.GuardViolations != nil || report.GuardEvents != nil || report.ObservedEvidence != nil || report.Nodes != nil || report.Actions != nil || report.Checkpoints != nil || report.Diagnostics != nil {
 			controlError(w, http.StatusBadRequest, "INVALID_USER_FEEDBACK")
 			return
 		}
@@ -229,7 +237,21 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		controlStorageError(w)
 		return
 	}
-	raw, err := json.Marshal(report)
+	stored := report
+	if ev := report.ObservedEvidence; ev != nil {
+		if e := confirmObservedReceipt(ctx, tx, c.store, task, ev, report); e != nil {
+			if errors.Is(e, errObservedMismatch) {
+				controlError(w, http.StatusUnprocessableEntity, "OBSERVED_RESULT_MISMATCH")
+			} else {
+				controlStorageError(w)
+			}
+			return
+		}
+		redacted := *ev
+		redacted.Digest = ""
+		stored.ObservedEvidence = &redacted
+	}
+	raw, err := json.Marshal(stored)
 	if err != nil {
 		controlError(w, http.StatusBadRequest, "INVALID_FEEDBACK")
 		return

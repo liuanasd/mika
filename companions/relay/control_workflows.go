@@ -111,9 +111,9 @@ func validWorkflow(c *workflowContract) bool {
 			}
 		}
 	}
-	// A discovery-only observation is a strictly less powerful profile: it can
-	// never verify completion. All preexisting contracts retain their nonempty proof checks.
-	inspection := c.ID == generalID && c.ExecutionPolicy != nil && c.ExecutionPolicy.Profile == "settings_readonly_v1" && c.ExecutionPolicy.VerificationMode == "inspection_only" && c.MinClient >= generalMin && scope.MaxSteps <= 15 && scope.QuotaPerRun <= 15 && len(scope.AllowedPackages) == 1 && scope.AllowedPackages[0] == settingsPkg && c.Pre.TargetPackage == settingsPkg && c.Completion.Post.Package == settingsPkg
+	// Only the v2 authenticated readback contract may replace a preconfigured resource with
+	// independent runtime structural and scalar evidence; all legacy proofs remain mandatory.
+	inspection := c.ID == generalID && c.ExecutionPolicy != nil && c.ExecutionPolicy.Profile == "settings_readonly_v1" && c.ExecutionPolicy.VerificationMode == "observed_v2" && c.MinClient >= generalMin && scope.MaxSteps <= 15 && scope.QuotaPerRun <= 15 && len(scope.AllowedPackages) == 1 && scope.AllowedPackages[0] == settingsPkg && c.Pre.TargetPackage == settingsPkg && c.Completion.Post.Package == settingsPkg
 	if inspection && (len(c.Completion.Checkpoints) != 0 || len(c.Completion.Post.Resources) != 0 || len(c.Completion.Evidence.Required) != 0) {
 		return false
 	}

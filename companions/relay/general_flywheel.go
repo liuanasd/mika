@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -43,6 +44,9 @@ func ensureGeneralFlywheelSchema(ctx context.Context, db *sql.DB) error {
  `); e != nil {
 		return e
 	}
+	if _, e = tx.ExecContext(ctx, observedResultSchema); e != nil {
+		return e
+	}
 	// Older indexes permitted a single active for ALL tenants / intents. Preserve
 	// the old invariant for every old scope, split only isolated generic scopes.
 	var def string
@@ -60,12 +64,15 @@ func ensureGeneralFlywheelSchema(ctx context.Context, db *sql.DB) error {
 }
 
 func validGeneralKey(v string) bool { return v != "" && workflowIDPattern.MatchString(v) }
-func recordGeneralStepEvidence(ctx context.Context, tx *sql.Tx, wf workflowContract, in stepInput) error {
+func recordGeneralStepEvidence(ctx context.Context, tx *sql.Tx, store *controlStore, wf workflowContract, in stepInput) error {
 	if wf.ID != "general_explore" {
 		return nil
 	}
 	if !validGeneralKey(wf.TaskKey) {
 		return errors.New("general task scope unavailable")
+	}
+	if e := recordObservedAtoms(ctx, tx, store, wf, in); e != nil {
+		return e
 	}
 	scope := deriveRuleScope(wf, in.Messages)
 	if !scopeAllowed(wf, scope.app) || !safeResource(scope.anchor, scope.app) {
@@ -152,13 +159,15 @@ func readGeneralEvidence(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, id string) (generalEvidence, error) {
 	var v generalEvidence
-	e := q.QueryRowContext(ctx, `SELECT r.task_key,t.tenant_id,r.app_package,r.anchor,t.status,COALESCE(u.rating,''),r.guard_violations,r.human_holds,
+	e := q.QueryRowContext(ctx, `SELECT r.task_key,t.tenant_id,r.app_package,COALESCE(NULLIF(r.anchor,''), p.resource_id,''),t.status,COALESCE(u.rating,''),r.guard_violations,r.human_holds,
  (SELECT count(*) FROM control_steps s WHERE s.task_id=t.id AND s.finished=1 AND length(s.response)>0),
- EXISTS(SELECT 1 FROM control_general_step_evidence se
+ (CASE WHEN r.anchor='' THEN COALESCE(p.confirmed,0) ELSE EXISTS(SELECT 1 FROM control_general_step_evidence se
         JOIN control_steps s ON s.task_id=se.task_id AND s.step_id=se.step_id
         WHERE se.task_id=t.id AND se.package=r.app_package AND se.resource_anchor=r.anchor
-          AND s.finished=1 AND length(s.response)>0)
- FROM control_general_routes r JOIN control_tasks t ON t.id=r.task_id LEFT JOIN control_task_user_ratings u ON u.task_id=t.id
+          AND s.finished=1 AND length(s.response)>0) END)
+ FROM control_general_routes r JOIN control_tasks t ON t.id=r.task_id
+ LEFT JOIN control_general_result_proposals p ON p.task_id=t.id AND p.app_package=r.app_package AND p.confirmed=1
+ LEFT JOIN control_task_user_ratings u ON u.task_id=t.id
  WHERE t.id=? AND t.workflow_id='general_explore'`, id).Scan(&v.key, &v.tenant, &v.pkg, &v.anchor, &v.state, &v.rating, &v.relayGuard, &v.relayHolds, &v.successSteps, &v.sawTargetInFinishedStep)
 	return v, e
 }
@@ -253,6 +262,19 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 	if e != nil {
 		return e
 	}
+	// Unsuccessful unseeded navigation may teach an avoidance hint only at an
+	// actual terminal resource that also appeared in an authenticated, completed
+	// observation exchange for this exact task; never invent a target for it.
+	if v.anchor == "" && r.Status != stateVerified && !environmentNoise(r.Code) {
+		ids, _ := json.Marshal(evidenceNodes(r, v.pkg))
+		e = c.store.db.QueryRowContext(ctx, `SELECT a.resource_id FROM control_general_observation_atoms a
+		JOIN control_steps s ON s.task_id=a.task_id AND s.step_id=a.step_id
+		WHERE a.task_id=? AND a.app_package=? AND s.finished=1 AND length(s.response)>0
+		AND a.resource_id IN (SELECT value FROM json_each(?)) ORDER BY s.rowid DESC,a.resource_id LIMIT 1`, id, v.pkg, string(ids)).Scan(&v.anchor)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return e
+		}
+	}
 	kind, anchor, reason, tools := generalClassification(v, r)
 	if kind == "" {
 		_, e = c.store.db.ExecContext(ctx, `UPDATE control_feedback SET worker_status='ineligible' WHERE task_id=? AND worker_status='pending'`, id)
@@ -261,6 +283,7 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 	// Send only structural events and the actual terminal/approved resource, never
 	// raw screen, user goal, tenant/device/account identifiers, labels or screenshots.
 	r.Nodes = nil
+	r.ObservedEvidence = nil
 	r.TaskID = ""
 	r.Checkpoints = nil
 	r.Code = reason

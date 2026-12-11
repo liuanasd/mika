@@ -79,7 +79,8 @@ type stepInput struct {
 
 type modelRequest struct {
 	// Server-only selection from the existing signed workflow, never marshaled.
-	generalAction         string
+	generalMode           bool
+	generalObservedValue  string
 	generalAllowedActions []string
 	generalForbids        []string
 	generalReobserve      bool
@@ -174,10 +175,10 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		offered[tool.Function.Name] = true
 	}
 	for _, call := range message.ToolCalls {
-		if spec.generalAction != "" && call.Function.Name == "request_human_action" && offered[call.Function.Name] && workflowIDPattern.MatchString(call.ID) && call.Type == "function" && objectJSON([]byte(call.Function.Arguments), 128) {
+		if spec.generalMode && (call.Function.Name == "request_human_action" || call.Function.Name == "finish_observed_read") && offered[call.Function.Name] && workflowIDPattern.MatchString(call.ID) && call.Type == "function" && objectJSON([]byte(call.Function.Arguments), 512) {
 			continue
 		}
-		if (!validToolCall(call) || !offered[call.Function.Name]) && spec.generalAction != "" {
+		if (!validToolCall(call) || !offered[call.Function.Name]) && spec.generalMode {
 			return normalized, errGeneralAction
 		}
 		if !validToolCall(call) || !offered[call.Function.Name] {
@@ -299,6 +300,12 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		return
 	}
 	if cached != nil {
+		if p, ok := cachedGeneralProposal(cached, input.StepID); request.generalMode && ok {
+			if e := recordGeneralResultProposal(ctx, c.store, input.TaskID, input.StepID, settingsPkg, p.resource, digest(p.value)); e != nil {
+				controlError(w, http.StatusConflict, "OBSERVED_PROPOSAL_NOT_CONFIRMED")
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(cached)
 		return
@@ -311,7 +318,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		// After NEED_HUMAN resume, VPS forces exactly one phone_observe before
 		// continuing. No model call; phone protocol unchanged.
 		response = forcedPhoneObserveResponse()
-	} else if request.generalAction == "" && goldenFastEnabled(ctx, c.store.db) {
+	} else if !request.generalMode && goldenFastEnabled(ctx, c.store.db) {
 		offered := map[string]bool{}
 		for _, tool := range input.Tools {
 			offered[tool.Function.Name] = true
@@ -331,12 +338,19 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 			response, err = c.upstream.guardRedundantOpenLink(ctx, request, response, recoveryCutoff)
 		}
 	}
-	handoff := false
-	if err == nil && request.generalAction != "" {
-		_, handoff = translateGeneralHandoff(request, &response)
-		if !handoff && !validateGeneralResponse(request, response) {
+	var observation generalResultProposal
+	var isProposal bool
+	if err == nil && request.generalMode {
+		_, handoff := translateGeneralHandoff(request, &response)
+		if !handoff {
+			observation, isProposal = translateObservedProposal(&response, input.StepID)
+		}
+		if !handoff && !isProposal && !validateGeneralResponse(request, response) {
 			err = errGeneralAction
 		}
+	}
+	if request.generalMode && err == nil {
+		generalUserProjection(&response, request.generalObservedValue)
 	}
 	var encrypted []byte
 	if err == nil {
@@ -355,7 +369,13 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	if dbErr == nil {
 		_, dbErr = c.store.db.ExecContext(finish, "UPDATE control_steps SET response=?,finished=1 WHERE task_id=? AND step_id=?", encrypted, input.TaskID, input.StepID)
 	}
-	if request.generalAction != "" && err == nil && dbErr == nil {
+	if request.generalMode && err == nil && dbErr == nil {
+		if isProposal {
+			if e := recordGeneralResultProposal(finish, c.store, input.TaskID, input.StepID, settingsPkg, observation.resource, digest(observation.value)); e != nil {
+				controlError(w, http.StatusConflict, "OBSERVED_PROPOSAL_NOT_CONFIRMED")
+				return
+			}
+		}
 		var current string
 		dbErr = c.store.db.QueryRowContext(finish, "SELECT status FROM control_tasks WHERE id=? AND device_id=?", input.TaskID, identity.id).Scan(&current)
 		if dbErr == nil && current != stateRunning {
@@ -452,7 +472,7 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		if err != nil {
 			return storage()
 		}
-		return modelRequest{}, clear, "", http.StatusOK
+		return modelRequest{generalMode: task.WorkflowID == generalID}, clear, "", http.StatusOK
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return storage()
@@ -476,12 +496,6 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(tenant_id,'default') FROM control_tasks WHERE id=?`, task.ID).Scan(&taskTenant); err != nil {
 		return storage()
 	}
-	advice, hintErr := scopedAdviceFor(ctx, tx, contract, input, useCanary, taskTenant)
-	if hintErr != nil {
-		// Optional guidance is not an authorization source. A failed lookup
-		// omits rules, never bypasses quota, scope, pause or completion checks.
-		advice = assembleAdvice(deriveRuleScope(contract, input.Messages), nil)
-	}
 	onTarget := deriveRuleScope(contract, input.Messages).onTarget
 	result, err := tx.ExecContext(ctx, "UPDATE control_tasks SET step_count=step_count+1 WHERE id=? AND step_count<?",
 		task.ID, min(contract.Scope.QuotaPerRun, contract.Scope.MaxSteps))
@@ -493,9 +507,13 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO control_steps(task_id,step_id,request_hash,started_at) VALUES(?,?,?,?)",
 		task.ID, input.StepID, requestHash, c.now().Unix())
+	var lastObserved generalResultProposal
 	var freshRead bool
 	if err == nil && task.WorkflowID == generalID {
-		err = recordGeneralStepEvidence(ctx, tx, contract, input)
+		if lastObserved, err = previousGeneralProposal(ctx, tx, c.store, task.ID); err != nil {
+			return storage()
+		}
+		err = recordGeneralStepEvidence(ctx, tx, c.store, contract, input)
 		if err == nil {
 			var r sql.Result
 			r, err = tx.ExecContext(ctx, "UPDATE control_general_routes SET resume_read=0 WHERE task_id=? AND resume_read=1", task.ID)
@@ -504,6 +522,15 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 				freshRead = n == 1
 			}
 		}
+	}
+	if err != nil {
+		return storage()
+	}
+	advice, hintErr := scopedAdviceFor(ctx, tx, contract, input, useCanary, taskTenant)
+	if hintErr != nil {
+		// Optional guidance is not an authorization source. A failed lookup
+		// omits rules, never bypasses quota, scope, pause or completion checks.
+		advice = assembleAdvice(deriveRuleScope(contract, input.Messages), nil)
 	}
 	if err != nil || tx.Commit() != nil {
 		return storage()
@@ -529,11 +556,11 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	messages = append(messages, input.Messages...)
 	var tenantID string
 	_ = c.store.db.QueryRowContext(ctx, `SELECT COALESCE(tenant_id,'default') FROM control_tasks WHERE id=?`, task.ID).Scan(&tenantID)
-	generalAction := ""
+	generalMode := false
 	var forbidden, generalAllowed []string
 	if task.WorkflowID == generalID {
 		policy := contract.ExecutionPolicy
-		if policy == nil || (len(contract.AppIntents) != 1 && policy.VerificationMode != "inspection_only") || len(contract.AppIntents) == 0 || len(contract.AppIntents) > 4 {
+		if policy == nil || policy.VerificationMode != "observed_v2" || len(contract.AppIntents) == 0 || len(contract.AppIntents) > 4 {
 			return storage()
 		}
 		seen := map[string]bool{}
@@ -548,12 +575,12 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 			seen[route.Action] = true
 			generalAllowed = append(generalAllowed, route.Action)
 		}
-		generalAction = generalAllowed[0]
+		generalMode = true
 		forbidden = policy.Forbidden
 		input.Tools = genericTools(input.Tools)
 	}
 	request = modelRequest{
-		generalAction: generalAction, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
+		generalMode: generalMode, generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
 		Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
 		onTargetPage: onTarget, useCanary: useCanary, recoveryModel: recovery,
 		workflowID: contract.ID, appPackage: ruleScope.app, pageAnchor: ruleScope.anchor,

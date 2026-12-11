@@ -148,7 +148,7 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err != nil {
 		return fail(err)
 	}
-	if _, err = tx.ExecContext(ctx, controlSchema+generalSurfaceSchema); err == nil {
+	if _, err = tx.ExecContext(ctx, controlSchema); err == nil {
 		_, err = tx.ExecContext(ctx, flywheelSchema)
 	}
 	if err == nil {

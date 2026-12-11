@@ -34,7 +34,10 @@ type observed struct {
 	Covered   json.RawMessage `json:"coveredBy"`
 	Settled   *bool           `json:"settled"`
 	Elements  []struct {
-		Resource string `json:"resourceId"`
+		Resource string          `json:"resourceId"`
+		Name     json.RawMessage `json:"name"`
+		Editable json.RawMessage `json:"editable"`
+		Hint     json.RawMessage `json:"hint"`
 	} `json:"elements"`
 	Tables []struct {
 		Cols []string            `json:"columns"`
@@ -301,7 +304,7 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 		if !validTenantID(tenantID) || !validGeneralKey(c.TaskKey) || !safeResource(scope.anchor, scope.app) {
 			return "", nil
 		}
-		return generalScopeAdvice(ctx, q, c, scope, tenantID)
+		return generalScopeAdvice(ctx, q, c, scope, tenantID, input)
 	}
 	args := []any{c.ID, scope.app, scope.anchor, tenantID}
 	tenantClause := `tenant_id IN ('global', ?)`
@@ -445,11 +448,21 @@ func formatGoldenSteps(ids []string) string {
 // Generic proposals are never directly executable. Read only human-approved,
 // tenant/intent/package/page-exact hints and keep their shared 800-rune budget.
 // Unlike legacy workflows there is deliberately NO "global" fallback.
-func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, scope fwScope, tenant string) (string, error) {
-	args := []any{c.ID, tenant, c.TaskKey, scope.app, scope.anchor}
+func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, scope fwScope, tenant string, input stepInput) (string, error) {
+	args := []any{c.ID, tenant, c.TaskKey, scope.app}
+	pageClause := "page_anchor=?"
+	if c.ExecutionPolicy != nil && c.ExecutionPolicy.VerificationMode == "observed_v2" {
+		// Only actual, authenticated current-step observations may select a hint.
+		// Do not assume a sorted first element is the reviewed result anchor.
+		pageClause = `page_anchor IN (SELECT resource_id FROM control_general_observation_atoms
+		 WHERE task_id=? AND step_id=? AND app_package=? ORDER BY resource_id LIMIT 48)`
+		args = append(args, input.TaskID, input.StepID, scope.app)
+	} else {
+		args = append(args, scope.anchor)
+	}
 	var hints []hintLine
 	rows, e := q.QueryContext(ctx, `SELECT id,json_extract(payload,'$.hint') FROM control_candidates
-         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND page_anchor=?
+         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND `+pageClause+`
          AND kind='general_avoidance' AND status='active' AND approved_at IS NOT NULL ORDER BY approved_at DESC,id LIMIT 3`, args...)
 	if e != nil {
 		return "", e
@@ -470,7 +483,7 @@ func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, 
 		return "", e
 	}
 	rows, e = q.QueryContext(ctx, `SELECT id,json_extract(trajectory_json,'$.hint') FROM golden_trajectories
-         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND page_anchor=?
+         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND `+pageClause+`
          AND status='active' AND approved_at IS NOT NULL ORDER BY version DESC,id LIMIT 1`, args...)
 	if e != nil {
 		return "", e
