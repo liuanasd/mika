@@ -52,6 +52,16 @@ internal class CloudPhoneScreen(
         scopeActive = { scopedThirdParty && allowed == setOf(GeneralExploreBoundary.JOBS) &&
             appAccess.current().denial(GeneralExploreBoundary.JOBS) == null }) }
     private var sawTarget = false
+    private var lastScopedActionMs: Long? = null
+    private var scopedActionCount = 0
+    /** Fixed, transparent rate ceiling (no randomized interaction, coordinate, or idle gesture). Main thread only. */
+    private fun consumeScopedAction(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (scopedActionCount >= 8 || lastScopedActionMs?.let { now - it < 1_000 } == true) return false
+        lastScopedActionMs = now
+        scopedActionCount++
+        return true
+    }
     private val service get() = ScreenAccessibility.instance.value
     override val screenMode = "main"
     private data class Frame(val id: String, val generation: Long, val windowId: Int, val read: ScreenRead,
@@ -282,6 +292,7 @@ internal class CloudPhoneScreen(
                 live.frame.generation != ScreenAccessibility.windowGeneration() || !scopedWindow(live.win) ||
                 jobs.jobRow(live.node) != row) return@withContext stale
             offered = null
+            if (!consumeScopedAction()) return@withContext ActionResult.Failed("SCOPED_RATE_LIMIT")
             return@withContext result(row.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         }
         if (general) {
@@ -337,6 +348,7 @@ internal class CloudPhoneScreen(
                     !it.isCheckable && !it.isEditable && it.className?.toString()?.endsWith("RecyclerView") == true } ?: return@withContext stale
             if (!n.refresh() || !scopedWindow(win) || frame.generation != ScreenAccessibility.windowGeneration()) return@withContext stale
             offered = null
+            if (!consumeScopedAction()) return@withContext ActionResult.Failed("SCOPED_RATE_LIMIT")
             return@withContext result(n.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
         }
         val target = ref ?: offered?.read?.entries?.firstOrNull { it.element.scrollable }?.element?.ref ?: return@withContext stale
@@ -371,6 +383,7 @@ internal class CloudPhoneScreen(
         if (foregroundPackage() == packageName) return@withContext ActionResult.Ok(changed = false)
         val launch = context.packageManager.getLaunchIntentForPackage(packageName) ?: return@withContext unavailable
         if (scopedThirdParty && launch.component?.packageName != packageName) return@withContext stale
+        if (scopedThirdParty && !consumeScopedAction()) return@withContext ActionResult.Failed("SCOPED_RATE_LIMIT")
         launch(launch, packageName)
     }
 

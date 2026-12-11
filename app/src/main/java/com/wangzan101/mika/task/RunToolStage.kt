@@ -119,7 +119,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
             val childTools = toolDispatcher(privatePhone, model.capabilities.vision,
                 web = childWeb, webPacing = { PagePacing.human() }, webPlacePace = { PlacePace.of(catalog.sitePace(it)) },
                 webIdleScroll = { IdleScroll(Random.Default) },
-                appPacing = { pace.appPacing() }, appTempo = { pace.effectiveTempo(it) }, appCapped = { pace.capped(it) }, appIdleScroll = { IdleScroll(Random.Default) },
+                appPacing = { if (a.cloud?.workflow?.scopedV3 == true) com.wangzan101.mika.core.cap.phone.AppPacing.Off else pace.appPacing() }, appTempo = { pace.effectiveTempo(it) }, appCapped = { pace.capped(it) }, appIdleScroll = { if (a.cloud?.workflow?.scopedV3 == true) null else IdleScroll(Random.Default) },
                 sandbox = sandbox, workspace = { workspaceKey.wire }, runSpec = childSpec,
                 computeSandbox = (service.application as MikaApp).computeSandbox.provider(),
                 computeSandboxTimeoutSec = { (service.application as MikaApp).computeSandbox.config.value.defaultTimeoutSec },
@@ -202,10 +202,10 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         webIdleScroll = { IdleScroll(Random.Default) },
         // 在 App 里一步一步操作:动作之间停一会儿,限制浏览快慢的 App 停得更久、屏数有上限
         // (全局档位 + 设置里的按应用覆盖)
-        appPacing = { pace.appPacing() },
+        appPacing = { if (a.cloud?.workflow?.scopedV3 == true) com.wangzan101.mika.core.cap.phone.AppPacing.Off else pace.appPacing() },
         appTempo = { pace.effectiveTempo(it) },
         appCapped = { pace.capped(it) },
-        appIdleScroll = { IdleScroll(Random.Default) },
+        appIdleScroll = { if (a.cloud?.workflow?.scopedV3 == true) null else IdleScroll(Random.Default) },
         // 上传只认当前工作区里的普通文件(与沙箱同一套路径规则);技能目录、工作区外一律越界
         workspacePath = web?.let { { p: String -> sandbox.uploadCheck(workspaceKey, p) } },
         // 同项目对话共用 p:<projectId>,其余按对话隔离
