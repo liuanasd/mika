@@ -18,7 +18,7 @@
 - B03.3b：PROMPT_TRUST_CANDIDATE / DISPATCH_CLOSED_NOT_WIRED；结构化信任域、拒绝默认门禁骨架与 SafetyPolicy 委派；实际新增纯逻辑144检查PASS，适配/全工程/运行时未测。B03.3整体OPEN。
 - B03.3c–B27：NOT_STARTED（正式执行功能须过门禁）。
 - B14 用户追加需求：MODEL_GATEWAY_REQUIREMENTS.md 已登记动态反代 API 注册/增删/停用/能力与密钥管理、热生效及管理接口交付；仅设计输入，未实现，不改变 B03.2 顺序。
-- NEXT：B03.3c1 ToolDispatcher/ActionExecutor/宿主前置副作用审查与新版入口拒绝默认；B03.3c2 迁移旧提示词/模型角色、MCP、复合与间接动作、Relay，按依赖拆分，不提前启用。B03.2b候选代码已提交，旧 helper 实际替换、其他旧文案/调用者、备份/密钥及完整构建仍待验收；B01发布阻塞保留。
+- NEXT：AUDIT-02 需求基线继续复审（云盘/GitHub全文差异、原E、历史报告/UI、逐需求拆分）；B03.3c1 业务开发暂缓至本阶段相关P0追踪完成。详见 AUDIT_FINDINGS_01.md、REQUIREMENTS_TRACEABILITY.md。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
 - 本次修改已定位旧版 Kotlin 实际运行入口及测试；无 Go 业务、VPS、APK、权限或 CI 配置变更。部署由用户另安排AI，当前负责端云源码和交付。
@@ -99,3 +99,8 @@
 - 容器实际执行：Kotlin1.9.0/JRE21.0.12.1，独立编译两份新增纯逻辑源码及测试体（移除 JUnit import/@Test、追加 main），java -jar check.jar 输出 PromptTrustCompiler: 120 matrix + 21 isolation + 3 gate = 144 checks PASS，退出码0。三个 Git blob 与本地原件一致，详见本批文档。
 - 旧 SystemPrompt 仍把自定义提示、行为、画像和经验拼接进 system，并存在资金确认文案冲突；AgentLoop/Prep/DeskPrompt 是已定位迁移入口。B03.3c 未完成；结构隔离不是抗注入证明，来源验证、适配器角色、隐私、权限、真实门禁仍缺。
 - SafetyPolicy 适配仅静态检查，完整 Kotlin/Go 回归、Gradle/JUnit、真机、120项正式QA NOT_RUN。无 CI/部署/发布；git revert 本批可回退。NEXT B03.3c1。
+
+## AUDIT-01 文档复审检查点
+- 父业务提交：6f390bd9f0a7066c1547812023063ea5817a7df7。本轮仅文档。DEV 559/HANDOFF 547 Markdown，路径+blob去重 562；全目录已登记，重点章节已读，未全文全审。云盘两份设计部分对照，原E/UI/历史报告待补审。
+- 原始QA 120唯一ID、全部NOT_RUN，新增 QA_BASELINE.md 逐项登记与候选批次映射；REQUIREMENTS_TRACEABILITY 初稿、DOC_REVIEW_REGISTER 和 AUDIT_FINDINGS_01 共12项发现。原审计12项均未关闭。
+- B03.3a/b候选保留，旧执行器未接门禁、来源标记和副作用审查仍OPEN。既往隔离测试记录本次未重跑；不新增PASS。完整Gradle/Go/Android/真机/CI均未执行。NEXT AUDIT-02；不部署、不发布、不改业务源码。

@@ -19,9 +19,10 @@
 | B03 | [SAFETY_POLICY_V1](SAFETY_POLICY_V1.md)、[LEGACY_ENTRY_HARDENING](LEGACY_ENTRY_HARDENING.md)、[LEGACY_CREDENTIAL_CLEANUP](LEGACY_CREDENTIAL_CLEANUP.md)、[NATIVE_BINDING_B033A](NATIVE_BINDING_B033A.md)、[PROMPT_TRUST_B033B](PROMPT_TRUST_B033B.md) |
 | B14 | [MODEL_GATEWAY_REQUIREMENTS](MODEL_GATEWAY_REQUIREMENTS.md)，仅需求输入 |
 ## 4. 当前已核验断点
+- 当前进入需求基线审计 AUDIT-01（文档批次），B03.3c1暂缓。恢复先读 [AUDIT_FINDINGS_01](AUDIT_FINDINGS_01.md)、[REQUIREMENTS_TRACEABILITY](REQUIREMENTS_TRACEABILITY.md)、[QA_BASELINE](QA_BASELINE.md)、[DOC_REVIEW_REGISTER](DOC_REVIEW_REGISTER.md)。下一批 AUDIT-02；原始设计未全文比对、全量Markdown未读、120项未执行。
 - 当前业务批次 B03.3b（真实 SHA 读取当前 HEAD）；前序 [646b102](https://github.com/liuanasd/mika/commit/646b102f4df5b45be75c9d27947002d6788985e8) B03.3a 的66项独立测试已在 [3d1baa5](https://github.com/liuanasd/mika/commit/3d1baa532f56f198f93fca8d943365ae33f26acd) 实测补齐证据。
 - 本批新增纯 Kotlin 结构化提示词和关闭式门禁骨架，144项实际独立检查PASS；SafetyPolicy 适配与运行时未验证、未接入统一派发。详见 PROGRESS 和本批文档。
-- 下一批 B03.3c1：统一入口拒绝默认、核对所有前置副作用及真实调用/事实；之后 c2 迁移旧提示词、MCP/复合/间接动作、Relay，必要时继续拆分。B04/B05/B06/B12 验收前不得启用新版。
+- 审计完成涉及B03的P0追踪后，恢复 B03.3c1：统一入口拒绝默认、核对所有前置副作用及真实调用/事实；之后 c2 迁移旧提示词、MCP/复合/间接动作、Relay，必要时继续拆分。B04/B05/B06/B12 验收前不得启用新版。
 - 其余 28 个主批次的实时状态以 PROGRESS 与计划为准；不把批次序号当完成率。
 ## 5. 约束与发布
 用户授权逐批开发、提交，不授权生产部署、发布、真实压力测试或训练。完整工程编译后续由用户集中进行；每批仍执行可用隔离测试。禁止改生产 Caddy/443/Funnel、购买资源、新增辅助 APK、触发未获授权的发布流程。永久财产禁令、客户端先隐私判断、STOP/撤权优先、未知副作用对账、第三方写本期关闭。任何模型、提示词、管理员配置和热更新不可解除永久边界。B01/B02 及完整工程、真机、120项联合验收仍未关闭，不得宣称可发布。
