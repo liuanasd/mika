@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+var errPreEvidenceFinal = errors.New("plain final is not allowed before native readback")
+var errPreEvidenceRefused = errors.New("upstream refused before native readback")
 var errEmptyOutput = errors.New("inference returned no visible text or actions")
 var errEmptyLength = fmt.Errorf("completion budget exhausted without visible output: %w", errEmptyOutput)
 var errRecoveryTime = errors.New("empty-response recovery exceeded its remaining budget")
@@ -46,6 +48,8 @@ func providerRefused(raw json.RawMessage) bool {
 
 func stepFailureCode(e error) string {
 	switch {
+	case errors.Is(e, errPreEvidenceFinal), errors.Is(e, errPreEvidenceRefused):
+		return "PRE_EVIDENCE_FINAL_BLOCKED"
 	case errors.Is(e, errFinalReplyExpected):
 		return "FINAL_REPLY_EXPECTED"
 	case errors.Is(e, errFinalValueMismatch):
@@ -93,6 +97,12 @@ func retryableUpstream(err error) bool {
 // the contract recovery model inside the remaining phone-step budget.
 func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cutoff time.Time) (modelResponse, error) {
 	first, err := u.chat(ctx, spec)
+	// A genuine model tried to finish before native evidence existed. Do not
+	// deliver that message (even as sanitized prose), spend another phone step,
+	// retry a refusal, or manufacture an action. Re-ask the same real model once.
+	if errors.Is(err, errPreEvidenceFinal) {
+		return u.correctPreEvidenceFinal(ctx, spec, cutoff, first)
+	}
 	reason := ""
 	switch {
 	case errors.Is(err, errEmptyLength):
@@ -148,6 +158,71 @@ func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cut
 	second.Usage.Total += first.Usage.Total
 	log.Printf("model_step_recovery reason=%s route=%s attempts=2 outcome=usable", reason, strategy)
 	return second, nil
+}
+
+// Exactly one same-reservation correction.  No inner recovery/fallback chain.
+func (u *stepUpstream) correctPreEvidenceFinal(ctx context.Context, spec modelRequest, cutoff time.Time, previous modelResponse) (modelResponse, error) {
+	if !spec.generalMode || spec.generalFinalOnly || ctx.Err() != nil {
+		return modelResponse{}, errPreEvidenceFinal
+	}
+	if d, ok := ctx.Deadline(); ok && d.Before(cutoff) {
+		cutoff = d
+	}
+	if time.Until(cutoff) < minRetryWindow {
+		return modelResponse{}, errPreEvidenceFinal
+	}
+	retry := spec
+	rule := "Do not output a plain answer. No native evidence has been acknowledged. Use one offered tool to advance the scoped read, or the allowed incomplete tool if not achievable."
+	if spec.generalObserveOnly {
+		rule = "The preceding navigation changed the surface. You must call an available genuine native observation now, with empty arguments. No text final, guessed result, or navigation."
+	} else {
+		hasFresh := false
+		for _, t := range spec.Tools {
+			if t.Function.Name == "finish_observed_read" {
+				hasFresh = true
+			}
+		}
+		if hasFresh {
+			// Having a public scalar on the actual current surface does not mean it
+			// answers this user's goal. Never force a positive proposal.
+			retry.Tools = nil
+			for _, t := range spec.Tools {
+				if t.Function.Name == "finish_observed_read" || t.Function.Name == "end_not_done" {
+					retry.Tools = append(retry.Tools, t)
+				}
+			}
+			rule = "Choose an offered tool: only if the actual fresh page answers the entire requested task, propose the exact visible resource and scalar; otherwise mark the task incomplete. Do not guess, output final prose, or propose an action not evidenced by the page."
+		}
+	}
+	if len(retry.Tools) == 0 {
+		return modelResponse{}, errPreEvidenceFinal
+	}
+	if len(retry.ToolChoice) == 0 {
+		retry.ToolChoice = json.RawMessage(`"required"`)
+	}
+	// Never replay a provider's prior output or expose it to the phone/logs.
+	retry.Messages = append([]modelMessage(nil), spec.Messages...)
+	if len(retry.Messages) == 0 || retry.Messages[0].Role != "system" {
+		return modelResponse{}, errPreEvidenceFinal
+	}
+	var system string
+	if json.Unmarshal(retry.Messages[0].Content, &system) != nil {
+		return modelResponse{}, errPreEvidenceFinal
+	}
+	retry.Messages[0] = stringMessage("system", system+" "+rule)
+	limited, cancel := context.WithDeadline(ctx, cutoff)
+	defer cancel()
+	next, e := u.chat(limited, retry)
+	next.Usage.Prompt += previous.Usage.Prompt
+	next.Usage.Completion += previous.Usage.Completion
+	next.Usage.Total += previous.Usage.Total
+	log.Printf("model_step_recovery reason=premature_final route=same_model_bounded attempts=2 outcome=%s", func() string {
+		if e == nil {
+			return "usable"
+		}
+		return stepFailureCode(e)
+	}())
+	return next, e
 }
 
 // defaultFreeModels mirrors the free models the deployment already uses.

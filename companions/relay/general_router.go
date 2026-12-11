@@ -500,7 +500,8 @@ func validateGeneralResponse(req modelRequest, resp modelResponse) bool {
 	}
 	calls := resp.Choices[0].Message.ToolCalls
 	if len(calls) == 0 {
-		return true
+		// Fail closed for all sources, including any later response normalizer.
+		return req.generalFinalOnly && emittedObservedScalar(resp.Choices[0].Message.Content, req.generalObservedValue)
 	}
 	if len(calls) != 1 {
 		return false

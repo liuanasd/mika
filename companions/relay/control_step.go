@@ -174,6 +174,15 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 			return normalized, errFinalValueMismatch
 		}
 	}
+	// A genuine numeric read does not yet grant a textual terminal response.
+	// Only the authenticated, same-step native readback gate enables FINAL_ONLY.
+	// A plain-text provider refusal is not an instruction to try another route.
+	if spec.generalMode && !spec.generalFinalOnly && len(message.ToolCalls) == 0 && visibleResponseText(message.Content) {
+		if providerRefused(wire) || normalized.Choices[0].Finish == "content_filter" {
+			return normalized, errPreEvidenceRefused
+		}
+		return normalized, errPreEvidenceFinal
+	}
 	if spec.generalObserveOnly && (len(message.ToolCalls) != 1 || (message.ToolCalls[0].Function.Name != "phone_observe" && message.ToolCalls[0].Function.Name != "phone_list_elements")) {
 		return normalized, errGuardObserve
 	}
@@ -516,6 +525,33 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		if err != nil {
 			return storage()
 		}
+		if task.WorkflowID == generalID {
+			var prior modelResponse
+			if json.Unmarshal(clear, &prior) != nil || len(prior.Choices) != 1 {
+				return storage()
+			}
+			if len(prior.Choices[0].Message.ToolCalls) == 0 {
+				// An earlier release may have cached an unverified text projection.
+				// Only replay an exact native-ACK final, never a pre-proof or stale final.
+				var latest string
+				if e := tx.QueryRowContext(ctx, "SELECT step_id FROM control_steps WHERE task_id=? ORDER BY rowid DESC LIMIT 1", input.TaskID).Scan(&latest); e != nil {
+					return storage()
+				}
+				if latest != input.StepID {
+					return fail(http.StatusConflict, "PRE_EVIDENCE_FINAL_BLOCKED")
+				}
+				p, e := previousGeneralProposal(ctx, tx, c.store, input)
+				if e != nil {
+					if errors.Is(e, errGeneralAck) {
+						return fail(http.StatusConflict, "OBSERVED_READBACK_NOT_CONFIRMED")
+					}
+					return storage()
+				}
+				if p.value == "" || !emittedObservedScalar(prior.Choices[0].Message.Content, p.value) {
+					return fail(http.StatusConflict, "PRE_EVIDENCE_FINAL_BLOCKED")
+				}
+			}
+		}
 		return modelRequest{generalMode: task.WorkflowID == generalID}, clear, "", http.StatusOK
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -641,6 +677,9 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 			messages = []modelMessage{stringMessage("system", "The authenticated handset matched your preceding read proposal and returned its native acknowledgement. This turn has NO tools. Author only the exact public scalar in the following data as the final answer, preserving every decimal, space and unit. Do not repeat the proposal, invoke a tool, add a label or infer a new value."), stringMessage("user", lastObserved.value)}
 		} else {
 			input.Tools, choice = filterObservedTurn(genericTools(input.Tools), afterNavigation, hasFreshAtoms)
+			// New app only: while evidence has not been ACKed, a truthful incomplete
+			// result has an explicit tool; ordinary final prose is not an exit.
+			messages[0] = stringMessage("system", prompt+advice+" This turn requires one allowed tool, not a plain-text final answer. If the fresh page proves the requested read, propose that exact visible resource/value for independent verification; otherwise use scoped navigation, a fresh observation, or the honest incomplete tool. A final answer is allowed only in a later no-tools turn.")
 			if afterNavigation {
 				if len(input.Tools) == 0 {
 					return fail(http.StatusUnprocessableEntity, "OBSERVATION_REQUIRED")
