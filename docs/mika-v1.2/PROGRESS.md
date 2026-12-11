@@ -8,11 +8,12 @@
 - B00：CODE_COMMITTED / ANDROID_BUILD_NOT_RUN / DEVICE_NOT_RUN。7文件：ApkIntegrity、ApkUpdater、AutomaticUpdates、UpdateDownloadControls、两个语言资源、ApkReleaseIdentityTest。之前聊天报告独立 Kotlin 核心逻辑15项测试通过，本轮未重跑、未取得原始输出，不计正式 Android/QA 验收。缺少真实编译、升级迁移、在途任务停止、签名/版本和元数据新鲜性等验证；归 B09。
 - B01.1：AUDIT_RECORDED。固定快照完整树 6046 entries / 5323 blobs，选择性正文审计；BASELINE_AUDIT.md 与 DEPENDENCY_BASELINE.md 已登记。发现10项风险、22项迁移条目；此为静态审计而非实现、完整 SBOM 或安全验收。B01 整体仍 OPEN。
 - B01.2：AUDIT_RECORDED，HIGH_RISK_ENTRY_AUDIT.md 已登记 MIG-23–35、B01-R11–18 和 B02 契约输入。静态准备完成；B01 整体验收仍 OPEN/BLOCKED，未核验入口/SBOM/签名/构建不得启用或发布。
-- B02–B27：NOT_STARTED（B02 隔离契约设计可推进，正式执行功能须过门禁）。
-- NEXT：B02.1 核心端云 ICD、状态权威、身份/任务修订/租约/STOP/UNKNOWN、版本能力协商及最小 fixture。先隔离契约设计；保留 B01 未验收阻塞，不重复 B01.1/B01.2。
+- B02.1：CONTRACT_CODE_COMMITTED（本次提交，未接入运行时）。新增 Kotlin/Go 纯合同类型、共享fixture、ICD文档；两端各56项独立样例PASS（Go子包实测、Kotlin独立编译与直接运行fixture体，未跑完整Gradle/JUnit）。B02整体未冻结。
+- B02.2–B27：NOT_STARTED（正式执行功能须过门禁）。
+- NEXT：B02.2 严格JSON wire envelope、协商/命令/回执schema、错误码、状态转移及共享wire正负fixture；保持隔离、不接生产入口；不重复B02.1，保留B01阻塞。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
-- 本次只增加 B01.2 端云调用链审计与进度；不改业务代码、VPS、APK或 CI 配置。用户另安排部署 AI，当前负责端云源码和交付，部署不在本工作范围。
+- 本次新增隔离端云合同代码/测试/文档；不改既有运行时、VPS、APK或 CI 配置。部署由用户另安排AI，当前负责端云源码和交付。
 
 ## 每批追加记录模板
 批次及子编号 / 当前状态 / 真实父提交与业务提交（若同一提交更新记录则以后读回补记，避免自引用）/ 需求与接口 / 改动文件 / 测试命令和实际输出 / 证据路径 / 未测及阻塞 / 回退 / 下一批。只记录已执行事实。任何新会话先读本文件，再读取真实 HEAD 和差异。
@@ -29,3 +30,11 @@
 - 13条新增迁移（MIG-23–35），8条新增风险（R11–18）；B01累计35条迁移、18条风险，非安全漏洞计数。纠正：服务端 run 上传解析阶段已进行文本 scrub，仍不能替代客户端隐私门禁。
 - 测试：静态读回；Go/Android/真机 NOT_RUN；发布、构建来源与完整 SBOM BLOCKED。仅文档可 git revert 本批提交。
 - 下一批 B02.1，按 ICD 依赖继续，不跳到 UI 或生产部署。
+
+## B02.1 执行记录
+- 父提交：e5c999540e9e87f2408ebf0f581fd2cf03911109
+- 需求 ICD-01–06：状态权威、Fence、版本、租约、STOP、UNKNOWN；候选 major2/minor0，30秒TTL上限，未接入旧接口。
+- 文件：docs/mika-v1.2/CONTROL_ICD_V2.md、fixtures/control-contract-v2.tsv、core/.../controlcontract/ControlContract.kt及ControlContractTest.kt、companions/relay/internal/controlcontract/contract.go及contract_test.go、PROGRESS.md。
+- 测试实际输出：Go 1.23.2 隔离子包（GO111MODULE=off）TestSharedFixtures 56 PASS；Kotlin 1.9.0/JRE21 编译纯逻辑，测试文件仅移除JUnit import及@Test注解后直接runFixtures，输出 Kotlin shared fixtures passed: 56。五个源码/测试/fixture blob散列与本地原件一致。完整Gradle/JUnit、完整Go模块、生产联调、真机与120项正式QA NOT_RUN。
+- 安全边界：MATCH_ONLY不是实际授权，未实现真实数据库/租约、派发仲裁、证据核验或wire codec；没有修改生产运行路径。回退仅git revert本批提交，保持原快照及OTA候选。
+- NEXT B02.2，详细设计/发布仍未冻结。
