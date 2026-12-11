@@ -21,10 +21,14 @@ internal val DEFAULT_FREE_MODELS = listOf(
 internal fun isFreeModelName(name: String, pool: List<String> = DEFAULT_FREE_MODELS): Boolean =
     name.isNotBlank() && (name.contains("free", ignoreCase = true) || name in pool)
 
-/** 轮询顺序:先用这个服务商模型列表里列出的免费模型,再补默认免费模型;去掉当前模型,去重。 */
+/**
+ * 轮询顺序:只用这个服务商自己列出的、名字里带 free 的模型;去掉当前模型,去重。
+ * 不补部署用的默认名单:用户接的可能不是这套服务,默认名单里的模型在他那边可能不存在或要收费。
+ * 当前模型名字带 free,或是本部署已知的免费模型时才轮询。
+ */
 internal fun freeModelPollOrder(current: String, listed: List<String>, pool: List<String> = DEFAULT_FREE_MODELS): List<String> {
     if (!isFreeModelName(current, pool)) return emptyList()
-    return (listed.filter { isFreeModelName(it, pool) } + pool).filter { it.isNotBlank() && it != current }.distinct()
+    return listed.filter { it.isNotBlank() && it != current && it.contains("free", ignoreCase = true) }.distinct()
 }
 
 internal fun ProviderStore.freeModelPollFallbacks(

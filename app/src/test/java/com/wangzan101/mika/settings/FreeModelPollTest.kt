@@ -6,12 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FreeModelPollTest {
-    @Test fun freeModelRotatesThroughListedFreeModelsThenDefaults() {
-        val order = freeModelPollOrder("cn:glm-5.4", listOf("cn:glm-5.4", "cn:paid-pro", "vendor:free-x"))
-        assertEquals(
-            listOf("vendor:free-x", "cn:hy4flash-free", "cn:deepseek-v4.1-flash", "global:hy4flash-free", "deepseek/deepseek-v4.1-flash-1017:free"),
-            order,
-        )
+    @Test fun freeModelRotatesOnlyThroughListedFreeModels() {
+        val order = freeModelPollOrder("cn:glm-5.4", listOf("cn:glm-5.4", "cn:paid-pro", "vendor:free-x", "cn:deepseek-v4.1-flash"))
+        assertEquals(listOf("vendor:free-x"), order)
+    }
+
+    @Test fun unlistedDefaultModelsAreNotAdded() {
+        assertTrue(freeModelPollOrder("cn:glm-5.4", emptyList()).isEmpty())
+        assertTrue(freeModelPollOrder("cn:hy4flash-free", listOf("cn:glm-5.4", "cn:deepseek-v4.1-flash")).isEmpty())
     }
 
     @Test fun paidModelDoesNotGetFreePolling() {
