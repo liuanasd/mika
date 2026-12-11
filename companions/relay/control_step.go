@@ -81,6 +81,9 @@ type modelRequest struct {
 	// Server-only selection from the existing signed workflow, never marshaled.
 	generalMode           bool
 	generalFinalOnly      bool
+	generalObserveOnly    bool
+	generalOrdinal        int
+	generalGuardFrame     guardScopedFrame
 	generalObservedValue  string
 	generalAllowedActions []string
 	generalForbids        []string
@@ -93,10 +96,11 @@ type modelRequest struct {
 	pageAnchor            string
 	stepIndex             int
 	tenantID              string
-	Model                 string         `json:"model"`
-	Messages              []modelMessage `json:"messages"`
-	Tools                 []modelTool    `json:"tools,omitempty"`
-	MaxTokens             int            `json:"max_tokens"`
+	Model                 string          `json:"model"`
+	Messages              []modelMessage  `json:"messages"`
+	Tools                 []modelTool     `json:"tools,omitempty"`
+	MaxTokens             int             `json:"max_tokens"`
+	ToolChoice            json.RawMessage `json:"tool_choice,omitempty"`
 }
 
 type modelResponse struct {
@@ -169,6 +173,12 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		if !emittedObservedScalar(message.Content, spec.generalObservedValue) {
 			return normalized, errFinalValueMismatch
 		}
+	}
+	if spec.generalObserveOnly && (len(message.ToolCalls) != 1 || (message.ToolCalls[0].Function.Name != "phone_observe" && message.ToolCalls[0].Function.Name != "phone_list_elements")) {
+		return normalized, errGuardObserve
+	}
+	if spec.generalMode && len(message.ToolCalls) > 4 {
+		return normalized, errGeneralAction
 	}
 	if !validMessageContent(message.Content, false) || len(message.ToolCalls) > 4 {
 		return normalized, errors.New("invalid action response")
@@ -353,14 +363,23 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	}
 	var observation generalResultProposal
 	var isProposal bool
+	var audit *generalGuardAuditEvent
 	if err == nil && request.generalMode {
-		_, handoff := translateGeneralHandoff(request, &response)
+		category, handoff := translateGeneralHandoff(request, &response)
+		if handoff {
+			// The proposal did not execute an action or pause anything. Only the later
+			// authenticated device state/feedback can establish either decision.
+			audit = &generalGuardAuditEvent{Source: "relay", Event: "HANDOFF_PROPOSED", ActionType: category, DenyCode: "NONE", TargetRole: "category_role"}
+		}
 		if !handoff {
 			observation, isProposal = translateObservedProposal(&response, input.StepID)
 		}
 		if !handoff && !isProposal && !validateGeneralResponse(request, response) {
 			err = errGeneralAction
 		}
+	}
+	if audit == nil && err != nil {
+		audit = stepGuardRejection(request, response, err)
 	}
 	if request.generalMode && err == nil {
 		generalUserProjection(&response, request.generalObservedValue)
@@ -376,11 +395,23 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
 	var dbErr error
-	if errors.Is(err, errGeneralAction) {
-		_, dbErr = c.store.db.ExecContext(finish, `UPDATE control_general_routes SET guard_violations=guard_violations+1 WHERE task_id=?`, input.TaskID)
-	}
+	// Persist the guard disposition and the matching finished step atomically, before
+	// a handoff envelope can be delivered or a model action rejection can be reported.
+	finTx, dbErr := c.store.db.BeginTx(finish, nil)
 	if dbErr == nil {
-		_, dbErr = c.store.db.ExecContext(finish, "UPDATE control_steps SET response=?,finished=1 WHERE task_id=? AND step_id=?", encrypted, input.TaskID, input.StepID)
+		defer finTx.Rollback()
+		if audit != nil {
+			dbErr = appendGeneralGuardAudit(finish, finTx, input.TaskID, identity.id, request.generalOrdinal, *audit)
+		}
+		if dbErr == nil && errors.Is(err, errGeneralAction) {
+			_, dbErr = finTx.ExecContext(finish, `UPDATE control_general_routes SET guard_violations=guard_violations+1 WHERE task_id=?`, input.TaskID)
+		}
+		if dbErr == nil {
+			_, dbErr = finTx.ExecContext(finish, "UPDATE control_steps SET response=?,finished=1 WHERE task_id=? AND step_id=?", encrypted, input.TaskID, input.StepID)
+		}
+		if dbErr == nil {
+			dbErr = finTx.Commit()
+		}
 	}
 	if request.generalMode && err == nil && dbErr == nil {
 		if isProposal {
@@ -521,7 +552,9 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	_, err = tx.ExecContext(ctx, "INSERT INTO control_steps(task_id,step_id,request_hash,started_at) VALUES(?,?,?,?)",
 		task.ID, input.StepID, requestHash, c.now().Unix())
 	var lastObserved generalResultProposal
-	var freshRead bool
+	var freshRead, afterNavigation, hasFreshAtoms bool
+	var auditOrdinal int
+	var frame guardScopedFrame
 	if err == nil && task.WorkflowID == generalID {
 		if lastObserved, err = previousGeneralProposal(ctx, tx, c.store, input); err != nil {
 			if errors.Is(err, errGeneralAck) {
@@ -530,6 +563,13 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 			return storage()
 		}
 		err = recordGeneralStepEvidence(ctx, tx, c.store, contract, input)
+		if err == nil {
+			frame, afterNavigation, err = guardPreviousFrame(ctx, tx, c.store, input)
+		}
+		if err == nil {
+			err = tx.QueryRowContext(ctx, `SELECT COUNT(*),EXISTS(SELECT 1 FROM control_general_observation_atoms WHERE task_id=? AND step_id=? AND app_package=?) FROM control_steps WHERE task_id=?`, input.TaskID, input.StepID, settingsPkg, input.TaskID).Scan(&auditOrdinal, &hasFreshAtoms)
+		}
+		hasFreshAtoms = hasFreshAtoms && frame.snap != ""
 		if err == nil {
 			var r sql.Result
 			r, err = tx.ExecContext(ctx, "UPDATE control_general_routes SET resume_read=0 WHERE task_id=? AND resume_read=1", task.ID)
@@ -573,6 +613,7 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	var tenantID string
 	_ = c.store.db.QueryRowContext(ctx, `SELECT COALESCE(tenant_id,'default') FROM control_tasks WHERE id=?`, task.ID).Scan(&tenantID)
 	generalMode := false
+	var choice json.RawMessage
 	var forbidden, generalAllowed []string
 	if task.WorkflowID == generalID {
 		policy := contract.ExecutionPolicy
@@ -599,11 +640,17 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 			input.Tools = nil
 			messages = []modelMessage{stringMessage("system", "The authenticated handset matched your preceding read proposal and returned its native acknowledgement. This turn has NO tools. Author only the exact public scalar in the following data as the final answer, preserving every decimal, space and unit. Do not repeat the proposal, invoke a tool, add a label or infer a new value."), stringMessage("user", lastObserved.value)}
 		} else {
-			input.Tools = genericTools(input.Tools)
+			input.Tools, choice = filterObservedTurn(genericTools(input.Tools), afterNavigation, hasFreshAtoms)
+			if afterNavigation {
+				if len(input.Tools) == 0 {
+					return fail(http.StatusUnprocessableEntity, "OBSERVATION_REQUIRED")
+				}
+				messages[0] = stringMessage("system", prompt+advice+" Native navigation changed the screen. Before making any other decision, call the offered observation tool with empty arguments and obtain the freshly settled page. Do not answer or call finish using a previous or inline navigation receipt.")
+			}
 		}
 	}
 	request = modelRequest{
-		generalMode: generalMode, generalFinalOnly: lastObserved.value != "", generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
+		generalMode: generalMode, generalFinalOnly: lastObserved.value != "", generalGuardFrame: frame, generalObserveOnly: afterNavigation && lastObserved.value == "", generalOrdinal: auditOrdinal, ToolChoice: choice, generalObservedValue: lastObserved.value, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
 		Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
 		onTargetPage: onTarget, useCanary: useCanary, recoveryModel: recovery,
 		workflowID: contract.ID, appPackage: ruleScope.app, pageAnchor: ruleScope.anchor,

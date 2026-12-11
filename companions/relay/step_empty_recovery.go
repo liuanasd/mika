@@ -52,6 +52,8 @@ func stepFailureCode(e error) string {
 		return "FINAL_VALUE_MISMATCH"
 	case errors.Is(e, errGeneralAck):
 		return "OBSERVED_READBACK_NOT_CONFIRMED"
+	case errors.Is(e, errGuardObserve):
+		return "OBSERVATION_REQUIRED"
 	case errors.Is(e, errGeneralAction):
 		return "GENERAL_ACTION_DENIED"
 	case errors.Is(e, errRecoveryTime):

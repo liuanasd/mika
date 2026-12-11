@@ -371,6 +371,9 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		if nowStatus == stateRunning {
 			if _, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=? AND status=?", stateHuman, input.TaskID, stateRunning); err == nil {
 				_, err = tx.ExecContext(ctx, "UPDATE control_general_routes SET human_holds=human_holds+1,resume_read=1 WHERE task_id=?", input.TaskID)
+				if err == nil {
+					err = storeCorrelatedGeneralHold(ctx, tx, input.TaskID, identity.id)
+				}
 			}
 		}
 		if err != nil || tx.Commit() != nil {
@@ -382,8 +385,11 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	}
 	if input.Status == stateRunning && cur == stateHuman {
 		var openHold int
-		_ = c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_human_holds
- WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0`, input.TaskID).Scan(&openHold)
+		if err := c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_human_holds
+ WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0`, input.TaskID).Scan(&openHold); err != nil {
+			controlStorageError(w)
+			return
+		}
 		if openHold > 0 {
 			if err := resumeNeedHuman(ctx, c.store.db, input.TaskID, c.now()); err != nil {
 				controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")

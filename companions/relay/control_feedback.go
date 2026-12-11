@@ -228,7 +228,7 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		return
 	}
 	defer tx.Rollback()
-	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskFields+" FROM control_tasks WHERE id=? AND device_id=?", report.TaskID, identity.id))
+	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskFields+" FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?", report.TaskID, identity.id, identity.tenant))
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
 		return
@@ -270,7 +270,11 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		controlStorageError(w)
 		return
 	}
-	if task.Status != stateRunning && task.Status != stateHuman {
+	// A late native guard report after the user's cancel may still be
+	// archived, but must never change CANCELLED, queue a worker or award success.
+	cancelledEvidence := task.WorkflowID == generalID && task.Status == stateCancelled && len(report.GuardEvents) > 0 &&
+		report.Status != stateVerified && report.ObservedEvidence == nil
+	if task.Status != stateRunning && task.Status != stateHuman && !cancelledEvidence {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 		return
 	}
@@ -287,6 +291,20 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 	}
 	if !feedbackMatches(report, workflow) {
 		controlError(w, http.StatusUnprocessableEntity, "FEEDBACK_CONTRACT_MISMATCH")
+		return
+	}
+	if workflow.ID == generalID && len(report.GuardEvents) > 0 {
+		if err = storeDeviceGuardFeedback(ctx, tx, task.ID, identity.id, report.GuardEvents); err != nil {
+			controlStorageError(w)
+			return
+		}
+	}
+	if cancelledEvidence {
+		if err = tx.Commit(); err != nil {
+			controlStorageError(w)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"task_id": task.ID, "status": stateCancelled, "accepted": true, "guard_evidence_received": true})
 		return
 	}
 	workerStatus := "pending"
