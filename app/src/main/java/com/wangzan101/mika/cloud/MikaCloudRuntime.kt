@@ -352,7 +352,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             check(canClaim())
             pending[ticket] = claimed
             val conversation = ConversationStore.shared(app).newConversation()
-            val goal = claimed.input.ifBlank { "执行已授权任务" }
+            val goal = claimed.input.takeUnless { it == claimed.workflow.id || it.isBlank() } ?: "执行已授权任务"
             withContext(Dispatchers.Main.immediate) {
                 TaskService.startReserved(app, ticket, goal, conversation, ExecutionMode.MainScreen)
             }

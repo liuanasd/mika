@@ -140,7 +140,8 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
         runtime.report(CloudFeedback(assignment.taskId, status, packageName, version, code,
             guard?.evidenceNodes().orEmpty(), verifier.checkpoints,
             counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), actions.toList(),
-            guardViolations = guard?.takeIf { it.generalReadOnly }?.guardViolations))
+            guardViolations = guard?.takeIf { it.generalReadOnly }?.guardViolations,
+            guardEvents = guard?.takeIf { it.generalReadOnly }?.sensitiveReceipts().orEmpty()))
     }
 
     companion object {

@@ -300,7 +300,7 @@
     <string name="plus_clipboard_empty">Panodan yapıştırılacak metin yok</string>
     <string name="plus_skill_directive">“%1$s” becerisini kullan: </string>
     <string name="plus_reuse">Kayıtlılar</string>
-    <string name="plus_reuse_hint">İfadeler · listeler · akışlar</string>
+    <string name="plus_reuse_hint">İfadeler · listeler</string>
     <string name="plus_reuse_phrases">Kayıtlı ifadeler</string>
     <string name="drawer_calls">AI aramaları</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->

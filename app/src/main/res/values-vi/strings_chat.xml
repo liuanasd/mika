@@ -287,7 +287,7 @@
     <string name="plus_clipboard_empty">Không có gì để dán từ bảng tạm</string>
     <string name="plus_skill_directive">Dùng kỹ năng “%1$s”: </string>
     <string name="plus_reuse">Đã lưu</string>
-    <string name="plus_reuse_hint">Cụm từ · danh sách · quy trình</string>
+    <string name="plus_reuse_hint">Cụm từ · danh sách</string>
     <string name="plus_reuse_phrases">Cụm từ đã lưu</string>
     <string name="drawer_calls">Cuộc gọi AI</string>
     <string name="chat_idea_maps">Chỉ đường đến quán cà phê gần nhất</string>

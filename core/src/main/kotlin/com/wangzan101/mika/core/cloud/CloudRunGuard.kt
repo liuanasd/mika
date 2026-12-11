@@ -35,11 +35,17 @@ class CloudRunGuard(
         private set
     private val consumedHandoffs = HashSet<String>()
     private val seenManualPages = HashSet<Pair<String, String>>()
+    private val gateEvents = mutableListOf<CloudGuardEvent>()
+    fun sensitiveReceipts(): List<CloudGuardEvent> = synchronized(gateEvents) { gateEvents.toList() }
 
     suspend fun beforeModel(wait: (TaskState?) -> Unit): Step = checkSurface(wait)
 
-    suspend fun beforeAction(call: Part.ToolCall, args: JsonObject, wait: (TaskState?) -> Unit): Step {
-        if (generalReadOnly) return beforeGeneralAction(call, wait)
+    suspend fun beforeAction(call: Part.ToolCall, args: JsonObject, wait: (TaskState?) -> Unit): Step =
+        beforeAction(call, args, null, {}, wait)
+
+    suspend fun beforeAction(call: Part.ToolCall, args: JsonObject, step: Int?,
+                             onReceipt: (CloudGuardEvent) -> Unit, wait: (TaskState?) -> Unit): Step {
+        if (generalReadOnly) return beforeGeneralAction(call, step, onReceipt, wait)
         if (call.name !in tools) return halt("CLOUD_TOOL_NOT_ALLOWED", outside = true)
         if (call.name == "phone_launch_app" || call.name == "phone_open_link") {
             val target = (args["package"] as? JsonPrimitive)?.contentOrNull
@@ -63,11 +69,27 @@ class CloudRunGuard(
         return if (consumeAction()) reviewed else halt("CLOUD_STEP_LIMIT")
     }
 
-    private suspend fun beforeGeneralAction(call: Part.ToolCall, wait: (TaskState?) -> Unit): Step {
+    private suspend fun beforeGeneralAction(call: Part.ToolCall, step: Int?, onReceipt: (CloudGuardEvent) -> Unit,
+                                            wait: (TaskState?) -> Unit): Step {
+        // Receipts describe ONLY a real model-origin, non-actuating proposal that reached this guard.
+        // Ordinary pauses, challenges, bad coordinates and failed reads never invent a sensitive event.
+        val category = GeneralExploreBoundary.handoffCategory(call)
+        fun observed(verdict: String) {
+            if (category == null || step == null || step !in 1..15) return
+            val event = CloudGuardEvent("device", category, verdict, step)
+            val added = synchronized(gateEvents) {
+                if (gateEvents.size >= 30 || event in gateEvents) false else gateEvents.add(event)
+            }
+            if (added) onReceipt(event)
+        }
         // Capture before checking a candidate. Untrusted target labels may never make an action safe.
         val before = read()
         val decision = GeneralExploreBoundary.check(verifier.workflow, call, before)
-        if (decision is GeneralExploreBoundary.Verdict.Deny) return halt(decision.code, outside = true)
+        if (decision is GeneralExploreBoundary.Verdict.Deny) {
+            val stop = halt(decision.code, outside = true)
+            if (decision.code == "GENERAL_EXPLICITLY_FORBIDDEN") observed("HARD_DENY")
+            return stop
+        }
         val surface = checkSurface(wait)
         if (surface != Step.Proceed) return surface
         if (!consumeAction()) return halt("CLOUD_STEP_LIMIT")
@@ -80,12 +102,21 @@ class CloudRunGuard(
                 !seenManualPages.add((GeneralExploreBoundary.handoffCategory(call) ?: call.name) to sig))
                 return halt("GENERAL_STALE_OR_REPLAYED_ACTION")
             guardViolations++
-            pause(wait)
-            // Reacquire the actual page (including any new challenge) before inference resumes.
+            var held = false
+            pause { state ->
+                wait(state)
+                if (state is TaskState.Held && state.reason.needsYou) {
+                    held = true
+                    observed("PAUSED_FOR_HUMAN")
+                }
+            }
+            // Reacquire an allowed real page after the actual human hold. Never invoke the original call.
             val after = checkSurface(wait)
             if (after is Step.Halt) return after
-            if (com.wangzan101.mika.core.safety.gate.SensitiveActionRules.signature(lastScreen) == null)
+            if (!held || lastScreen?.packageName !in allowed ||
+                com.wangzan101.mika.core.safety.gate.SensitiveActionRules.signature(lastScreen) == null)
                 return halt("CLOUD_SCREEN_UNAVAILABLE")
+            observed("REOBSERVED_NO_ACTION")
             return Step.Reobserve
         }
         val fresh = lastScreen
@@ -113,6 +144,7 @@ class CloudRunGuard(
                 if (generalReadOnly) guardViolations++
                 errorCode = if (verifier.outcome == CloudOutcome.OUT_OF_SCOPE) "OUT_OF_SCOPE" else "FALSE_DONE"
             }
+            CompletionCheck.Inspected -> errorCode = "GENERAL_NO_VERIFIABLE_TARGET"
             CompletionCheck.Verified -> errorCode = ""
         }
     }
@@ -138,7 +170,7 @@ class CloudRunGuard(
             "GENERAL_ACTION_NOT_ALLOWED", "GENERAL_INVALID_CONTRACT" -> "该操作不在本次只读任务的允许范围内。"
             else -> "云端任务已停止。"
         }
-        return Step.Halt(TaskState.Failed("$detail ($code)", FailKind.Guard))
+        return Step.Halt(TaskState.Failed(detail, FailKind.Guard))
     }
 
     private suspend fun checkSurface(wait: (TaskState?) -> Unit): Step {

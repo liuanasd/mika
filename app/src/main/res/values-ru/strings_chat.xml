@@ -326,7 +326,7 @@
     <string name="plus_clipboard_empty">В буфере обмена нет текста для вставки</string>
     <string name="plus_skill_directive">Использовать навык «%1$s»: </string>
     <string name="plus_reuse">Сохранённое</string>
-    <string name="plus_reuse_hint">Фразы · списки · сценарии</string>
+    <string name="plus_reuse_hint">Фразы · списки</string>
     <string name="plus_reuse_phrases">Сохранённые фразы</string>
     <string name="drawer_calls">ИИ-звонки</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->

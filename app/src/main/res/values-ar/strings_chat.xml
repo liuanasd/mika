@@ -352,7 +352,7 @@
     <string name="plus_clipboard_empty">لا يوجد نص للصقه من الحافظة</string>
     <string name="plus_skill_directive">استخدم مهارة «%1$s»: </string>
     <string name="plus_reuse">المحفوظات</string>
-    <string name="plus_reuse_hint">عبارات · قوائم · مسارات</string>
+    <string name="plus_reuse_hint">عبارات · قوائم</string>
     <string name="plus_reuse_phrases">العبارات المحفوظة</string>
     <string name="drawer_calls">مكالمات الذكاء الاصطناعي</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->

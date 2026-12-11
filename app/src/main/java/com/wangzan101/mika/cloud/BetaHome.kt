@@ -146,11 +146,11 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
         when (task) {
             TaskState.Idle -> Text("正在启动任务")
             is TaskState.Running -> {
-                Text(task.note.ifBlank { "正在执行" })
+                Text(CloudDisplay.text(task.note, "正在执行"))
                 if (runKey != null) TextButton(onClick = { app.cloud.requestTakeover() }) { Text("我来操作") }
             }
             is TaskState.Held -> {
-                Text(task.reason.why.ifBlank { "任务已暂停" })
+                Text(CloudDisplay.text(task.reason.why, "任务已暂停，请检查当前页面。"))
                 if (task.reason.resumable && runKey != null) {
                     val holdToken = app.cloud.heldToken(runKey, task)
                     Button(onClick = {
@@ -160,7 +160,7 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
                 }
             }
             is TaskState.WaitingTakeover -> {
-                Text(task.message)
+                Text(CloudDisplay.text(task.message, "需要你接管当前页面。"))
                 val takeoverStage by app.taskState.takeoverStage.collectAsState()
                 val waitKey = shown?.takeover?.waitKey
                 if (runKey != null && waitKey != null && takeoverStage == com.wangzan101.mika.takeover.Takeover.Stage.HandedOver) {
@@ -170,7 +170,7 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
                 }
             }
             is TaskState.WaitingInput -> {
-                Text(task.prompt)
+                Text(CloudDisplay.text(task.prompt, "请补充本次任务所需的信息。"))
                 var answer by remember(task) { mutableStateOf("") }
                 OutlinedTextField(answer, { answer = it.take(MAX_TASK_INPUT) }, Modifier.fillMaxWidth(),
                     label = { Text("回复") }, singleLine = true)
@@ -191,8 +191,8 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
                     }) { Text("仅此一次，继续") }
                 }
             }
-            is TaskState.Succeeded -> Text(task.answer)
-            is TaskState.Failed -> Text(task.reason)
+            is TaskState.Succeeded -> Text(CloudDisplay.text(task.answer, "任务已完成，结果见任务回执。"))
+            is TaskState.Failed -> Text(CloudDisplay.text(task.reason, "本次任务未完成，请查看任务回执。"))
             TaskState.Cancelled -> Text("任务已取消")
         }
         if (active && runKey != null && task !is TaskState.Terminal) {
@@ -284,7 +284,7 @@ private fun BetaUpdateCard(ota: CloudOta?, forced: Boolean, checking: Boolean, o
             release == null -> Text("更新包信息不完整，请刷新后重试。")
             else -> {
                 Text("可更新到 ${ota.versionName}（${ota.versionCode}）")
-                if (ota.notes.isNotBlank()) Text(ota.notes.take(900))
+                if (ota.notes.isNotBlank()) Text(CloudDisplay.text(ota.notes.take(900), "有新版 Mika 可用。"))
                 UpdateDownloadControls(release)
             }
         }
@@ -329,7 +329,7 @@ internal fun cloudError(code: String): String = when (code) {
     "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，请稍后重试。"
     "INVITE_ALREADY_USED" -> "这个邀请码已经用过了。"
     "INVITE_UNAVAILABLE" -> "邀请码不可用或已过期。"
-    else -> "请求失败（$code），请重试。"
+    else -> "请求未完成，请重试或检查连接状态。"
 }
 
 private const val MAX_TASK_INPUT = 500

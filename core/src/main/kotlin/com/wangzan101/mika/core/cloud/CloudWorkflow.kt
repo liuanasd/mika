@@ -36,12 +36,20 @@ data class CloudWorkflow(
         require(preconditions.targetPackage in scope.allowedPackages)
         require(completion.postconditions.packageName in scope.allowedPackages)
         val checkpointIds = completion.checkpoints.map(CloudCheckpoint::id)
-        require(checkpointIds.isNotEmpty() && checkpointIds.distinct().size == checkpointIds.size)
-        require(completion.checkpoints.all { key.matches(it.id) && CloudTelemetry.isResource(it.resourceId) })
-        require(completion.evidence.required.isNotEmpty() && checkpointIds.containsAll(completion.evidence.required))
+        if (inspectionOnly) {
+            // An unknown read target has no fabricated evidence. Displaying the package alone can never verify it.
+            require(checkpointIds.isEmpty() && completion.postconditions.requiredResources.isEmpty() &&
+                completion.evidence.required.isEmpty())
+        } else {
+            require(checkpointIds.isNotEmpty() && checkpointIds.distinct().size == checkpointIds.size)
+            require(completion.checkpoints.all { key.matches(it.id) && CloudTelemetry.isResource(it.resourceId) })
+            require(completion.evidence.required.isNotEmpty() && checkpointIds.containsAll(completion.evidence.required))
+        }
         require(errors.onFalseDone in setOf("retry_once", "switch_model"))
         require((preconditions.loginResources + preconditions.requiredResources + completion.postconditions.requiredResources).all(CloudTelemetry::isResource))
     }
+
+    val inspectionOnly: Boolean get() = id == "general_explore" && executionPolicy?.verificationMode == "inspection_only"
 
     fun routes(): List<AppIntentRouter.Route> = appIntents.filter {
         AppIntentRouter.isSafe(it) && it.packageName in scope.allowedPackages &&
@@ -60,8 +68,9 @@ data class CloudExecutionPolicy(
     val profile: String,
     @SerialName("task_key") val taskKey: String,
     @SerialName("forbidden_actions") val forbiddenActions: List<String>,
+    @SerialName("verification_mode") val verificationMode: String = "anchored",
 ) {
-    fun valid(): Boolean = profile == "settings_readonly_v1" && TASK_KEY.matches(taskKey) &&
+    fun valid(): Boolean = profile == "settings_readonly_v1" && verificationMode in setOf("anchored", "inspection_only") && TASK_KEY.matches(taskKey) &&
         forbiddenActions.size <= FORBIDDEN.size && forbiddenActions.distinct().size == forbiddenActions.size &&
         forbiddenActions.all { it in FORBIDDEN }
 
@@ -124,6 +133,7 @@ enum class CloudOutcome { VERIFIED_DONE, PARTIAL_DONE, FALSE_DONE, OUT_OF_SCOPE,
 
 sealed interface CompletionCheck {
     data object Verified : CompletionCheck
+    data object Inspected : CompletionCheck
     data class Retry(val missing: List<String>, val switchModel: Boolean) : CompletionCheck
     data class Rejected(val missing: List<String>) : CompletionCheck
 }
@@ -185,7 +195,11 @@ class WorkflowVerifier(val workflow: CloudWorkflow) {
             workflow.completion.checkpoints.filterNot { it.id in earned }.forEach { add("checkpoint.${it.id}") }
             workflow.completion.evidence.required.filter { earned[it].isNullOrBlank() }.forEach { add("evidence.$it") }
         }
-        if (missing.isEmpty()) {
+        if (missing.isEmpty() && workflow.inspectionOnly && outcome != CloudOutcome.OUT_OF_SCOPE) {
+            outcome = CloudOutcome.PARTIAL_DONE
+            return CompletionCheck.Inspected
+        }
+        if (missing.isEmpty() && !workflow.inspectionOnly && outcome != CloudOutcome.OUT_OF_SCOPE) {
             outcome = CloudOutcome.VERIFIED_DONE
             return CompletionCheck.Verified
         }
@@ -197,7 +211,7 @@ class WorkflowVerifier(val workflow: CloudWorkflow) {
     }
 
     fun terminal(success: Boolean): CloudOutcome = when {
-        outcome == CloudOutcome.VERIFIED_DONE && !success -> CloudOutcome.PARTIAL_DONE
+        outcome == CloudOutcome.VERIFIED_DONE && (!success || workflow.inspectionOnly) -> CloudOutcome.PARTIAL_DONE
         outcome != null -> checkNotNull(outcome)
         earned.isNotEmpty() -> CloudOutcome.PARTIAL_DONE
         else -> CloudOutcome.FAILED

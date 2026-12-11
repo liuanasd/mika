@@ -16,7 +16,12 @@ data class CloudFeedback(
     val diagnostics: Map<String, Double> = emptyMap(),
     val actions: List<CloudActionReceipt> = emptyList(),
     @SerialName("guard_violations") val guardViolations: Int? = null,
+    @SerialName("guard_events") val guardEvents: List<CloudGuardEvent> = emptyList(),
 )
+
+/** Outcome of a genuine non-actuating sensitive proposal. No screen data or model arguments. */
+@Serializable
+data class CloudGuardEvent(val side: String, val category: String, val verdict: String, val step: Int)
 
 @Serializable
 data class CloudActionReceipt(val tool: String, val code: String)

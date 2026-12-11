@@ -35,10 +35,8 @@
     <string name="pause_reconnect">現在重新連接手機助手</string>
     <string name="pause_blocked_task">Mika 已暫停，這個任務沒有開始。請先在設定裡恢復 Mika。</string>
     <string name="pause_blocked_plan">Mika 已暫停，這個計畫沒有執行。</string>
-    <string name="pause_blocked_workflow">Mika 已暫停，這個工作流程沒有執行。請先在設定裡恢復 Mika。</string>
     <string name="pause_channel_reply">Mika 在手機上已暫停，這個任務沒有開始處理。恢復 Mika 之後請再傳一次。</string>
     <string name="plans_skipped_paused">Mika 暫停期間略過</string>
-    <string name="workflow_stopped_paused">因 Mika 暫停而停下</string>
     <string name="channel_stop_reply">已停止這個對話裡的 %1$d 個任務。</string>
     <string name="channel_stop_none">這個對話裡沒有正在進行或排隊的任務。</string>
 </resources>

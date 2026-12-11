@@ -300,7 +300,7 @@
     <string name="plus_clipboard_empty">Nothing to paste from the clipboard</string>
     <string name="plus_skill_directive">Use the “%1$s” skill: </string>
     <string name="plus_reuse">Saved</string>
-    <string name="plus_reuse_hint">Phrases · lists · flows</string>
+    <string name="plus_reuse_hint">Phrases · lists</string>
     <string name="plus_reuse_phrases">Saved phrases</string>
     <string name="drawer_calls">AI calls</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->

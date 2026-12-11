@@ -35,10 +35,8 @@
     <string name="pause_reconnect">Переподключить помощника сейчас</string>
     <string name="pause_blocked_task">Mika на паузе, поэтому эта задача не запущена. Сначала возобновите Mika в настройках.</string>
     <string name="pause_blocked_plan">Mika на паузе, поэтому этот план не выполнен.</string>
-    <string name="pause_blocked_workflow">Mika на паузе, поэтому этот рабочий процесс не выполнен. Сначала возобновите Mika в настройках.</string>
     <string name="pause_channel_reply">Mika на телефоне на паузе, поэтому эта задача не запущена. Отправьте её снова после возобновления Mika.</string>
     <string name="plans_skipped_paused">Пропущено, пока Mika был на паузе</string>
-    <string name="workflow_stopped_paused">Остановлено из-за паузы Mika</string>
     <string name="channel_stop_reply">Остановлено задач в этом чате: %1$d.</string>
     <string name="channel_stop_none">В этом чате нет выполняемых или ожидающих задач.</string>
 </resources>

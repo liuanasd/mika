@@ -121,7 +121,7 @@ class RunTimelineViewModel(
         val criteriaEvents = events.filterIsInstance<RunEvent.Criteria>()
         val goals = criteriaEvents.lastOrNull { it.confirmedIds != null }
         val header = TimelineHeader(
-            goal = summary?.goal ?: started?.goal.orEmpty(),
+            goal = com.wangzan101.mika.cloud.CloudDisplay.text(summary?.goal ?: started?.goal.orEmpty(), "本机任务"),
             criteria = goals?.criteria ?: summary?.criteria?.takeIf { it.isNotEmpty() } ?: criteriaEvents.lastOrNull()?.criteria.orEmpty(),
             confirmedIds = goals?.confirmedIds,
             outcome = outcomeLabel(summary?.outcome ?: ended?.outcome,

@@ -35,10 +35,8 @@
     <string name="pause_reconnect">Reconectar el asistente ahora</string>
     <string name="pause_blocked_task">Mika está en pausa, así que esta tarea no empezó. Primero reanuda Mika en Ajustes.</string>
     <string name="pause_blocked_plan">Mika está en pausa, así que este plan no se ejecutó.</string>
-    <string name="pause_blocked_workflow">Mika está en pausa, así que este flujo de trabajo no se ejecutó. Primero reanuda Mika en Ajustes.</string>
     <string name="pause_channel_reply">Mika está en pausa en el teléfono, así que no empezó esta tarea. Envíala de nuevo cuando Mika se reanude.</string>
     <string name="plans_skipped_paused">Omitido mientras Mika estaba en pausa</string>
-    <string name="workflow_stopped_paused">Detenido porque Mika se pausó</string>
     <string name="channel_stop_reply">Se detuvieron %1$d tareas de este chat.</string>
     <string name="channel_stop_none">No hay tareas en curso ni en cola en este chat.</string>
 </resources>

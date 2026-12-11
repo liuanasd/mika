@@ -287,7 +287,7 @@
     <string name="plus_clipboard_empty">クリップボードに貼り付けられる文字がありません</string>
     <string name="plus_skill_directive">「%1$s」スキルを使う：</string>
     <string name="plus_reuse">よく使う</string>
-    <string name="plus_reuse_hint">フレーズ · リスト · フロー</string>
+    <string name="plus_reuse_hint">フレーズ · リスト</string>
     <string name="plus_reuse_phrases">よく使うフレーズ</string>
     <string name="drawer_calls">AI 電話</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->

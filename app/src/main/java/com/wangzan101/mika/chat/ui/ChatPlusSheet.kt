@@ -94,7 +94,7 @@ internal fun readClipboardText(context: Context): String? {
 /**
  * 「＋」打开的功能面板:从底部升起,先占半屏;往上拖(或滚)到 82%,往下拖、点遮罩或返回关掉。
  * 分三层:最上面一排四个按钮和最近照片,往这条消息里放东西;中间两张大卡片(教 Mika、技能)决定这一轮怎么做;
- * 最下面「常用」一行,进去是常用说法、已存清单和流程。相册、技能、常用在面板里翻到二级页。
+ * 最下面「常用」一行,进去是常用说法、已存清单。相册、技能、常用在面板里翻到二级页。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -235,7 +235,7 @@ internal fun ChatPlusSheet(
                         tasks = tasks,
                         onPick = onPickTask,
                         onChecklists = onChecklists,
-                        onWorkflows = onWorkflows,
+
                         onBack = { view = PlusView.Main },
                     )
                 }
@@ -441,13 +441,12 @@ private fun PlusSkillsPage(skills: List<PlusSkill>?, onPick: (PlusSkill) -> Unit
     }
 }
 
-/** 「常用」的二级页:上面去已存清单和流程,下面是常用说法(点一条填进输入框,不自动发)。 */
+/** 「常用」的二级页:上面去已存清单,下面是常用说法(点一条填进输入框,不自动发)。 */
 @Composable
 private fun PlusReusePage(
     tasks: List<RecommendedTask>,
     onPick: (RecommendedTask) -> Unit,
     onChecklists: () -> Unit,
-    onWorkflows: () -> Unit,
     onBack: () -> Unit,
 ) {
     val c = MikaTheme.colors

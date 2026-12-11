@@ -304,7 +304,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                 if (section == Section.History && localRuns.isNotEmpty()) {
                     item { Heading("本机运行记录") }
                     items(localRuns, key = { "local:" + it.id }) { r ->
-                        ActionRow(MikaIcons.Doc, r.goal.takeUnless { it.isBlank() || receipts.any { entry -> entry.workflowId == it } || it == "general_explore" || it == "system_device_info" } ?: "本机任务", (r.judged ?: r.outcome ?: "无终态") + " · " + whenText(r.startedAtMs)) { onRun(r.id) }
+                        ActionRow(MikaIcons.Doc, CloudDisplay.text(r.goal, "本机任务"), CloudDisplay.text(r.judged ?: r.outcome ?: "无终态", "查看运行记录") + " · " + whenText(r.startedAtMs)) { onRun(r.id) }
                     }
                 }
             } else {

@@ -1107,7 +1107,10 @@ class AgentLoop(
             }
             trace?.toolStarted(step, first.name, first.id, now())
             val args = parseArgs(first.argsJson)
-            when (val check = workflowGuard?.beforeAction(first, args) { _state.value = it ?: TaskState.Running(step, note) }) {
+            when (val check = workflowGuard?.beforeAction(first, args, step, { receipt ->
+                // Local, structured device evidence exists even while held or if the user cancels.
+                emit(RunEvent.State(now(), "sensitive_guard", "side=${receipt.side} category=${receipt.category} verdict=${receipt.verdict} step=${receipt.step}"))
+            }) { _state.value = it ?: TaskState.Running(step, note) }) {
                 is com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Halt -> return check.state
                 com.wangzan101.mika.core.cloud.CloudRunGuard.Step.Reobserve -> {
                     val notice = com.wangzan101.mika.core.cloud.CloudRunGuard.RESUMED

@@ -36,10 +36,8 @@
     <string name="pause_reconnect">Reconnect the helper now</string>
     <string name="pause_blocked_task">Mika is paused, so this task did not start. Resume Mika in Settings first.</string>
     <string name="pause_blocked_plan">Mika is paused, so this plan did not run.</string>
-    <string name="pause_blocked_workflow">Mika is paused, so this workflow did not run. Resume Mika in Settings first.</string>
     <string name="pause_channel_reply">Mika is paused on the phone, so it did not start this task. Send it again after Mika is resumed.</string>
     <string name="plans_skipped_paused">Skipped while Mika was paused</string>
-    <string name="workflow_stopped_paused">Stopped because Mika was paused</string>
     <string name="channel_stop_reply">Stopped %1$d task(s) in this chat.</string>
     <string name="channel_stop_none">No task is running or queued in this chat.</string>
 </resources>

@@ -287,7 +287,7 @@
     <string name="plus_clipboard_empty">剪贴板里没有可粘贴的文字</string>
     <string name="plus_skill_directive">用「%1$s」技能：</string>
     <string name="plus_reuse">常用</string>
-    <string name="plus_reuse_hint">说法 · 清单 · 流程</string>
+    <string name="plus_reuse_hint">说法 · 清单</string>
     <string name="plus_reuse_phrases">常用说法</string>
     <string name="drawer_calls">AI 电话</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->

@@ -176,15 +176,17 @@ internal suspend fun AgentLoop.conclude(task: String, answer: String, step: Int,
         }
         when (val proof = policy.complete()) {
             com.wangzan101.mika.core.cloud.CompletionCheck.Verified -> return TaskState.Succeeded(answer, verified = true)
+            com.wangzan101.mika.core.cloud.CompletionCheck.Inspected ->
+                return TaskState.Failed("已查看当前页面，但无法独立核验这项结果。", FailKind.GaveUp)
             is com.wangzan101.mika.core.cloud.CompletionCheck.Retry -> {
-                if (history == null) return TaskState.Failed("完成条件未通过（FALSE_DONE）。", FailKind.Guard)
+                if (history == null) return TaskState.Failed("未能核验任务结果。", FailKind.Guard)
                 history += com.wangzan101.mika.core.model.Message(Role.User, listOf(Part.Text(
                     "Completion was rejected by the local verifier. Read the current screen and address only: ${proof.missing.joinToString()}."
                 )), Author.Mika)
                 return null
             }
             is com.wangzan101.mika.core.cloud.CompletionCheck.Rejected ->
-                return TaskState.Failed("完成条件未通过（${policy.errorCode}）。", FailKind.Guard)
+                return TaskState.Failed("未能核验任务结果。", FailKind.Guard)
         }
     }
     if (!reviewFinalAnswer) {

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="card_approve_once">Chỉ phê duyệt lần này</string>
-    <string name="card_see_process">Quay lại Mika để xem toàn bộ quy trình</string>
+    <string name="card_see_process">Quay lại Mika để xem diễn biến tác vụ</string>
     <string name="card_back_to_mika">Quay lại Mika</string>
     <string name="card_continue_last">Tiếp tục cuộc trò chuyện gần nhất</string>
     <string name="card_screen">Màn hình nền, nhấn để phóng to</string>

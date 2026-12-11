@@ -35,10 +35,8 @@
     <string name="pause_reconnect">إعادة توصيل الأداة المساعدة الآن</string>
     <string name="pause_blocked_task">Mika متوقف مؤقتًا، لذا لم تبدأ هذه المهمة. استأنف Mika من الإعدادات أولًا.</string>
     <string name="pause_blocked_plan">Mika متوقف مؤقتًا، لذا لم تُشغَّل هذه الخطة.</string>
-    <string name="pause_blocked_workflow">Mika متوقف مؤقتًا، لذا لم يُشغَّل سير العمل هذا. استأنف Mika من الإعدادات أولًا.</string>
     <string name="pause_channel_reply">Mika متوقف مؤقتًا على الهاتف، لذا لم يبدأ هذه المهمة. أرسلها مرة أخرى بعد استئناف Mika.</string>
     <string name="plans_skipped_paused">تم التخطي أثناء إيقاف Mika مؤقتًا</string>
-    <string name="workflow_stopped_paused">توقف بسبب إيقاف Mika مؤقتًا</string>
     <string name="channel_stop_reply">تم إيقاف %1$d من المهام في هذه المحادثة.</string>
     <string name="channel_stop_none">لا توجد مهام قيد التنفيذ أو في الانتظار في هذه المحادثة.</string>
 </resources>

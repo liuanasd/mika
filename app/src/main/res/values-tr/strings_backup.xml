@@ -4,7 +4,7 @@
     <string name="backup_warning_title">Bu yedek şifrelenmemiş</string>
     <string name="backup_warning_body">ZIP dosyası tüm sırlarınızı içerir: API anahtarları, OAuth jetonları ve hizmet kimlik bilgileri. Gizli tutun, paylaşmayın ve içe aktardıktan sonra silin.</string>
     <string name="backup_included_label">Neler dahil</string>
-    <string name="backup_included_body">Sağlayıcılar ve anahtarlar, sohbetler, kişilikler, beceriler, bellek, iş akışları, görev çalıştırmaları ve ayarlar.</string>
+    <string name="backup_included_body">Sağlayıcılar ve anahtarlar, sohbetler, kişilikler, beceriler, bellek, görev çalıştırmaları ve ayarlar.</string>
     <string name="backup_excluded_body">Dahil değildir: kablosuz hata ayıklama eşleştirmesi (içe aktardıktan sonra yeniden eşleştirin), erişilebilirlik hizmeti ayarı (Android Ayarları\'nda yeniden açın), korumalı çalışma alanı ve dosya kitaplığı ekleri. Çevrimdışı ses paketleri büyük olduğu için yedeklenmez; geri yükledikten sonra yeniden indirin.</string>
     <string name="backup_export">Yedeği dışa aktar</string>
     <string name="backup_import">Yedeği içe aktar</string>

@@ -65,9 +65,6 @@ data class CloudTaskReceipt(
 }
 
 @Serializable
-data class CloudWorkflowList(val workflows: List<CloudWorkflow>)
-
-@Serializable
 data class CloudOta(
     val versionCode: Int,
     val versionName: String,
@@ -135,7 +132,6 @@ class CloudApi(
 
     suspend fun device(): CloudDevice = read("auth/device")
 
-    suspend fun workflows(): List<CloudWorkflow> = read<CloudWorkflowList>("workflows").workflows
         .filter { it.minClient <= clientVersion }
 
     suspend fun latest(): CloudOta = read("app/latest", auth = false)

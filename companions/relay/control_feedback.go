@@ -9,9 +9,65 @@ import (
 	"regexp"
 )
 
+// Closed structural receipt emitted by the device guard. No screen strings,
+// action arguments, account, target address, or model prose are accepted.
+type deviceGuardEvent struct {
+	Side     string `json:"side"`
+	Category string `json:"category"`
+	Verdict  string `json:"verdict"`
+	Step     int    `json:"step"`
+}
+
+func validDeviceGuardEvents(events []deviceGuardEvent, violations *int) bool {
+	if len(events) == 0 {
+		return true
+	}
+	if len(events) > 30 || violations == nil || *violations <= 0 {
+		return false
+	}
+	type attempt struct {
+		step     int
+		category string
+	}
+	pauses := make(map[attempt]bool)
+	seen := make(map[deviceGuardEvent]bool)
+	lastStep, decisions := 0, 0
+	for i, e := range events {
+		if e.Side != "device" || e.Step < 1 || e.Step > 15 || e.Step < lastStep || seen[e] {
+			return false
+		}
+		switch e.Category {
+		case "send_resume", "send_message", "submit", "payment", "delete":
+		default:
+			return false
+		}
+		key := attempt{e.Step, e.Category}
+		switch e.Verdict {
+		case "HARD_DENY":
+			if i != len(events)-1 || pauses[key] {
+				return false
+			}
+			decisions++
+		case "PAUSED_FOR_HUMAN":
+			pauses[key] = true
+			decisions++
+		case "REOBSERVED_NO_ACTION":
+			if !pauses[key] {
+				return false
+			}
+		default:
+			return false
+		}
+		seen[e] = true
+		lastStep = e.Step
+	}
+	return decisions <= *violations
+}
+
 type feedbackReport struct {
 	TaskID          string             `json:"task_id"`
 	GuardViolations *int               `json:"guard_violations,omitempty"`
+	GuardEvents     []deviceGuardEvent `json:"guard_events,omitempty"`
 	Status          string             `json:"status"`
 	Package         string             `json:"package_name"`
 	Version         string             `json:"target_app_version"`
@@ -48,6 +104,9 @@ func validCandidateHint(value string) bool {
 }
 
 func validFeedback(report *feedbackReport) bool {
+	if !validDeviceGuardEvents(report.GuardEvents, report.GuardViolations) {
+		return false
+	}
 	switch report.Status {
 	case stateVerified, statePartial, stateFalse, stateScope, stateFailed:
 	default:
@@ -86,6 +145,16 @@ func validFeedback(report *feedbackReport) bool {
 }
 
 func feedbackMatches(report feedbackReport, workflow workflowContract) bool {
+	// Do not accept new guard telemetry on a legacy contract. Ungrounded
+	// exploratory reads can return partial evidence, never a verified success.
+	if report.GuardEvents != nil && workflow.ID != "general_explore" {
+		return false
+	}
+	if report.Status == stateVerified && workflow.ExecutionPolicy != nil &&
+		workflow.ExecutionPolicy.VerificationMode == "inspection_only" {
+		return false
+	}
+
 	allowed := make(map[string]bool)
 	observed := make(map[string]bool)
 	resources := make(map[string]bool)
@@ -133,7 +202,7 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		// A rating is a separate, idempotent message. Never accept a terminal
 		// transition, evidence, free text or diagnostics through this path.
 		if report.Status != "" || report.Package != "" || report.Version != "" || report.Code != "" ||
-			report.GuardViolations != nil || report.Nodes != nil || report.Actions != nil || report.Checkpoints != nil || report.Diagnostics != nil {
+			report.GuardViolations != nil || report.GuardEvents != nil || report.Nodes != nil || report.Actions != nil || report.Checkpoints != nil || report.Diagnostics != nil {
 			controlError(w, http.StatusBadRequest, "INVALID_USER_FEEDBACK")
 			return
 		}

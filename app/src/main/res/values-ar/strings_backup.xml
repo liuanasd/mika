@@ -4,7 +4,7 @@
     <string name="backup_warning_title">هذه النسخة الاحتياطية غير مشفّرة</string>
     <string name="backup_warning_body">يحتوي ملف ZIP على كل أسرارك: مفاتيح API ورموز OAuth وبيانات اعتماد الخدمات. أبقِه خاصًا، ولا تشاركه، واحذفه بعد استيراده.</string>
     <string name="backup_included_label">ما الذي يتم تضمينه</string>
-    <string name="backup_included_body">المزوّدون والمفاتيح، والمحادثات، والشخصيات، والمهارات، والذاكرة، وسير العمل، وتشغيلات المهام، والإعدادات.</string>
+    <string name="backup_included_body">المزوّدون والمفاتيح، والمحادثات، والشخصيات، والمهارات، والذاكرة، وتشغيلات المهام، والإعدادات.</string>
     <string name="backup_excluded_body">غير مضمّن: إقران التصحيح اللاسلكي (أعد الإقران بعد الاستيراد)، وإعداد خدمة الوصول (أعد تشغيله في إعدادات Android)، ومساحة عمل العزل (sandbox)، ومرفقات مكتبة الملفات. حزم الصوت دون اتصال كبيرة الحجم ولا تُنسخ احتياطيًا؛ نزّلها مرة أخرى بعد الاستعادة.</string>
     <string name="backup_export">تصدير النسخة الاحتياطية</string>
     <string name="backup_import">استيراد النسخة الاحتياطية</string>

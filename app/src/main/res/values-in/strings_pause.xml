@@ -35,10 +35,8 @@
     <string name="pause_reconnect">Sambungkan ulang pembantu sekarang</string>
     <string name="pause_blocked_task">Mika sedang dijeda, jadi tugas ini tidak dimulai. Lanjutkan Mika di Setelan terlebih dahulu.</string>
     <string name="pause_blocked_plan">Mika sedang dijeda, jadi rencana ini tidak dijalankan.</string>
-    <string name="pause_blocked_workflow">Mika sedang dijeda, jadi alur kerja ini tidak dijalankan. Lanjutkan Mika di Setelan terlebih dahulu.</string>
     <string name="pause_channel_reply">Mika di ponsel sedang dijeda, jadi tugas ini tidak dimulai. Kirim lagi setelah Mika dilanjutkan.</string>
     <string name="plans_skipped_paused">Dilewati saat Mika dijeda</string>
-    <string name="workflow_stopped_paused">Dihentikan karena Mika dijeda</string>
     <string name="channel_stop_reply">%1$d tugas di chat ini dihentikan.</string>
     <string name="channel_stop_none">Tidak ada tugas yang berjalan atau mengantre di chat ini.</string>
 </resources>

@@ -300,7 +300,7 @@
     <string name="plus_clipboard_empty">متنی برای چسباندن از تخته‌شمار نیست</string>
     <string name="plus_skill_directive">از مهارت «%1$s» استفاده کن: </string>
     <string name="plus_reuse">ذخیره‌شده‌ها</string>
-    <string name="plus_reuse_hint">عبارت · فهرست · روند</string>
+    <string name="plus_reuse_hint">عبارت · فهرست</string>
     <string name="plus_reuse_phrases">عبارت‌های ذخیره‌شده</string>
     <string name="drawer_calls">تماس هوش مصنوعی</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->

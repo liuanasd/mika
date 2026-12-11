@@ -145,6 +145,7 @@ func (c *controlPlane) userTaskRating(w http.ResponseWriter, r *http.Request, id
 type generalEvidence struct {
 	key, tenant, pkg, anchor, state, rating string
 	relayGuard, relayHolds, successSteps    int
+	sawTargetInFinishedStep                 bool
 }
 
 func readGeneralEvidence(ctx context.Context, q interface {
@@ -152,9 +153,13 @@ func readGeneralEvidence(ctx context.Context, q interface {
 }, id string) (generalEvidence, error) {
 	var v generalEvidence
 	e := q.QueryRowContext(ctx, `SELECT r.task_key,t.tenant_id,r.app_package,r.anchor,t.status,COALESCE(u.rating,''),r.guard_violations,r.human_holds,
- (SELECT count(*) FROM control_steps s WHERE s.task_id=t.id AND s.finished=1 AND length(s.response)>0)
+ (SELECT count(*) FROM control_steps s WHERE s.task_id=t.id AND s.finished=1 AND length(s.response)>0),
+ EXISTS(SELECT 1 FROM control_general_step_evidence se
+        JOIN control_steps s ON s.task_id=se.task_id AND s.step_id=se.step_id
+        WHERE se.task_id=t.id AND se.package=r.app_package AND se.resource_anchor=r.anchor
+          AND s.finished=1 AND length(s.response)>0)
  FROM control_general_routes r JOIN control_tasks t ON t.id=r.task_id LEFT JOIN control_task_user_ratings u ON u.task_id=t.id
- WHERE t.id=? AND t.workflow_id='general_explore'`, id).Scan(&v.key, &v.tenant, &v.pkg, &v.anchor, &v.state, &v.rating, &v.relayGuard, &v.relayHolds, &v.successSteps)
+ WHERE t.id=? AND t.workflow_id='general_explore'`, id).Scan(&v.key, &v.tenant, &v.pkg, &v.anchor, &v.state, &v.rating, &v.relayGuard, &v.relayHolds, &v.successSteps, &v.sawTargetInFinishedStep)
 	return v, e
 }
 
@@ -202,8 +207,8 @@ func generalClassification(v generalEvidence, r feedbackReport) (kind, anchor, r
 			failed = true
 		}
 	}
-	if r.Status == stateVerified && v.state == stateVerified && r.Code == "" && r.Version != "" && anchor == v.anchor && !failed && len(tools) > 0 && v.successSteps > 0 &&
-		v.relayGuard == 0 && v.relayHolds == 0 && r.GuardViolations != nil && *r.GuardViolations == 0 && v.rating != "not_as_expected" {
+	if r.Status == stateVerified && v.state == stateVerified && r.Code == "" && r.Version != "" && anchor == v.anchor && !failed && len(tools) > 0 && v.successSteps > 0 && v.sawTargetInFinishedStep &&
+		v.relayGuard == 0 && v.relayHolds == 0 && r.GuardViolations != nil && *r.GuardViolations == 0 && len(r.GuardEvents) == 0 && v.rating != "not_as_expected" {
 		return "workflow_proposal", anchor, "", tools
 	}
 	if environmentNoise(r.Code) {
@@ -212,6 +217,10 @@ func generalClassification(v generalEvidence, r feedbackReport) (kind, anchor, r
 	switch {
 	case v.rating == "not_as_expected":
 		reason = "USER_MISMATCH"
+	case len(r.GuardEvents) > 0 && r.GuardEvents[len(r.GuardEvents)-1].Verdict == "HARD_DENY":
+		reason = "EXPLICIT_HARD_DENY"
+	case len(r.GuardEvents) > 0:
+		reason = "HUMAN_HANDOFF_NO_ACTION"
 	case v.relayGuard > 0 || r.GuardViolations != nil && *r.GuardViolations > 0:
 		reason = "GUARD_REJECTED"
 	case safeCode(r.Code):
@@ -234,7 +243,7 @@ func (c *controlPlane) generalCandidateCurrent(ctx context.Context, tx *sql.Tx, 
 		return false, nil
 	}
 	if cand.Kind == "workflow_proposal" {
-		return v.state == stateVerified && v.rating != "not_as_expected" && v.relayGuard == 0 && v.relayHolds == 0 && cand.PageAnchor == v.anchor, nil
+		return v.sawTargetInFinishedStep && v.state == stateVerified && v.rating != "not_as_expected" && v.relayGuard == 0 && v.relayHolds == 0 && cand.PageAnchor == v.anchor, nil
 	}
 	return cand.Kind == "general_avoidance", nil
 }

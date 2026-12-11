@@ -79,21 +79,22 @@ type stepInput struct {
 
 type modelRequest struct {
 	// Server-only selection from the existing signed workflow, never marshaled.
-	generalAction    string
-	generalForbids   []string
-	generalReobserve bool
-	recoveryModel    string
-	onTargetPage     bool
-	useCanary        bool
-	workflowID       string
-	appPackage       string
-	pageAnchor       string
-	stepIndex        int
-	tenantID         string
-	Model            string         `json:"model"`
-	Messages         []modelMessage `json:"messages"`
-	Tools            []modelTool    `json:"tools,omitempty"`
-	MaxTokens        int            `json:"max_tokens"`
+	generalAction         string
+	generalAllowedActions []string
+	generalForbids        []string
+	generalReobserve      bool
+	recoveryModel         string
+	onTargetPage          bool
+	useCanary             bool
+	workflowID            string
+	appPackage            string
+	pageAnchor            string
+	stepIndex             int
+	tenantID              string
+	Model                 string         `json:"model"`
+	Messages              []modelMessage `json:"messages"`
+	Tools                 []modelTool    `json:"tools,omitempty"`
+	MaxTokens             int            `json:"max_tokens"`
 }
 
 type modelResponse struct {
@@ -529,20 +530,30 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	var tenantID string
 	_ = c.store.db.QueryRowContext(ctx, `SELECT COALESCE(tenant_id,'default') FROM control_tasks WHERE id=?`, task.ID).Scan(&tenantID)
 	generalAction := ""
-	var forbidden []string
+	var forbidden, generalAllowed []string
 	if task.WorkflowID == generalID {
-		var r struct {
-			Action string `json:"action"`
-		}
-		if len(contract.AppIntents) != 1 || json.Unmarshal(contract.AppIntents[0], &r) != nil || !readonlySettingsActions[r.Action] {
+		policy := contract.ExecutionPolicy
+		if policy == nil || (len(contract.AppIntents) != 1 && policy.VerificationMode != "inspection_only") || len(contract.AppIntents) == 0 || len(contract.AppIntents) > 4 {
 			return storage()
 		}
-		generalAction = r.Action
-		forbidden = contract.ExecutionPolicy.Forbidden
+		seen := map[string]bool{}
+		for _, r := range contract.AppIntents {
+			var route struct {
+				Action  string `json:"action"`
+				Package string `json:"packageName"`
+			}
+			if json.Unmarshal(r, &route) != nil || route.Package != settingsPkg || !readonlySettingsActions[route.Action] || seen[route.Action] {
+				return storage()
+			}
+			seen[route.Action] = true
+			generalAllowed = append(generalAllowed, route.Action)
+		}
+		generalAction = generalAllowed[0]
+		forbidden = policy.Forbidden
 		input.Tools = genericTools(input.Tools)
 	}
 	request = modelRequest{
-		generalAction: generalAction, generalForbids: forbidden, generalReobserve: freshRead,
+		generalAction: generalAction, generalAllowedActions: generalAllowed, generalForbids: forbidden, generalReobserve: freshRead,
 		Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
 		onTargetPage: onTarget, useCanary: useCanary, recoveryModel: recovery,
 		workflowID: contract.ID, appPackage: ruleScope.app, pageAnchor: ruleScope.anchor,

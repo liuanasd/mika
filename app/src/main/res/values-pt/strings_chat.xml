@@ -313,7 +313,7 @@
     <string name="plus_clipboard_empty">Nada para colar da área de transferência</string>
     <string name="plus_skill_directive">Usar a habilidade “%1$s”: </string>
     <string name="plus_reuse">Salvos</string>
-    <string name="plus_reuse_hint">Frases · listas · fluxos</string>
+    <string name="plus_reuse_hint">Frases · listas</string>
     <string name="plus_reuse_phrases">Frases salvas</string>
     <string name="drawer_calls">Chamadas IA</string>
     <!-- 空对话滚动条里的灵感示例;点了填进输入框 -->
