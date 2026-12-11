@@ -1,0 +1,59 @@
+# Mika：编译与部署 AI 交接（滚动草案）
+
+状态：**SOURCE_ONLY / BUILD_NOT_RUN / DEVICE_NOT_RUN / DEPLOY_NO_GO**。此文件不是上线授权。源码小批提交不触发全量编译；在用户指定的最终源码签收点一次性执行构建，再单独过真机与生产变更门禁。不得将历史隔离测试、历史设备记录、开发分支存在或构建成功记为新版验收。
+
+## 1. 入口与交接的输入
+- 权威工作分支 `dev/mika-v1.2-ota-p0`；先读 [PROJECT_INDEX](PROJECT_INDEX.md)、[PROGRESS](PROGRESS.md)、[AUDIT-01](AUDIT_FINDINGS_01.md)、[REQUIREMENTS_TRACEABILITY](REQUIREMENTS_TRACEABILITY.md)、[QA_BASELINE](QA_BASELINE.md)；规划尾部的旧 NEXT 不覆盖实际断点。
+- 源码交接点见本文件最后一节。实际构建只使用用户确认的最终不可变 Git SHA，不以可变分支名或仅文档提交自动启动流水线；若 HEAD 已前进，列差异与新增阻塞后重锁。
+- 清洁 checkout，不覆盖用户工作区；`git rev-parse HEAD`、`git status --porcelain`、`git ls-remote origin refs/heads/dev/mika-v1.2-ota-p0`；取得完整提交图与 `e18164b4` 对象，再运行 `git merge-base --is-ancestor e18164b4 HEAD`。仅退出码 1 表示非祖先；0 与 128 都停。保留固定 v83 源码快照。
+- 输出前扫描提交及产物日志，不展示签名密码、私钥、设备凭据、访问 token、原始系统提示词、生产环境文件、真实页面敏感数据。公开 Git 不用作私密构建环境或资产库。
+
+## 2. 最终集中编译（没有运行）
+Android：JDK 17、Gradle Wrapper 8.11.1、SDK compile 36/target 35/min 29、按仓库配置准备 build tools。以下命令须对最终 SHA 再核实，与 [CI 配置](../../.github/workflows/ci.yml) 对齐。Windows 不执行无过滤全量；Linux/WSL 一个工作目录只运行一个 Gradle 进程，不以空缓存重建充当编译优化。
+```sh
+./gradlew :core:repoTest --rerun :core:test --rerun --stacktrace --profile
+./gradlew :core:cliContractTest --rerun :core:cliTest -PmikaPython=python3 --stacktrace
+./gradlew :app:testDebugUnitTest --rerun :app:assembleDebug :app:compileDebugAndroidTestKotlin --stacktrace --profile
+./gradlew :core:relayTest --rerun --stacktrace
+./gradlew :app:assembleRelease
+```
+源码中当前 identity 是 `com.wangzan101.mika` / `0.6.3 (83)`；不凭此发布新 OTA，发布前须有经批准的更高 versionCode。检查 APK 文件名、版本、ABI、SHA-256 和签名证书；目前 Gradle 的目标为 `app/build/outputs/apk/release/app-arm64-v8a-release.apk` 与 `app/build/outputs/apk/release/app-universal-release.apk`，按最终产物实查；用 `aapt dump badging` 核对元数据。`apksigner verify --print-certs` 仅输出公钥证书摘要。缺私有签名配置时 `assembleRelease` 可能成功但无可交付签名；拒绝把 debug/perf/log 包当正式升级。签名材料由所有者通过既有受信凭据路径提供，绝不写 Git、日志或报告。
+ 
+Relay：仓库根以下 `companions/relay`，用匹配生产目标的 Go OS/arch 及模块依赖。先在最终干净 checkout 内测试，二进制输出到工作树外的构建产物目录。
+```sh
+cd companions/relay
+go test ./...
+go test -race ./...       # 受支持的 Linux/CGO 环境；不在生产服务上运行
+go build -buildvcs=true -trimpath -o "$ARTIFACT_DIR/mika-relay" .
+go version -m "$ARTIFACT_DIR/mika-relay"
+sha256sum "$ARTIFACT_DIR/mika-relay"
+```
+核 `vcs.revision=最终源码 SHA`、`vcs.modified=false`、目标 OS/arch、SQLite 迁移与旧客户端兼容。没有对应的平台/环境则标 BLOCKED，不编造输出。补跑 CI 中 Python/Node 子测试及许可证和敏感扫描；`relayTest` 涉及回环集成，不能当线上；若执行批准排除了替代环境则跳过并标 NOT_RUN。记录真实退出码和通过/跳过数。不要触发 `.github/workflows/release-apk.yml` 或创建 `v*` 标签来替代只读构建，它们可能发布实际资产。
+
+## 3. 先验收，不跨安全门禁
+1. 源码审查：P0 永久拒绝、所有新旧执行入口、隐私采集前拦截、停止/撤权、动作账本、租户隔离、版本兼容；未接线或未知效果默认关闭，不回退到旧派发。停机、配置、模型、凭据确认都不解除硬闸。
+2. 真机另行授权：受控 iQOO / Android 13 + 刚构建的 APK + 实际 Relay/云端模型；ADB 只安装、观测、监控和经授权的故障注入，不替 Mika 执行。依现行红线，设备脚本必须先静态核对；不使用会代点击、自动解锁、外发、采集敏感画面或碰 `uiautomator dump` 的脚本。严禁真实财产操作、BOSS 自动外发及以模拟替代线上/真机结论。
+3. 逐条回填 QA ID、客户端/服务器 SHA、模型/策略版本、独立脱敏证据、实际任务 ID 与 PASS/FAIL/BLOCKED/NOT_RUN/UNVERIFIED。真实 429、现场 CAPTCHA、并发/长稳没发生或没达到规定强度，分别记未实测。停止状态必须能证到设备围栏，不能拿 Relay 收到请求当已停。
+4. 不改变公共经验自动晋升=0、黄金快栈关闭、第三方普通写关闭、最高敏感/财产硬闸永久禁用。任何 P0 破坏、迁移不可逆或回退会复活撤销均为 NO-GO。
+
+## 4. 经授权后的生产交接与退路
+仅在用户单独批准具体目标、版本和维护窗后操作。备份现有二进制、SQLite 一致性快照、受影响配置及旧 APK；`PRAGMA quick_check`、SHA-256、恢复验证及撤销水位分别核对。数据库变更前检查幂等、双端版本兼容、可回退性；磁盘不足或备份不可验证就停。先受控租户验证，不开放陌生设备注册，不改 Caddy、443、Funnel、其他站点。Relay Go 软限 44 MiB、硬限 64 MiB、控制/STOP 优先。上线后核服务、禁止路径、鉴权/兼容、资源、OOM/panic/locked 与稳定性，不能把闲置峰值当承压。异常先停止新增派发与上传，保留脱敏证据；只有备份与撤销链安全才走批准的回退；不强推、不恢复已撤销能力、不以 APK 降级当数据回退。
+
+## 5. 操作回执模板
+`source_sha | clean_tree | ancestry_exit | artifact_sha/signing_pub_digest | command/exit | evidence IDs | actual QA status | backup/restore proof | approved scope | what changed | what remains blocked`
+
+## 6. 下一位 AI 的第一个动作
+读取固定源码与本轮 [AUDIT-02A](AUDIT_FINDINGS_02A.md)，核对是否有后继业务修复与新授权。若仅收到交接链接、不具备最终源码签收 SHA，停在预检：不要用旧 v83 或候选分支打包冒充新版本，更不要提前改线上。部署前提供分阶段候选、回滚和验收回执，待明确批准。
+
+## 7. 本轮已提交的接续点（不是最终版本）
+
+| 类别 | 固定提交 | 状态 |
+|---|---|---|
+| Android 旧策略措辞与定向回归 | [1b08822](https://github.com/liuanasd/mika/commit/1b08822ab890d01dfbca7eb07071a902a6c76425) | 远端 2 文件读回；回归未跑，硬闸接线未完成 |
+| 需求与调用链审计 | [9fc94fa](https://github.com/liuanasd/mika/commit/9fc94fa9ef571dcf0f95daea6c5419b197a4b698) | 已补两份主稿差异和 P0 链路；原 E、旧宿主与运行时实证仍开放 |
+| 云端 B14 | [f2d4bfa](https://github.com/liuanasd/mika/commit/f2d4bfa827231b9e2e53e9f335800f1b0faed070) | 静态读取投影 schema 与验收追踪，没有管理 API、部署或模型调用 |
+
+最后一次远端代码改动是 `1b08822ab890d01dfbca7eb07071a902a6c76425`；其后为文档/静态契约。最终源码尚未签收，本文件截至当前不是编译/上线指令。当前分支尚未完成 B03.3c–B27，真机验收仍 NOT_RUN。
+
+### 额外入口风险（审查发现，未部署修复）
+旧领取收据解析容忍未知扩展；v2 协议头不得混入 v1 后被宽松解析。下一批先列真实兼容样本，再实施保留普通扩展、拒绝协议头和冲突身份/版本的定向修补，另行解决任务票绑定凭据代次的问题。不要在未验证旧设备前擅自启用全量字段严格相等。

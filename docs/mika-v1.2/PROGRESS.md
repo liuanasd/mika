@@ -1,10 +1,10 @@
 # Mika 开发进度与会话恢复入口
 更新：2026-12-12。权威分支：dev/mika-v1.2-ota-p0。
-恢复入口：PROJECT_INDEX.md。计划：IMPLEMENTATION_PLAN.md。自动 AI 接力已取消；用户自行编译。
+恢复入口：PROJECT_INDEX.md。计划：IMPLEMENTATION_PLAN.md。不启用自动接力；按用户最新安排集中一次性完整编译，部署由用户另行授权给指定 AI。交接：[BUILD_DEPLOY_AI_HANDOFF](BUILD_DEPLOY_AI_HANDOFF.md)。
 
 ## 当前检查点
 - 原始快照：0a6c8d77580945da497fa43308f9a59312000abf（0.6.3/83），保持不变。
-- 最新业务及文档版本以当前 Git HEAD 为准（B03.3b）；前序业务提交 646b102f4df5b45be75c9d27947002d6788985e8。
+- 本轮源码候选 `1b08822ab890d01dfbca7eb07071a902a6c76425`：旧提示词永久禁止资金等敏感动作，明确本期第三方写关闭，并增加一条定向回归；未接通真实执行门禁，测试未跑。此前 B03.3b 候选保持，后续纯文档提交见 Git HEAD。
 - B00：CODE_COMMITTED / ANDROID_BUILD_NOT_RUN / DEVICE_NOT_RUN。7文件：ApkIntegrity、ApkUpdater、AutomaticUpdates、UpdateDownloadControls、两个语言资源、ApkReleaseIdentityTest。之前聊天报告独立 Kotlin 核心逻辑15项测试通过，本轮未重跑、未取得原始输出，不计正式 Android/QA 验收。缺少真实编译、升级迁移、在途任务停止、签名/版本和元数据新鲜性等验证；归 B09。
 - B01.1：AUDIT_RECORDED。固定快照完整树 6046 entries / 5323 blobs，选择性正文审计；BASELINE_AUDIT.md 与 DEPENDENCY_BASELINE.md 已登记。发现10项风险、22项迁移条目；此为静态审计而非实现、完整 SBOM 或安全验收。B01 整体仍 OPEN。
 - B01.2：AUDIT_RECORDED，HIGH_RISK_ENTRY_AUDIT.md 已登记 MIG-23–35、B01-R11–18 和 B02 契约输入。静态准备完成；B01 整体验收仍 OPEN/BLOCKED，未核验入口/SBOM/签名/构建不得启用或发布。
@@ -18,7 +18,8 @@
 - B03.3b：PROMPT_TRUST_CANDIDATE / DISPATCH_CLOSED_NOT_WIRED；结构化信任域、拒绝默认门禁骨架与 SafetyPolicy 委派；实际新增纯逻辑144检查PASS，适配/全工程/运行时未测。B03.3整体OPEN。
 - B03.3c–B27：NOT_STARTED（正式执行功能须过门禁）。
 - B14 用户追加需求：MODEL_GATEWAY_REQUIREMENTS.md 已登记动态反代 API 注册/增删/停用/能力与密钥管理、热生效及管理接口交付；仅设计输入，未实现，不改变 B03.2 顺序。
-- NEXT：AUDIT-02 需求基线继续复审（云盘/GitHub全文差异、原E、历史报告/UI、逐需求拆分）；B03.3c1 业务开发暂缓至本阶段相关P0追踪完成。详见 AUDIT_FINDINGS_01.md、REQUIREMENTS_TRACEABILITY.md。
+- NEXT：先读 [AUDIT-02A](AUDIT_FINDINGS_02A.md)（`9fc94fa9ef571dcf0f95daea6c5419b197a4b698`），两份设计主文档已对齐，不再重复。继续原 E/逐需求与入口覆盖，B03.3c1 的真实门禁接线和 B03.3c2 宿主迁移未完成；不能把已提交的措辞整改当 P0 结案。
+- B14 新增 [只读能力规范候选](B14_CAPABILITY_PROJECTION.md)（`f2d4bfa827231b9e2e53e9f335800f1b0faed070`），只有 schema 和验收追踪，没有路由、管理 API 或运行时接线。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。
 - 本次修改已定位旧版 Kotlin 实际运行入口及测试；无 Go 业务、VPS、APK、权限或 CI 配置变更。部署由用户另安排AI，当前负责端云源码和交付。
