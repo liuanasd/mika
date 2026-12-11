@@ -121,7 +121,6 @@ internal object SettingsSearchIndex {
         SettingsSearchEntry("auto_archive", SettingsDestination.AutoArchive, R.string.settings_auto_archive, listOf(DATA)),
         SettingsSearchEntry("recommendations", Page(SettingsPage.Recommendations), R.string.recommendations_title, listOf(DATA)),
         SettingsSearchEntry("checklists", Page(SettingsPage.Checklists), R.string.checklists_title, listOf(DATA, R.string.recommendations_title)),
-        SettingsSearchEntry("workflows", Page(SettingsPage.Workflows), R.string.workflows_title, listOf(DATA, R.string.recommendations_title)),
         SettingsSearchEntry("app_access", Page(SettingsPage.AppAccess), R.string.appaccess_title, listOf(DATA)),
         SettingsSearchEntry("sms_login", Page(SettingsPage.SmsLogin), R.string.sms_login_title, listOf(DATA)),
 
@@ -157,6 +156,7 @@ internal object SettingsSearchIndex {
 
     /** 设置里有、但不进搜索的子页,和不登记的原因。 */
     val unindexedPages: Map<SettingsPage, String> = mapOf(
+        SettingsPage.Workflows to "云端路由仅供执行；不提供本地列表或搜索入口",
         SettingsPage.Home to "设置首页本身,搜索框就在这一页",
         SettingsPage.Calls to "设置首页已没有这一行,通话设置从「实时语音」进入;搜索不另开一条到不了的旧路",
     )

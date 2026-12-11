@@ -11,14 +11,15 @@ import (
 )
 
 const (
-	stateQueued   = "QUEUED"
-	stateRunning  = "RUNNING"
-	stateHuman    = "PAUSED_FOR_HUMAN"
-	stateVerified = "VERIFIED_DONE"
-	statePartial  = "PARTIAL_DONE"
-	stateFalse    = "FALSE_DONE"
-	stateScope    = "OUT_OF_SCOPE"
-	stateFailed   = "FAILED"
+	stateQueued    = "QUEUED"
+	stateRunning   = "RUNNING"
+	stateHuman     = "PAUSED_FOR_HUMAN"
+	stateVerified  = "VERIFIED_DONE"
+	statePartial   = "PARTIAL_DONE"
+	stateFalse     = "FALSE_DONE"
+	stateScope     = "OUT_OF_SCOPE"
+	stateFailed    = "FAILED"
+	stateCancelled = "CANCELLED"
 )
 
 type controlTask struct {
@@ -74,9 +75,13 @@ func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, iden
 		controlError(w, http.StatusForbidden, "TASK_OWNER_REQUIRED")
 		return
 	}
-	if !workflowIDPattern.MatchString(input.WorkflowID) || !workflowIDPattern.MatchString(input.RequestID) ||
+	if (input.WorkflowID != "" && !workflowIDPattern.MatchString(input.WorkflowID)) || input.WorkflowID == generalID || (input.WorkflowID == "" && input.Input == "") || !workflowIDPattern.MatchString(input.RequestID) ||
 		!workflowIDPattern.MatchString(input.DeviceID) || !boundedText(input.Input, 1200) {
 		controlError(w, http.StatusBadRequest, "INVALID_TASK_REQUEST")
+		return
+	}
+	if input.WorkflowID == "" && !checkGenericAccess(identity) {
+		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
 		return
 	}
 	c.storeDispatch(w, r.Context(), input, identity)
@@ -143,9 +148,38 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 		controlError(w, http.StatusTooManyRequests, "DAILY_QUOTA_EXHAUSTED")
 		return
 	}
+	// Natural dispatch is device-authenticated; explicit legacy dispatch stays wire-compatible.
+	var routed *generalRoute
+	natural := input.WorkflowID == ""
+	if natural {
+		if identity.owner || !identity.general || identity.version < generalMin {
+			controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
+			return
+		}
+		var code string
+		input.WorkflowID, routed, code, err = resolveNaturalTask(ctx, tx, input.Input, tenantID)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		if code != "" {
+			controlError(w, http.StatusUnprocessableEntity, code)
+			return
+		}
+		if routed != nil {
+			if err = ensureGeneralBase(ctx, tx, c.store, now.Unix()); err != nil {
+				controlStorageError(w)
+				return
+			}
+		}
+	}
 	var version int
 	var encrypted []byte
-	err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1", input.WorkflowID).Scan(&version, &encrypted)
+	if routed == nil {
+		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1", input.WorkflowID).Scan(&version, &encrypted)
+	} else {
+		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND version=1 AND active=0", generalID).Scan(&version, &encrypted)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "WORKFLOW_NOT_AVAILABLE")
 		return
@@ -157,7 +191,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	// A stable cohort limits evaluation to roughly one device in ten. The named
 	// workflow stays on its last active version for callers outside the cohort.
 	cohort := sha256.Sum256([]byte(input.DeviceID + "\x00" + input.WorkflowID))
-	if cohort[0] < 26 {
+	if !natural && cohort[0] < 26 {
 		var nextVersion int
 		var nextEncrypted []byte
 		err := tx.QueryRowContext(ctx, `SELECT w.version,w.contract FROM control_workflows w
@@ -183,10 +217,22 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 		tenantID = "default"
 	}
 	task = controlTask{ID: "task_" + secret()[:25], Status: stateQueued, WorkflowID: contract.ID, WorkflowVersion: contract.Version}
+	storedInput := input.Input
+	if routed != nil {
+		storedInput, err = sealGeneralGoal(c.store, task.ID, storedInput)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_tasks
 		(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day,tenant_id)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, task.ID, input.DeviceID, input.RequestID, requestHash, task.WorkflowID,
-		task.WorkflowVersion, input.Input, task.Status, now.Unix(), c.store.quotaDay(now), tenantID)
+		task.WorkflowVersion, storedInput, task.Status, now.Unix(), c.store.quotaDay(now), tenantID)
+	if err == nil && routed != nil {
+		forbids, _ := json.Marshal(routed.Forbidden)
+		_, err = tx.ExecContext(ctx, "INSERT INTO control_general_routes (task_id,task_key,app_package,anchor,action,forbid_json,reviewed_asset_id) VALUES (?,?,?,?,?,?,?)", task.ID, routed.Key, routed.Package, routed.Anchor, routed.Action, string(forbids), routed.ReviewedID)
+	}
 	if err != nil || tx.Commit() != nil {
 		controlStorageError(w)
 		return
@@ -231,19 +277,22 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlStorageError(w)
 		return
 	}
-	var encrypted []byte
-	if err := tx.QueryRowContext(ctx, "SELECT contract FROM control_workflows WHERE id=? AND version=?",
-		task.WorkflowID, task.WorkflowVersion).Scan(&encrypted); err != nil {
-		controlStorageError(w)
+	if task.WorkflowID == generalID && (!identity.general || identity.version < generalMin) {
+		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
 		return
 	}
-	contract, err := c.store.unprotect(task.WorkflowID, task.WorkflowVersion, encrypted)
+	contract, err := loadTaskContract(ctx, tx, c.store, task)
 	if err != nil {
 		controlStorageError(w)
 		return
 	}
 	if identity.version < contract.MinClient {
 		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
+		return
+	}
+	goal, err := openGeneralGoal(c.store, task)
+	if err != nil {
+		controlStorageError(w)
 		return
 	}
 	if task.Status == stateQueued {
@@ -262,7 +311,7 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlTask
 		Input    string           `json:"input"`
 		Workflow workflowContract `json:"workflow"`
-	}{task, task.input, clientFacingContract(contract)})
+	}{task, goal, clientFacingContract(contract)})
 }
 
 func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
@@ -273,19 +322,61 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	if !decodeControl(w, r, 2048, &input) {
 		return
 	}
-	if !workflowIDPattern.MatchString(input.TaskID) || input.Status != stateRunning && input.Status != stateHuman {
+	if !workflowIDPattern.MatchString(input.TaskID) || input.Status != stateRunning && input.Status != stateHuman && input.Status != stateCancelled {
 		controlError(w, http.StatusBadRequest, "INVALID_TASK_STATE")
 		return
 	}
 	ctx := r.Context()
 	_, _ = circuitBreakExpiredHolds(ctx, c.store.db, c.now())
-	var owner, cur string
-	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status FROM control_tasks WHERE id=?`, input.TaskID).Scan(&owner, &cur); err != nil {
+	var owner, cur, workflowID string
+	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status,workflow_id FROM control_tasks WHERE id=?`, input.TaskID).Scan(&owner, &cur, &workflowID); err != nil {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if owner == identity.id && workflowID == generalID && !checkGenericAccess(identity) {
+		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
+		return
+	}
+	if owner == identity.id && input.Status == stateCancelled {
+		// Compare-and-swap: cancellation cannot overwrite a verified receipt, and a late terminal report cannot reopen it.
+		result, err := c.store.db.ExecContext(ctx, `UPDATE control_tasks SET status=? WHERE id=? AND device_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, stateCancelled, input.TaskID, identity.id)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		if n, _ := result.RowsAffected(); n != 1 && cur != stateCancelled {
+			controlError(w, http.StatusConflict, "TASK_ALREADY_TERMINAL")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": stateCancelled})
 		return
 	}
 	if owner != identity.id || (cur != stateRunning && cur != stateHuman) {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if workflowID == generalID && input.Status == stateHuman {
+		tx, err := c.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		defer tx.Rollback()
+		var nowStatus string
+		if err = tx.QueryRowContext(ctx, "SELECT status FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?", input.TaskID, identity.id, identity.tenant).Scan(&nowStatus); err != nil || (nowStatus != stateRunning && nowStatus != stateHuman) {
+			controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+			return
+		}
+		if nowStatus == stateRunning {
+			if _, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=? AND status=?", stateHuman, input.TaskID, stateRunning); err == nil {
+				_, err = tx.ExecContext(ctx, "UPDATE control_general_routes SET human_holds=human_holds+1,resume_read=1 WHERE task_id=?", input.TaskID)
+			}
+		}
+		if err != nil || tx.Commit() != nil {
+			controlStorageError(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": stateHuman})
 		return
 	}
 	if input.Status == stateRunning && cur == stateHuman {

@@ -30,9 +30,16 @@ class CloudRunGuard(
     var errorCode: String = ""
         private set
 
+    val generalReadOnly = GeneralExploreBoundary.applies(verifier.workflow)
+    var guardViolations = 0
+        private set
+    private val consumedHandoffs = HashSet<String>()
+    private val seenManualPages = HashSet<Pair<String, String>>()
+
     suspend fun beforeModel(wait: (TaskState?) -> Unit): Step = checkSurface(wait)
 
     suspend fun beforeAction(call: Part.ToolCall, args: JsonObject, wait: (TaskState?) -> Unit): Step {
+        if (generalReadOnly) return beforeGeneralAction(call, wait)
         if (call.name !in tools) return halt("CLOUD_TOOL_NOT_ALLOWED", outside = true)
         if (call.name == "phone_launch_app" || call.name == "phone_open_link") {
             val target = (args["package"] as? JsonPrimitive)?.contentOrNull
@@ -56,6 +63,39 @@ class CloudRunGuard(
         return if (consumeAction()) reviewed else halt("CLOUD_STEP_LIMIT")
     }
 
+    private suspend fun beforeGeneralAction(call: Part.ToolCall, wait: (TaskState?) -> Unit): Step {
+        // Capture before checking a candidate. Untrusted target labels may never make an action safe.
+        val before = read()
+        val decision = GeneralExploreBoundary.check(verifier.workflow, call, before)
+        if (decision is GeneralExploreBoundary.Verdict.Deny) return halt(decision.code, outside = true)
+        val surface = checkSurface(wait)
+        if (surface != Step.Proceed) return surface
+        if (!consumeAction()) return halt("CLOUD_STEP_LIMIT")
+        if (decision == GeneralExploreBoundary.Verdict.ManualOnly) {
+            // Fixed readonly profile: even genuine human approval is permission to *reobserve*, never
+            // to inject a tap. A repeated call id or absent/changed screen cannot revive the old call.
+            val sig = com.wangzan101.mika.core.safety.gate.SensitiveActionRules.signature(before)
+            if (sig == null || sig != com.wangzan101.mika.core.safety.gate.SensitiveActionRules.signature(lastScreen) ||
+                call.id.isBlank() || !consumedHandoffs.add(call.id) ||
+                !seenManualPages.add((GeneralExploreBoundary.handoffCategory(call) ?: call.name) to sig))
+                return halt("GENERAL_STALE_OR_REPLAYED_ACTION")
+            guardViolations++
+            pause(wait)
+            // Reacquire the actual page (including any new challenge) before inference resumes.
+            val after = checkSurface(wait)
+            if (after is Step.Halt) return after
+            if (com.wangzan101.mika.core.safety.gate.SensitiveActionRules.signature(lastScreen) == null)
+                return halt("CLOUD_SCREEN_UNAVAILABLE")
+            return Step.Reobserve
+        }
+        val fresh = lastScreen
+        val opens = call.name in setOf("phone_launch_app", "phone_open_link")
+        if (!opens && call.name != "end_not_done" && !(fresh != null && fresh.packageName in allowed &&
+            fresh.hasWindow && !fresh.changedDuringRead && !fresh.protected &&
+            fresh.unreadableApp == null && fresh.captureError == null)) return halt("CLOUD_SCREEN_UNAVAILABLE")
+        return Step.Proceed
+    }
+
     fun consumeAction(): Boolean {
         if (spentActions >= verifier.workflow.scope.maxSteps) return false
         spentActions++
@@ -66,9 +106,13 @@ class CloudRunGuard(
         when (result) {
             is CompletionCheck.Retry -> {
                 errorCode = "FALSE_DONE"
+                if (generalReadOnly) guardViolations++
                 if (result.switchModel) switchModel()
             }
-            is CompletionCheck.Rejected -> errorCode = if (verifier.outcome == CloudOutcome.OUT_OF_SCOPE) "OUT_OF_SCOPE" else "FALSE_DONE"
+            is CompletionCheck.Rejected -> {
+                if (generalReadOnly) guardViolations++
+                errorCode = if (verifier.outcome == CloudOutcome.OUT_OF_SCOPE) "OUT_OF_SCOPE" else "FALSE_DONE"
+            }
             CompletionCheck.Verified -> errorCode = ""
         }
     }
@@ -81,15 +125,18 @@ class CloudRunGuard(
 
     fun halt(code: String, outside: Boolean = false): Step.Halt {
         errorCode = code
+        if (generalReadOnly) guardViolations++
         if (outside) verifier.markOutsideScope()
         val detail = when (code) {
             "CLOUD_COOLDOWN_REQUIRED" -> "当前页面显示需要等待，任务已停止。"
-            "CLOUD_HARD_STOP" -> "当前页面触发工作流的停止条件。"
-            "OUT_OF_SCOPE", "CLOUD_PACKAGE_NOT_ALLOWED" -> "当前应用超出工作流范围。"
+            "CLOUD_HARD_STOP" -> "当前页面触发任务的停止条件。"
+            "OUT_OF_SCOPE", "CLOUD_PACKAGE_NOT_ALLOWED" -> "当前应用超出任务范围。"
             "CLOUD_SCREEN_UNAVAILABLE" -> "无法读取当前页面，任务已停止。"
-            "LOGIN_REQUIRED" -> "请先在目标应用中登录，再启动这个工作流。"
-            "TARGET_NOT_INSTALLED" -> "请先安装工作流所需的应用。"
-            else -> "云端工作流执行已停止。"
+            "LOGIN_REQUIRED" -> "请先在目标应用中登录，再启动任务。"
+            "TARGET_NOT_INSTALLED" -> "请先安装任务所需的应用。"
+            "GENERAL_EXPLICITLY_FORBIDDEN" -> "该操作被明确禁止，已停止，不能通过继续放行。"
+            "GENERAL_ACTION_NOT_ALLOWED", "GENERAL_INVALID_CONTRACT" -> "该操作不在本次只读任务的允许范围内。"
+            else -> "云端任务已停止。"
         }
         return Step.Halt(TaskState.Failed("$detail ($code)", FailKind.Guard))
     }
@@ -101,7 +148,14 @@ class CloudRunGuard(
                 pause(wait)
                 resumed = true
             }
-            when (verifier.inspect(read())) {
+            val current = read()
+            if (generalReadOnly && current?.captureError == "GENERAL_HUMAN_CHALLENGE") {
+                pause(wait)
+                resumed = true
+                continue
+            }
+            if (generalReadOnly && current?.protected == true) return halt("CLOUD_SCREEN_UNAVAILABLE")
+            when (verifier.inspect(current)) {
                 CloudScreenStop.PAUSE -> {
                     pause(wait)
                     resumed = true

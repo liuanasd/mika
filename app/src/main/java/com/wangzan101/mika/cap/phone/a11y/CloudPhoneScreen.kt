@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.core.agent.AppIntentRouter
 import com.wangzan101.mika.core.cloud.CloudIntentLanding
+import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.cloud.CloudIntentWindow
 import com.wangzan101.mika.core.device.access.AppAccessPolicy
 import com.wangzan101.mika.core.screen.uistate.ActionResult
@@ -38,6 +39,7 @@ internal class CloudPhoneScreen(
     override val appAccess: AppAccessPolicy,
     private val completionPackage: String,
     private val completionResourceIds: Set<String>,
+    private val generalSettingsIntents: Set<String>? = null,
 ) : ScreenPort {
     private val service get() = ScreenAccessibility.instance.value
     override val screenMode = "main"
@@ -49,7 +51,9 @@ internal class CloudPhoneScreen(
 
     fun foregroundPackage(): String? = windows().firstOrNull()?.root?.packageName?.toString()
 
-    private fun allowedPackage(pkg: String?) = pkg != null && pkg != context.packageName && pkg in allowed && appAccess.current().denial(pkg) == null
+    private val general get() = generalSettingsIntents != null
+    private fun allowedPackage(pkg: String?) = pkg != null && pkg != context.packageName && pkg in allowed &&
+        (!general || pkg == GeneralExploreBoundary.SETTINGS) && appAccess.current().denial(pkg) == null
 
     override suspend fun snapshot(): ScreenSnapshot = read(register = true)
     override suspend fun peek(): ScreenSnapshot = read(register = false)
@@ -69,10 +73,24 @@ internal class CloudPhoneScreen(
         }
         val result = ScreenReader.read(listOf(win), width, height)
         val stable = result.topPackage == pkg && generation == ScreenAccessibility.windowGeneration()
+        if (general && (result.passwordField || result.texts.any(GeneralExploreBoundary::isChallenge))) {
+            // Detect challenges locally; neither credential values nor challenge content go in model input.
+            offered = null
+            return@withContext ScreenSnapshot(id, pkg, emptyList(), width, height, protected = true,
+                captureError = if (result.passwordField) "GENERAL_PROTECTED" else "GENERAL_HUMAN_CHALLENGE")
+        }
         if (register) offered = if (stable) Frame(id, generation, win.id, result) else null
-        ScreenSnapshot(id, pkg, result.entries.map { entry ->
+        val elements = result.entries.map { entry ->
             entry.element.copy(resourceId = entry.node.viewIdResourceName, className = entry.node.className?.toString())
-        }, width, height, changedDuringRead = !stable, hasWindow = true,
+        }
+        // Navigation uses explicit system intents, never labels or coordinates. Only reviewed
+        // completion resources can contribute screen text. Keep identifiers for structural receipts.
+        val visible = if (!general) elements else if (!stable) emptyList() else elements.asSequence()
+            .filterNot { it.secret || it.editable }
+            .sortedByDescending { it.resourceId in completionResourceIds }
+            .take(48).map { it.copy(name = if (it.resourceId in completionResourceIds) it.name.take(96) else "",
+                placeholder = null) }.toList()
+        ScreenSnapshot(id, pkg, visible, width, height, changedDuringRead = !stable, hasWindow = true,
             unreadableApp = pkg.takeUnless { result.hasAppWindow },
             modelResourceIds = completionResourceIds.takeIf {
                 register && stable && result.hasAppWindow && !result.passwordField && pkg == completionPackage
@@ -82,6 +100,7 @@ internal class CloudPhoneScreen(
     override suspend fun screenshotPng(): ByteArray? = null
 
     override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? {
+        if (general) return null // Also blocks adaptive, implicit and on-demand image paths.
         val frame = offered?.takeIf { it.id == expected.snapshotId && it.generation == ScreenAccessibility.windowGeneration() } ?: return null
         val current = windows().firstOrNull()?.takeIf { it.id == frame.windowId } ?: return null
         if (!allowedPackage(current.root?.packageName?.toString()) || frame.read.passwordField) return null
@@ -118,6 +137,7 @@ internal class CloudPhoneScreen(
     }
 
     override suspend fun tapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (general) return@withContext stale
         val node = selected(ref, snapshotId) ?: return@withContext stale
         // Do not escalate a child's intent to a different clickable ancestor here.
         result(node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -126,6 +146,7 @@ internal class CloudPhoneScreen(
     override suspend fun tapXY(x: Int, y: Int): ActionResult = stale
 
     override suspend fun typeText(ref: String?, snapshotId: String?, text: String): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (general) return@withContext stale
         val node = selected(ref, snapshotId) ?: return@withContext stale
         if (!node.isEditable || node.isPassword || text.length > 400) return@withContext stale
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
@@ -135,22 +156,28 @@ internal class CloudPhoneScreen(
     override suspend fun clearText(ref: String?, snapshotId: String?): ActionResult = typeText(ref, snapshotId, "")
 
     override suspend fun scroll(ref: String?, snapshotId: String?, down: Boolean): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (general && (ref != null || snapshotId != null)) return@withContext stale
         val target = ref ?: offered?.read?.entries?.firstOrNull { it.element.scrollable }?.element?.ref ?: return@withContext stale
         val node = selected(target, snapshotId) ?: return@withContext stale
+        if (general && (node.isEditable || node.isPassword ||
+                node.className?.toString()?.substringAfterLast('.') !in GENERAL_SCROLL_CONTAINERS)) return@withContext stale
         result(node.isScrollable && node.performAction(if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
     }
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (general) return@withContext stale
         if (!allowedPackage(foregroundPackage())) return@withContext stale
         val path = Path().apply { moveTo(x1.toFloat(), y1.toFloat()); lineTo(x2.toFloat(), y2.toFloat()) }
         result(service?.gesture(Display.DEFAULT_DISPLAY, path, durationMs.coerceIn(180, 800)) == true)
     }
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (general) return@withContext stale
         result(allowedPackage(foregroundPackage()) && service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) == true)
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (general) return@withContext stale
         if (Build.VERSION.SDK_INT < 30 || keyCode != KeyEvent.KEYCODE_ENTER) return@withContext stale
         val node = selected(null, null)?.takeIf { it.isEditable && !it.isPassword } ?: return@withContext stale
         result(node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
@@ -164,6 +191,8 @@ internal class CloudPhoneScreen(
     }
 
     override suspend fun openLink(action: String?, uri: String?, packageName: String?): ActionResult = withContext(Dispatchers.Main.immediate) {
+        if (general && (action !in generalSettingsIntents.orEmpty() || action !in GeneralExploreBoundary.readActions))
+            return@withContext stale
         if (action == null || action !in AppIntentRouter.ALLOWED_ACTIONS || !action.startsWith("android.settings.") ||
             uri != null || packageName == null || !allowedPackage(packageName)) return@withContext stale
         val intent = Intent(action).setPackage(packageName)
@@ -264,6 +293,7 @@ internal class CloudPhoneScreen(
     private fun result(delivered: Boolean) = if (delivered) ActionResult.Ok() else unavailable
 
     private companion object {
+        val GENERAL_SCROLL_CONTAINERS = setOf("RecyclerView", "ListView", "ScrollView", "NestedScrollView")
         val stale = ActionResult.Failed("CLOUD_STALE_OR_PROHIBITED_TARGET")
         val unavailable = ActionResult.Failed("CLOUD_ACTION_UNAVAILABLE")
     }

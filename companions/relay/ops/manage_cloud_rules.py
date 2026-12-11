@@ -14,7 +14,7 @@ KEYS = {'completion_specs': SCOPE,
         'exception_playbooks': SCOPE + ('exception_type',),
         'golden_trajectories': SCOPE}
 
-def change(path, kind, command, rule_id=None, target=None, scope=None, version=None, force=False):
+def change(path, kind, command, rule_id=None, target=None, scope=None, version=None, force=False, tenant=None, task_key=None):
     path = path.resolve(strict=True)
     if not path.is_file():
         raise ValueError('not a database file')
@@ -30,7 +30,16 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
         db.execute('PRAGMA synchronous=NORMAL')
         db.execute('PRAGMA temp_store=MEMORY')
         db.execute('BEGIN IMMEDIATE')
-        where = ' AND '.join(k+'=?' for k in keys)
+        cols = {row['name'] for row in db.execute('PRAGMA table_info('+kind+')')}
+        scope_keys = tuple(keys)
+        # Never retire active rules from another tenant/intent as a side
+        # effect of reviewing one sourced row. Older pre-tenant schemas keep
+        # their previous scope. A rollback of a generic MUST name the scope.
+        if 'tenant_id' in cols:
+            scope_keys += ('tenant_id',)
+        if 'task_key' in cols:
+            scope_keys += ('task_key',)
+        where = ' AND '.join(k+'=?' for k in scope_keys)
         if command == 'promote':
             rec = db.execute(f'SELECT * FROM {kind} WHERE id=?', (rule_id,)).fetchone()
             if rec is None:
@@ -47,12 +56,22 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
                 if target == 'active' and rec['status'] == 'candidate' and not force:
                     raise ValueError('candidate cannot promote to active without canary; pass --force to override')
                 raise ValueError('invalid source rule or status')
-            scope = tuple(rec[k] for k in keys)
+            scope = tuple(rec[k] for k in scope_keys)
+            if rec['workflow_id']=='general_explore' and (
+                    kind!='golden_trajectories' or not rec['tenant_id'] or rec['tenant_id']=='global'
+                    or not rec['task_key'] or not rec['page_anchor'].startswith(rec['app_package']+':id/')):
+                raise ValueError('general approval requires a tenant-scoped real page anchor and task key')
         else:
             if len(scope) != len(keys) or any(not value for value in scope):
                 raise ValueError('supply every logical scope field')
+            if scope[0]=='general_explore' and (not tenant or tenant=='global' or not task_key):
+                raise ValueError('generic rollback requires --tenant and --task-key')
             if len(scope) == 4 and not scope[3]:
                 raise ValueError('supply rule key')
+            if 'tenant_id' in cols:
+                scope += (tenant or 'global',)
+            if 'task_key' in cols:
+                scope += (task_key or '',)
             rec = db.execute(f'SELECT * FROM {kind} WHERE {where} AND version=?',
                              (*scope, version)).fetchone()
             if rec is None or rec['status'] not in {'active', 'deprecated'}:
@@ -85,6 +104,8 @@ def main():
                          help='allow candidate->active skip of canary (manual only)')
     rewind = subs.add_parser('rollback')
     rewind.add_argument('--workflow', required=True)
+    rewind.add_argument('--tenant', help='required for generic workflows; default global for legacy assets')
+    rewind.add_argument('--task-key', help='exact generic intent key')
     rewind.add_argument('--app-package', required=True)
     rewind.add_argument('--page-anchor', required=True)
     rewind.add_argument('--rule-key', help='error_code or exception_type for those tables')
@@ -97,7 +118,7 @@ def main():
             if bool(a.rule_key) != (len(KEYS[a.table]) == 4) or a.version < 1:
                 raise ValueError('invalid scope key or version')
             scope = (a.workflow,a.app_package,a.page_anchor) + ((a.rule_key,) if a.rule_key else ())
-            result = change(a.db, a.table, a.command, scope=scope, version=a.version)
+            result = change(a.db, a.table, a.command, scope=scope, version=a.version, tenant=a.tenant, task_key=a.task_key)
         print(json.dumps(result, sort_keys=True))
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.exit(1, 'operation refused: '+str(exc)+'\n')

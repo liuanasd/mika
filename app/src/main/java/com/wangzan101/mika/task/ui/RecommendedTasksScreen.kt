@@ -92,9 +92,6 @@ fun RecommendedTasksScreen(store: RecommendedTaskStore, onBack: () -> Unit, onPi
         onOpenChecklists?.let { open ->
             ListRow(MikaIcons.ListChecks, stringResource(R.string.checklists_title), first = true, onClick = open)
         }
-        onOpenWorkflows?.let { open ->
-            ListRow(MikaIcons.Route, stringResource(R.string.workflows_title), first = false, onClick = open)
-        }
         if (unreadable) {
             FooterNote(stringResource(R.string.recommendations_unreadable), color = c.bad)
             if (resetError) FooterNote(stringResource(R.string.recommendations_save_failed), color = c.bad)

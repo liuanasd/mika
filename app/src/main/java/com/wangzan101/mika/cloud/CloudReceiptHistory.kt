@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cloud
 
 import com.wangzan101.mika.core.cloud.CloudTaskReceipt
+import com.wangzan101.mika.core.cloud.CloudUserRating
 import com.wangzan101.mika.core.cloud.CloudWorkflow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,10 +19,12 @@ internal data class CloudReceiptEntry(
     val receivedAtMs: Long,
     val checkedAtMs: Long,
     val refreshUnavailable: Boolean = false,
+    val userFeedback: String? = null,
 ) {
     val inProgress: Boolean get() = status in setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN")
     fun valid() = CloudTaskReceipt(taskId, workflowId, workflowVersion, status).isValid() &&
-        receivedAtMs > 0 && checkedAtMs >= receivedAtMs
+        receivedAtMs > 0 && checkedAtMs >= receivedAtMs &&
+        (userFeedback == null || CloudUserRating.entries.any { it.wireValue == userFeedback })
 }
 
 /** Scoped to a backend-authenticated device identity. Nothing in here accepts a goal, model prompt, screenshot or credential. */
@@ -63,7 +66,7 @@ internal class CloudReceiptHistory(
                 (old.status != "QUEUED" && data.status == "QUEUED"))) return
         val observed = observedAtMs.coerceAtLeast(1)
         val entry = CloudReceiptEntry(data.taskId, data.workflowId, data.workflowVersion, data.status,
-            old?.receivedAtMs ?: observed, observed)
+            old?.receivedAtMs ?: observed, observed, userFeedback = old?.userFeedback)
         replace(entry)
     }
 
@@ -71,6 +74,13 @@ internal class CloudReceiptHistory(
         if (device == null || device != owner) return
         val old = current.value.firstOrNull { it.taskId == taskId } ?: return
         if (old.inProgress && !old.refreshUnavailable && old.checkedAtMs <= attemptedAt) replace(old.copy(refreshUnavailable = true))
+    }
+
+    /** Called only after the server acknowledges this exact device, task and subjective rating. */
+    @Synchronized fun rated(device: String?, taskId: String, rating: CloudUserRating) {
+        if (device == null || device != owner) return
+        val old = current.value.firstOrNull { it.taskId == taskId } ?: return
+        if (!old.inProgress) replace(old.copy(userFeedback = rating.wireValue))
     }
 
     private fun replace(entry: CloudReceiptEntry) {

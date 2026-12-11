@@ -765,7 +765,7 @@ class TaskRun(
         noticeTainted = NoticeTurn.tainted(priorTurns)
         phone = null
         val app = service.application as MikaApp
-        val cloud = app.cloud.accept(startReservationId)?.let { TaskRunCloud(app.cloud, it) }
+        val cloud = app.cloud.accept(startReservationId, key)?.let { TaskRunCloud(app.cloud, it) }
         var cloudEnd: TaskState? = null
         val a = RunAssembly(
             traces = app.detailedTraces,
@@ -803,7 +803,7 @@ class TaskRun(
                 }.getOrDefault(null to null)
             }
             // 全部交给云端：没有绑定云端任务时直接失败结束，不退回手机本地配置的模型。
-            if (cloud == null) return TaskState.Failed("这次任务没有绑定云端工作流，已停止，不会改用本地模型。", FailKind.Environment)
+            if (cloud == null) return TaskState.Failed("未连接到本次云端任务，已停止，不会改用本地模型。", FailKind.Environment)
             val m = if (cloud != null) assembleCloudModels(cloud) else {
                 val snapshot = env.modelSnapshot(service, session, choice, effort).also { modelSnapshot = it }
                 assembleModels(snapshot) ?: return TaskState.Failed(tr(R.string.fail_no_main_model), FailKind.Environment)

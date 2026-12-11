@@ -13,16 +13,20 @@ import (
 )
 
 type optimizationCandidate struct {
-	ID         string   `json:"candidate_id"`
-	Workflow   string   `json:"workflow_id"`
-	Version    int      `json:"base_version"`
-	Kind       string   `json:"kind"`
-	Package    string   `json:"package_name"`
-	AppVersion string   `json:"target_app_version"`
-	Code       string   `json:"error_code"`
-	Hint       string   `json:"hint"`
-	Anchors    []string `json:"anchor_ids,omitempty"`
-	Status     string   `json:"status"`
+	ID            string   `json:"candidate_id"`
+	TaskKey       string   `json:"task_key,omitempty"`
+	Tenant        string   `json:"tenant_id,omitempty"`
+	PageAnchor    string   `json:"page_anchor,omitempty"`
+	ObservedTools []string `json:"observed_tools,omitempty"`
+	Workflow      string   `json:"workflow_id"`
+	Version       int      `json:"base_version"`
+	Kind          string   `json:"kind"`
+	Package       string   `json:"package_name"`
+	AppVersion    string   `json:"target_app_version"`
+	Code          string   `json:"error_code"`
+	Hint          string   `json:"hint"`
+	Anchors       []string `json:"anchor_ids,omitempty"`
+	Status        string   `json:"status"`
 }
 
 func (c *controlPlane) runWorker(ctx context.Context) {
@@ -65,6 +69,9 @@ func (c *controlPlane) optimizeNext(ctx context.Context) error {
 	var report feedbackReport
 	if err = json.Unmarshal([]byte(raw), &report); err != nil {
 		return err
+	}
+	if workflowID == "general_explore" {
+		return c.optimizeGeneralFeedback(ctx, taskID, version, attempts, report)
 	}
 	contract, err := c.store.workflow(ctx, workflowID, version)
 	if err != nil {
@@ -134,7 +141,12 @@ func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workf
 	if json.Unmarshal([]byte(answer), &proposal) != nil || !validCandidateHint(proposal.Hint) || len(proposal.Anchors) > len(report.Checkpoints) {
 		return candidate, errors.New("invalid optimization candidate")
 	}
-	if kind == "trajectory_fragment" {
+	if kind == "trajectory_fragment" || kind == "workflow_proposal" {
+		if kind == "workflow_proposal" && len(proposal.Anchors) == 0 {
+			// Structural anchors come from the signed client's verified observation,
+			// not invented by the planner. A planner can omit but not manufacture them.
+			proposal.Anchors = report.Checkpoints
+		}
 		if len(proposal.Anchors) == 0 {
 			return candidate, errors.New("verified trajectory candidate must have anchors")
 		}
@@ -152,6 +164,11 @@ func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workf
 }
 
 func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candidate optimizationCandidate) error {
+	if candidate.Workflow == "general_explore" {
+		if !validTenantID(candidate.Tenant) || !validGeneralKey(candidate.TaskKey) || strings.HasPrefix(taskID, "run:") {
+			return errors.New("general candidate has no verified task scope")
+		}
+	}
 	payload, err := json.Marshal(candidate)
 	if err != nil {
 		return err
@@ -163,9 +180,18 @@ func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candi
 		return err
 	}
 	defer tx.Rollback()
+	if candidate.Workflow == "general_explore" {
+		validNow, e := c.generalCandidateCurrent(ctx, tx, taskID, candidate)
+		if e != nil {
+			return e
+		}
+		if !validNow {
+			return nil
+		} // rating changed during planner call: reclassify next iteration
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_candidates
-		(id,workflow_id,base_version,kind,payload,signature,status,created_at,source_task) VALUES(?,?,?,?,?,?,'candidate',?,?)`,
-		candidate.ID, candidate.Workflow, candidate.Version, candidate.Kind, string(payload), signature, c.now().Unix(), taskID); err != nil {
+		(id,workflow_id,base_version,kind,payload,signature,status,created_at,source_task,tenant_id,task_key,app_package,page_anchor) VALUES(?,?,?,?,?,?,'candidate',?,?,?,?,?,?)`,
+		candidate.ID, candidate.Workflow, candidate.Version, candidate.Kind, string(payload), signature, c.now().Unix(), taskID, candidate.Tenant, candidate.TaskKey, candidate.Package, candidate.PageAnchor); err != nil {
 		return err
 	}
 	var storedID string
@@ -205,6 +231,11 @@ func (c *controlPlane) startCanary(ctx context.Context, id string) error {
 	var candidate optimizationCandidate
 	if err := json.Unmarshal([]byte(raw), &candidate); err != nil {
 		return err
+	}
+	// The legacy endpoint republishes a contract for every tenant. Per-intent
+	// proposal/avoidance candidates must never be published through that path.
+	if candidate.Workflow == "general_explore" {
+		return errStaleCandidate
 	}
 	var version int
 	var encrypted []byte

@@ -141,7 +141,7 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
 internal fun cloudHandoffReason(code: String): String = when (code) {
     "DAILY_QUOTA_EXHAUSTED", "QUOTA_EXCEEDED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
-    "NO_CLOUD_WORKFLOW" -> "云端当前没有可用工作流，这次任务没有开始。"
+    "NO_CLOUD_WORKFLOW", "GOAL_SCOPE_UNSUPPORTED" -> "当前不能安全执行这项需求。请具体说明想查询的应用和内容。"
     "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，这次任务没有开始。"
     else -> "没能交给云端（$code），这次任务没有开始。"
 }

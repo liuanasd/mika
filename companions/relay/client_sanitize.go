@@ -8,6 +8,7 @@ const cloudManagedPrompt = "CLOUD_MANAGED"
 // Real prompt, L2 rules, and upstream model names stay cloud-only.
 func clientFacingContract(c workflowContract) workflowContract {
 	out := c
+	out.IntentAliases = nil
 	out.Prompt = cloudManagedPrompt
 	out.L2Rules = []l2Rule{}
 	out.Models = modelRoles{

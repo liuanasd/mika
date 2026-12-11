@@ -26,15 +26,18 @@ type scopeBoundary struct {
 }
 
 type workflowContract struct {
-	ID         string            `json:"workflow_id"`
-	Version    int               `json:"version"`
-	MinClient  int               `json:"min_client_version"`
-	Prompt     string            `json:"system_prompt"`
-	Models     modelRoles        `json:"model_roles"`
-	Scope      scopeBoundary     `json:"scope_boundary"`
-	AppIntents []json.RawMessage `json:"app_intents"`
-	L2Rules    []l2Rule          `json:"l2_rules"`
-	Pre        struct {
+	TaskKey         string            `json:"-"`
+	ExecutionPolicy *generalPolicy    `json:"execution_policy,omitempty"`
+	IntentAliases   []string          `json:"intent_aliases,omitempty"` // author-controlled exact natural-intent bindings, stripped from claim
+	ID              string            `json:"workflow_id"`
+	Version         int               `json:"version"`
+	MinClient       int               `json:"min_client_version"`
+	Prompt          string            `json:"system_prompt"`
+	Models          modelRoles        `json:"model_roles"`
+	Scope           scopeBoundary     `json:"scope_boundary"`
+	AppIntents      []json.RawMessage `json:"app_intents"`
+	L2Rules         []l2Rule          `json:"l2_rules"`
+	Pre             struct {
 		TargetPackage string   `json:"target_package"`
 		Visible       []string `json:"required_resource_ids"`
 		LoginVisible  []string `json:"login_visible_resource_ids"`
@@ -217,7 +220,7 @@ func (c *controlPlane) publishWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !decodeControl(w, r, 64<<10, &contract) {
 		return
 	}
-	if !validWorkflow(&contract) {
+	if contract.ID == generalID || contract.ExecutionPolicy != nil || !validIntentAliases(contract.IntentAliases) || !validWorkflow(&contract) {
 		controlError(w, http.StatusBadRequest, "INVALID_WORKFLOW_CONTRACT")
 		return
 	}
@@ -260,5 +263,13 @@ func (c *controlPlane) publishWorkflowTx(ctx context.Context, tx *sql.Tx, contra
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_workflows (id,version,contract,active,candidate_id,previous_version,activated_at)
 		VALUES(?,?,?,?,NULLIF(?,''),?,?)`, contract.ID, contract.Version, encrypted, candidateID == "", candidateID, previous, c.now().Unix())
-	return err
+	if err != nil {
+		return err
+	}
+	for _, alias := range contract.IntentAliases {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO control_intent_aliases(workflow_id,version,alias_hash) VALUES(?,?,?)", contract.ID, contract.Version, digest(normalizeAlias(alias))); err != nil {
+			return err
+		}
+	}
+	return nil
 }

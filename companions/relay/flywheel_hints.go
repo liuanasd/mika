@@ -297,6 +297,12 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 	if tenantID == "" {
 		tenantID = "default"
 	}
+	if c.ID == "general_explore" {
+		if !validTenantID(tenantID) || !validGeneralKey(c.TaskKey) || !safeResource(scope.anchor, scope.app) {
+			return "", nil
+		}
+		return generalScopeAdvice(ctx, q, c, scope, tenantID)
+	}
 	args := []any{c.ID, scope.app, scope.anchor, tenantID}
 	tenantClause := `tenant_id IN ('global', ?)`
 	statusFilter := `status='active'`
@@ -434,4 +440,53 @@ func formatGoldenSteps(ids []string) string {
 		return ""
 	}
 	return "步骤顺序：" + strings.Join(steps, " → ")
+}
+
+// Generic proposals are never directly executable. Read only human-approved,
+// tenant/intent/package/page-exact hints and keep their shared 800-rune budget.
+// Unlike legacy workflows there is deliberately NO "global" fallback.
+func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, scope fwScope, tenant string) (string, error) {
+	args := []any{c.ID, tenant, c.TaskKey, scope.app, scope.anchor}
+	var hints []hintLine
+	rows, e := q.QueryContext(ctx, `SELECT id,json_extract(payload,'$.hint') FROM control_candidates
+         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND page_anchor=?
+         AND kind='general_avoidance' AND status='active' AND approved_at IS NOT NULL ORDER BY approved_at DESC,id LIMIT 3`, args...)
+	if e != nil {
+		return "", e
+	}
+	for rows.Next() {
+		var id, v string
+		if e = rows.Scan(&id, &v); e != nil {
+			rows.Close()
+			return "", e
+		}
+		if reviewedHint(v) {
+			hints = append(hints, hintLine{rank: 1, key: id, text: "已审核的同类问题提示：" + v})
+		}
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return "", e
+	}
+	rows, e = q.QueryContext(ctx, `SELECT id,json_extract(trajectory_json,'$.hint') FROM golden_trajectories
+         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND page_anchor=?
+         AND status='active' AND approved_at IS NOT NULL ORDER BY version DESC,id LIMIT 1`, args...)
+	if e != nil {
+		return "", e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, v string
+		if e = rows.Scan(&id, &v); e != nil {
+			return "", e
+		}
+		if reviewedHint(v) {
+			hints = append(hints, hintLine{rank: 2, key: id, text: "已审核的同类成功路径参考：" + v})
+		}
+	}
+	if e = rows.Err(); e != nil {
+		return "", e
+	}
+	return assembleAdvice(scope, hints), nil
 }

@@ -106,7 +106,6 @@ import com.wangzan101.mika.task.ui.SavedChecklistsScreen
 import com.wangzan101.mika.task.ui.TaskFillDialog
 import com.wangzan101.mika.ui.LocalAdaptiveLayout
 import com.wangzan101.mika.voice.ui.voiceDim
-import com.wangzan101.mika.workflow.ui.WorkflowsScreen
 
 /**
  * 对话页:顶栏(左边打开侧栏、中间对话标题和此刻在做什么、右边新对话),对话在顶栏和玻璃输入栏之间滚动。
@@ -169,7 +168,6 @@ fun ChatScreen(
     onNewTaskHome: () -> Unit = {},
 ) {
     val checklistStore = checklists ?: (LocalContext.current.applicationContext as? MikaApp)?.savedChecklists
-    val workflowRuntime = workflows ?: (LocalContext.current.applicationContext as? MikaApp)?.workflows
     val recommendationStore = recommendations
         ?: (LocalContext.current.applicationContext as? MikaApp)?.recommendedTasks
     val appContext = LocalContext.current.applicationContext
@@ -228,7 +226,6 @@ fun ChatScreen(
     var showChecklists by remember(ui.conversationId) { mutableStateOf(false) }
     var checklistIncoming by remember(ui.conversationId) { mutableStateOf<ChecklistSource?>(null) }
     var pendingChecklistDraft by remember(ui.conversationId) { mutableStateOf<String?>(null) }
-    var showWorkflows by rememberSaveable { mutableStateOf(false) }
     // 面板开着时选照片会把首页的草稿提升成对话(id 从 null 变成新值),所以不跟对话 id 绑;换对话时用户本来就会先关掉
     var showPlus by rememberSaveable { mutableStateOf(false) }
     var showMainModel by rememberSaveable(ui.conversationId) { mutableStateOf(false) }
@@ -419,7 +416,6 @@ fun ChatScreen(
             fillTaskPrompt = null
             pendingChecklistDraft = null
             showChecklists = false
-            showWorkflows = false
             if (menu != null) {
                 lift.snapTo(0f)
                 menu = null
@@ -729,7 +725,7 @@ fun ChatScreen(
                     onOpenTeach(vm.ui.value.input.trim())
                 }) else null,
                 onChecklists = { showPlus = false; showChecklists = true },
-                onWorkflows = { showPlus = false; showWorkflows = true },
+                onWorkflows = {}, // legacy ABI only; no local catalog surface
                 tasks = recommendedTasks,
                 onPickTask = { showPlus = false; pickTask(it) },
                 onPickSkill = { skill ->
@@ -921,19 +917,6 @@ fun ChatScreen(
             } },
             dismissButton = { TextButton({ pendingChecklistDraft = null }) { Text(stringResource(R.string.cancel)) } },
         )
-    }
-    if (showWorkflows && workflowRuntime != null) androidx.compose.ui.window.Dialog(
-        onDismissRequest = { showWorkflows = false },
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
-            WorkflowsScreen(workflowRuntime, onBack = { showWorkflows = false },
-                onOpenConversation = { id -> showWorkflows = false; vm.openWorkflowConversation(id) },
-                onUseResult = { text ->
-                    showWorkflows = false
-                    if (vm.ui.value.input.isEmpty()) vm.input(text) else pendingExample = text
-                })
-        }
     }
     saveTaskPrompt?.let { prompt ->
         recommendationStore?.let { store ->

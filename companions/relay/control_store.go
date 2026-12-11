@@ -67,6 +67,17 @@ CREATE TABLE IF NOT EXISTS control_candidates (
 	payload TEXT NOT NULL, signature TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, source_task TEXT NOT NULL,
 	UNIQUE (source_task, kind)
 );
+CREATE TABLE IF NOT EXISTS control_general_routes (
+ task_id TEXT PRIMARY KEY REFERENCES control_tasks(id), task_key TEXT NOT NULL, app_package TEXT NOT NULL,
+ anchor TEXT NOT NULL, action TEXT NOT NULL, forbid_json TEXT NOT NULL, reviewed_asset_id TEXT NOT NULL DEFAULT '',
+ guard_violations INTEGER NOT NULL DEFAULT 0, human_holds INTEGER NOT NULL DEFAULT 0, resume_read INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS control_general_task_key ON control_general_routes(task_key,app_package,anchor);
+CREATE TABLE IF NOT EXISTS control_intent_aliases (
+ workflow_id TEXT NOT NULL, version INTEGER NOT NULL, alias_hash TEXT NOT NULL,
+ PRIMARY KEY(workflow_id,version,alias_hash), FOREIGN KEY (workflow_id,version) REFERENCES control_workflows(id,version)
+);
+CREATE INDEX IF NOT EXISTS control_intent_alias_hash ON control_intent_aliases(alias_hash);
 CREATE TABLE IF NOT EXISTS control_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `
 
@@ -137,7 +148,7 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err != nil {
 		return fail(err)
 	}
-	if _, err = tx.ExecContext(ctx, controlSchema); err == nil {
+	if _, err = tx.ExecContext(ctx, controlSchema+generalSurfaceSchema); err == nil {
 		_, err = tx.ExecContext(ctx, flywheelSchema)
 	}
 	if err == nil {
@@ -154,6 +165,9 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 		return fail(err)
 	}
 	if err = ensureTenantSchema(ctx, db); err != nil {
+		return fail(err)
+	}
+	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
 		return fail(err)
 	}
 	password := sha256.Sum256([]byte("mika-control-workflows-v1:" + key))

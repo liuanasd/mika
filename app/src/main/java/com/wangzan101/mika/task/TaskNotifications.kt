@@ -103,7 +103,10 @@ internal fun TaskService.progressNotification(run: TaskRun, state: TaskState): N
             b.addAction(action(run, tr(R.string.chat_stop), ACTION_CANCEL, 2))
         }
         else -> {
-            if (state is TaskState.Held && state.reason.resumable) b.addAction(action(run, tr(R.string.chat_continue), ACTION_RESUME, 1))
+            if (state is TaskState.Held && state.reason.resumable) {
+                val wait = (application as com.wangzan101.mika.MikaApp).cloud.heldToken(run.key, state)
+                b.addAction(action(run, tr(R.string.chat_continue), ACTION_RESUME, 1, wait))
+            }
             b.addAction(action(run, tr(R.string.chat_stop), ACTION_CANCEL, 2))
         }
     }
@@ -262,12 +265,17 @@ internal fun TaskService.failureStreak(run: TaskRun, end: TaskState): Int? {
     return streak.takeIf { it >= FAILURE_STREAK_NOTICE }
 }
 
-internal fun TaskService.action(run: TaskRun, title: String, action: String, code: Int): Notification.Action {
+internal fun TaskService.action(run: TaskRun, title: String, action: String, code: Int, waitKey: Int? = null): Notification.Action {
+    val intent = Intent(this, TaskService::class.java).setAction(action).putExtra(EXTRA_RUN, run.key)
+    if (waitKey != null) intent.setData(android.net.Uri.Builder().scheme("mika-resume").authority("held")
+        .appendPath(run.key).appendPath(waitKey.toString()).build()).putExtra(EXTRA_WAIT_KEY, waitKey)
     val pi = PendingIntent.getService(
-        this, code + SLOT_STRIDE * run.slot, Intent(this, TaskService::class.java).setAction(action).putExtra(EXTRA_RUN, run.key),
+        this, code + SLOT_STRIDE * run.slot, intent,
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
-    return Notification.Action.Builder(null, title, pi).build()
+    return Notification.Action.Builder(null, title, pi).apply {
+        if (waitKey != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAuthenticationRequired(true)
+    }.build()
 }
 
 internal fun TaskService.openApp(threadId: String? = null) = openApp(this, threadId)

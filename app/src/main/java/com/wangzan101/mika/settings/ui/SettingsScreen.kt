@@ -108,7 +108,6 @@ import com.wangzan101.mika.task.ui.SavedChecklistsScreen
 import com.wangzan101.mika.ui.openInBrowser
 import com.wangzan101.mika.wechat.ui.WechatEntryStatus
 import com.wangzan101.mika.wechat.ui.WechatSettingsScreen
-import com.wangzan101.mika.workflow.ui.WorkflowsScreen
 
 private const val SHIZUKU_SETUP_GUIDE_URL = "https://shizuku.rikka.app/guide/setup/"
 
@@ -207,7 +206,6 @@ fun SettingsScreen(
     }
     val recommendedTasks = remember { (context.applicationContext as com.wangzan101.mika.MikaApp).recommendedTasks }
     val savedChecklists = remember { (context.applicationContext as com.wangzan101.mika.MikaApp).savedChecklists }
-    val workflows = remember { (context.applicationContext as com.wangzan101.mika.MikaApp).workflows }
     val shellManager = remember { com.wangzan101.mika.cap.phone.PhoneServices.of(context).shellManager }
     val root = remember { shellManager.root }
     val rootState by root.state.collectAsState()
@@ -454,11 +452,10 @@ fun SettingsScreen(
         )
         SettingsPage.AppPace -> AppPaceScreen(operatingPace, flags, onBack = back)
         SettingsPage.Language -> LanguageScreen(language, onLanguage = { AppLanguage.set(context, it) }, onBack = back)
-        SettingsPage.Recommendations -> RecommendedTasksScreen(recommendedTasks, onBack = back,
-            onOpenChecklists = { page = SettingsPage.Checklists },
-            onOpenWorkflows = { page = SettingsPage.Workflows })
+        // A stale saved navigation destination also lands on the ordinary saved commands.
+        SettingsPage.Recommendations, SettingsPage.Workflows -> RecommendedTasksScreen(recommendedTasks, onBack = back,
+            onOpenChecklists = { page = SettingsPage.Checklists })
         SettingsPage.Checklists -> SavedChecklistsScreen(savedChecklists, onBack = back)
-        SettingsPage.Workflows -> WorkflowsScreen(workflows, onBack = back)
         SettingsPage.Capsule -> CapsuleScreen(
             capsuleMode, onMode = {
                 flags.setCapsuleMode(it)

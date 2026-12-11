@@ -303,7 +303,11 @@ class TaskService : Service() {
             ACTION_PAUSE_ALL -> stopForPause()
             ACTION_STOP_CHANNEL_THREAD -> stopChannelThread(intent.getStringExtra(EXTRA_CHANNEL_ID).orEmpty(),
                 intent.getStringExtra(EXTRA_CONVERSATION).orEmpty())
-            ACTION_RESUME -> run?.resume()
+            ACTION_RESUME -> {
+                val expected = waitKeyOf(intent)
+                if (run != null && (application as com.wangzan101.mika.MikaApp).cloud.allowResume(
+                        run.key, intent.hasExtra(EXTRA_RUN), run.state.value, expected)) run.resume()
+            }
             ACTION_TAKE_OVER -> run?.takeOver(waitKeyOf(intent))
             ACTION_HAND_BACK -> run?.handBack(waitKeyOf(intent))
             ACTION_FINISHED_MYSELF -> run?.finishedMyself(waitKeyOf(intent))
@@ -727,6 +731,9 @@ class TaskService : Service() {
 
         /** 用户点了「继续」:被挪走的 App 会被挪回 Mika 的屏幕。 */
         fun resume(context: Context, runKey: String? = null) = send(context, ACTION_RESUME, runKey = runKey)
+
+        fun resumeHeld(context: Context, runKey: String, waitKey: Int) =
+            send(context, ACTION_RESUME, waitKey = waitKey, runKey = runKey)
 
         /** 用户点击顶部白屏提示「切到主屏继续」：若任务仍在运行则原地平滑切到主屏，否则以主屏模式重开该目标。 */
         fun switchActiveRunToMainScreen(context: Context, conversationId: String?, goal: String?) {

@@ -15,6 +15,7 @@ data class CloudFeedback(
     val checkpoints: Set<String> = emptySet(),
     val diagnostics: Map<String, Double> = emptyMap(),
     val actions: List<CloudActionReceipt> = emptyList(),
+    @SerialName("guard_violations") val guardViolations: Int? = null,
 )
 
 @Serializable

@@ -10,14 +10,15 @@ import (
 )
 
 type feedbackReport struct {
-	TaskID      string             `json:"task_id"`
-	Status      string             `json:"status"`
-	Package     string             `json:"package_name"`
-	Version     string             `json:"target_app_version"`
-	Code        string             `json:"error_code"`
-	Checkpoints []string           `json:"checkpoints"`
-	Diagnostics map[string]float64 `json:"diagnostics"`
-	Nodes       []struct {
+	TaskID          string             `json:"task_id"`
+	GuardViolations *int               `json:"guard_violations,omitempty"`
+	Status          string             `json:"status"`
+	Package         string             `json:"package_name"`
+	Version         string             `json:"target_app_version"`
+	Code            string             `json:"error_code"`
+	Checkpoints     []string           `json:"checkpoints"`
+	Diagnostics     map[string]float64 `json:"diagnostics"`
+	Nodes           []struct {
 		Resource string `json:"resource_id"`
 		Class    string `json:"class_name"`
 		Label    string `json:"label,omitempty"`
@@ -55,7 +56,7 @@ func validFeedback(report *feedbackReport) bool {
 	if !workflowIDPattern.MatchString(report.TaskID) ||
 		report.Code != "" && !safeCode(report.Code) || report.Package != "" && !packagePattern.MatchString(report.Package) ||
 		report.Version != "" && !safeVersion(report.Version) || len(report.Checkpoints) > 24 ||
-		len(report.Nodes) > 180 || len(report.Actions) > 100 || len(report.Diagnostics) > 16 {
+		report.GuardViolations != nil && (*report.GuardViolations < 0 || *report.GuardViolations > 100) || len(report.Nodes) > 180 || len(report.Actions) > 100 || len(report.Diagnostics) > 16 {
 		return false
 	}
 	for key, value := range report.Diagnostics {
@@ -120,8 +121,23 @@ func feedbackMatches(report feedbackReport, workflow workflowContract) bool {
 }
 
 func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
-	var report feedbackReport
-	if !decodeControl(w, r, 64<<10, &report) {
+	var wire struct {
+		feedbackReport
+		UserFeedback string `json:"user_feedback,omitempty"`
+	}
+	if !decodeControl(w, r, 64<<10, &wire) {
+		return
+	}
+	report := wire.feedbackReport
+	if wire.UserFeedback != "" {
+		// A rating is a separate, idempotent message. Never accept a terminal
+		// transition, evidence, free text or diagnostics through this path.
+		if report.Status != "" || report.Package != "" || report.Version != "" || report.Code != "" ||
+			report.GuardViolations != nil || report.Nodes != nil || report.Actions != nil || report.Checkpoints != nil || report.Diagnostics != nil {
+			controlError(w, http.StatusBadRequest, "INVALID_USER_FEEDBACK")
+			return
+		}
+		c.userTaskRating(w, r, identity, report.TaskID, wire.UserFeedback)
 		return
 	}
 	if !validFeedback(&report) {
@@ -167,15 +183,15 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 		return
 	}
-	var encrypted []byte
-	if err := tx.QueryRowContext(ctx, "SELECT contract FROM control_workflows WHERE id=? AND version=?",
-		task.WorkflowID, task.WorkflowVersion).Scan(&encrypted); err != nil {
+	workflow, err := loadTaskContract(ctx, tx, c.store, task)
+	if err != nil {
 		controlStorageError(w)
 		return
 	}
-	workflow, err := c.store.unprotect(task.WorkflowID, task.WorkflowVersion, encrypted)
-	if err != nil {
-		controlStorageError(w)
+	// Generic traffic only needs compact structural events. Do not persist
+	// screenshots, labels, tool arguments, or unbounded controls.
+	if workflow.ID == "general_explore" && (len(report.Actions) > 48 || len(report.Nodes) > 80) {
+		controlError(w, http.StatusUnprocessableEntity, "GENERAL_TRACE_TOO_LARGE")
 		return
 	}
 	if !feedbackMatches(report, workflow) {

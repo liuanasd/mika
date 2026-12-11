@@ -10,6 +10,7 @@ import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.core.cloud.CloudApi
+import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.cloud.CloudAssignment
 import com.wangzan101.mika.core.cloud.CloudDevice
 import com.wangzan101.mika.core.cloud.CloudFeedback
@@ -17,7 +18,7 @@ import com.wangzan101.mika.core.cloud.CloudHttpError
 import com.wangzan101.mika.core.cloud.CloudTaskReceipt
 import com.wangzan101.mika.core.cloud.CloudOta
 import com.wangzan101.mika.core.cloud.CloudOutcome
-import com.wangzan101.mika.core.cloud.CloudWorkflow
+import com.wangzan101.mika.core.cloud.CloudUserRating
 import com.wangzan101.mika.core.net.NetProxy
 import com.wangzan101.mika.record.RunUploader
 import com.wangzan101.mika.core.run.ExecutionMode
@@ -40,13 +41,10 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-private const val MAX_CLOUD_INPUT = 1200
-
 internal data class BetaState(
     val device: CloudDevice? = null,
     val ota: CloudOta? = null,
     val debugDirect: Boolean = false,
-    val workflows: List<CloudWorkflow> = emptyList(),
     val error: String? = null,
     val accountVerifiedAtMs: Long? = null,
     val accountReachable: Boolean? = null,
@@ -67,7 +65,16 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val pending = ConcurrentHashMap<String, CloudAssignment>()
     private val takeoverRequested = AtomicBoolean()
-    @Volatile private var activeTaskId: String? = null
+    private data class Active(val taskId: String, val runKey: String, val general: Boolean)
+    private data class Hold(val runKey: String, val state: TaskState.Held, val token: Int, var used: Boolean = false)
+    private var held: Hold? = null
+    private var nextHoldToken = 0
+    @Volatile private var active: Active? = null
+    // A cancellation can race with claim, service startup, or the last local action. Never stop an unrelated run.
+    private val locallyStopped = linkedSetOf<String>()
+    private val submitting = AtomicBoolean()
+    private data class IntentAttempt(val device: String, val digest: String, val id: String)
+    @Volatile private var ambiguousSubmit: IntentAttempt? = null
     private var claimRequestId: String? = null
     private var claimAmbiguousAt = 0L
     private val fingerprints = Regex("[a-f0-9]{64}")
@@ -130,10 +137,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             history.bind(account.id)
             val scope = CloudReceiptHistory.scopeKey(account.id)
             if (prefs.getString("receipt_scope", null) != scope) prefs.edit().putString("receipt_scope", scope).apply()
-            // List metadata carries only IDs and numerical boundaries to the UI. Claim fetches a fresh version.
-            val workflows = api.workflows().map { it.copy(systemPrompt = "", appIntents = emptyList(), rules = emptyList()) }
-            if (deviceToken != identity) return
-            mutable.update { it.copy(device = account, workflows = workflows, error = null,
+            // The handset needs an authenticated account, not a catalog, to submit a natural-language goal.
+            mutable.update { it.copy(device = account, error = null,
                 accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true) }
         } catch (e: CancellationException) {
             throw e
@@ -143,7 +148,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 deviceToken = null
                 prefs.edit().remove("device").remove("receipt_scope").apply()
                 history.bind(null)
-                mutable.update { it.copy(device = null, workflows = emptyList(), error = e.code,
+                mutable.update { it.copy(device = null, error = e.code,
                     accountVerifiedAtMs = null, accountReachable = false) }
             } else mutable.update { it.copy(error = e.code, accountReachable = false) }
         } catch (e: Exception) {
@@ -176,35 +181,71 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
-    /** Returns the dispatch outcome, not the result of a subsequent account/catalog refresh. */
-    suspend fun submit(workflow: String, input: String): String? {
+    /** No first-catalog fallback. On an ambiguous retry, reuse the exact idempotency key, never re-route on the phone. */
+    suspend fun submitIntent(input: String): String? = withContext(Dispatchers.IO) {
+        val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
+        val identity = deviceToken ?: return@withContext "DEVICE_NOT_ACTIVATED"
+        val goal = input.trim()
         val block = when {
+            !CloudApi.validIntent(input) -> "INVALID_GOAL"
             app.teachReady && app.teach.blocksTasks() -> "TEACHING_IN_PROGRESS"
             MikaPause.get(app).paused() -> "MIKA_PAUSED"
             app.taskState.busy.value -> "DEVICE_BUSY"
             !canClaim() -> "DEVICE_NOT_READY"
-            workflow.isBlank() || state.value.workflows.none { it.id == workflow } -> "NO_CLOUD_WORKFLOW"
             else -> null
         }
-        if (block != null) {
-            mutable.update { it.copy(error = block) }
-            return block
-        }
-        return try {
-            val owner = state.value.device?.id
-            val identity = deviceToken
-            api.dispatchReceipt(workflow, input)?.let { if (identity == deviceToken) history.record(owner, it) }
+        if (block != null) return@withContext block
+        if (!submitting.compareAndSet(false, true)) return@withContext "SUBMIT_IN_PROGRESS"
+        try {
+            val digest = MessageDigest.getInstance("SHA-256").digest(goal.toByteArray()).joinToString("") { "%02x".format(it) }
+            val request = ambiguousSubmit?.takeIf { it.device == owner && it.digest == digest }
+                ?: IntentAttempt(owner, digest, CloudApi.newRequestId()).also { ambiguousSubmit = it }
+            val receipt = api.dispatchIntent(goal, request.id)
+            if (identity != deviceToken) return@withContext "DEVICE_NOT_ACTIVATED"
+            if (receipt != null) {
+                history.record(owner, receipt)
+                ambiguousSubmit = null
+            }
             wake.trySend(Unit)
-            // The POST was accepted. Account/catalog readback must not turn it into a failed submission.
             app.appScope.launch(Dispatchers.IO) { refresh() }
-            null
+            if (receipt == null) "RECEIPT_UNAVAILABLE" else null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val error = code(e)
-            mutable.update { it.copy(error = error) }
-            error
+            // A 5xx, cancellation or network drop may occur after acceptance: keep idempotency key.
+            if (e is CloudHttpError && e.status in 400..499 && e.status != 408) ambiguousSubmit = null
+            code(e)
+        } finally { submitting.set(false) }
+    }
+
+    /** Stop the exact device run immediately, including an in-flight claim; do not wait for the network to abort it. */
+    suspend fun stopTask(taskId: String): String? = withContext(Dispatchers.IO) {
+        val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
+        val row = receipts.value.firstOrNull { it.taskId == taskId && it.inProgress } ?: return@withContext "TASK_NOT_ACTIVE"
+        val runKey = synchronized(this@MikaCloudRuntime) {
+            locallyStopped.add(taskId)
+            if (locallyStopped.size > 64) locallyStopped.remove(locallyStopped.first())
+            active?.takeIf { it.taskId == taskId }?.runKey
         }
+        if (runKey != null) TaskService.cancel(app, runKey)
+        try {
+            api.cancelTask(taskId)
+            // A confirmed ID/status response is evidence; a local tap or a timeout is not.
+            history.record(owner, CloudTaskReceipt(row.taskId, row.workflowId, row.workflowVersion, "CANCELLED"))
+            null
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { refreshReceipt(owner, taskId); code(e) }
+    }
+
+    suspend fun rateTask(taskId: String, rating: CloudUserRating): String? = withContext(Dispatchers.IO) {
+        val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
+        if (receipts.value.none { it.taskId == taskId && !it.inProgress }) return@withContext "TASK_NOT_TERMINAL"
+        try {
+            api.rateTask(taskId, rating)
+            history.rated(owner, taskId, rating)
+            null
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { code(e) }
     }
 
     fun setDebugDirect(value: Boolean) {
@@ -218,39 +259,47 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
      * 没有云端派单的发起（界面、后续消息、定时、渠道、电脑连接）不在手机本地执行，改为交给云端派单。
      * 返回 null 表示已交给云端，否则返回错误码。
      */
-    suspend fun handOffToCloud(goal: String): String? = withContext(Dispatchers.IO) {
-        if (deviceToken == null) return@withContext "DEVICE_NOT_ACTIVATED"
-        try {
-            var workflow = state.value.workflows.firstOrNull()?.id
-            if (workflow == null) {
-                workflow = api.workflows().firstOrNull()?.id
-            }
-            if (workflow == null) return@withContext "NO_CLOUD_WORKFLOW"
-            api.dispatch(workflow, goal.take(MAX_CLOUD_INPUT))
-            wake.trySend(Unit)
-            null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            code(e)
-        }
-    }
+    suspend fun handOffToCloud(goal: String): String? = submitIntent(goal)
 
     fun hasAssignment(ticket: String?): Boolean = ticket != null && pending.containsKey(ticket)
 
-    fun accept(ticket: String?): CloudAssignment? = ticket?.let(pending::remove)?.also {
-        takeoverRequested.set(false)
-        activeTaskId = it.taskId
+    @Synchronized fun accept(ticket: String?, runKey: String): CloudAssignment? =
+        ticket?.let(pending::remove)?.takeUnless { it.taskId in locallyStopped }?.also {
+            takeoverRequested.set(false)
+            active = Active(it.taskId, runKey, it.workflow.id == "general_explore")
+            held = null
+        }
+
+    fun taskIdForRun(runKey: String): String? = active?.takeIf { it.runKey == runKey }?.taskId
+
+    /** Bind both notification and screen to the exact local wait shown when their controls were rendered. */
+    @Synchronized fun heldToken(runKey: String, value: TaskState.Held): Int {
+        if (active?.takeIf { it.runKey == runKey }?.general != true) return System.identityHashCode(value) and Int.MAX_VALUE
+        return held?.takeIf { it.runKey == runKey && it.state === value }?.token ?: run {
+            nextHoldToken = if (nextHoldToken == Int.MAX_VALUE) 1 else nextHoldToken + 1
+            held = Hold(runKey, value, nextHoldToken)
+            nextHoldToken
+        }
+    }
+
+    @Synchronized fun allowResume(runKey: String, addressed: Boolean, value: TaskState?, token: Int?): Boolean {
+        val run = active?.takeIf { it.runKey == runKey && it.general }
+        if (run == null) return token == null || value is TaskState.Held && (System.identityHashCode(value) and Int.MAX_VALUE) == token
+        val wait = held ?: return false
+        if (!addressed || run.taskId in locallyStopped || token == null || wait.used || wait.token != token ||
+            wait.runKey != runKey || wait.state !== value || !wait.state.reason.resumable) return false
+        wait.used = true
+        return true
     }
 
     fun requestTakeover() {
-        if (activeTaskId != null) takeoverRequested.set(true)
+        if (active != null) takeoverRequested.set(true)
     }
 
-    fun takePauseRequest(taskId: String) = activeTaskId == taskId && takeoverRequested.getAndSet(false)
+    fun takePauseRequest(taskId: String) = active?.taskId == taskId && takeoverRequested.getAndSet(false)
 
-    fun finishActive(taskId: String) {
-        if (activeTaskId == taskId) activeTaskId = null
+    @Synchronized fun finishActive(taskId: String) {
+        if (active?.taskId == taskId) { active = null; held = null }
     }
 
     fun report(feedback: CloudFeedback) {
@@ -303,7 +352,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             check(canClaim())
             pending[ticket] = claimed
             val conversation = ConversationStore.shared(app).newConversation()
-            val goal = claimed.input.ifBlank { claimed.workflow.id }
+            val goal = claimed.input.ifBlank { "执行已授权任务" }
             withContext(Dispatchers.Main.immediate) {
                 TaskService.startReserved(app, ticket, goal, conversation, ExecutionMode.MainScreen)
             }

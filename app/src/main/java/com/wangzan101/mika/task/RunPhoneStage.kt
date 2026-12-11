@@ -85,6 +85,9 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
         val completion = run.workflow.completion
         com.wangzan101.mika.cap.phone.a11y.CloudPhoneScreen(
             service, run.workflow.scope.allowedPackages, appAccess,
+            // Null is legacy; an empty set means general execution with no approved intents.
+            generalSettingsIntents = if (com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(run.workflow))
+                com.wangzan101.mika.core.cloud.GeneralExploreBoundary.actions(run.workflow) else null,
             completionPackage = completion.postconditions.packageName,
             completionResourceIds = completion.postconditions.requiredResources +
                 completion.checkpoints.map { it.resourceId },

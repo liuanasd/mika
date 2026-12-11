@@ -124,7 +124,7 @@ func (c *controlPlane) distillUpload(ctx context.Context) (bool, error) {
 	}
 	var workflowID string
 	var version int
-	err = c.store.db.QueryRowContext(ctx, "SELECT id,version FROM control_workflows WHERE active=1 ORDER BY activated_at DESC LIMIT 1").Scan(&workflowID, &version)
+	err = c.store.db.QueryRowContext(ctx, "SELECT id,version FROM control_workflows WHERE active=1 AND id!='general_explore' ORDER BY activated_at DESC LIMIT 1").Scan(&workflowID, &version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, setStatus("ineligible")
 	}

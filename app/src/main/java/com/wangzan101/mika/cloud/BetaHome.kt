@@ -57,6 +57,8 @@ import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudOta
 import com.wangzan101.mika.settings.BatteryOptimizationGuide
 import com.wangzan101.mika.settings.OriginOsKeepAliveGuide
+import com.wangzan101.mika.task.ConfirmationNotifier
+import com.wangzan101.mika.task.ConfirmationCopy
 import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.ui.components.PageBackground
 import kotlinx.coroutines.launch
@@ -118,7 +120,7 @@ internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
                         }
                     }, enabled = !pending && invite.isNotBlank()) { Text(if (device == null) "激活设备" else "增加额度") }
                     TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) {
-                        Text(if (device == null) "重新连接" else "刷新额度与工作流")
+                        Text(if (device == null) "重新连接" else "刷新额度")
                     }
                 }
                 BetaPermissions(accessibility != null)
@@ -135,7 +137,10 @@ internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
 internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
     val context = LocalContext.current
     val app = context.applicationContext as MikaApp
-    val runKey = app.taskState.shownRun?.key
+    val shown = app.taskState.shownRun
+    val runKey = shown?.key
+    val scope = rememberCoroutineScope()
+    var stopError by remember(runKey) { mutableStateOf<String?>(null) }
     if (task == TaskState.Idle && !active) return
     BetaCard("任务进度") {
         when (task) {
@@ -147,19 +152,21 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
             is TaskState.Held -> {
                 Text(task.reason.why.ifBlank { "任务已暂停" })
                 if (task.reason.resumable && runKey != null) {
+                    val holdToken = app.cloud.heldToken(runKey, task)
                     Button(onClick = {
                         (context as? Activity)?.moveTaskToBack(true)
-                        TaskService.resume(context, runKey)
+                        TaskService.resumeHeld(context, runKey, holdToken)
                     }) { Text("处理完毕，继续任务") }
                 }
             }
             is TaskState.WaitingTakeover -> {
                 Text(task.message)
                 val takeoverStage by app.taskState.takeoverStage.collectAsState()
-                if (runKey != null && takeoverStage == com.wangzan101.mika.takeover.Takeover.Stage.HandedOver) {
-                    Button(onClick = { TaskService.handBack(context, runKey = runKey) }) { Text("处理完毕，继续任务") }
-                } else if (runKey != null) {
-                    Button(onClick = { TaskService.takeOver(context, runKey = runKey) }) { Text("接管任务") }
+                val waitKey = shown?.takeover?.waitKey
+                if (runKey != null && waitKey != null && takeoverStage == com.wangzan101.mika.takeover.Takeover.Stage.HandedOver) {
+                    Button(onClick = { TaskService.handBack(context, waitKey = waitKey, runKey = runKey) }) { Text("处理完毕，继续任务") }
+                } else if (runKey != null && waitKey != null) {
+                    Button(onClick = { TaskService.takeOver(context, waitKey = waitKey, runKey = runKey) }) { Text("接管任务") }
                 }
             }
             is TaskState.WaitingInput -> {
@@ -170,13 +177,31 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
                 Button(onClick = { if (runKey != null) TaskService.answer(context, answer.trim(), runKey) },
                     enabled = runKey != null && answer.isNotBlank()) { Text("发送回复") }
             }
-            is TaskState.WaitingConfirmation -> Text("正在等待本机确认。请通过系统通知或悬浮提示查看操作详情。")
+            is TaskState.WaitingConfirmation -> {
+                val req = task.request
+                val token = ConfirmationNotifier.requestKey(task)
+                Text(ConfirmationCopy.title(req))
+                Text(ConfirmationCopy.detail(req, ConfirmationNotifier.appLabel(context, req.app)))
+                if (runKey != null) Row {
+                    TextButton(onClick = { TaskService.decline(context, token, runKey) }) { Text("不允许") }
+                    Button(onClick = {
+                        // Moving our UI away is not approval: only the existing single-use, page-bound gate may act.
+                        (context as? Activity)?.moveTaskToBack(true)
+                        TaskService.approve(context, token, runKey)
+                    }) { Text("仅此一次，继续") }
+                }
+            }
             is TaskState.Succeeded -> Text(task.answer)
             is TaskState.Failed -> Text(task.reason)
             TaskState.Cancelled -> Text("任务已取消")
         }
         if (active && runKey != null && task !is TaskState.Terminal) {
-            TextButton(onClick = { TaskService.cancel(context, runKey) }) { Text("取消任务") }
+            TextButton(onClick = {
+                val taskId = app.cloud.taskIdForRun(runKey)
+                if (taskId == null) TaskService.cancel(context, runKey)
+                else scope.launch { stopError = app.cloud.stopTask(taskId)?.let(::cloudError) }
+            }) { Text("停止任务") }
+            stopError?.let { Text(it) }
         }
     }
 }
@@ -290,7 +315,12 @@ private fun BetaCard(title: String, content: @Composable () -> Unit) {
 internal fun cloudError(code: String): String = when (code) {
     "TEACHING_IN_PROGRESS" -> "当前正在教学，未提交新任务。"
     "MIKA_PAUSED" -> "Mika 已暂停，未提交新任务。"
-    "NO_CLOUD_WORKFLOW" -> "此工作流已不可用，请刷新后重新选择。"
+    "NO_CLOUD_WORKFLOW", "GOAL_SCOPE_UNSUPPORTED" -> "当前不能安全执行这项需求，请具体说明要查询的应用和内容。"
+    "SUBMIT_IN_PROGRESS" -> "已在提交，请勿重复操作。"
+    "INVALID_GOAL" -> "请输入不超过 ${CloudApi.MAX_INTENT} 字的明确要求。"
+    "RECEIPT_UNAVAILABLE" -> "提交后未取得有效回执，尚不能确认任务状态。"
+    "TASK_NOT_ACTIVE" -> "任务已不在运行，请刷新回执。"
+    "TASK_NOT_TERMINAL" -> "任务结束后才能评价结果。"
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
     "DEVICE_NOT_READY" -> "请解锁设备并检查无障碍服务是否在线。"
     "QUOTA_EXCEEDED", "DAILY_QUOTA_EXHAUSTED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"

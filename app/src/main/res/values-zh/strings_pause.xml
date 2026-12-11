@@ -35,7 +35,7 @@
     <string name="pause_reconnect">现在重连手机助手</string>
     <string name="pause_blocked_task">Mika 已暂停，这个任务没有开始。请先在设置里恢复 Mika。</string>
     <string name="pause_blocked_plan">Mika 已暂停，这个计划没有运行。</string>
-    <string name="pause_blocked_workflow">Mika 已暂停，这个工作流没有运行。请先在设置里恢复 Mika。</string>
+    <string name="pause_blocked_workflow">Mika 已暂停，这个任务没有运行。请先在设置里恢复 Mika。</string>
     <string name="pause_channel_reply">Mika 在手机上已暂停，这个任务没有开始办。恢复 Mika 之后请再发一次。</string>
     <string name="plans_skipped_paused">Mika 暂停期间跳过</string>
     <string name="workflow_stopped_paused">因 Mika 暂停而停下</string>

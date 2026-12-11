@@ -17,12 +17,13 @@ import kotlinx.serialization.json.JsonArray
 /** The only model transport for an assigned cloud task. Each instance is scoped to that task. */
 class CloudStepModels internal constructor(
     private val appVersion: AtomicReference<String?> = AtomicReference(),
+    private val treeOnly: Boolean = false,
     private val step: suspend (role: String, messages: JsonArray, tools: JsonArray) -> String,
 ) {
-    constructor(api: CloudApi, taskId: String) : this(api, taskId, AtomicReference())
+    constructor(api: CloudApi, taskId: String, treeOnly: Boolean = false) : this(api, taskId, AtomicReference(), treeOnly)
 
-    private constructor(api: CloudApi, taskId: String, version: AtomicReference<String?>) : this(
-        version, { role, messages, tools -> api.step(taskId, role, messages, tools, version.get()) },
+    private constructor(api: CloudApi, taskId: String, version: AtomicReference<String?>, treeOnly: Boolean) : this(
+        version, treeOnly, { role, messages, tools -> api.step(taskId, role, messages, tools, version.get()) },
     )
 
     fun targetVersion(version: String) { appVersion.set(version) }
@@ -43,7 +44,7 @@ class CloudStepModels internal constructor(
     private fun model(defaultRole: StepRole) = object : ChatModel {
         override val name = "cloud:${defaultRole.wire}"
         override val capabilities = Capabilities(
-            toolCalls = true, vision = defaultRole != StepRole.Fast, contextTokens = 32_768,
+            toolCalls = true, vision = !treeOnly && defaultRole != StepRole.Fast, contextTokens = 32_768,
             reasoning = false, promptCaching = PromptCaching.None, maxImages = 1,
         )
 
@@ -58,7 +59,7 @@ class CloudStepModels internal constructor(
                 else -> defaultRole
             }
             val codec = if (role == StepRole.Vision) imageWire else textWire
-            val offered = tools.filter { it.name in ALLOWED_TOOLS }.distinctBy { it.name }
+            val offered = tools.filter { it.name in (if (treeOnly) GeneralExploreBoundary.allowedTools else ALLOWED_TOOLS) }.distinctBy { it.name }
             val result = step(role.wire, JsonArray(history.flatMap { codec.serialize(it, replayReasoning = false) }),
                 JsonArray(offered.map(codec::toolJson)))
             val reply = try {
@@ -67,7 +68,8 @@ class CloudStepModels internal constructor(
                 throw ModelError.BadResponse("INVALID_STEP_RESPONSE")
             }
             val allowed = offered.mapTo(HashSet()) { it.name }
-            if (reply.parts.any { it is Part.ToolCall && it.name !in allowed }) {
+            if (reply.parts.any { it is Part.ToolCall && it.name !in allowed &&
+                    !(treeOnly && GeneralExploreBoundary.handoffCategory(it) != null) }) {
                 throw ModelError.BadResponse("STEP_TOOL_NOT_ALLOWED")
             }
             return reply
@@ -79,7 +81,7 @@ class CloudStepModels internal constructor(
         return messages.mapNotNull { message ->
             val parts = when (message.role) {
                 Role.System -> return@mapNotNull null
-                Role.User -> message.parts.filter { it is Part.Text || it is Part.Image }
+                Role.User -> message.parts.filter { it is Part.Text || (!treeOnly && it is Part.Image) }
                 Role.Assistant -> message.parts.filter { part ->
                     part is Part.Text || (part is Part.ToolCall && part.name in ALLOWED_TOOLS && pendingCalls.add(part.id))
                 }

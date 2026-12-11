@@ -31,6 +31,7 @@ type controlPlane struct {
 }
 
 type controlIdentity struct {
+	general bool
 	id      string
 	version int
 	quota   int
@@ -242,7 +243,7 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 	if len(token) != 43 || !fingerprintPattern.MatchString(fingerprint) || r.Header.Get("Origin") != "" {
 		return controlIdentity{}, http.StatusUnauthorized
 	}
-	identity := controlIdentity{version: version}
+	identity := controlIdentity{version: version, general: hasGeneralCapability(r.Header.Values("X-Mika-Capabilities"), version)}
 	err := c.store.db.QueryRowContext(r.Context(), `
 		SELECT d.id,u.daily_quota,COALESCE(u.tenant_id,'default') FROM control_devices d JOIN control_users u ON u.id=d.user_id
 		WHERE d.token_hash=? AND d.fingerprint_hash=? AND d.revoked=0`, digest(token), digest(fingerprint)).

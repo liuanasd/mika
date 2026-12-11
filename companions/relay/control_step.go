@@ -79,18 +79,21 @@ type stepInput struct {
 
 type modelRequest struct {
 	// Server-only selection from the existing signed workflow, never marshaled.
-	recoveryModel string
-	onTargetPage  bool
-	useCanary     bool
-	workflowID    string
-	appPackage    string
-	pageAnchor    string
-	stepIndex     int
-	tenantID      string
-	Model         string         `json:"model"`
-	Messages      []modelMessage `json:"messages"`
-	Tools         []modelTool    `json:"tools,omitempty"`
-	MaxTokens     int            `json:"max_tokens"`
+	generalAction    string
+	generalForbids   []string
+	generalReobserve bool
+	recoveryModel    string
+	onTargetPage     bool
+	useCanary        bool
+	workflowID       string
+	appPackage       string
+	pageAnchor       string
+	stepIndex        int
+	tenantID         string
+	Model            string         `json:"model"`
+	Messages         []modelMessage `json:"messages"`
+	Tools            []modelTool    `json:"tools,omitempty"`
+	MaxTokens        int            `json:"max_tokens"`
 }
 
 type modelResponse struct {
@@ -170,6 +173,12 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		offered[tool.Function.Name] = true
 	}
 	for _, call := range message.ToolCalls {
+		if spec.generalAction != "" && call.Function.Name == "request_human_action" && offered[call.Function.Name] && workflowIDPattern.MatchString(call.ID) && call.Type == "function" && objectJSON([]byte(call.Function.Arguments), 128) {
+			continue
+		}
+		if (!validToolCall(call) || !offered[call.Function.Name]) && spec.generalAction != "" {
+			return normalized, errGeneralAction
+		}
 		if !validToolCall(call) || !offered[call.Function.Name] {
 			return normalized, errors.New("unexpected action response")
 		}
@@ -295,11 +304,13 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	}
 	var response modelResponse
 	var err error
-	if force, forceErr := consumeForcedObserve(ctx, c.store.db, input.TaskID); forceErr == nil && force {
+	if request.generalReobserve {
+		response = forcedPhoneObserveResponse()
+	} else if force, forceErr := consumeForcedObserve(ctx, c.store.db, input.TaskID); forceErr == nil && force {
 		// After NEED_HUMAN resume, VPS forces exactly one phone_observe before
 		// continuing. No model call; phone protocol unchanged.
 		response = forcedPhoneObserveResponse()
-	} else if goldenFastEnabled(ctx, c.store.db) {
+	} else if request.generalAction == "" && goldenFastEnabled(ctx, c.store.db) {
 		offered := map[string]bool{}
 		for _, tool := range input.Tools {
 			offered[tool.Function.Name] = true
@@ -319,6 +330,13 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 			response, err = c.upstream.guardRedundantOpenLink(ctx, request, response, recoveryCutoff)
 		}
 	}
+	handoff := false
+	if err == nil && request.generalAction != "" {
+		_, handoff = translateGeneralHandoff(request, &response)
+		if !handoff && !validateGeneralResponse(request, response) {
+			err = errGeneralAction
+		}
+	}
 	var encrypted []byte
 	if err == nil {
 		var raw []byte
@@ -329,8 +347,21 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	}
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
-	_, dbErr := c.store.db.ExecContext(finish, "UPDATE control_steps SET response=?,finished=1 WHERE task_id=? AND step_id=?",
-		encrypted, input.TaskID, input.StepID)
+	var dbErr error
+	if errors.Is(err, errGeneralAction) {
+		_, dbErr = c.store.db.ExecContext(finish, `UPDATE control_general_routes SET guard_violations=guard_violations+1 WHERE task_id=?`, input.TaskID)
+	}
+	if dbErr == nil {
+		_, dbErr = c.store.db.ExecContext(finish, "UPDATE control_steps SET response=?,finished=1 WHERE task_id=? AND step_id=?", encrypted, input.TaskID, input.StepID)
+	}
+	if request.generalAction != "" && err == nil && dbErr == nil {
+		var current string
+		dbErr = c.store.db.QueryRowContext(finish, "SELECT status FROM control_tasks WHERE id=? AND device_id=?", input.TaskID, identity.id).Scan(&current)
+		if dbErr == nil && current != stateRunning {
+			controlError(w, http.StatusConflict, "TASK_NOT_RUNNING")
+			return
+		}
+	}
 	if dbErr != nil {
 		controlStorageError(w)
 	} else if err != nil {
@@ -372,15 +403,33 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	if task.Status != stateRunning || !task.claimedAt.Valid {
 		return fail(http.StatusConflict, "TASK_NOT_RUNNING")
 	}
-	var encrypted []byte
-	err = tx.QueryRowContext(ctx, "SELECT contract FROM control_workflows WHERE id=? AND version=?",
-		task.WorkflowID, task.WorkflowVersion).Scan(&encrypted)
+	if task.WorkflowID == generalID && !checkGenericAccess(identity) {
+		return fail(http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
+	}
+	contract, err := loadTaskContract(ctx, tx, c.store, task)
 	if err != nil {
 		return storage()
 	}
-	contract, err := c.store.unprotect(task.WorkflowID, task.WorkflowVersion, encrypted)
+	goal, err := openGeneralGoal(c.store, task)
 	if err != nil {
 		return storage()
+	}
+	if task.WorkflowID == generalID {
+		if input.Role == "vision" {
+			return fail(http.StatusUnprocessableEntity, "GENERAL_TEXT_ONLY")
+		}
+		// The task is text/tree only. Reject oversized bodies and image parts before the
+		// model sees them, without storing the rejected payload or consuming step quota.
+		n := 0
+		for _, m := range input.Messages {
+			n += len(m.Content)
+			if len(m.Content) > 0 && m.Content[0] == '[' {
+				return fail(http.StatusUnprocessableEntity, "GENERAL_TEXT_ONLY")
+			}
+		}
+		if n > 96<<10 {
+			return fail(http.StatusRequestEntityTooLarge, "GENERAL_CONTEXT_TOO_LARGE")
+		}
 	}
 	if c.now().Unix()-task.claimedAt.Int64 >= int64(contract.Scope.MaxDurationSec) {
 		return fail(http.StatusConflict, "TASK_DURATION_EXCEEDED")
@@ -443,6 +492,18 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO control_steps(task_id,step_id,request_hash,started_at) VALUES(?,?,?,?)",
 		task.ID, input.StepID, requestHash, c.now().Unix())
+	var freshRead bool
+	if err == nil && task.WorkflowID == generalID {
+		err = recordGeneralStepEvidence(ctx, tx, contract, input)
+		if err == nil {
+			var r sql.Result
+			r, err = tx.ExecContext(ctx, "UPDATE control_general_routes SET resume_read=0 WHERE task_id=? AND resume_read=1", task.ID)
+			if err == nil {
+				n, _ := r.RowsAffected()
+				freshRead = n == 1
+			}
+		}
+	}
 	if err != nil || tx.Commit() != nil {
 		return storage()
 	}
@@ -461,13 +522,27 @@ func (c *controlPlane) reserveStep(ctx context.Context, identity controlIdentity
 		}
 	}
 	messages := []modelMessage{stringMessage("system", prompt+advice)}
-	if task.input != "" {
-		messages = append(messages, stringMessage("user", task.input))
+	if goal != "" {
+		messages = append(messages, stringMessage("user", goal))
 	}
 	messages = append(messages, input.Messages...)
 	var tenantID string
 	_ = c.store.db.QueryRowContext(ctx, `SELECT COALESCE(tenant_id,'default') FROM control_tasks WHERE id=?`, task.ID).Scan(&tenantID)
+	generalAction := ""
+	var forbidden []string
+	if task.WorkflowID == generalID {
+		var r struct {
+			Action string `json:"action"`
+		}
+		if len(contract.AppIntents) != 1 || json.Unmarshal(contract.AppIntents[0], &r) != nil || !readonlySettingsActions[r.Action] {
+			return storage()
+		}
+		generalAction = r.Action
+		forbidden = contract.ExecutionPolicy.Forbidden
+		input.Tools = genericTools(input.Tools)
+	}
 	request = modelRequest{
+		generalAction: generalAction, generalForbids: forbidden, generalReobserve: freshRead,
 		Model: model, Messages: messages, Tools: input.Tools, MaxTokens: 768,
 		onTargetPage: onTarget, useCanary: useCanary, recoveryModel: recovery,
 		workflowID: contract.ID, appPackage: ruleScope.app, pageAnchor: ruleScope.anchor,

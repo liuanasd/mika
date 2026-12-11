@@ -455,7 +455,6 @@ private fun PlusReusePage(
         SheetHead(title = stringResource(R.string.plus_reuse), onBack = onBack)
         MikaCard {
             PlusRow(MikaIcons.ListChecks, stringResource(R.string.checklists_title), null, first = true, onClick = onChecklists, trailing = { RowChevron() })
-            PlusRow(MikaIcons.Route, stringResource(R.string.workflows_title), null, onClick = onWorkflows, trailing = { RowChevron() })
         }
         Spacer(Modifier.height(16.dp))
         PlusLabel(stringResource(R.string.plus_reuse_phrases))

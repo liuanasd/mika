@@ -46,6 +46,8 @@ func providerRefused(raw json.RawMessage) bool {
 
 func stepFailureCode(e error) string {
 	switch {
+	case errors.Is(e, errGeneralAction):
+		return "GENERAL_ACTION_DENIED"
 	case errors.Is(e, errRecoveryTime):
 		return "MODEL_EMPTY_RECOVERY_TIMEOUT"
 	case errors.Is(e, errEmptyOutput):

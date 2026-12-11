@@ -157,13 +157,14 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
             resolveWorkspace = { workspaceKey }, conversationIdFor = { conversationId },
             limits = { FeatureFlags.get(service).attachmentLimits() })
     } else null
-    val tools = toolDispatcher(privatePhone, model.capabilities.vision, catalog, recordFrames = a.cloud == null,
-        vision = vision?.let {
+    val onlyTree = a.cloud?.workflow?.let(com.wangzan101.mika.core.cloud.GeneralExploreBoundary::applies) == true
+    val tools = toolDispatcher(privatePhone, model.capabilities.vision && !onlyTree, catalog, recordFrames = a.cloud == null,
+        vision = vision?.takeUnless { onlyTree }?.let {
             VisionService(it, BitmapImageOps, fallbacks = visionFallbacks, onModelSwitch = { from, to, _ ->
                 sink.event(RunEvent.State(System.currentTimeMillis(), "vision_fallback", "${from.name} -> ${to.name}"))
             })
         },
-        onDemandVision = if (a.cloud != null) cloudOnDemandVision() else runtimeOnDemandVision(sink).takeUnless { conditionCheck },
+        onDemandVision = if (onlyTree) null else if (a.cloud != null) cloudOnDemandVision() else runtimeOnDemandVision(sink).takeUnless { conditionCheck },
         allowPinnedSettings = a.cloud != null,
         smsLogin = if (provenance.origin == RunOrigin.Ui && !conditionCheck && !runSpec.readOnly) {
             com.wangzan101.mika.cap.phone.sms.AndroidSmsLogin(service, phoneServices.smsLogin, appAccess,

@@ -8,7 +8,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,12 +35,16 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.chat.ui.ChatCopy
+import com.wangzan101.mika.core.cloud.CloudApi
+import com.wangzan101.mika.core.cloud.CloudUserRating
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.record.RunSummary
 import com.wangzan101.mika.record.RunStore
 import com.wangzan101.mika.ui.theme.MikaIcons
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,8 +78,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     }
     var section by rememberSaveable { mutableStateOf(Section.Home) }
     var draft by rememberSaveable { mutableStateOf("") }
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    var chooser by rememberSaveable { mutableStateOf(false) }
     var access by rememberSaveable { mutableStateOf(false) }
     var detail by rememberSaveable { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf(false) }
@@ -90,7 +91,11 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     val receipts by app.cloud.receipts.collectAsState()
     val scope = rememberCoroutineScope()
     val device = state.device
-    val catalog = state.workflows.map { it.id }
+    val suggestions by app.recommendedTasks.tasks.collectAsState()
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { app.recommendedTasks.ensureLoaded(
+            retired = { ChatCopy.retiredRecommendationSeeds(app) }, seed = { ChatCopy.recommendationSeeds() }) }
+    }
     LifecycleStartEffect(Unit) { revision++; onStopOrDispose { } }
     LaunchedEffect(revision, device?.id) {
         refreshing = true
@@ -98,50 +103,72 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
             app.cloud.refresh()
         } finally { refreshing = false }
     }
-    LaunchedEffect(catalog) { if (selected !in catalog) selected = null }
-    LaunchedEffect(section, revision, device?.id) {
-        if (device != null) app.cloud.refreshReceipts()
+    val liveId = receipts.firstOrNull { it.inProgress }?.taskId
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(section, revision, device?.id, liveId) {
+        if (device == null) return@LaunchedEffect
+        app.cloud.refreshReceipts()
+        while (liveId != null) {
+            delay(4_000)
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) app.cloud.refreshReceipts()
+        }
     }
     val localRuns by produceState<List<RunSummary>>(emptyList(), section, revision, busy) {
         if (section == Section.History) value = withContext(Dispatchers.IO) { RunStore(app).list() }
     }
-    fun accepted(sent: String) {
-        if (draft == sent) draft = ""
-        chooser = false
-        selected = null
-        notice = "云端已受理，等待设备领取。受理不代表任务已完成。"
-    }
-    val canSend = state.accountReachable == true && !refreshing && !pending && cloudSubmissionReady(selected, catalog, draft,
-        device?.remaining ?: 0, accessible != null, busy, state.ota.requiresUpgrade())
+    val canSend = state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(draft,
+        device?.remaining ?: 0, accessible != null, busy || liveId != null, state.ota.requiresUpgrade())
     fun start() {
         if (pending) return
         notice = null
         if (device == null) { access = true; return }
-        val id = selected
-        if (id == null) { chooser = true; return }
         if (!canSend) return
         val sent = draft
         pending = true
         scope.launch {
             try {
-                val result = app.cloud.submit(id, sent)
-                if (result == null) accepted(sent) else notice = cloudError(result)
+                val result = app.cloud.submitIntent(sent)
+                if (result == null) {
+                    if (draft == sent) draft = ""
+                    notice = "云端已受理。执行进度与最终结果见任务回执。"
+                } else notice = cloudError(result)
             } finally { pending = false }
         }
     }
-    BackHandler(enabled = !access && !chooser && detail == null && section != Section.Home) { section = Section.Home }
+    BackHandler(enabled = !access && detail == null && section != Section.Home) { section = Section.Home }
     if (access) {
         CloudAccessSettings(onBack = { access = false; revision++ })
         return
     }
-    if (chooser) CloudWorkflowDialog(app, selected, draft, { draft = it }, { chooser = false },
-        onAccess = { chooser = false; access = true }, onAccepted = ::accepted)
     detail?.let { id ->
         val item = receipts.find { it.taskId == id }
-        AlertDialog(onDismissRequest = { detail = null }, title = { Text("云端任务回执") },
-            text = { SelectionContainer { Text(if (item == null) "此回执当前不可用。"
-                else "${item.workflowId}\n版本：${item.workflowVersion}\n状态：${item.status}\n任务 ID：${item.taskId}\n本机收到：${whenText(item.receivedAtMs)}\n状态核对：${if (item.refreshUnavailable) "暂不可用，显示上次状态" else whenText(item.checkedAtMs)}") } },
-            confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } })
+        var acting by remember(id) { mutableStateOf(false) }
+        var info by remember(id) { mutableStateOf<String?>(null) }
+        fun act(message: String, action: suspend () -> String?) {
+            if (acting) return
+            acting = true
+            scope.launch {
+                try { info = action()?.let(::cloudError) ?: message }
+                finally { acting = false }
+            }
+        }
+        AlertDialog(onDismissRequest = { detail = null }, title = { Text("任务回执") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (item == null) Text("此回执当前不可用。") else {
+                    SelectionContainer { Text("状态：${userStatus(item.status)}\n任务 ID：${item.taskId}\n本机收到：${whenText(item.receivedAtMs)}\n最后核对：${whenText(item.checkedAtMs)}" +
+                        if (item.refreshUnavailable) "（暂时无法刷新）" else "") }
+                    if (item.inProgress) {
+                        TextButton(onClick = { act("已停止") { app.cloud.stopTask(id) } }, enabled = !acting) { Text("停止任务") }
+                    } else if (item.userFeedback == null) {
+                        Text("这次结果符合你的预期吗？")
+                        Row {
+                            TextButton(onClick = { act("反馈已收到") { app.cloud.rateTask(id, CloudUserRating.Completed) } }, enabled = !acting) { Text("已完成") }
+                            TextButton(onClick = { act("反馈已收到") { app.cloud.rateTask(id, CloudUserRating.NotAsExpected) } }, enabled = !acting) { Text("未达到预期") }
+                        }
+                    } else Text("你的反馈：" + if (item.userFeedback == CloudUserRating.Completed.wireValue) "已完成" else "未达到预期")
+                }
+                info?.let { Text(it) }
+            } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } })
     }
 
     Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.White, Page, Color(0xffeef5f8)))).statusBarsPadding().imePadding()) {
@@ -152,7 +179,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(if (section == Section.Home) "Mika" else section.label, color = Ink, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
-                        Text(if (section == Section.Home) "AI 手机助手" else if (section == Section.History) "任务与运行回执" else "设备与偏好", color = Muted, fontSize = 13.sp)
+                        Text(if (section == Section.Home) "AI 手机助手 · 暂时免费" else if (section == Section.History) "任务与运行回执" else "设备与偏好", color = Muted, fontSize = 13.sp)
                     }
                     Surface(onClick = { access = true }, shape = CircleShape, color = Color(0xfff5f9fd),
                         border = androidx.compose.foundation.BorderStroke(1.dp, Line)) {
@@ -207,13 +234,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                                 HorizontalDivider(color = Line)
                                 Row(Modifier.fillMaxWidth().background(Color(0xfff5f9fd)).padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton(onClick = { chooser = true }, enabled = !pending) {
-                                        Icon(MikaIcons.Route, null, Modifier.size(19.dp), tint = Muted)
-                                        Spacer(Modifier.width(5.dp)); Text("选工作流", color = Muted, fontSize = 12.sp)
-                                    }
+                                    Text("自然语言输入", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 7.dp))
                                     Spacer(Modifier.weight(1f))
                                     Button(onClick = ::start,
-                                        enabled = !pending && draft.length <= CLOUD_INPUT_LIMIT && (selected == null || canSend),
+                                        enabled = if (device == null) draft.isNotBlank() && !pending else canSend,
                                         shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = Primary)) {
                                         Icon(MikaIcons.Play, null, Modifier.size(15.dp)); Spacer(Modifier.width(5.dp))
                                         Text(if (pending) "正在提交…" else "开始执行", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
@@ -221,22 +245,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                                 }
                             }
                         }
-                        if (draft.length > CLOUD_INPUT_LIMIT) Text("要求超过 $CLOUD_INPUT_LIMIT 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
-                        if (catalog.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(catalog.take(4), key = { it }) { id ->
-                                Surface(onClick = { selected = id; notice = null }, enabled = !pending, shape = CircleShape,
-                                    border = androidx.compose.foundation.BorderStroke(1.dp, if (id == selected) Primary else Line),
-                                    color = if (id == selected) Tint else Color.White) {
-                                    Text((if (selected == id) "✓  " else "") + id,
-                                        Modifier.widthIn(max = 196.dp).padding(horizontal = 10.dp, vertical = 7.dp),
-                                        color = if (id == selected) Primary else Ink, fontSize = 12.sp,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                        selected?.takeIf { it !in catalog.take(4) }?.let { Text("已选工作流：$it", color = Muted, fontSize = 12.sp) }
+                        if (draft.codePointCount(0, draft.length) > CloudApi.MAX_INTENT) Text("要求超过 ${CloudApi.MAX_INTENT} 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
                         val message = notice ?: when {
-                            busy -> "设备有任务在运行或等待处理。"
+                            busy || liveId != null -> "设备有任务在运行或等待处理。"
                             device != null && device.remaining <= 0 -> "今日额度不足，请在云端接入中查看。"
                             device != null && accessible == null -> "需先开启无障碍服务。"
                             state.error != null -> cloudError(state.error!!)
@@ -246,23 +257,33 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                     }
                 }
                 if (busy || task !is TaskState.Idle) item { CloudTaskStatus(task, busy) }
-                item { Heading("常用指令", "全部工作流") { chooser = true } }
-                if (catalog.isEmpty()) item {
-                    Panel { Text(if (device == null) "设备授权后可查看可用工作流。" else "目前没有此设备可用的工作流。",
-                        Modifier.padding(16.dp), color = Muted, fontSize = 14.sp) }
+                if (liveId != null) item {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("当前任务 · " + userStatus(receipts.first { it.taskId == liveId }.status), color = Ink)
+                        TextButton(onClick = {
+                            if (!pending) {
+                                pending = true
+                                scope.launch {
+                                    try { notice = app.cloud.stopTask(liveId)?.let(::cloudError) ?: "已停止任务。" }
+                                    finally { pending = false }
+                                }
+                            }
+                        }, enabled = !pending) { Text("停止") }
+                    }
                 }
-                items(catalog.take(6).chunked(3)) { pair ->
+                if (suggestions.isNotEmpty()) item { Heading("常用指令") }
+                items(suggestions.take(6).chunked(3)) { group ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        for (id in pair) Surface(onClick = { selected = id; chooser = true }, modifier = Modifier.weight(1f),
+                        for (example in group) Surface(onClick = { draft = example.prompt; notice = null }, modifier = Modifier.weight(1f),
                             border = androidx.compose.foundation.BorderStroke(1.dp, Line), color = Color.White, shape = RoundedCornerShape(16.dp)) {
                             Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Icon(MikaIcons.Route, null, Modifier.size(20.dp), tint = Primary)
-                                Text(id, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp,
+                                Icon(MikaIcons.Doc, null, Modifier.size(20.dp), tint = Primary)
+                                Text(example.title, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold)
-                                Text("云端工作流", fontSize = 11.sp, color = Muted)
+                                Text("填入要求", fontSize = 11.sp, color = Muted)
                             }
                         }
-                        repeat(3 - pair.size) { Spacer(Modifier.weight(1f)) }
+                        repeat(3 - group.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
             }
@@ -272,18 +293,18 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                 val entries = if (section == Section.Home) receipts.take(3) else receipts
                 if (entries.isEmpty()) item { Panel { Text("暂无本机收到的云端回执。", Modifier.padding(16.dp), color = Muted, fontSize = 14.sp) } }
                 items(entries, key = { "receipt:" + it.taskId }) { r ->
-                    ActionRow(MikaIcons.Clock, r.workflowId, "${r.status} · ${whenText(r.receivedAtMs)}" + if (r.refreshUnavailable) " · 状态待刷新" else "") { detail = r.taskId }
+                    ActionRow(MikaIcons.Clock, "任务 · ${userStatus(r.status)}", whenText(r.receivedAtMs) + if (r.refreshUnavailable) " · 状态待刷新" else "") { detail = r.taskId }
                 }
                 if (section == Section.Home) item {
                     Surface(shape = RoundedCornerShape(10.dp), color = Tint, modifier = Modifier.fillMaxWidth()) {
-                        Text("提示：用自然语言写下需求，选择对应的云端工作流后开始执行。",
+                        Text("提示：写下你想做的事，点「开始执行」。需要你确认时，Mika 会暂停。",
                             Modifier.padding(horizontal = 12.dp, vertical = 9.dp), color = Muted, fontSize = 12.sp)
                     }
                 }
                 if (section == Section.History && localRuns.isNotEmpty()) {
                     item { Heading("本机运行记录") }
                     items(localRuns, key = { "local:" + it.id }) { r ->
-                        ActionRow(MikaIcons.Doc, r.goal.ifBlank { r.id }, (r.judged ?: r.outcome ?: "无终态") + " · " + whenText(r.startedAtMs)) { onRun(r.id) }
+                        ActionRow(MikaIcons.Doc, r.goal.takeUnless { it.isBlank() || receipts.any { entry -> entry.workflowId == it } || it == "general_explore" || it == "system_device_info" } ?: "本机任务", (r.judged ?: r.outcome ?: "无终态") + " · " + whenText(r.startedAtMs)) { onRun(r.id) }
                     }
                 }
             } else {
@@ -308,6 +329,18 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
             }
         }
     }
+}
+
+private fun userStatus(status: String) = when (status) {
+    "QUEUED" -> "等待设备领取"
+    "RUNNING" -> "执行中"
+    "PAUSED_FOR_HUMAN" -> "等待你处理"
+    "VERIFIED_DONE" -> "已验证完成"
+    "PARTIAL_DONE" -> "部分完成"
+    "CANCELLED" -> "已取消"
+    "FALSE_DONE" -> "未通过结果核验"
+    "OUT_OF_SCOPE" -> "超出授权范围"
+    else -> "未完成"
 }
 
 private fun whenText(ms: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(ms))

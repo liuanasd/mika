@@ -650,7 +650,7 @@ class AgentLoop(
                 history += ctx.notice("l3_generic_memory", l3Text)
                 emit(RunEvent.State(now(), "l3_memory_injected", "chars=${l3Text.length}"))
             }
-            replayOpening()
+            if (workflowGuard?.generalReadOnly != true) replayOpening()
             openingMark("replay")
             if (executor.sensitiveCancelled) return TaskState.Cancelled
             if (executor.uiFuseTripped) pauseUiFuse(0)?.let { return it } else handleExplorationStop(0)?.let { return it }
@@ -682,6 +682,8 @@ class AgentLoop(
 
         private suspend fun handleExplorationStop(step: Int): TaskState? {
             val stop = executor.explorationStop ?: return null
+            // Automatic checkpoint recovery issues Back or replays a path outside beforeAction.
+            if (workflowGuard?.generalReadOnly == true) return workflowGuard.halt("GENERAL_EXPLORE_STOP").state
             emit(RunEvent.State(now(), "phone_exploration_stop", "step=$step reason=${stop.name}"))
             val advice = when (stop) {
                 com.wangzan101.mika.core.safety.guard.BranchStop.GlobalBudget ->

@@ -18,12 +18,21 @@ data class CloudWorkflow(
     @SerialName("error_boundary") val errors: CloudErrors,
     @SerialName("app_intents") val appIntents: List<AppIntentRouter.Route> = emptyList(),
     @SerialName("l2_rules") val rules: List<CloudL2Rule> = emptyList(),
+    @SerialName("execution_policy") val executionPolicy: CloudExecutionPolicy? = null,
 ) {
     fun validate(client: Int) {
         require(client >= minClient && version > 0)
         require(id.matches(Regex("[a-zA-Z0-9_-]{1,80}")) && systemPrompt.isNotBlank())
         require(scope.maxSteps in 1..120 && scope.maxDurationSec in 1..3600 && scope.quotaPerRun in 1..200)
         require(scope.allowedPackages.isNotEmpty() && scope.allowedPackages.all(CloudTelemetry::isPackage))
+        if (id == "general_explore") {
+            require(client >= CloudApi.GENERAL_MIN_VERSION && minClient >= CloudApi.GENERAL_MIN_VERSION)
+            val policy = requireNotNull(executionPolicy)
+            require(policy.valid() && systemPrompt == "CLOUD_MANAGED" && rules.isEmpty())
+            require(scope.maxSteps <= 15 && scope.quotaPerRun <= 15)
+            require(scope.allowedPackages == setOf(preconditions.targetPackage))
+            if (policy.profile == "settings_readonly_v1") require(preconditions.targetPackage == "com.android.settings")
+        } else require(executionPolicy == null)
         require(preconditions.targetPackage in scope.allowedPackages)
         require(completion.postconditions.packageName in scope.allowedPackages)
         val checkpointIds = completion.checkpoints.map(CloudCheckpoint::id)
@@ -42,6 +51,23 @@ data class CloudWorkflow(
     companion object {
         private val key = Regex("[a-zA-Z0-9_-]{1,80}")
         val wire = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+    }
+}
+
+/** Public action constraints only. The actual prompt, rules and route matching remain server-side. */
+@Serializable
+data class CloudExecutionPolicy(
+    val profile: String,
+    @SerialName("task_key") val taskKey: String,
+    @SerialName("forbidden_actions") val forbiddenActions: List<String>,
+) {
+    fun valid(): Boolean = profile == "settings_readonly_v1" && TASK_KEY.matches(taskKey) &&
+        forbiddenActions.size <= FORBIDDEN.size && forbiddenActions.distinct().size == forbiddenActions.size &&
+        forbiddenActions.all { it in FORBIDDEN }
+
+    private companion object {
+        val TASK_KEY = Regex("ge_[a-f0-9]{24}")
+        val FORBIDDEN = setOf("forbid_send_resume", "forbid_send_message", "forbid_submit", "forbid_payment", "forbid_delete")
     }
 }
 

@@ -78,6 +78,10 @@ data class CloudOta(
     val size: Long? = null,
 )
 
+enum class CloudUserRating(val wireValue: String) {
+    Completed("completed"), NotAsExpected("not_as_expected")
+}
+
 class CloudHttpError(val status: Int, val code: String) : Exception("Cloud HTTP $status $code")
 
 /** Same proxy, TLS, authentication, and dispatcher; no socket is shared or kept for a future inference attempt. */
@@ -151,6 +155,34 @@ class CloudApi(
             ?.takeIf { it.isValid() && it.workflowId == id }
     }
 
+    /** No task type or catalog choice goes on the wire. Routing is entirely on the server. */
+    suspend fun dispatchIntent(input: String, requestId: String = newRequestId()): CloudTaskReceipt? {
+        require(clientVersion >= GENERAL_MIN_VERSION && validIntent(input))
+        val body = exchange("tasks/dispatch", buildJsonObject {
+            put("request_id", requestId)
+            put("input", input)
+        }) ?: return null
+        return runCatching { wire.decodeFromString<CloudTaskReceipt>(body) }.getOrNull()?.takeIf { it.isValid() }
+    }
+
+    /** Accept only a matching cancellation receipt, not a generic 2xx or another task's status. */
+    suspend fun cancelTask(taskId: String) {
+        require(CloudTaskReceipt.ID.matches(taskId))
+        val body = read<JsonObject>("tasks/state", buildJsonObject { put("task_id", taskId); put("status", "CANCELLED") })
+        check(body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive("CANCELLED"))
+    }
+
+    /** Subjective rating, not a report from the device verifier. Never sends the answer, goal or free text. */
+    suspend fun rateTask(taskId: String, rating: CloudUserRating) {
+        require(CloudTaskReceipt.ID.matches(taskId))
+        val body = read<JsonObject>("telemetry/feedback", buildJsonObject {
+            put("task_id", taskId)
+            put("user_feedback", rating.wireValue)
+        })
+        check(body["task_id"] == JsonPrimitive(taskId) && body["user_feedback"] == JsonPrimitive(rating.wireValue)
+            && body["accepted"] == JsonPrimitive(true))
+    }
+
     /** Authenticated per-device GET of a known ID only; never enumerate other users or tasks. */
     suspend fun taskStatus(taskId: String): CloudTaskReceipt {
         require(CloudTaskReceipt.ID.matches(taskId))
@@ -200,6 +232,7 @@ class CloudApi(
         val request = Request.Builder().url(url.build())
             .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
         if (auth) {
+            if (clientVersion >= GENERAL_MIN_VERSION) request.header("X-Mika-Capabilities", GENERAL_CAPABILITY)
             request.header("Authorization", "Bearer ${token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")}")
             request.header("X-Mika-Device-Fingerprint", fingerprint)
         }
@@ -220,6 +253,11 @@ class CloudApi(
     }
 
     companion object {
+        const val GENERAL_CAPABILITY = "general_explore_v1"
+        const val GENERAL_MIN_VERSION = 81
+        const val MAX_INTENT = 320
+        fun validIntent(input: String): Boolean = input.isNotBlank() && input.codePointCount(0, input.length) <= MAX_INTENT &&
+            !input.contains('\u0000')
         const val DEFAULT_BASE = "https://mika.152.32.201.122.sslip.io:8091"
         private val JSON = "application/json; charset=utf-8".toMediaType()
         private val ERROR = Regex("[A-Z0-9_]{1,60}")

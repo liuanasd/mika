@@ -31,7 +31,7 @@ import kotlinx.serialization.json.doubleOrNull
 
 internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignment: CloudAssignment) {
     val workflow = assignment.workflow
-    val models = CloudStepModels(runtime.api, assignment.taskId)
+    val models = CloudStepModels(runtime.api, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow))
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
     private var cloudPaused = false
@@ -47,8 +47,13 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
         val localGuard = CloudRunGuard(verifier,
             observe = { ph.privatePhone.peek().takeIf { ph.phoneScreen.acquired } },
             pause = { wait ->
-                gate.pauseForUser("请在当前应用处理需要手动完成的步骤，再点「继续任务」。", wait)
-                syncState(false)
+                val general = com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow)
+                if (general) syncState(true)
+                gate.pauseForUser(if (general) "任务已暂停，没有执行写操作。请核对当前页面；如非本意请停止。继续后只会重新读屏。"
+                    else "请在当前应用处理需要手动完成的步骤，再点「继续任务」。", wait)
+                // Held stays published until the guard re-reads the real page. The state watcher
+                // clears PAUSED_FOR_HUMAN only after the next valid Running state, not on click.
+                if (!general) syncState(false)
             },
             manualPause = { runtime.takePauseRequest(assignment.taskId) },
             switchModel = models::useFastForNextRequest,
@@ -106,7 +111,7 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
 
     fun deadline(): TaskState.Failed {
         preflightError = "DURATION_LIMIT"
-        return TaskState.Failed("已达到工作流运行时限。", FailKind.TimeLimit)
+        return TaskState.Failed("已达到任务运行时限。", FailKind.TimeLimit)
     }
 
     fun recordAction(event: RunEvent) {
@@ -134,7 +139,8 @@ internal class TaskRunCloud(private val runtime: MikaCloudRuntime, val assignmen
         val version = if (status == CloudOutcome.VERIFIED_DONE) checkNotNull(completionVersion) else reportVersion
         runtime.report(CloudFeedback(assignment.taskId, status, packageName, version, code,
             guard?.evidenceNodes().orEmpty(), verifier.checkpoints,
-            counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), actions.toList()))
+            counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), actions.toList(),
+            guardViolations = guard?.takeIf { it.generalReadOnly }?.guardViolations))
     }
 
     companion object {

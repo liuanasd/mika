@@ -16,6 +16,17 @@ func bridgeCandidateAssets(ctx context.Context, tx *sql.Tx, candidate optimizati
 		return nil
 	}
 	anchor := pageAnchorFor(candidate)
+	if candidate.Workflow == "general_explore" {
+		// A workflow proposal is distinct from the human-readable golden sample.
+		// Neither is a published contract; no surrogate L2/canary is activated.
+		if candidate.Kind != "workflow_proposal" {
+			return nil
+		} // negatives are only control_candidates.
+		if !validTenantID(candidate.Tenant) || !validGeneralKey(candidate.TaskKey) || !safeResource(candidate.PageAnchor, candidate.Package) {
+			return fmt.Errorf("invalid general trajectory scope")
+		}
+		return insertGoldenCandidate(ctx, tx, candidate, sourceID, candidate.PageAnchor)
+	}
 	switch candidate.Kind {
 	case "trajectory_fragment":
 		if err := insertGoldenCandidate(ctx, tx, candidate, sourceID, anchor); err != nil {
@@ -64,6 +75,7 @@ func insertGoldenCandidate(ctx context.Context, tx *sql.Tx, candidate optimizati
 		return err
 	}
 	body, err := json.Marshal(map[string]any{
+		"observed_tools":     candidate.ObservedTools,
 		"kind":               candidate.Kind,
 		"package_name":       candidate.Package,
 		"target_app_version": candidate.AppVersion,
@@ -75,10 +87,14 @@ func insertGoldenCandidate(ctx context.Context, tx *sql.Tx, candidate optimizati
 		return err
 	}
 	id := "gt_" + secret()[:24]
+	tenant := candidate.Tenant
+	if tenant == "" {
+		tenant = "global"
+	} // legacy asset scope
 	_, err = tx.ExecContext(ctx, `INSERT INTO golden_trajectories
-		(id,workflow_id,app_package,page_anchor,version,status,trajectory_json,source_cand_id)
-		VALUES(?,?,?,?,?,'candidate',?,?)`,
-		id, candidate.Workflow, candidate.Package, anchor, version, string(body), sourceID)
+		(id,workflow_id,app_package,page_anchor,version,status,trajectory_json,source_cand_id,tenant_id,task_key)
+		VALUES(?,?,?,?,?,'candidate',?,?,?,?)`,
+		id, candidate.Workflow, candidate.Package, anchor, version, string(body), sourceID, tenant, candidate.TaskKey)
 	return err
 }
 
