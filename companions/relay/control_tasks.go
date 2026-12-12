@@ -267,7 +267,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	writeJSON(w, http.StatusCreated, taskReceipt{task, remaining - 1})
 }
 
-// These two checks are shared by v1 receipt and claim. Check the stored
+// These checks are shared by v1 receipt, claim and state changes. Check the stored
 // credential inside the same transaction snapshot that reads the task.
 func hasControlDeviceBindingHeaders(r *http.Request, identity controlIdentity) bool {
 	return !identity.owner && identity.id != "" && identity.tenant != "" &&
@@ -498,35 +498,72 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		c.cancelLegacyTask(w, r, identity, input.TaskID)
 		return
 	}
-	var owner, cur, workflowID string
-	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status,workflow_id FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?`, input.TaskID, identity.id, identity.tenant).Scan(&owner, &cur, &workflowID); err != nil {
+	if !hasControlDeviceBindingHeaders(r, identity) {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
+	// No second DB checkout between authenticating the current binding, reading
+	// the pause and resolving it. A competing STOP or credential rotation must
+	// never turn a stale RUNNING retry into an unconditional resume.
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	defer tx.Rollback()
+	bound, err := liveControlDeviceBinding(ctx, tx, r, identity)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if !bound {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
+	var cur, workflowID string
+	err = tx.QueryRowContext(ctx, `SELECT status,workflow_id FROM control_tasks
+		WHERE id=? AND device_id=? AND tenant_id=?`, input.TaskID, identity.id, identity.tenant).Scan(&cur, &workflowID)
+	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if err != nil {
+		controlStorageError(w)
 		return
 	}
 	if input.GuardEvent != nil && workflowID != generalID {
 		controlError(w, http.StatusBadRequest, "INVALID_BUTTON_HOLD")
 		return
 	}
-	if owner == identity.id && workflowID == generalID && !checkGenericAccess(identity) {
+	if workflowID == generalID && !checkGenericAccess(identity) {
 		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
 		return
 	}
-	if owner != identity.id || (cur != stateRunning && cur != stateHuman) {
+	if cur != stateRunning && cur != stateHuman {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 		return
 	}
-	if workflowID == generalID && input.Status == stateHuman {
-		tx, err := c.store.db.BeginTx(ctx, nil)
+	// Same-state retries may validate an audit receipt, but must not re-arm
+	// observation, increment the hold count or write over a newer state.
+	if cur != input.Status {
+		res, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=?
+			WHERE id=? AND device_id=? AND tenant_id=? AND status=?`,
+			input.Status, input.TaskID, identity.id, identity.tenant, cur)
 		if err != nil {
 			controlStorageError(w)
 			return
 		}
-		defer tx.Rollback()
-		var nowStatus string
-		if err = tx.QueryRowContext(ctx, "SELECT status FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?", input.TaskID, identity.id, identity.tenant).Scan(&nowStatus); err != nil || (nowStatus != stateRunning && nowStatus != stateHuman) {
+		n, err := res.RowsAffected()
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		if n != 1 {
 			controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 			return
 		}
+	}
+	if workflowID == generalID && input.Status == stateHuman {
 		if v := input.GuardEvent; v != nil {
 			var mode, forbids string
 			var ordinal int
@@ -546,45 +583,37 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 				return
 			}
 		}
-		if nowStatus == stateRunning {
-			if _, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=? AND status=?", stateHuman, input.TaskID, stateRunning); err == nil {
-				_, err = tx.ExecContext(ctx, "UPDATE control_general_routes SET human_holds=human_holds+1,resume_read=1 WHERE task_id=?", input.TaskID)
-				if err == nil && input.GuardEvent == nil {
-					err = storeCorrelatedGeneralHold(ctx, tx, input.TaskID, identity.id)
+		if cur == stateRunning {
+			res, err := tx.ExecContext(ctx, "UPDATE control_general_routes SET human_holds=human_holds+1,resume_read=1 WHERE task_id=?", input.TaskID)
+			if err != nil {
+				controlStorageError(w)
+				return
+			}
+			if n, err := res.RowsAffected(); err != nil || n != 1 {
+				controlStorageError(w)
+				return
+			}
+			if input.GuardEvent == nil {
+				if err = storeCorrelatedGeneralHold(ctx, tx, input.TaskID, identity.id); err != nil {
+					controlStorageError(w)
+					return
 				}
 			}
 		}
-		if err != nil || tx.Commit() != nil {
-			controlStorageError(w)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": stateHuman})
-		return
 	}
 	if input.Status == stateRunning && cur == stateHuman {
-		var openHold int
-		if err := c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_human_holds
- WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0`, input.TaskID).Scan(&openHold); err != nil {
+		err = resolveHumanHoldTx(ctx, tx, input.TaskID, c.now())
+		if errors.Is(err, errStaleHumanHold) {
+			controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+			return
+		}
+		if err != nil {
 			controlStorageError(w)
 			return
 		}
-		if openHold > 0 {
-			if err := resumeNeedHuman(ctx, c.store.db, input.TaskID, c.now()); err != nil {
-				controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": input.Status})
-			return
-		}
 	}
-	result, err := c.store.db.ExecContext(ctx, `UPDATE control_tasks SET status=?
-		WHERE id=? AND device_id=? AND status IN ('RUNNING','PAUSED_FOR_HUMAN')`, input.Status, input.TaskID, identity.id)
-	if err != nil {
+	if err := tx.Commit(); err != nil {
 		controlStorageError(w)
-		return
-	}
-	if changed, _ := result.RowsAffected(); changed != 1 {
-		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": input.Status})

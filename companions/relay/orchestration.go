@@ -302,6 +302,8 @@ func suspendNeedHuman(ctx context.Context, db *sql.DB, taskID, reason, detail st
 	return tx.Commit()
 }
 
+var errStaleHumanHold = errors.New("human hold no longer resumable")
+
 // resumeNeedHuman returns the task to RUNNING and arms exactly one forced phone_observe.
 func resumeNeedHuman(ctx context.Context, db *sql.DB, taskID string, now time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -331,19 +333,61 @@ func resumeNeedHuman(ctx context.Context, db *sql.DB, taskID string, now time.Ti
 	if n, _ := res.RowsAffected(); n != 1 {
 		return errors.New("task not paused for human")
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE control_human_holds SET resume_observe_pending=1, resolved_at=? WHERE task_id=?`,
-		now.Unix(), taskID); err != nil {
-		return err
-	}
-	var parentID string
-	err = tx.QueryRowContext(ctx, `SELECT parent_id FROM control_parent_children WHERE child_task_id=?`, taskID).Scan(&parentID)
-	if err == nil {
-		_, _ = tx.ExecContext(ctx, `UPDATE control_parent_children SET status=? WHERE child_task_id=?`, stateRunning, taskID)
-		_, _ = tx.ExecContext(ctx, `UPDATE control_parent_tasks SET status=?, updated_at=? WHERE id=?`, stateRunning, now.Unix(), parentID)
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	if err = resolveHumanHoldTx(ctx, tx, taskID, now); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// resolveHumanHoldTx runs after the caller's PAUSED_FOR_HUMAN -> RUNNING CAS.
+// A manual pause can have no NEED_HUMAN row, or only an older resolved one.
+// Never allow a broken or expired hold to fall through as a manual pause.
+func resolveHumanHoldTx(ctx context.Context, tx *sql.Tx, taskID string, now time.Time) error {
+	var pending bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM control_human_holds WHERE task_id=? AND (resolved_at IS NULL OR circuit_broken=1)
+	)`, taskID).Scan(&pending)
+	if err != nil || !pending {
+		return err
+	}
+	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_human_holds
+		SET resume_observe_pending=1, resolved_at=?
+		WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0 AND timeout_at>?`,
+		now.Unix(), taskID, now.Unix())); err != nil {
+		return err
+	}
+	// A stale or ambiguous child binding must not resurrect a stopped parent.
+	var count int
+	var parentID string
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(parent_id),'')
+		FROM control_parent_children WHERE child_task_id=?`, taskID).Scan(&count, &parentID)
+	if err != nil || count == 0 {
+		return err
+	}
+	if count != 1 {
+		return errStaleHumanHold
+	}
+	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_parent_children SET status=?
+		WHERE child_task_id=? AND parent_id=? AND status=?`, stateRunning, taskID, parentID, stateHuman)); err != nil {
+		return err
+	}
+	return requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_parent_tasks SET status=?, updated_at=?
+		WHERE id=? AND status=? AND device_id=(SELECT device_id FROM control_tasks WHERE id=?)`,
+		stateRunning, now.Unix(), parentID, stateHuman, taskID))
+}
+
+func requireHoldUpdate(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errStaleHumanHold
+	}
+	return nil
 }
 
 // consumeForcedObserve returns true once if the next phone action must be phone_observe.
