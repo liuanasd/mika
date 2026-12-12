@@ -79,6 +79,13 @@ CREATE TABLE IF NOT EXISTS control_intent_aliases (
 );
 CREATE INDEX IF NOT EXISTS control_intent_alias_hash ON control_intent_aliases(alias_hash);
 CREATE TABLE IF NOT EXISTS control_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Legacy stores had no dispatch_paused row until the first explicit
+-- change. Bootstrap that default exactly once, atomically with a durable
+-- schema marker. Never reset an existing value or heal later row loss.
+INSERT INTO control_settings(key,value) SELECT 'dispatch_paused','0'
+ WHERE NOT EXISTS (SELECT 1 FROM sqlite_master WHERE lower(name)='control_dispatch_gate_v1')
+ ON CONFLICT(key) DO NOTHING;
+CREATE TABLE IF NOT EXISTS control_dispatch_gate_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 `
 
 //go:embed flywheel_schema.sql
@@ -185,7 +192,7 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err != nil {
 		return fail(err)
 	}
-	if _, err = tx.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema+claimReceiptSchema+observedIssueSchema); err != nil {
+	if _, err = tx.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema+claimReceiptSchema+pauseReceiptSchema+observedIssueSchema); err != nil {
 		_ = tx.Rollback()
 		return fail(err)
 	}

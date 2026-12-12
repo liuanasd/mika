@@ -28,7 +28,12 @@ class CloudFenceSession(val bootId: String, val sessionId: String, val keyId: St
     }
 }
 
-class CloudStatusRead internal constructor(val task: CloudTaskReceipt, val relayCancellation: Boolean)
+class CloudStatusRead internal constructor(
+    val task: CloudTaskReceipt,
+    val relayCancellation: Boolean,
+    internal val pauseAck: JsonObject? = null,
+    val controlOnly: Boolean = false,
+)
 
 class CloudFenceReceipt internal constructor(
     val taskId: String, val leaseEpoch: Long, val stopEpoch: Long, val digest: String,

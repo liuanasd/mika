@@ -28,13 +28,10 @@ func driftFailureThreshold(ctx context.Context, db *sql.DB) int {
 	return n
 }
 
-func dispatchPaused(ctx context.Context, db *sql.DB) bool {
+func dispatchPaused(ctx context.Context, tx *sql.Tx) bool {
 	var raw string
-	err := db.QueryRowContext(ctx, `SELECT value FROM control_settings WHERE key=?`, settingDispatchPaused).Scan(&raw)
-	if err != nil {
-		return false
-	}
-	return raw == "1" || strings.EqualFold(raw, "true")
+	err := tx.QueryRowContext(ctx, `SELECT value FROM control_settings WHERE key=? AND typeof(value)='text'`, settingDispatchPaused).Scan(&raw)
+	return err != nil || (raw != "0" && raw != "false")
 }
 
 func setControlSetting(ctx context.Context, db *sql.DB, key, value string) error {

@@ -30,19 +30,21 @@ type controlPlane struct {
 	upstream        *stepUpstream
 	limitsMu        sync.Mutex
 	limits          map[string]limitEntry
+	stopLimits      map[string]limitEntry // independent capacity for authenticated cancellation
 	stepIngress     chan struct{}
 	runIngress      telemetryLane
 	feedbackIngress telemetryLane
 }
 
 type controlIdentity struct {
-	general bool
-	scoped  bool
-	id      string
-	version int
-	quota   int
-	owner   bool
-	tenant  string
+	cutoverOnly bool // existing claim: STOP/status only, never execution
+	general     bool
+	scoped      bool
+	id          string
+	version     int
+	quota       int
+	owner       bool
+	tenant      string
 }
 
 func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstream *stepUpstream) *controlPlane {
@@ -169,12 +171,13 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		controlError(w, http.StatusForbidden, "DEVICE_REQUIRED")
 		return
 	}
-	bucket := identity.id + ":" + path
-	// Optional post-cancel evidence must not consume the ordinary STOP bucket.
-	if path == "/api/v1/tasks/state" && len(r.Header.Values(stopHeader)) != 0 {
-		bucket += ":stop-evidence"
+	// Classify a bounded state body once, after auth, before charging its
+	// bucket. A missing optional proof header is not itself a STOP request.
+	if path == "/api/v1/tasks/state" {
+		c.changeTaskState(w, r, identity)
+		return
 	}
-	if !identity.owner && c.limit(bucket, 4, time.Second) {
+	if !identity.owner && c.limit(identity.id+":"+path, 4, time.Second) {
 		w.Header().Set("Retry-After", "1")
 		controlError(w, http.StatusTooManyRequests, "RATE_LIMITED")
 		return
@@ -188,8 +191,6 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		c.dispatchTask(w, r, identity)
 	case "/api/v1/tasks/claim":
 		c.claimTask(w, r, identity)
-	case "/api/v1/tasks/state":
-		c.changeTaskState(w, r, identity)
 	case "/api/v1/tasks/status":
 		c.taskStatus(w, r, identity)
 	case "/api/v1/agent/step":
@@ -235,23 +236,44 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 func (c *controlPlane) limit(key string, max int, window time.Duration) bool {
 	c.limitsMu.Lock()
 	defer c.limitsMu.Unlock()
-	now := c.now()
-	value := c.limits[key]
+	return limitControlBucket(c.limits, key, max, window, c.now())
+}
+
+func (c *controlPlane) limitState(w http.ResponseWriter, id controlIdentity, lane string) bool {
+	c.limitsMu.Lock()
+	limits := c.limits
+	if lane == stateCancelled {
+		if c.stopLimits == nil {
+			c.stopLimits = make(map[string]limitEntry)
+		}
+		limits = c.stopLimits
+	}
+	limited := limitControlBucket(limits, id.id+":/api/v1/tasks/state:"+lane, 4, time.Second, c.now())
+	c.limitsMu.Unlock()
+	if limited {
+		w.Header().Set("Retry-After", "1")
+		controlError(w, http.StatusTooManyRequests, "RATE_LIMITED")
+	}
+	return limited
+}
+
+func limitControlBucket(limits map[string]limitEntry, key string, max int, window time.Duration, now time.Time) bool {
+	value := limits[key]
 	if !now.Before(value.Until) {
 		value = limitEntry{Until: now.Add(window)}
-		if len(c.limits) >= 4096 {
-			for key, entry := range c.limits {
+		if len(limits) >= 4096 {
+			for key, entry := range limits {
 				if !now.Before(entry.Until) {
-					delete(c.limits, key)
+					delete(limits, key)
 				}
 			}
-			if len(c.limits) >= 4096 {
+			if len(limits) >= 4096 {
 				return true
 			}
 		}
 	}
 	value.Count++
-	c.limits[key] = value
+	limits[key] = value
 	return value.Count > max
 }
 
@@ -295,7 +317,15 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 		return controlIdentity{}, http.StatusUnauthorized
 	}
 	if version < c.minVersion() {
-		return controlIdentity{}, http.StatusUpgradeRequired
+		// Only an existing, fully authenticated API v1 device can reach
+		// either of these handlers. They must additionally prove the exact
+		// original claim within the same task transaction.
+		statusRead := r.Method == http.MethodGet && r.URL.Path == "/api/v1/tasks/status"
+		stopOnly := r.Method == http.MethodPost && r.URL.Path == "/api/v1/tasks/state" && len(r.Header.Values(stopHeader)) == 0
+		if version < controlAPIVersion || (!statusRead && !stopOnly) {
+			return controlIdentity{}, http.StatusUpgradeRequired
+		}
+		identity.cutoverOnly = true
 	}
 	return identity, http.StatusOK
 }

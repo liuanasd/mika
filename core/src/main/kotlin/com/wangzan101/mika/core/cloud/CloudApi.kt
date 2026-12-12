@@ -50,7 +50,10 @@ data class CloudAssignment(
     val input: String = "",
     val workflow: CloudWorkflow,
     val status: String = "",
-)
+) {
+    // Bound only to this accepted claim object. Never encode in history or copy to a replacement run.
+    @kotlinx.serialization.Transient internal var pauseClaim: String? = null
+}
 
 /** The legacy claim endpoint is not a v2 transport. Validate before creating any execution ticket. */
 internal fun decodeLegacyClaim(body: String): CloudAssignment {
@@ -377,7 +380,8 @@ class CloudApi private constructor(
             root["workflow_id"] == JsonPrimitive(receipt.workflowId) &&
             root["workflow_version"] == JsonPrimitive(receipt.workflowVersion) &&
             root["status"] == JsonPrimitive(receipt.status))
-        return CloudStatusRead(receipt, receipt.status == "CANCELLED" && relayCancellation(body, taskId))
+        return CloudStatusRead(receipt, receipt.status == "CANCELLED" && relayCancellation(body, taskId),
+            root["pause_ack"] as? JsonObject, "control_only" in root && root["control_only"] != JsonPrimitive(false))
     }
 
     suspend fun claim(requestId: String): CloudAssignment? = claim(requestId, null)
@@ -388,15 +392,27 @@ class CloudApi private constructor(
     suspend fun claim(requestId: String, expectedDeviceToken: String?, fence: CloudFenceSession?): CloudAssignment? {
         val body = exchange("tasks/claim", buildJsonObject { put("request_id", requestId) },
             expectedDeviceToken = expectedDeviceToken, fence = fence) ?: return null
-        return decodeLegacyClaim(body)
+        val assignment = decodeLegacyClaim(body)
+        val projected = (wire.parseToJsonElement(body) as JsonObject)["pause_claim"]
+        if (projected != null) {
+            val expected = pauseClaimRef(assignment.taskId, requestId)
+            require(clientVersion >= SCOPED_MIN_VERSION && projected == JsonPrimitive(expected))
+            assignment.pauseClaim = expected
+        }
+        return assignment
     }
 
-    suspend fun setPaused(taskId: String, paused: Boolean, guardEvent: CloudGuardEvent? = null) {
+    suspend fun setPaused(taskId: String, paused: Boolean, guardEvent: CloudGuardEvent? = null,
+                          change: CloudPauseChange? = null) {
         require(CloudTaskReceipt.ID.matches(taskId))
         val status = if (paused) "PAUSED_FOR_HUMAN" else "RUNNING"
-        val body = read<JsonObject>("tasks/state", buildJsonObject {
+        val raw = checkNotNull(exchange("tasks/state", buildJsonObject {
             put("task_id", taskId)
             put("status", status)
+            if (change != null) {
+                require(change.isFor(taskId, paused))
+                put("transition", change.payload)
+            }
             if (guardEvent != null) {
                 // Do not silently downgrade an invalid button hold to a generic
                 // one and then tell the runtime its evidence was delivered.
@@ -404,8 +420,11 @@ class CloudApi private constructor(
                     guardEvent.verdict == "PAUSED_FOR_HUMAN")
                 put("guard_event", wire.encodeToJsonElement(CloudGuardEvent.serializer(), guardEvent))
             }
-        })
+        }))
+        val body = wire.parseToJsonElement(raw) as JsonObject
+        check(body.toString() == raw.trimEnd('\r', '\n'))
         check(body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive(status))
+        if (change != null) check(body["pause_ack"] == change.expected)
     }
 
     suspend fun feedback(payload: CloudFeedback) = feedback(payload, null)
@@ -471,6 +490,10 @@ class CloudApi private constructor(
         }
         if (dashboardEntry && auth && path == "tasks/dispatch" && clientVersion >= 83) {
             request.header("X-Mika-Entry", "dashboard_v1")
+        }
+        if (auth && clientVersion >= SCOPED_MIN_VERSION && (path == "tasks/claim" || path == "tasks/status")) {
+            request.header("X-Mika-Pause", "receipt_v1")
+            if (path == "tasks/status") request.header("Cache-Control", "no-cache")
         }
         val negotiate = auth && path == "auth/device" && clientVersion >= SCOPED_MIN_VERSION &&
             network.origin == DEFAULT_BASE.toHttpUrl()

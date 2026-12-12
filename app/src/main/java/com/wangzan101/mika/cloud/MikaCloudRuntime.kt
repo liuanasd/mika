@@ -110,6 +110,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         val epoch get() = link.epoch
         val deadline = claim.started + assignment.workflow.scope.maxDurationSec * 1_000L
         val statusLane = Mutex()
+        val pauseRead = MutableStateFlow<CloudStatusRead?>(null)
         // Local expiry is not a v2 lease. The request's monotonic start, not a
         // late reply, bounds how long a legacy claim remains usable offline.
         @Volatile var liveSince = claim.started
@@ -753,6 +754,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     @Synchronized internal fun pauseRequested(assignment: CloudAssignment, runKey: String): Boolean =
         takeoverRequested.get() || !isActiveClaimCurrent(assignment, runKey)
 
+    @Synchronized internal fun pauseReadbacks(assignment: CloudAssignment, runKey: String) =
+        active?.takeIf { it.assignment === assignment && it.runKey == runKey }?.pauseRead?.asStateFlow()
+
     // This watcher belongs to the exact claim, not the Activity. Opening Settings
     // backgrounds the dashboard and must not turn off remote cancellation.
     private suspend fun watchClaim(run: Active) {
@@ -807,6 +811,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             return@withLock false
         }
         consumeStatus(origin, read, wall)
+        if (read.controlOnly) {
+            // OTA permits status and STOP only. Do not extend a local execution window.
+            retireUnverified(run)
+            return@withLock false
+        }
         synchronized(this@MikaCloudRuntime) {
             // A reply to a previously current read must not re-open an already
             // expired session or another run, even if IDs and token strings match.
@@ -815,6 +824,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             if (task.status !in setOf("RUNNING", "PAUSED_FOR_HUMAN")) return@withLock false
             run.liveSince = started
             run.lastRunningRead = if (task.status == "RUNNING") started else -1L
+            run.pauseRead.value = read
             task.status == "RUNNING"
         }
     }

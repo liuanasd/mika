@@ -55,13 +55,11 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	// tenant supplied by the owner in isolation. No expiry of another task
 	// here: a timed-out lease is not evidence about the prior native action.
 	var quota, used int
-	var paused bool
 	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota,
-		(SELECT COUNT(*) FROM control_tasks WHERE device_id=d.id AND quota_day=?),
-		COALESCE((SELECT lower(value) FROM control_settings WHERE key=?),'0') NOT IN ('0','false')
+		(SELECT COUNT(*) FROM control_tasks WHERE device_id=d.id AND quota_day=?)
 		FROM control_devices d JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id
-		WHERE d.id=? AND d.tenant_id=? AND d.revoked=0`, store.quotaDay(now), settingDispatchPaused, deviceID, tenantID).
-		Scan(&quota, &used, &paused)
+		WHERE d.id=? AND d.tenant_id=? AND d.revoked=0`, store.quotaDay(now), deviceID, tenantID).
+		Scan(&quota, &used)
 	if err != nil {
 		return result, err
 	}
@@ -92,7 +90,7 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	if !errors.Is(err, sql.ErrNoRows) {
 		return result, err
 	}
-	if paused {
+	if dispatchPaused(ctx, tx) {
 		return result, errParentPaused
 	}
 	var busy bool
@@ -204,20 +202,24 @@ func (c *controlPlane) createParentTaskHTTP(w http.ResponseWriter, r *http.Reque
 
 func (c *controlPlane) setDispatchPauseHTTP(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Paused bool `json:"paused"`
+		Paused *bool `json:"paused"`
 	}
 	if !decodeControl(w, r, 1024, &input) {
 		return
 	}
+	if input.Paused == nil {
+		controlError(w, http.StatusBadRequest, "EXPLICIT_DISPATCH_STATE_REQUIRED")
+		return
+	}
 	val := "0"
-	if input.Paused {
+	if *input.Paused {
 		val = "1"
 	}
 	if err := setControlSetting(r.Context(), c.store.db, settingDispatchPaused, val); err != nil {
 		controlStorageError(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"dispatch_paused": input.Paused})
+	writeJSON(w, http.StatusOK, map[string]any{"dispatch_paused": *input.Paused})
 }
 
 // The legacy tenant store is not an opt-in for learning. It must never

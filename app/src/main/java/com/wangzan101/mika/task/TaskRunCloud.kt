@@ -12,6 +12,7 @@ import com.wangzan101.mika.core.cloud.CloudAssignment
 import com.wangzan101.mika.core.cloud.CloudActionReceipt
 import com.wangzan101.mika.core.cloud.CloudFeedback
 import com.wangzan101.mika.core.cloud.CloudOutcome
+import com.wangzan101.mika.core.cloud.CloudPauseChange
 import com.wangzan101.mika.core.cloud.CloudRunGuard
 import com.wangzan101.mika.core.cloud.CloudStepModels
 import com.wangzan101.mika.core.cloud.CloudWorkflow
@@ -51,6 +52,11 @@ internal class TaskRunCloud(
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
     private val pauseRevision = java.util.concurrent.atomic.AtomicLong()
+    private var requestedPause = false
+    private var requestedHold: com.wangzan101.mika.core.cloud.CloudGuardEvent? = null
+    private var relayEpoch = 1L
+    private class Awaiting(val change: CloudPauseChange, val hold: com.wangzan101.mika.core.cloud.CloudGuardEvent?)
+    private var awaiting: Awaiting? = null // guarded by sync
     @Volatile private var appliedPauseRevision = 0L
     @Volatile private var cloudPaused = false
     @Volatile private var pausePending = false
@@ -206,32 +212,74 @@ internal class TaskRunCloud(
     }
 
     fun watch(a: RunAssembly, state: kotlinx.coroutines.flow.StateFlow<TaskState>, manual: ManualControl) {
+        fun held(task: TaskState) = task is TaskState.WaitingTakeover || task is TaskState.WaitingConfirmation ||
+            task is TaskState.WaitingInput || task is TaskState.Held && task.reason.needsYou
         a.side.launch {
             combine(state, manual.state) { task, control ->
-                task is TaskState.WaitingTakeover || task is TaskState.WaitingConfirmation || task is TaskState.WaitingInput ||
-                    task is TaskState.Held && task.reason.needsYou || control == ManualControl.State.Manual
+                held(task) || control == ManualControl.State.Manual
             }.distinctUntilChanged().collect { paused -> syncState(paused) }
+        }
+        // Reuse the existing authenticated owner poll. Never retry POST or
+        // launch another task, model step or native action from reconciliation.
+        val reads = runtime.pauseReadbacks(assignment, runKey) ?: return
+        a.side.launch {
+            reads.collect { read ->
+                if (read != null) sync.withLock {
+                    val prior = awaiting ?: return@withLock
+                    val change = prior.change
+                    if (reads.value !== read || !isOpen() || change.revision != pauseRevision.get() ||
+                        !change.matches(assignment, read)) return@withLock
+                    if (!change.paused && (held(state.value) || manual.state.value != ManualControl.State.Automatic ||
+                            runtime.pauseRequested(assignment, runKey))) return@withLock
+                    applyPause(change.revision, change.paused, prior.hold, change)
+                }
+            }
         }
     }
 
+    private fun applyPause(revision: Long, paused: Boolean, hold: com.wangzan101.mika.core.cloud.CloudGuardEvent?,
+                           proof: CloudPauseChange?) {
+        if (proof != null) {
+            relayEpoch = proof.epoch
+            awaiting = null
+        }
+        cloudPaused = paused
+        deliveredHold = hold
+        // Movement also checks equality of both revision counters, so a newer
+        // local hold immediately closes admission even during this projection.
+        pausePending = paused || revision != pauseRevision.get()
+        appliedPauseRevision = revision
+    }
+
     suspend fun syncState(paused: Boolean) {
-        val change = pauseRevision.incrementAndGet()
-        if (paused) pausePending = true
+        val receipt = if (workflow.scopedV3 && paused) guard?.currentHold else null
+        val change = synchronized(pauseRevision) {
+            // The guard and the state watcher can report the same edge.
+            // Do not supersede its nonce or submit a duplicate transition.
+            if (requestedPause == paused && requestedHold == receipt) return
+            requestedPause = paused
+            requestedHold = receipt
+            if (paused) pausePending = true
+            pauseRevision.incrementAndGet()
+        }
         sync.withLock {
             if (!isOpen() || change != pauseRevision.get()) return@withLock
-            val receipt = if (workflow.scopedV3 && paused) guard?.currentHold else null
+            // A newer revision cannot infer a previous write from a bare
+            // RUNNING/PAUSED state. Remain closed if its outcome is unknown.
+            if (awaiting != null) return@withLock
             if (paused == cloudPaused && (paused || !pausePending) && (receipt == null || receipt == deliveredHold)) {
                 appliedPauseRevision = change
                 return@withLock
             }
             try {
-                val accepted = withTimeoutOrNull(3_500) { sessionApi.setPaused(assignment.taskId, paused, receipt); true }
+                val proof = CloudPauseChange.prepare(assignment, paused, change, relayEpoch)
+                awaiting = proof?.let { Awaiting(it, receipt) }
+                val accepted = withTimeoutOrNull(3_500) {
+                    sessionApi.setPaused(assignment.taskId, paused, receipt, proof)
+                    true
+                }
                 if (accepted == true && isOpen()) {
-                    cloudPaused = paused
-                    deliveredHold = receipt
-                    // A late resume ACK must not erase a newer local hold.
-                    pausePending = paused || change != pauseRevision.get()
-                    appliedPauseRevision = change
+                    applyPause(change, paused, receipt, proof)
                 }
             } catch (e: CancellationException) {
                 throw e

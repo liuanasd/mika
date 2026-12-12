@@ -112,16 +112,18 @@ func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, iden
 func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, input taskRequest, identity controlIdentity) {
 	ctx := r.Context()
 	now := c.now()
-	if dispatchPaused(ctx, c.store.db) {
-		controlError(w, http.StatusServiceUnavailable, "DISPATCH_PAUSED")
-		return
-	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		controlStorageError(w)
 		return
 	}
 	defer tx.Rollback()
+	// The decision and INSERT share one SQLite transaction. A superseded
+	// WAL snapshot cannot be upgraded to a writer and must not be retried.
+	if dispatchPaused(ctx, tx) {
+		controlError(w, http.StatusServiceUnavailable, "DISPATCH_PAUSED")
+		return
+	}
 	if !identity.owner {
 		bound, e := liveControlDeviceBinding(ctx, tx, r, identity)
 		if e != nil {
@@ -400,7 +402,14 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		}
 		task.Status = stateRunning
 	}
-	if _, err = claimReceiptTx(ctx, tx, r, identity, task.ID, firstClaim); err != nil {
+	epoch, err := claimReceiptTx(ctx, tx, r, identity, task.ID, firstClaim)
+	if err != nil {
+		status, code := stepScopeError(err)
+		controlError(w, status, code)
+		return
+	}
+	pauseClaim, err := bindPauseClaimTx(ctx, tx, r, identity, task.ID, input.RequestID, firstClaim, epoch)
+	if err != nil {
 		status, code := stepScopeError(err)
 		controlError(w, status, code)
 		return
@@ -415,9 +424,10 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 	}
 	writeJSON(w, http.StatusOK, struct {
 		controlTask
-		Input    string           `json:"input"`
-		Workflow workflowContract `json:"workflow"`
-	}{task, goal, clientFacingContract(contract)})
+		Input      string           `json:"input"`
+		Workflow   workflowContract `json:"workflow"`
+		PauseClaim string           `json:"pause_claim,omitempty"`
+	}{task, goal, clientFacingContract(contract), pauseClaim})
 }
 
 // The v1 cancel endpoint can establish only a Relay task disposition.
@@ -459,6 +469,10 @@ func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var current, workflowID string
+	if identity.cutoverOnly && !currentCutoverClaim(ctx, tx, r, identity, taskID) {
+		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
+		return
+	}
 	err = tx.QueryRowContext(ctx, `SELECT status,workflow_id FROM control_tasks
 		WHERE id=? AND device_id=? AND tenant_id=?`, taskID, identity.id, identity.tenant).Scan(&current, &workflowID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -477,6 +491,10 @@ func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, 
 	case stateCancelled:
 		// Same-scope retry: preserve the original terminal time and provenance.
 	case stateQueued, stateRunning, stateHuman:
+		if current == stateQueued && identity.cutoverOnly {
+			controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
+			return
+		}
 		result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source='authenticated_device_state',terminal_at=?
 			WHERE id=? AND device_id=? AND tenant_id=? AND status=?`,
 			stateCancelled, c.now().Unix(), taskID, identity.id, identity.tenant, current)
@@ -510,6 +528,13 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	// A fence receipt is an independent, strictly post-cancellation operation.
 	// In particular a missing signature must never gate an ordinary STOP.
 	if len(r.Header.Values(stopHeader)) != 0 {
+		if identity.cutoverOnly {
+			controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
+			return
+		}
+		if c.limitState(w, identity, "stop-evidence") {
+			return
+		}
 		c.stopEvidence(w, r, identity)
 		return
 	}
@@ -517,8 +542,13 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		TaskID     string            `json:"task_id"`
 		Status     string            `json:"status"`
 		GuardEvent *deviceGuardEvent `json:"guard_event,omitempty"`
+		Transition *pauseTransition  `json:"transition,omitempty"`
 	}
 	if !decodeControl(w, r, 2048, &input) {
+		return
+	}
+	if identity.cutoverOnly && input.Status != stateCancelled {
+		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
 		return
 	}
 	if ev := input.GuardEvent; ev != nil {
@@ -533,11 +563,21 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	ctx := r.Context()
-	_, _ = circuitBreakExpiredHolds(ctx, c.store.db, c.now())
 	if input.Status == stateCancelled {
+		if input.Transition != nil {
+			controlError(w, http.StatusBadRequest, "INVALID_TASK_STATE")
+			return
+		}
+		if c.limitState(w, identity, stateCancelled) {
+			return
+		}
 		c.cancelLegacyTask(w, r, identity, input.TaskID)
 		return
 	}
+	if c.limitState(w, identity, "pause-resume") {
+		return
+	}
+	_, _ = circuitBreakExpiredHolds(ctx, c.store.db, c.now())
 	if !hasControlDeviceBindingHeaders(r, identity) {
 		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
 		return
@@ -660,14 +700,32 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 			return
 		}
 	}
+	ack, err := commitPauseTx(ctx, tx, r, identity, input.TaskID, cur, input.Status, input.Transition)
+	if err != nil {
+		status, code := stepScopeError(err)
+		controlError(w, status, code)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		controlStorageError(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": input.Status})
+	writeJSON(w, http.StatusOK, struct {
+		TaskID string    `json:"task_id"`
+		Status string    `json:"status"`
+		Ack    *pauseAck `json:"pause_ack,omitempty"`
+	}{input.TaskID, input.Status, ack})
+}
+
+func currentCutoverClaim(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, taskID string) bool {
+	// Includes device, tenant, claim ID, token, fingerprint, app version,
+	// capabilities, workflow version and invalidation state. No backfill.
+	_, err := claimReceiptTx(ctx, tx, r, id, taskID, false)
+	return err == nil
 }
 
 func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
+	w.Header().Set("Cache-Control", "no-store")
 	taskID := r.URL.Query().Get("task_id")
 	if !workflowIDPattern.MatchString(taskID) {
 		controlError(w, http.StatusBadRequest, "INVALID_TASK_ID")
@@ -693,7 +751,7 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 	}
 	defer tx.Rollback()
 	// The task projection, embedded guard metadata and confirmation count must
-	// come from one snapshot. Never read task input or the request hash here.
+	// come from one snapshot. No task input or request hash is returned.
 	const receiptSQL = "SELECT id,status,workflow_id,workflow_version FROM control_tasks WHERE id=?"
 	var row *sql.Row
 	if identity.owner {
@@ -708,6 +766,10 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 			controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
 			return
 		}
+		if identity.cutoverOnly && !currentCutoverClaim(ctx, tx, r, identity, taskID) {
+			controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
+			return
+		}
 		row = tx.QueryRowContext(ctx, receiptSQL+" AND device_id=? AND tenant_id=?", taskID, identity.id, identity.tenant)
 	}
 	var task controlTask
@@ -718,6 +780,10 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 	}
 	if err != nil {
 		controlStorageError(w)
+		return
+	}
+	if identity.cutoverOnly && task.Status == stateQueued {
+		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
 		return
 	}
 	// Only public fixed enums and the phone's real guard metadata are exposed.
@@ -761,6 +827,7 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 			summary = "SENSITIVE_ACTION_DENIED"
 		}
 	}
+	ack := readPauseAckTx(ctx, tx, r, identity, task)
 	if err := tx.Commit(); err != nil {
 		controlStorageError(w)
 		return
@@ -770,5 +837,7 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		Summary     string             `json:"summary,omitempty"`
 		GuardEvents []deviceGuardEvent `json:"guard_events,omitempty"`
 		StopReceipt *legacyStopReceipt `json:"stop_receipt,omitempty"`
-	}{task, summary, events, legacyStopFor(task.Status)})
+		Ack         *pauseAck          `json:"pause_ack,omitempty"`
+		ControlOnly bool               `json:"control_only,omitempty"`
+	}{task, summary, events, legacyStopFor(task.Status), ack, identity.cutoverOnly})
 }
