@@ -486,9 +486,10 @@ internal class ModelCaller(
                     ): ModelReply {
                     val prompt = promptTransform?.invoke(effectivePrompt) ?: effectivePrompt
                     measuredStep?.request(callMessages)
-                    val result = if (onText == null) using.complete(prompt, callMessages, effectiveSpecs)
-                    else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, effectiveSpecs, onText)
-                    else using.complete(prompt, callMessages, effectiveSpecs).also { result ->
+                    val offered = tools.retainLiveOffers(effectiveSpecs)
+                    val result = if (onText == null) using.complete(prompt, callMessages, offered)
+                    else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, offered, onText)
+                    else using.complete(prompt, callMessages, offered).also { result ->
                         result.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }
                             .takeIf(String::isNotEmpty)?.let { t -> outerThinking?.invoke(t) }
                         result.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }

@@ -102,6 +102,9 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
     val runApproval = approvalControl.start(alwaysAsk = provenance.origin == RunOrigin.Mcp || noticeTainted || a.cloud != null).also { approval = it }
     // 插件:环境变量、工具规格、提示词钩子共用同一个脚本入口
     val launcher = mem.pluginLauncher?.takeIf { !conditionCheck && a.cloud == null && it.currentFile() != null }
+    val scripts = if (launcher != null) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        (service.application as MikaApp).plugins.scripts(launcher)
+    } else null
     val pluginRunner = resources.acquire(
         kotlinx.coroutines.Dispatchers.IO,
         com.wangzan101.mika.plugin.PluginScriptRunner::close,
@@ -110,11 +113,9 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
             envProvider = { com.wangzan101.mika.settings.EnvVarStore.get(service).pluginEnvironment() },
             launcher = launcher,
             stopped = { stopPressed || job?.isActive != true },
+            toolGates = scripts?.gates.orEmpty(),
         ).also { taskPluginRunner = it }
     }
-    val scripts = if (launcher != null) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        (service.application as MikaApp).plugins.scripts(launcher)
-    } else null
     val pluginTools = scripts?.tools.orEmpty()
     val promptHook = if (scripts?.transforms != true) null else com.wangzan101.mika.plugin.PluginPromptHook(
         (service.application as MikaApp).plugins, pluginRunner, { model.name })

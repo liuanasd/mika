@@ -73,21 +73,32 @@ class PluginRegistry(
     fun manifest(id: String): PluginManifest? {
         if (!PluginManifest.ID.matches(id)) return null
         return runCatching { PluginManifest.parse(File(File(root, id), PluginInstaller.MANIFEST).readText()) }
-            .onFailure { log("could not read manifest of $id", it) }
+            // A parser exception may include the input. Never log this probe's content.
+            .onFailure { log("could not read plugin manifest", null) }
             .getOrNull()
     }
 
     /** 启用插件的工具规格(名字拼成 `plugin_<id去点>_<工具名>`);脚本目录是插件目录。 */
     internal fun toolSpecs(launcher: VerifiedPluginLauncher? = null): List<PluginToolSpec> = scripts(launcher).tools
 
-    internal class Scripts(val tools: List<PluginToolSpec>, val transforms: Boolean)
+    internal class Scripts(
+        val tools: List<PluginToolSpec>,
+        val transforms: Boolean,
+        val gates: Map<PluginToolSpec, () -> Boolean>,
+    )
 
     internal fun scripts(launcher: VerifiedPluginLauncher?): Scripts {
         var transforms = false
+        val gates = mutableMapOf<PluginToolSpec, () -> Boolean>()
         val tools = enabledPlugins().flatMap { record ->
             val m = availableManifest(record, launcher) ?: return@flatMap emptyList<PluginToolSpec>()
             val dir = pluginDir(record.id) ?: return@flatMap emptyList<PluginToolSpec>()
             if (m.promptTransform != null && m.id != TRANSLATE_PLUGIN) transforms = true
+            // Freeze the admitted definitions, never the settings verdict. One
+            // boolean probe per plugin per offer; do not retain environment values.
+            val gate: () -> Boolean = {
+                this.record(record.id) == record && availableManifest(record, launcher) == m
+            }
             m.tools.map { tool ->
                 PluginToolSpec(
                     name = "plugin_${record.id.replace('.', '_')}_${tool.name}",
@@ -97,10 +108,10 @@ class PluginRegistry(
                     inputSchema = tool.inputSchema ?: JsonObject(emptyMap()),
                     timeoutSec = tool.timeoutSec,
                     risk = tool.risk.toRisk(),
-                )
+                ).also { gates[it] = gate }
             }.distinctBy { it.name }
         }
-        return Scripts(tools, transforms)
+        return Scripts(tools, transforms, gates)
     }
 
     /** 重新扫目录对账;启动时和安装后调用。 */

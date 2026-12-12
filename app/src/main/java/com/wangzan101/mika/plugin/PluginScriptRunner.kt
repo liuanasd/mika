@@ -2,6 +2,7 @@ package com.wangzan101.mika.plugin
 
 import com.wangzan101.mika.core.tool.ScriptResult
 import com.wangzan101.mika.core.tool.ScriptRunner
+import com.wangzan101.mika.core.tool.PluginToolSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +28,7 @@ class PluginScriptRunner internal constructor(
     private val envProvider: () -> Map<String, String>? = { null },
     private val launcher: VerifiedPluginLauncher? = null,
     private val stopped: () -> Boolean = { false },
+    private val toolGates: Map<PluginToolSpec, () -> Boolean> = emptyMap(),
 ) : ScriptRunner, AutoCloseable {
     // Only mikarun --plugin-reap-v1 emits these after observing both its
     // direct child and ECHILD. No child status, signal number or script text
@@ -69,6 +71,8 @@ class PluginScriptRunner internal constructor(
     // merely because the caller cancelled or the direct child exited.
     val terminationUnverified get() = jobs.isNotEmpty() || missingReap.get()
     val outcomeUnverified get() = outcomeUnknown.get()
+
+    override fun toolGate(spec: PluginToolSpec): () -> Boolean = toolGates[spec] ?: { false }
 
     internal suspend fun canTransform(): Boolean = withContext(Dispatchers.IO) {
         checkRunning()

@@ -2,6 +2,15 @@ package com.wangzan101.mika.core.tool
 
 import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.prompt.Prompts
+import java.util.IdentityHashMap
+
+/** A shared local gate is the complete availability and offer predicate.
+ * Only one catalogue snapshot may share the result, never another attempt. */
+internal abstract class LiveGatedTool(val gate: () -> Boolean) : AgentTool {
+    fun ready(): Boolean = runCatching { gate() }.getOrDefault(false)
+    final override fun available(ctx: ToolContext): Boolean = ready()
+    final override fun offered(ctx: ToolContext): Boolean = available(ctx)
+}
 
 /**
  * 本任务的工具:[all] 是各能力与核心可能提供的全部工具(按发给模型的顺序),本任务能调用的按配置筛过。
@@ -14,7 +23,7 @@ internal class ToolRegistry(
     private val dynamicCapabilities: Set<String> = emptySet(),
 ) {
     private val declared: Map<String, AgentTool> = all.associateBy { it.name }
-    private fun dynamic(tool: AgentTool) = tool.capability in dynamicCapabilities
+    private fun dynamic(tool: AgentTool) = tool is LiveGatedTool || tool.capability in dynamicCapabilities
     private val tools: Map<String, AgentTool> = all.filter { !dynamic(it) && it.available(ctx) }.associateBy { it.name }
 
     init {
@@ -59,9 +68,30 @@ internal class ToolRegistry(
             }
     }
 
-    private fun currentSlots(): List<ToolGroups.Slot> = frozen.filter { registered ->
-        !dynamic(registered.tool) || registered.tool.available(ctx) && registered.tool.offered(ctx)
-    }.map { it.slot }
+    private class OfferChecks {
+        private val results = IdentityHashMap<() -> Boolean, Boolean>()
+        fun ready(tool: LiveGatedTool) = results.getOrPut(tool.gate) { tool.ready() }
+    }
+
+    private fun currentSlots(): List<ToolGroups.Slot> {
+        val checks = OfferChecks()
+        return frozen.filter { (tool, _) ->
+            when {
+                tool is LiveGatedTool -> checks.ready(tool)
+                !dynamic(tool) -> true
+                else -> tool.available(ctx) && tool.offered(ctx)
+            }
+        }.map { it.slot }
+    }
+
+    /** A wait, prompt hook or retry can outlive an offer. Only subtract from
+     * that exact request; never rebuild it from the wider declaration list. */
+    private val liveTools = all.filterIsInstance<LiveGatedTool>().associateBy { it.name }
+    fun retainLive(specs: List<ToolSpec>): List<ToolSpec> {
+        if (liveTools.isEmpty()) return specs
+        val checks = OfferChecks()
+        return specs.filter { spec -> liveTools[spec.name]?.let(checks::ready) != false }
+    }
 
     /** 本任务此刻提供的全部工具(每组都展开、全文)。 */
     fun definitions(): List<ToolSpec> = currentSlots().map { it.full }

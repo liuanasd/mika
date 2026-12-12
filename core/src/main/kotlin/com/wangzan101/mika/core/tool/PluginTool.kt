@@ -34,6 +34,10 @@ data class PluginToolSpec(
 
 /** 跑一条插件脚本(在 App 进程内跑 sh)。[env] 是额外要加进进程环境的环境变量。 */
 interface ScriptRunner {
+    /** A fresh admission check, not a captured approval. Standalone runners
+     * have no Android settings; the Android runner requires a bound gate. */
+    fun toolGate(spec: PluginToolSpec): () -> Boolean = { true }
+
     suspend fun run(script: File, argsFile: File, env: Map<String, String>, timeoutMs: Long): ScriptResult
 
     /** 把 [stdin] 写进脚本的 stdin、读 stdout 当结果(提示词钩子用);默认不支持。 */
@@ -54,7 +58,8 @@ internal class PluginScriptTool(
     private val spec: PluginToolSpec,
     private val runner: ScriptRunner,
     private val argsDir: File = File(System.getProperty("java.io.tmpdir"), "mika-plugin-args"),
-) : AgentTool {
+) : LiveGatedTool(runner.toolGate(spec)) {
+    override val capability = PLUGIN
     override val def: ToolDef = spec.let { s ->
         val normalized = ToolSchema.normalizeObject(s.inputSchema)
         ToolDef(s.name, s.description, normalized.props, normalized.required)
@@ -64,6 +69,7 @@ internal class PluginScriptTool(
     override val offScreen: Boolean get() = true
 
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
+        if (!available(ctx)) return fail("plugin_unavailable", "Plugin unavailable", recoverable = false)
         argsDir.mkdirs()
         val argsFile = File(argsDir, "args-${System.nanoTime()}.json")
         argsFile.writeText(a.o.toString())
@@ -86,10 +92,14 @@ internal class PluginScriptTool(
     }
 }
 
-/** 插件作为一个能力:无屏、无守卫、无节奏,只把自己的工具放进任务。 */
-internal class PluginCapability(private val tools: List<AgentTool>) : Capability {
-    override val id = "plugin"
-    override fun status() = CapabilityStatus.Available
+private const val PLUGIN = "plugin"
+
+/** 插件作为一个能力:无屏，目录与执行均须通过本轮实时检查。 */
+internal class PluginCapability(private val tools: List<PluginScriptTool>) : Capability {
+    override val id = PLUGIN
+    override val dynamicAvailability = true
+    override fun status() = if (tools.any { it.ready() })
+        CapabilityStatus.Available else CapabilityStatus.Unavailable("Plugin unavailable")
     override fun tools() = tools
     override fun sections(env: PromptEnv) = emptyList<String>()
 }

@@ -204,6 +204,8 @@ class ToolDispatcher internal constructor(
 
     fun definitions(): List<ToolSpec> = registry.definitions()
 
+    internal fun retainLiveOffers(specs: List<ToolSpec>): List<ToolSpec> = registry.retainLive(specs)
+
     /** 会改变屏幕、页面状态(要过锁屏/暂停关卡):由工具声明的风险推出。 */
     fun writesScreen(name: String): Boolean = registry.declared(name)?.writesScreen == true
 
