@@ -1,11 +1,17 @@
 # Mika 开发进度与会话恢复入口
 更新：2026-12-12。权威分支：dev/mika-v1.2-ota-p0。
-恢复入口：PROJECT_INDEX.md。计划：IMPLEMENTATION_PLAN.md。不启用自动接力；按用户最新安排集中一次性完整编译，部署由用户另行授权给指定 AI。交接：[BUILD_DEPLOY_AI_HANDOFF](BUILD_DEPLOY_AI_HANDOFF.md)。
+恢复入口：[PROJECT_INDEX](PROJECT_INDEX.md)。计划：[IMPLEMENTATION_PLAN](IMPLEMENTATION_PLAN.md)。不启用自动接力；交接见 [BUILD_DEPLOY_AI_HANDOFF](BUILD_DEPLOY_AI_HANDOFF.md)。
 
-最新文档入口：[交付总索引](DOCUMENTATION_CLOSEOUT.md)。原 E 缺件已按用户指示用 [新编 E-v2](APPENDIX_E_V2_CLOUD_REDESIGN.md)补充设计；原件历史对照未关闭，不要求再凭空复原。无新增代码、测试或部署。
+文档入口：[交付总索引](DOCUMENTATION_CLOSEOUT.md)。原 E 缺件按用户指示由 [重编 E-v2](APPENDIX_E_V2_CLOUD_REDESIGN.md) 补充设计；与原件的历史对照仍未关闭。
 
 ## 当前检查点
-- **VNext 并行批次 02**：[详情](VNEXT_PARALLEL_BATCH_02.md)。已对已领运行增加本机原生端口前后撤权检查、旧状态读取限定已认证租户、暂停未绑定本地轨迹的学习处理。OS 派发竞态、异步已在途回执和可信动作账本待继续。当前只开发与汇报；不由本轮执行者编译。
+- **M1 开发中**。[批次 02](VNEXT_PARALLEL_BATCH_02.md) 已合并至 [952f667](https://github.com/liuanasd/mika/commit/952f66710f2cde4e5e7e1b6271db5a9c2e0c5a4a)。本页以源码变更为进度依据；测试登记数量、历史检查次数和提交数都不是开发完成率。
+- **批次 03 源码候选**：[详情](VNEXT_PARALLEL_BATCH_03.md)。异步回执绑定和 Relay 终态重试一致性已有改动。账本尚未接入真实派发；NEXT：接通可信单一执行入口、独立证据与未知结果对账。
+- **本次授权**：2026-12-12 08:13（北京时间），用户已允许在本机编译。编译授权不代表已执行或已通过，构建记录须另列实际 SHA、命令与结果。未授权安装、真机操作、生产部署或发布。早期记录中的编译分工仅适用于当时批次。待全部源码写完，再做 Codex 原生全仓审核、整改与复审。
+- **仍开放**：统一原生门禁、旧入口迁移、隐私前置、动态修订/撤权和完整动作对账，详见 [重设计 §6](MIKA_END_TO_END_REDESIGN.md)。没有证据不得启用或宣称完成。
+
+## 历史检查点（保留各批次当时的授权、结果与后续安排）
+- **VNext 并行批次 02**：[详情](VNEXT_PARALLEL_BATCH_02.md)。已对已领运行增加本机原生端口前后撤权检查、旧状态读取限定已认证租户、暂停未绑定本地轨迹的学习处理。OS 派发竞态、异步已在途回执和可信动作账本待继续。本批提交时未编译。
 - **VNext 并行批次 01**：[批次说明](VNEXT_PARALLEL_BATCH_01.md)。客户端会话隔离和过期派送拦截、Android 缺领取/不稳定读屏防护、UI 取消回执、旧学习跨租户计数收紧、Relay 领单按认证租户限定已合入源码候选；未构建/未验收。先核已运行任务的真实端侧 STOP/撤权与单一执行入口，不能回退到旧弱路径。
 - M1 第一个源码候选：[v1 领取投影拒绝错配](P0_LEGACY_CLAIM_PROJECTION.md)，按收到的有效状态、任务格式及出现时的外层工作流字段收紧；不启用 v2。新增回归未运行，完整编译仍按最终集中执行。下一项：设备身份代次围栏与入口检查。
 - 原始快照：0a6c8d77580945da497fa43308f9a59312000abf（0.6.3/83），保持不变。
@@ -21,9 +27,9 @@
 - B03.2b：LEGACY_CREDENTIAL_UI_CLEANUP_CANDIDATE，旧凭据不读取/不保存、仅用户确认清理、亮屏授权每进程默认关闭、远程旧解锁标记固定拒绝；23项存储/状态隔离检查PASS，完整JUnit/Android/UI/接口联调未测。
 - B03.3a：NATIVE_BINDING_ARGUMENT_CANDIDATE_COMMITTED；六个原生工具候选、实际注册实例引用比较、严格受限参数语法；独立66项PASS，实际 registry 装配与运行时未测、未接入派发。B03.3整体OPEN。
 - B03.3b：PROMPT_TRUST_CANDIDATE / DISPATCH_CLOSED_NOT_WIRED；结构化信任域、拒绝默认门禁骨架与 SafetyPolicy 委派；实际新增纯逻辑144检查PASS，适配/全工程/运行时未测。B03.3整体OPEN。
-- B03.3c–B27：NOT_STARTED（正式执行功能须过门禁）。
+- B03.3c–B27：旧记录为 NOT_STARTED。后续已有局部开发候选，尚未按完整门禁交付；不可将旧标签解释为当前各模块均未动工。
 - B14 用户追加需求：MODEL_GATEWAY_REQUIREMENTS.md 已登记动态反代 API 注册/增删/停用/能力与密钥管理、热生效及管理接口交付；仅设计输入，未实现，不改变 B03.2 顺序。
-- NEXT：先读 [AUDIT-02A](AUDIT_FINDINGS_02A.md)（`9fc94fa9ef571dcf0f95daea6c5419b197a4b698`），两份设计主文档已对齐，不再重复。继续原 E/逐需求与入口覆盖，B03.3c1 的真实门禁接线和 B03.3c2 宿主迁移未完成；不能把已提交的措辞整改当 P0 结案。
+- 历史后续安排：先读 [AUDIT-02A](AUDIT_FINDINGS_02A.md)（`9fc94fa9ef571dcf0f95daea6c5419b197a4b698`），两份设计主文档已对齐，不再重复。继续原 E/逐需求与入口覆盖，B03.3c1 的真实门禁接线和 B03.3c2 宿主迁移未完成；不能把已提交的措辞整改当 P0 结案。
 - B14 新增 [只读能力规范候选](B14_CAPABILITY_PROJECTION.md)（`f2d4bfa827231b9e2e53e9f335800f1b0faed070`），只有 schema 和验收追踪，没有路由、管理 API 或运行时接线。
 - 阻塞：E原文缺失；0.6.3 已有远端源码但尚未完成全量源码审计、许可证、签名和构建关联；真实反代/资源及OEM矩阵未测；完整 Google Drive 源码 ZIP 尚未保存（原设计与 UI 已归档）；当前会话没有可验证的完整 Android 编译环境和真机。
 - 120项联合验收：本轮未执行；不把历史网页原型验证或纯逻辑测试混入通过统计。

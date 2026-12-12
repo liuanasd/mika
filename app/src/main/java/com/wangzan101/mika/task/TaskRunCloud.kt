@@ -34,7 +34,8 @@ import kotlinx.serialization.json.doubleOrNull
 internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val assignment: CloudAssignment) {
     private val runtime: MikaCloudRuntime get() = app.cloud
     val workflow = assignment.workflow
-    val models = CloudStepModels(runtime.api, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2 || workflow.scopedV3)
+    private val sessionApi = runtime.executionApi(assignment)
+    val models = CloudStepModels(sessionApi, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2 || workflow.scopedV3)
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
     private var cloudPaused = false
@@ -124,7 +125,7 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
             val receipt = if (workflow.scopedV3 && paused) guard?.currentHold else null
             if (paused == cloudPaused && (receipt == null || receipt == deliveredHold)) return@withLock
             try {
-                val accepted = withTimeoutOrNull(3_500) { runtime.api.setPaused(assignment.taskId, paused, receipt); true }
+                val accepted = withTimeoutOrNull(3_500) { sessionApi.setPaused(assignment.taskId, paused, receipt); true }
                 if (accepted == true) { cloudPaused = paused; deliveredHold = receipt }
             } catch (e: CancellationException) {
                 throw e
@@ -155,14 +156,23 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
     }
 
     suspend fun finish(end: TaskState?) {
-        if (scopedDisplayLease != null) {
-            try {
-                withContext(Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) {
-                    app.globalStatusOverlay.restoreOwnedAfterScopedRead(assignment.taskId)
-                }
-            } finally { scopedDisplayLease?.close(); scopedDisplayLease = null }
+        var feedback: CloudFeedback? = null
+        try {
+            if (scopedDisplayLease != null) {
+                try {
+                    withContext(Dispatchers.Main.immediate + kotlinx.coroutines.NonCancellable) {
+                        app.globalStatusOverlay.restoreOwnedAfterScopedRead(assignment.taskId)
+                    }
+                } finally { scopedDisplayLease?.close(); scopedDisplayLease = null }
+            }
+            feedback = terminalFeedback(end)
+        } finally {
+            // Always retire this exact claim, even when cleanup or evidence construction fails.
+            runtime.finishActive(assignment, feedback)
         }
-        runtime.finishActive(assignment.taskId)
+    }
+
+    private fun terminalFeedback(end: TaskState?): CloudFeedback {
         val result = verifier.terminal(end is TaskState.Succeeded)
         val status = if (result == CloudOutcome.VERIFIED_DONE && completionVersion == null) CloudOutcome.PARTIAL_DONE else result
         val rss = DiagnosticsReader.processRssKb()?.toDouble()
@@ -177,12 +187,12 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
         }
         val packageName = if (status == CloudOutcome.VERIFIED_DONE) workflow.completion.postconditions.packageName else workflow.preconditions.targetPackage
         val version = if (status == CloudOutcome.VERIFIED_DONE) checkNotNull(completionVersion) else reportVersion
-        runtime.report(CloudFeedback(assignment.taskId, status, packageName, version, code,
+        return CloudFeedback(assignment.taskId, status, packageName, version, code,
             guard?.evidenceNodes().orEmpty(), verifier.checkpoints,
             counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), actions.toList(),
             guardViolations = guard?.takeIf { it.generalReadOnly }?.guardViolations,
             guardEvents = guard?.takeIf { it.generalReadOnly }?.sensitiveReceipts().orEmpty(),
-            observedEvidence = guard?.takeIf { status == CloudOutcome.VERIFIED_DONE }?.observedEvidence()))
+            observedEvidence = guard?.takeIf { status == CloudOutcome.VERIFIED_DONE }?.observedEvidence())
     }
 
     companion object {

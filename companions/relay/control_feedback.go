@@ -225,6 +225,13 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		controlError(w, http.StatusBadRequest, "INVALID_FEEDBACK")
 		return
 	}
+	// Authentication precedes telemetry queueing and the bounded body read.
+	// Recheck this exact device credential in the receipt transaction, even
+	// for an idempotent retry. Neither task_id nor a previous ACK grants access.
+	if !hasControlDeviceBindingHeaders(r, identity) {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
 	ctx := r.Context()
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -232,6 +239,15 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		return
 	}
 	defer tx.Rollback()
+	bound, err := liveControlDeviceBinding(ctx, tx, r, identity)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if !bound {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
 	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskFields+" FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?", report.TaskID, identity.id, identity.tenant))
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
@@ -263,10 +279,17 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 	var prior string
 	err = tx.QueryRowContext(ctx, "SELECT report FROM control_feedback WHERE task_id=?", task.ID).Scan(&prior)
 	if err == nil {
-		if prior == string(raw) {
-			feedbackReceipt(w, report)
-		} else {
+		if prior != string(raw) {
 			controlError(w, http.StatusConflict, "FEEDBACK_ALREADY_RECORDED")
+			return
+		}
+		// A cancelled guard archive stores the device's negative report, not
+		// the task disposition. A retry must not turn CANCELLED into FAILED.
+		// Do not repeat orchestration, guard writes or worker scheduling.
+		if task.Status == stateCancelled {
+			cancelledFeedbackReceipt(w, report)
+		} else {
+			feedbackReceipt(w, report)
 		}
 		return
 	}
@@ -313,7 +336,7 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 			controlStorageError(w)
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"task_id": task.ID, "status": stateCancelled, "accepted": true, "guard_evidence_received": true})
+		cancelledFeedbackReceipt(w, report)
 		return
 	}
 	workerStatus := "pending"
@@ -329,15 +352,37 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_feedback
 		(task_id,status,package_name,target_app_version,error_code,report,stored_at,worker_status) VALUES(?,?,?,?,?,?,?,?)`,
 		task.ID, report.Status, report.Package, report.Version, report.Code, string(raw), c.now().Unix(), workerStatus)
-	if err == nil {
-		if finalStatus == stateHuman {
-			_, err = tx.ExecContext(ctx, "UPDATE control_tasks SET status=? WHERE id=?", finalStatus, task.ID)
-		} else {
-			// In particular, FAILED + code=CANCELLED records a device report, not a Relay timeout or a proven UI tap.
-			_, err = tx.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source='device_terminal_feedback',terminal_at=? WHERE id=?`, finalStatus, c.now().Unix(), task.ID)
-		}
+	if err != nil {
+		controlStorageError(w)
+		return
 	}
-	if err != nil || tx.Commit() != nil {
+	// Commit the feedback and its exact task transition together. A mismatch
+	// rolls back both, including any observed-result or native guard records.
+	var transition sql.Result
+	if finalStatus == stateHuman {
+		transition, err = tx.ExecContext(ctx, `UPDATE control_tasks SET status=?
+			WHERE id=? AND device_id=? AND tenant_id=? AND status=?`,
+			finalStatus, task.ID, identity.id, identity.tenant, task.Status)
+	} else {
+		// FAILED + code=CANCELLED is a device report, not a proven UI tap.
+		transition, err = tx.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source='device_terminal_feedback',terminal_at=?
+			WHERE id=? AND device_id=? AND tenant_id=? AND status=?`,
+			finalStatus, c.now().Unix(), task.ID, identity.id, identity.tenant, task.Status)
+	}
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	n, err := transition.RowsAffected()
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if n != 1 {
+		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if tx.Commit() != nil {
 		controlStorageError(w)
 		return
 	}
@@ -347,6 +392,14 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 	}
 	applyFeedbackOrchestration(ctx, c.store, report, task.WorkflowID, report.Package, anchor, c.now())
 	feedbackReceipt(w, report)
+}
+
+func cancelledFeedbackReceipt(w http.ResponseWriter, report feedbackReport) {
+	ack := map[string]any{"task_id": report.TaskID, "status": stateCancelled, "accepted": true}
+	if len(report.GuardEvents) > 0 {
+		ack["guard_evidence_received"] = true
+	}
+	writeJSON(w, http.StatusAccepted, ack)
 }
 
 func feedbackReceipt(w http.ResponseWriter, report feedbackReport) {

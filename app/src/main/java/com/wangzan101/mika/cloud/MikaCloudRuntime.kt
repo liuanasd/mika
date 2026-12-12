@@ -67,7 +67,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private class ClaimIdentity(val owner: String, val epoch: Any, val credential: String)
     private val pending = ConcurrentHashMap<String, PendingClaim>()
     private val takeoverRequested = AtomicBoolean()
-    private data class Active(val taskId: String, val runKey: String, val general: Boolean, val owner: String, val epoch: Any)
+    // Identity, not equality of a reused task ID or an equal data-class copy, binds this acceptance.
+    private class Active(val assignment: CloudAssignment, val runKey: String, val owner: String, val epoch: Any) {
+        val taskId get() = assignment.taskId
+        val general get() = assignment.workflow.id == "general_explore"
+    }
     private data class Hold(val runKey: String, val state: TaskState.Held, val token: Int, var used: Boolean = false)
     private var held: Hold? = null
     private var nextHoldToken = 0
@@ -160,8 +164,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         refreshAccount()
     }
 
-    private suspend fun refreshAccount() {
+    private suspend fun refreshAccount(expected: ClaimIdentity? = null) {
         val (epoch, credential) = synchronized(this) {
+            if (expected != null && !matchesIdentity(expected)) return
             identityEpoch to (deviceToken ?: return)
         }
         try {
@@ -216,15 +221,25 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         if (receipts.value.any { it.taskId == id }) refreshReceipt(owner, id)
     }
 
-    private suspend fun refreshReceipt(owner: String?, id: String) {
-        if (owner == null || state.value.device?.id != owner) return
+    private suspend fun refreshReceipt(owner: String?, id: String, expected: ClaimIdentity? = null) {
+        val origin = synchronized(this) {
+            if (owner == null || state.value.device?.id != owner) return
+            val binding = expected ?: ClaimIdentity(owner, identityEpoch, deviceToken ?: return)
+            if (binding.owner != owner || !matchesIdentity(binding)) return
+            binding
+        }
         val attemptedAt = System.currentTimeMillis()
         try {
-            history.record(owner, api.taskStatus(id), attemptedAt)
+            val receipt = identityApi(origin).taskStatus(id)
+            synchronized(this) {
+                if (matchesIdentity(origin)) history.record(origin.owner, receipt, attemptedAt)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            history.unavailable(owner, id, attemptedAt)
+            synchronized(this) {
+                if (matchesIdentity(origin)) history.unavailable(origin.owner, id, attemptedAt)
+            }
         }
     }
 
@@ -337,6 +352,13 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private fun currentClaim(owner: String, epoch: Any): Boolean =
         identityEpoch === epoch && deviceToken != null && state.value.device?.id == owner
 
+    // Must hold the runtime monitor. A token string alone cannot disambiguate a new session.
+    private fun matchesIdentity(origin: ClaimIdentity): Boolean =
+        currentClaim(origin.owner, origin.epoch) && deviceToken == origin.credential
+
+    private fun identityApi(origin: ClaimIdentity): CloudApi =
+        api.restrictedTo { synchronized(this) { matchesIdentity(origin) } }
+
     private fun admissible(claim: PendingClaim): Boolean =
         currentClaim(claim.owner, claim.epoch) && claim.assignment.taskId !in locallyStopped &&
             android.os.SystemClock.elapsedRealtime() < claim.expiresAtMs
@@ -349,7 +371,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         if (!canClaim()) return null
         val assignment = claim.assignment
         takeoverRequested.set(false)
-        active = Active(assignment.taskId, runKey, assignment.workflow.id == "general_explore", claim.owner, claim.epoch)
+        active = Active(assignment, runKey, claim.owner, claim.epoch)
         held = null
         return assignment
     }
@@ -358,6 +380,16 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         val run = active ?: return false
         return run.taskId == taskId && (runKey == null || run.runKey == runKey) &&
             taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
+    }
+
+    /** Every inference retry and pause transition belongs to one consumed acceptance, never its successor. */
+    fun executionApi(assignment: CloudAssignment): CloudApi {
+        val binding = synchronized(this) { active?.takeIf { it.assignment === assignment } }
+        return api.restrictedTo {
+            synchronized(this) {
+                binding != null && active === binding && isActiveClaimCurrent(binding.taskId, binding.runKey)
+            }
+        }
     }
 
     fun taskIdForRun(runKey: String): String? = active?.takeIf { it.runKey == runKey }?.taskId
@@ -390,27 +422,42 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     fun takePauseRequest(taskId: String) = active?.taskId == taskId && takeoverRequested.getAndSet(false)
 
-    @Synchronized fun finishActive(taskId: String) {
-        if (active?.taskId == taskId) { active = null; held = null }
+    /** Consume exactly once. STOP blocks actions, not a terminal receipt under the same authenticated identity. */
+    fun finishActive(assignment: CloudAssignment, feedback: CloudFeedback?) {
+        val origin = synchronized(this) {
+            val run = active?.takeIf { it.assignment === assignment } ?: return
+            val identity = deviceToken?.takeIf { currentClaim(run.owner, run.epoch) }
+                ?.let { ClaimIdentity(run.owner, run.epoch, it) }
+            active = null
+            held = null
+            identity ?: return
+        }
+        if (feedback == null || feedback.taskId != assignment.taskId) return
+        report(feedback, origin)
     }
 
-    fun report(feedback: CloudFeedback) {
+    private fun report(feedback: CloudFeedback, origin: ClaimIdentity) {
         app.appScope.launch(Dispatchers.IO) {
-            repeat(4) { attempt ->
+            val bound = identityApi(origin)
+            repeat(4) { retry ->
                 try {
-                    val owner = state.value.device?.id
-                    api.feedback(feedback)
+                    bound.feedback(feedback, origin.credential)
                     // The server may store a human hold instead of the feedback's reported terminal.
                     // Observe the status endpoint; never derive VERIFIED_DONE or FAILED from local outcome.
-                    refreshReceipt(owner, feedback.taskId)
-                    refresh()
+                    refreshReceipt(origin.owner, feedback.taskId, origin)
+                    val ota = attempt { bound.latest() }
+                    synchronized(this@MikaCloudRuntime) {
+                        if (!matchesIdentity(origin)) return@launch
+                        if (ota != null) mutable.update { it.copy(ota = ota) }
+                    }
+                    refreshAccount(origin)
                     return@launch
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: CloudHttpError) {
                     if (e.status in 400..499 && e.status != 429) return@launch
                 } catch (_: Exception) { }
-                delay(1_000L shl attempt)
+                if (retry < 3) delay(1_000L shl retry)
             }
         }
     }

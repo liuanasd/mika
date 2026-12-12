@@ -132,19 +132,38 @@ internal fun OkHttpClient.forCloudStep(): OkHttpClient = newBuilder()
     .readTimeout(22, TimeUnit.SECONDS).callTimeout(24, TimeUnit.SECONDS)
     .build()
 
-class CloudApi(
+class CloudApi private constructor(
     private val fingerprint: String,
     private val clientVersion: Int,
     private val token: () -> String?,
-    base: String = DEFAULT_BASE,
-    http: OkHttpClient = OkHttpClient(),
+    private val network: Network,
+    private val sessionCurrent: () -> Boolean,
 ) {
-    private val origin = base.toHttpUrl().also { require(it.isHttps && it.encodedPath == "/") }
-    private val transport = http.newBuilder().followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
-    // Only inference uses this private, zero-idle pool. Other cloud endpoints keep their original policy.
-    private val stepTransport = transport.forCloudStep()
+    constructor(
+        fingerprint: String,
+        clientVersion: Int,
+        token: () -> String?,
+        base: String = DEFAULT_BASE,
+        http: OkHttpClient = OkHttpClient(),
+    ) : this(fingerprint, clientVersion, token, Network(base, http), { true })
+
+    private class Network(base: String, http: OkHttpClient) {
+        val origin = base.toHttpUrl().also { require(it.isHttps && it.encodedPath == "/") }
+        val transport = http.newBuilder().followRedirects(false).followSslRedirects(false)
+            .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
+        // Only inference uses this private, zero-idle pool. Scoped views reuse the same clients.
+        val stepTransport = transport.forCloudStep()
+    }
+
     private val wire = CloudWorkflow.wire
+
+    /** Narrow the parent session for a caller. Predicates compose; a child cannot replace the credential. */
+    fun restrictedTo(stillCurrent: () -> Boolean): CloudApi =
+        CloudApi(fingerprint, clientVersion, token, network) { sessionCurrent() && stillCurrent() }
+
+    private fun requireCurrentSession() {
+        if (!sessionCurrent()) throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
+    }
 
     suspend fun redeem(invite: String): CloudActivation = read("auth/redeem", buildJsonObject {
         put("invite_code", invite.trim())
@@ -279,7 +298,8 @@ class CloudApi(
         wire.decodeFromString(checkNotNull(exchange(path, payload, auth, expectedDeviceToken = expectedDeviceToken)))
 
     private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null, dashboardEntry: Boolean = false, expectedDeviceToken: String? = null): String? {
-        val url = origin.newBuilder().addPathSegments("api/v1/$path")
+        requireCurrentSession()
+        val url = network.origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
         val request = Request.Builder().url(url.build())
             .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
@@ -291,6 +311,8 @@ class CloudApi(
                     else -> GENERAL_CAPABILITY
                 })
             val credential = token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")
+            // Verify the caller's epoch *after* sampling the mutable credential, including same-owner re-login.
+            requireCurrentSession()
             if (expectedDeviceToken != null && credential != expectedDeviceToken) {
                 throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
             }
@@ -303,7 +325,11 @@ class CloudApi(
         if (payload != null) request.post(wire.encodeToString(payload).toRequestBody(JSON))
         val isStep = path == "agent/step"
         if (isStep) request.header("Connection", "close")
-        val response = HttpSupport.execute(if (isStep) stepTransport else transport, request.build())
+        val prepared = request.build()
+        // A request already handed to the OS cannot be recalled by these checks. Never consume a stale reply.
+        requireCurrentSession()
+        val response = HttpSupport.execute(if (isStep) network.stepTransport else network.transport, prepared)
+        requireCurrentSession()
         if (response.status == 204) return null
         if (response.status in 200..299) return response.body
         val code = runCatching {
