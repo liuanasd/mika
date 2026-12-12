@@ -30,6 +30,7 @@ type planV2Call struct {
 }
 
 type planV2Metrics struct {
+	RefCorrections              int `json:",omitempty"` // actual outbound correction calls, not model text
 	Version, Attempts, Settled  int
 	Outages, Resumes, Replanned int
 	Incomplete                  bool         `json:",omitempty"`

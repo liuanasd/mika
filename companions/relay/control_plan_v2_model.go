@@ -34,7 +34,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	}
 	allowedAttempts := 0
 	guard := &stepKnowledgeFence{db: c.store.db, current: func(bounded context.Context, tx *sql.Tx) bool {
-		if !c.currentPlanV2(bounded, tx, r, id, in, run) ||
+		if allowedAttempts >= 2 || !c.currentPlanV2(bounded, tx, r, id, in, run) ||
 			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) {
 			return false
 		}
@@ -66,63 +66,100 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		response.Usage.Completion += previous.Completion
 		response.Usage.Total += previous.Total
 	}
-	if err != nil {
-		switch {
-		case errors.Is(err, errKnowledgeDecisionDenied):
-			return empty, errPlanV2Stale
-		case errors.Is(err, context.Canceled):
-			// A lost HTTP stream before issuing a proposal is not an
-			// application-level stop. The current task check still wins.
-			return empty, context.Canceled
-		case errors.Is(err, errUpstreamRateLimit):
-			return empty, planV2Error{429, stepFailureCode(err)}
-		case errors.Is(err, errUpstreamTimeout), errors.Is(err, errRecoveryTime), errors.Is(err, context.DeadlineExceeded):
-			return empty, planV2Error{504, "MODEL_UPSTREAM_TIMEOUT"}
-		case errors.Is(err, errPlanUnavailable), errors.Is(err, errPlanTransport):
-			return empty, planV2Error{503, "MODEL_UPSTREAM_UNAVAILABLE"}
-		case errors.Is(err, errPlanCapability):
-			return empty, planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
-		case errors.Is(err, errPlanContext):
-			return empty, planV2Error{502, "MODEL_CONTEXT_LIMIT"}
-		case errors.Is(err, errPlanBudget):
-			return empty, planV2Error{502, "MODEL_BUDGET_EXHAUSTED"}
-		case errors.Is(err, errPlanQuota):
-			return empty, planV2Error{502, "MODEL_QUOTA_EXHAUSTED"}
-		case errors.Is(err, errPlanAccess):
-			return empty, planV2Error{502, "MODEL_ACCESS_DENIED"}
-		case errors.Is(err, errGeneralAction), errors.Is(err, errPreEvidenceRefused):
-			return empty, planV2Error{422, "MODEL_PROPOSAL_REJECTED"}
-		default:
-			return empty, planV2Error{502, stepFailureCode(err)}
+	// A rejected reference is never translated into a click. Ask the same
+	// planner to choose again, at most once and only if the gateway did not
+	// already spend the retry. The exact projected controls, STOP fence,
+	// release pins, clock and token budget remain in force on both calls.
+	for correction := false; ; {
+		if err != nil {
+			switch {
+			case errors.Is(err, errKnowledgeDecisionDenied):
+				return empty, errPlanV2Stale
+			case errors.Is(err, context.Canceled):
+				// A lost HTTP stream before issuing a proposal is not an
+				// application-level stop. The current task check still wins.
+				return empty, context.Canceled
+			case errors.Is(err, errUpstreamRateLimit):
+				return empty, planV2Error{429, stepFailureCode(err)}
+			case errors.Is(err, errUpstreamTimeout), errors.Is(err, errRecoveryTime), errors.Is(err, context.DeadlineExceeded):
+				return empty, planV2Error{504, "MODEL_UPSTREAM_TIMEOUT"}
+			case errors.Is(err, errPlanUnavailable), errors.Is(err, errPlanTransport):
+				return empty, planV2Error{503, "MODEL_UPSTREAM_UNAVAILABLE"}
+			case errors.Is(err, errPlanCapability):
+				return empty, planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
+			case errors.Is(err, errPlanContext):
+				return empty, planV2Error{502, "MODEL_CONTEXT_LIMIT"}
+			case errors.Is(err, errPlanBudget):
+				return empty, planV2Error{502, "MODEL_BUDGET_EXHAUSTED"}
+			case errors.Is(err, errPlanQuota):
+				return empty, planV2Error{502, "MODEL_QUOTA_EXHAUSTED"}
+			case errors.Is(err, errPlanAccess):
+				return empty, planV2Error{502, "MODEL_ACCESS_DENIED"}
+			case errors.Is(err, errGeneralAction), errors.Is(err, errPreEvidenceRefused):
+				return empty, planV2Error{422, "MODEL_PROPOSAL_REJECTED"}
+			default:
+				return empty, planV2Error{502, stepFailureCode(err)}
+			}
 		}
-	}
-	var raw string
-	if len(response.Choices) == 0 {
-		return empty, planV2Error{502, "MODEL_EMPTY_REPLY"}
-	}
-	choice := response.Choices[0]
-	if choice.Finish != "" && choice.Finish != "stop" || len(choice.Message.ToolCalls) != 0 || json.Unmarshal(choice.Message.Content, &raw) != nil {
-		return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
-	}
-	a, err := parsePlanV2Action(raw)
-	if err != nil {
-		return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
-	}
-	if !slices.Contains(in.Capabilities, a.Type) {
-		return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
-	}
-	run.Pending.Action = a.Type
-	if n, ok := in.node(a.Ref); ok {
-		run.Pending.Resource = planV2Resource(in.Package, n.Resource)
-		run.Pending.Role = n.Role
-		if strings.HasPrefix(n.Resource, "android:id/") {
-			run.Pending.AuditResource = planV2Resource("android", n.Resource)
+		var raw string
+		if len(response.Choices) == 0 {
+			return empty, planV2Error{502, "MODEL_EMPTY_REPLY"}
 		}
+		choice := response.Choices[0]
+		if choice.Finish != "" && choice.Finish != "stop" || len(choice.Message.ToolCalls) != 0 || json.Unmarshal(choice.Message.Content, &raw) != nil {
+			return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
+		}
+		a, err := parsePlanV2Action(raw)
+		if err != nil {
+			return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
+		}
+		if !slices.Contains(in.Capabilities, a.Type) {
+			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
+		}
+		code := c.checkPlanV2Action(in, run, a)
+		if code == "UNKNOWN_TARGET_REF" && !correction && allowedAttempts < 2 && ctx.Err() == nil &&
+			time.Until(cutoff) >= minRetryWindow && !c.upstream.inCooldown() {
+			if retry, ok := planV2RefCorrection(spec, run); ok {
+				correction = true
+				meter := run.Trace.Metrics
+				calls := 0
+				if meter != nil {
+					calls = len(meter.Calls)
+				}
+				response, err = c.upstream.chat(ctx, retry)
+				if meter != nil && len(meter.Calls) > calls {
+					meter.RefCorrections++
+				}
+				continue
+			}
+		}
+		run.Pending.Action = a.Type
+		if n, ok := run.Offered.node(a.Ref); ok {
+			run.Pending.Resource = planV2Resource(in.Package, n.Resource)
+			run.Pending.Role = n.Role
+			if strings.HasPrefix(n.Resource, "android:id/") {
+				run.Pending.AuditResource = planV2Resource("android", n.Resource)
+			}
+		}
+		if code != "" {
+			return empty, planV2Error{422, code}
+		}
+		return a, nil
 	}
-	if code := c.checkPlanV2Action(in, run, a); code != "" {
-		return empty, planV2Error{422, code}
+}
+
+// Correct the ref protocol only. No model output or untrusted UI data is
+// echoed into the system role, logged or stored in the task ledger.
+func planV2RefCorrection(spec modelRequest, run *planV2Run) (modelRequest, bool) {
+	if len(spec.Messages) != 2 || run.Offered == nil || len(run.Offered.Controls) == 0 {
+		return spec, false
 	}
-	return a, nil
+	const fix = "\nCorrection: no action ran. The previous target_ref was absent from this screen. Re-evaluate the goal from this same observation. For a targeted action, select a listed valid_target_refs entry for that action and copy its exact target_ref string from the matching control."
+	spec.Messages = slices.Clone(spec.Messages)
+	spec.Messages[0] = stringMessage("system", planV2Grammar(run.Offered, run.Trace)+fix)
+	window, output := planV2GatewayBudget(spec.Model)
+	spec.MaxTokens = min(spec.MaxTokens, output, window-planV2InputTokens(spec.Messages))
+	return spec, spec.MaxTokens >= 128
 }
 
 // A strict one-action grammar is used in place of parsing model prose into
