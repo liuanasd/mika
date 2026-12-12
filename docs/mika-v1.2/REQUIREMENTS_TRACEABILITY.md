@@ -1,4 +1,6 @@
 # REQUIREMENTS_TRACEABILITY — 审计批次 AUDIT-01（初始追踪，不冻结）
+
+> **新版工程入口：**[用户目标与统一读写](V2_USER_GOAL_CONTRACT.md) · [端云配对交接](V2_HANDOFF.md) · [逐项真机登记](V2_REAL_DEVICE.tsv)。下文历史批次中“只允许查询”“第三方普通写一律关闭”和“旧端先跑”的限制不再是新版产品准则；永久安全边界、独立验真与版本证据仍有效。
 基线：开发 6f390bd9f0a7066c1547812023063ea5817a7df7；固定交接 baba9ed82703808f276588b6d99214494ceabb24；总规格 blob cf193fad1c6a7457bc26587f764bf3c799490dc8，工程方案 blob 861bd50bf2ae0760381871bd58e6c2d84115710a。全文需求（含非表格及组合ID拆分）未完成；此文件仅是表格ID登记与当前P0逐条补缺。不得据本表声称完整覆盖。详见 [AUDIT_FINDINGS_01](AUDIT_FINDINGS_01.md)、[QA_BASELINE](QA_BASELINE.md)、[DOC_REVIEW_REGISTER](DOC_REVIEW_REGISTER.md)。
 ## 当前 B03 安全需求最小追踪（实际实现候选 vs 目标）
 | 原始需求/来源 | 不变量 | 目标状态/字段 | 当前实现和差距 | 正常/故障测试登记 | 验收 |

@@ -2,7 +2,7 @@
 更新：2026-12-12。本文是入口，不代替真实 HEAD 或 PROGRESS.md。
 **完整文档入口：[交付总索引](DOCUMENTATION_CLOSEOUT.md)。** 新 [附录 E-v2](APPENDIX_E_V2_CLOUD_REDESIGN.md) 已按用户指示重编，原 E 仍是历史缺件；[120 项执行登记](QA_EXECUTION_REGISTER.tsv)与[25 项新增现场规程](APPENDIX_E_V2_QA.md)均未执行。
 
-最新整合设计：[Mika 端云重设计](MIKA_END_TO_END_REDESIGN.md)，为后续 P0 开发依据，非运行验收。
+本轮优先读[新版产品契约与需求增量](V2_USER_GOAL_CONTRACT.md)、[工程交接](V2_HANDOFF.md)和[真机登记](V2_REAL_DEVICE.tsv)。设计原文：[统一读写与数据沉淀](V2_DESIGN_01_EXPLORATION.md)、[端云解耦](V2_DESIGN_02_DEVICE_CLOUD.md)。[早期整合设计](MIKA_END_TO_END_REDESIGN.md)中冲突的业务限制由本次裁决替换。
 
 ## 1. 恢复顺序
 1. 读取本索引、[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)、[PROGRESS.md](PROGRESS.md)。
@@ -23,6 +23,10 @@
 | B03 | [SAFETY_POLICY_V1](SAFETY_POLICY_V1.md)、[LEGACY_ENTRY_HARDENING](LEGACY_ENTRY_HARDENING.md)、[LEGACY_CREDENTIAL_CLEANUP](LEGACY_CREDENTIAL_CLEANUP.md)、[NATIVE_BINDING_B033A](NATIVE_BINDING_B033A.md)、[PROMPT_TRUST_B033B](PROMPT_TRUST_B033B.md) |
 | B14 | [MODEL_GATEWAY_REQUIREMENTS](MODEL_GATEWAY_REQUIREMENTS.md)，仅需求输入；另见 [能力投影候选](B14_CAPABILITY_PROJECTION.md)，未接运行时 |
 ## 4. 当前检查点
+
+起点 `47180773`，以当前集成树与实物身份为准。先核新版自然语言入口与配对 Relay，再核学习见证、真机验收及独立证据。历史试点和叫停分支不能作为新包输入。
+
+### 早期检查点（按原时间保留）
 - **批次 04 源码候选**：[Relay 取消回执](P0_RELAY_CANCEL_RECEIPT.md)只证明云端取消；Android 账本适配器只会拒绝，未接入派发。仍缺可信会话/租约、设备停机回执与独立验真宿主。
 - **M1 开发中。** [批次 02](VNEXT_PARALLEL_BATCH_02.md) 已合并至 [952f667](https://github.com/liuanasd/mika/commit/952f66710f2cde4e5e7e1b6271db5a9c2e0c5a4a)。运行中撤权、租户回执读取和旧轨迹准入已局部收紧；不是整个 M1 完成，也不是功能验收。
 - **批次 03 源码候选**：[详情](VNEXT_PARALLEL_BATCH_03.md)。终态回执绑定及去重已修改；本地动作账本尚未接入 Android 派发。
@@ -34,6 +38,6 @@
 - 原 28 个主批次仍按计划追踪。B03.3c1 统一拒绝默认与副作用复核、c2 宿主迁移仍未闭合；B04/B05/B06/B12 验收前不得启用新版。
 
 ## 5. 约束与发布
-2026-12-12 08:13（北京时间），用户已允许在本机编译。编译授权不代表已执行或已通过，构建记录须另列实际 SHA、命令与结果。未授权安装、真机操作、生产部署或发布。[构建与部署交接](BUILD_DEPLOY_AI_HANDOFF.md) 中“本批不编译”记录指较早批次。完整源码写完后仍须 Codex 全仓审查、整改与最终 SHA 复核。
+当前范围为工程集成及 Mika Dev 测试机安装。原有正式版不覆盖、不卸载，不发布 OTA。构建、安装、配对部署、真实业务与发布分别留证；由用户验收真实效果后再按要求启动全仓审核。早期交接中的授权仅说明当时批次。
 
-禁止改生产 Caddy/443/Funnel、购买资源、新增辅助 APK、生产压测或训练。永久财产禁令、客户端先隐私判断、STOP/撤权优先、未知副作用对账、第三方写本期关闭。任何模型、提示词、管理员配置和热更新不可解除永久边界。B01/B02、真实设备及完整验收门禁仍未关闭，不得宣称可发布。
+禁止改生产 Caddy/443/Funnel、购买资源、新增辅助 APK、未经授权的生产压测或模型权重训练。永久财产禁令、客户端先隐私判断、STOP/撤权优先、未知副作用对账、普通修改以本次用户目标和真实副作用为界。任何模型、提示词、管理员配置和热更新不可解除永久边界。B01/B02、真实设备及完整验收门禁仍未关闭，不得宣称可发布。

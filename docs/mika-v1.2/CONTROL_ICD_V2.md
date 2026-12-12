@@ -1,4 +1,6 @@
 # B02.1 — Mika 端云 ICD v2.0 候选：核心状态与围栏
+
+> **适用范围：**以下是固定提交的旧候选/审计记录。新版授予本次目标所需的普通读写，不沿用第三方普通写整体禁用，也不允许旧调用口自行解锁。详见[用户目标协议](V2_USER_GOAL_CONTRACT.md)。永久禁项、隐私、停机和防重放不变。
 日期：2026-12-11。父提交 e5c999540e9e87f2408ebf0f581fd2cf03911109；依据 V1.2 工程解决方案 §5/§6、IMPLEMENTATION_PLAN.md、HIGH_RISK_ENTRY_AUDIT.md。状态 CORE_CONTRACT_CANDIDATE（仅独立纯逻辑，不是已启用通信协议、生产安全边界或详细设计整体冻结）。
 本批实现 Kotlin 与 Go 同语义类型、校验与状态迁移、共享56条fixture；不修改现有 /api/v1、TaskService、MCP、Relay、SQLite schema、权限、UI、配置或部署。不新增依赖。B02.2完成严格wire codec、完整消息体/错误响应与契约负例后，B03/B05/B06/B07/B08等接入可信运行时。部署由用户另行安排的AI负责。
 
