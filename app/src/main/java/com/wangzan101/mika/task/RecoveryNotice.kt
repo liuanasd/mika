@@ -11,6 +11,7 @@ import com.wangzan101.mika.i18n.tr
 /** Local-only, closed vocabulary. No payload, deep link, action or reply capability. */
 internal enum class RecoveryNotice(val message: Int) {
     Ledger(R.string.recovery_ledger),
+    Dispatch(R.string.recovery_dispatch),
     Multiple(R.string.recovery_multiple),
     Scheduled(R.string.trigger_interrupted_body),
     Preparing(R.string.recovery_preparing),

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="recovery_dispatch">排队任务需要核对，Mika 不会自动重发。请先查看任务记录，再决定是否重新提交。</string>
     <string name="recovery_ledger">任务记录不可用或已满，已暂停接收新任务。请先核对原任务的实际结果。</string>
     <string name="recovery_multiple">有多项任务中断，Mika 不会自动重做。再次操作前，请先核对实际结果。</string>
     <string name="recovery_preparing">任务在准备时中断，Mika 不会自动重启任务。请先核对当前状态。</string>

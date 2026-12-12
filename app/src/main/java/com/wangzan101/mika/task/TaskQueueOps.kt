@@ -35,7 +35,7 @@ internal fun TaskService.localDeliveryChannel(scheduled: Boolean) = LocalChannel
 /**
  * 任务办完时自己发不发「任务完成」通知:运行 [runKey] 以 [end] 收尾、有前台此刻正跟着它并会把这个结局说出来
  * ([deskReportsEnding])时不发,前台那一条就是唯一的声音;进程没了以后补送的([Delivery.Result.restored])、
- * 找不到是哪次运行的,和其余情况一样照旧自己发。
+ * 找不到是哪次运行的,和其余情况一样照旧自己发。恢复流程不调用此方法。
  */
 internal fun ownResultNotice(
     delivery: Delivery.Result,
@@ -64,16 +64,13 @@ internal fun TaskService.freeSlot(): Int {
     return generateSequence(0) { it + 1 }.first { it !in used }
 }
 
-/** 这个对话空着就当场开始;还有任务就留在持久队列里,它收尾时([onRunEnded])交出来。查与留在同一把锁里。 */
+/** 错过当前执行窗口的插话只提示核对，不擅自提交新任务。 */
+@Suppress("UNUSED_PARAMETER")
 internal fun TaskService.deferMessage(threadId: String, text: String, messageId: String) {
-    // 暂停时不留给下一件:恢复后不能自己跑起来
-    if (pausedBlocks()) return
-    val item = QueuedFollowUp(messageId, threadId, text, System.currentTimeMillis(), QueuedSource.Fallback)
-    if (center.deferOrStart(threadId, text, messageId, QueuedSource.Fallback)) startFollowUp(item)
-    else keepForeground()
+    holdFollowUpForReview()
 }
 
-/** 用户明确选了「排队」:这个对话还有任务就写进持久队列;刚好空了就当场开始。 */
+/** 只认用户在同一身份下排入的内存项，唤醒消息本身不能建立任务。 */
 internal fun TaskService.queueFollowUp(threadId: String, text: String, messageId: String, source: QueuedSource) {
     // 暂停时不入队:入了队,恢复后就会自己跑起来。调用方写进去的那一项也拿掉
     if (pausedBlocks()) {
@@ -82,27 +79,67 @@ internal fun TaskService.queueFollowUp(threadId: String, text: String, messageId
         return
     }
     val item = QueuedFollowUp(messageId, threadId, text, System.currentTimeMillis(), source)
-    if (center.deferOrStart(threadId, text, messageId, source)) {
-        // 这个对话刚空:不先入队,直接走 startNew;若这中间又来了任务,tryStart 会把它原子放回队列
-        startFollowUp(item)
-    } else {
-        keepForeground()
-    }
+    // ACTION_ENQUEUE_FOLLOWUP is only a wake-up for an item already
+    // queued by the user in this process. A stale Intent cannot recreate it.
+    if (!center.followUps.matchesCurrent(item)) return
+    if (center.byConversation(threadId) == null) drainReady(threadId) else keepForeground()
 }
 
-/** 取这个对话的下一件;只取一件,由 startNew 登记或放回。 */
+/** 仅取一件，写入一次性交接封印后不能放回。 */
 internal fun TaskService.drainReady(conversationId: String?) {
     if (pausedBlocks() || teachingBlocks()) return
     center.takeReady(conversationId).forEach(::startFollowUp)
 }
 
-/** 起动一件排队项;先确认已经写盘,起不来就放回队列,别停在 claim 状态。 */
+internal fun TaskService.holdFollowUpForReview() {
+    center.followUps.requireReview()
+    (application as MikaApp).runRecovery.settleInterrupted()
+}
+
+/** Closing the durable queue slot is a prerequisite, not an ACK or automatic retry ticket. */
 internal fun TaskService.startFollowUp(item: QueuedFollowUp) {
-    if (!center.persistFollowUp(item)) return
-    runCatching {
-        startNew(item.text, item.conversationId, provenance = item.provenance, followUp = item,
-            channelPeer = item.channelPeer, channelMessageId = item.channelMessageId)
-    }.onFailure { center.followUps.add(item) }
+    // A missed amendment, historical account or channel event cannot silently
+    // become a fresh instruction. Only an explicitly queued local request.
+    val app = application as MikaApp
+    if (item.provenance != com.wangzan101.mika.core.run.RunProvenance() || item.channelPeer != null ||
+        item.channelMessageId != null || item.source != QueuedSource.Explicit ||
+        !center.store.acceptsNewRuns || !outbox.available || pausedBlocks() || teachingBlocks() ||
+        !center.persistFollowUp(item)) {
+        if (center.followUps.matchesCurrent(item)) center.followUps.remove(item.id)
+        holdFollowUpForReview()
+        return
+    }
+    val owner = center.followUps.beginHandoff(item)
+    if (owner == null) {
+        holdFollowUpForReview()
+        return
+    }
+    launchCloudHandoff {
+        if (pausedBlocks() || teachingBlocks() || !outbox.available || !center.store.acceptsNewRuns) return@launchCloudHandoff
+        val error = app.cloud.handOffQueued(item.text, owner)
+        if (error == null) center.followUps.relayAccepted(item.id)
+    }
+}
+
+/** Prevent stopSelf from cancelling the only handoff. This is not a retry loop. */
+internal fun TaskService.launchCloudHandoff(block: suspend () -> Unit) {
+    val app = application as MikaApp
+    queueHandoffs.incrementAndGet()
+    scope.launch {
+        try {
+            block()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            center.followUps.requireReview()
+        }
+    }.invokeOnCompletion { cause ->
+        if (cause != null) center.followUps.requireReview()
+        if (center.followUps.needsReview()) app.runRecovery.settleInterrupted()
+        val last = lastStartId
+        if (queueHandoffs.decrementAndGet() == 0 && !hasPendingStarts() &&
+            !taskState._busy.value && keeper.page.value == null) stopSelf(last)
+    }
 }
 
 internal fun TaskService.channelFor(peer: ChannelPeer, scheduled: Boolean = false): Channel = when (peer.channelId) {
@@ -137,7 +174,7 @@ internal fun TaskService.notifyChannelSteered(peer: ChannelPeer?, messageId: Str
     }
 }
 
-/** 排队中的任务被取消(已移出队伍):没开跑,直接记为已取消;排在它后面的下一件接着取。 */
+/** 取消排队任务不构成启动下一件的授权。 */
 internal fun TaskService.cancelQueued(run: TaskRun) {
     run.handoffUnconsumed(cancelled = true)
     run.mcpExternalId?.let { (application as com.wangzan101.mika.MikaApp).remoteTasks.ended(it, TaskState.Cancelled, run.steers.value, run.runId.value, run.sharedFiles.value) }
@@ -152,5 +189,5 @@ internal fun TaskService.cancelQueued(run: TaskRun) {
     run.mcpExternalId = null
     publishRuns()
     center.queued().forEachIndexed { i, q -> q.queue(i + 1) }
-    drainReady(run.conversationId)
+    if (center.followUps.interrupt(run.conversationId)) holdFollowUpForReview()
 }

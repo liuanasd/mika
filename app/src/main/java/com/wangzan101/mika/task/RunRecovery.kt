@@ -44,6 +44,7 @@ class RunRecovery(
     private val scope: CoroutineScope,
     @Suppress("UNUSED_PARAMETER") records: RunRecords? = null,
     private val scheduledLocalChannel: Channel? = null,
+    private val queueReview: () -> Boolean = { false },
 ) {
     private val done = AtomicBoolean(false)
     private val lock = Mutex()
@@ -66,6 +67,9 @@ class RunRecovery(
                 // window keys into that separate scheduler.
                 val issue = when {
                     !store.acceptsNewRuns -> RecoveryNotice.Ledger
+                    !outbox.available -> RecoveryNotice.Delivery
+                    queueReview() -> RecoveryNotice.Dispatch
+                    outbox.uncertain().isNotEmpty() -> RecoveryNotice.Delivery
                     interrupted.isEmpty() -> return@withLock
                     interrupted.size > 1 -> RecoveryNotice.Multiple
                     else -> review(interrupted.single())

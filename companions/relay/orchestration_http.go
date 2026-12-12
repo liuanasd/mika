@@ -341,7 +341,7 @@ func applyFeedbackOrchestration(ctx context.Context, store *controlStore, report
 				AND r.status IN ('active','canary') AND EXISTS (
 					SELECT 1 FROM control_knowledge_live_reviews a
 					JOIN control_knowledge_current_consent g ON g.task_id=? AND g.purpose='private_reuse'
-						AND g.app_version=? AND g.app_version=a.app_version AND g.user_id=a.user_id
+						AND g.app_version=? AND g.app_version=a.app_version AND g.user_id=a.user_id AND g.device_id=a.device_id
 						AND g.task_key=a.task_key AND g.workflow_id=a.workflow_id AND g.workflow_version=a.base_version
 						AND g.app_package=a.app_package AND g.tenant_id=a.tenant_id
 					WHERE a.asset_type=? AND a.asset_id=r.id AND a.candidate_id=r.source_cand_id

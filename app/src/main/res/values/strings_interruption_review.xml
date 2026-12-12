@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="recovery_dispatch">Review your queued requests before submitting again. Mika will not resend them automatically.</string>
     <string name="recovery_ledger">Task records are unavailable or full. New tasks are paused. Check the original outcome before any retry.</string>
     <string name="recovery_multiple">Some tasks were interrupted. Check what actually happened before repeating any action. Mika will not replay them.</string>
     <string name="recovery_preparing">A task was interrupted during setup. Mika will not restart it automatically. Check its status first.</string>

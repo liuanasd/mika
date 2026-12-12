@@ -312,10 +312,11 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     val runStore: RunStore by lazy { FileRunStateStore(java.io.File(filesDir, "runs-v3.json")) }
     val outbox: Outbox by lazy { Outbox(FileOutboxStore(java.io.File(filesDir, "outbox-v3.json"))) }
 
-    /** 同对话下一件任务的持久队列:用户明确排队的和引导 fallback 都在这里,任务服务与界面共用。 */
+    /** 待交接正文只在当前身份的内存中。落盘只为阻止同一消息重放。 */
     val followUpQueue: com.wangzan101.mika.task.FollowUpQueue by lazy {
         com.wangzan101.mika.task.FollowUpQueue(
             com.wangzan101.mika.task.FileFollowUpQueueStore(java.io.File(filesDir, "followups-v1.json")),
+            identity = { cloud.queueIdentity() },
         )
     }
 
@@ -324,7 +325,8 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         val app = this
         val local = RecoveryNotice.channel(app, scheduled = false)
         RunRecovery(runStore, outbox, { id -> local.takeIf { id == LocalChannel.ID } },
-            scope = scope, scheduledLocalChannel = RecoveryNotice.channel(app, scheduled = true))
+            scope = scope, scheduledLocalChannel = RecoveryNotice.channel(app, scheduled = true),
+            queueReview = { followUpQueue.needsReview() })
     }
 
     /** 站点登记表(登录过的网站等):设置页和标签池共用。 */

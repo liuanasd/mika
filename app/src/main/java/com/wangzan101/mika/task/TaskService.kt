@@ -105,7 +105,9 @@ class TaskService : Service() {
     internal val deskWarmups = AtomicInteger()
     private val warmupCpu by lazy { cpuWake.lease() }
     @Volatile private var warmupTimeoutJob: kotlinx.coroutines.Job? = null
-    internal fun hasPendingStarts(): Boolean = workflowStarts.get() > 0 || deskWarmups.get() > 0
+    internal val queueHandoffs = AtomicInteger()
+    internal fun hasPendingStarts(): Boolean =
+        workflowStarts.get() > 0 || deskWarmups.get() > 0 || queueHandoffs.get() > 0
     @Volatile internal var lastStartId = 0
 
     internal val clipLock get() = center.clipLock
@@ -149,7 +151,10 @@ class TaskService : Service() {
     }
 
     internal fun discardUnfinishedRun(run: TaskRun) {
-        center.onEnded(run)
+        center.interruptIncomplete(run)
+        center.followUps.interrupt(run.conversationId)
+        center.onEnded(run, allowQueuedStarts = false)
+        (application as com.wangzan101.mika.MikaApp).runRecovery.settleInterrupted()
         publishRuns()
         if (center.runs().isEmpty()) taskState._busy.value = false
     }
@@ -230,7 +235,12 @@ class TaskService : Service() {
                 val start = intent ?: return START_NOT_STICKY
                 // An older service Intent used ACTION_START with a reservation exclusively for a cloud claim.
                 val cloudDelivery = start.action == ACTION_START_CLOUD_CLAIM || reservation != null
-                if (!cloudDelivery || (application as com.wangzan101.mika.MikaApp).cloud.hasAssignment(reservation)) {
+                if (!cloudDelivery) {
+                    val local = LocalStartTickets.take(start.getStringExtra(EXTRA_LOCAL_START))
+                    if (local == null) holdFollowUpForReview()
+                    else begin(local.goal, local.conversation, messageId = local.messageId, brief = local.brief,
+                        executionMode = local.mode, localOwner = local.owner)
+                } else if ((application as com.wangzan101.mika.MikaApp).cloud.hasAssignment(reservation)) {
                     begin(start.getStringExtra(EXTRA_GOAL).orEmpty(), start.getStringExtra(EXTRA_CONVERSATION),
                         messageId = start.getStringExtra(EXTRA_MESSAGE_ID), brief = start.getStringExtra(EXTRA_BRIEF),
                         executionMode = ExecutionMode.fromWire(start.getStringExtra(EXTRA_EXECUTION_MODE)),
@@ -239,11 +249,9 @@ class TaskService : Service() {
             } finally { reservation?.let(::releaseStartReservation) }
             ACTION_ENQUEUE_FOLLOWUP -> {
                 val thread = intent.getStringExtra(EXTRA_CONVERSATION)
-                val text = intent.getStringExtra(EXTRA_GOAL).orEmpty()
-                val id = intent.getStringExtra(EXTRA_MESSAGE_ID) ?: java.util.UUID.randomUUID().toString()
-                val source = QueuedSource.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_SOURCE) }
-                    ?: QueuedSource.Explicit
-                if (thread != null && text.isNotBlank()) queueFollowUp(thread, text, id, source)
+                val id = intent.getStringExtra(EXTRA_MESSAGE_ID)
+                val pending = thread?.let { center.followUps.pendingFor(it).firstOrNull { item -> item.id == id } }
+                if (pending != null) queueFollowUp(pending.conversationId, pending.text, pending.id, pending.source)
             }
             ACTION_DRAIN_FOLLOWUPS -> drainReady(intent.getStringExtra(EXTRA_CONVERSATION))
             // 开跑的任务当场拿上自己那份 CPU 锁([launch]);排队、因暂停不开的也到此为止:派发时撑着的那把都可以放开
@@ -353,6 +361,8 @@ class TaskService : Service() {
     }
 
     override fun onDestroy() {
+        if (LocalStartTickets.invalidate() || queueHandoffs.get() > 0) holdFollowUpForReview()
+        if (center.followUps.interrupt()) holdFollowUpForReview()
         pocketGuard.close()
         TriggerHandoffWake.release()
         val interruptedRuns = center.runs()
@@ -361,7 +371,7 @@ class TaskService : Service() {
         keeper.close(KeptPageClose.AppExit)
         getSystemService(NotificationManager::class.java).cancel(ID_KEPT)
         if (interruptedRuns.isNotEmpty()) {
-            // 标中断后当场善后(定时窗口、补送、告知、写进对话):进程还在,不等下次启动;用 App 级作用域,服务没了也做完
+            // 中断后只提示核对，不补发、也不自动放行排队中的后继操作。
             center.store.interruptUnfinished()
             val app = application as com.wangzan101.mika.MikaApp
             interruptedRuns.forEach { r -> r.workflowAttemptId?.let(app::workflowInterrupted) }
@@ -381,6 +391,7 @@ class TaskService : Service() {
     companion object {
         private val deviceAdmission = DeviceTaskAdmission()
         private const val EXTRA_START_RESERVATION = "start_reservation"
+        private const val EXTRA_LOCAL_START = "local_start"
 
         internal fun reserveStart(): String? = deviceAdmission.reserve()
         internal fun releaseStartReservation(reservation: String) = deviceAdmission.releaseReservation(reservation)
@@ -477,7 +488,6 @@ class TaskService : Service() {
         internal const val EXTRA_MESSAGE_ID = "message_id"
         internal const val EXTRA_BRIEF = "brief"
         internal const val EXTRA_EXECUTION_MODE = "execution_mode"
-        internal const val EXTRA_SOURCE = "source"
         internal const val EXTRA_CONVERSATION = "conversation"
         internal const val EXTRA_TRIGGER_KEY = "trigger_key"
         internal const val EXTRA_TRIGGER_ACTION = "trigger_action"
@@ -565,9 +575,24 @@ class TaskService : Service() {
         fun start(context: Context, goal: String, conversationId: String? = null, messageId: String? = null, brief: String? = null,
             executionMode: ExecutionMode = ExecutionMode.VirtualDisplay) {
             if (FeatureFlags.get(context).quitRequested()) return
-            val intent = Intent(context, TaskService::class.java).setAction(ACTION_START)
-                .apply { startExtras(goal, conversationId, messageId, brief, executionMode).forEach { (k, v) -> putExtra(k, v) } }
-            sendStart(context, intent)
+            val app = context.applicationContext as? com.wangzan101.mika.MikaApp ?: return
+            val ticket = app.cloud.queueIdentity()?.let { owner ->
+                LocalStartTickets.reserve(LocalStartTickets.Request(goal, conversationId, messageId, brief, executionMode, owner))
+            }
+            if (ticket == null) {
+                app.followUpQueue.requireReview()
+                app.runRecovery.settleInterrupted()
+                return
+            }
+            try {
+                sendStart(context, Intent(context, TaskService::class.java).setAction(ACTION_START)
+                    .putExtra(EXTRA_LOCAL_START, ticket))
+            } catch (failure: Exception) {
+                LocalStartTickets.take(ticket)
+                app.followUpQueue.requireReview()
+                app.runRecovery.settleInterrupted()
+                throw failure
+            }
         }
 
         internal fun startReserved(context: Context, reservation: String, goal: String, conversationId: String,
@@ -584,7 +609,7 @@ class TaskService : Service() {
                 checkNotNull(context.startForegroundService(intent))
             } catch (e: Exception) {
                 // 若服务已通过 warmUp 处于前台但系统仍拒绝二次 startForegroundService，退回 startService 投递命令。
-                Log.w(TAG, "startForegroundService rejected, retrying via startService: ${e.message}")
+                Log.w(TAG, "foreground request rejected; retrying service wake with the same ticket")
                 checkNotNull(context.startService(intent))
             }
         }
@@ -597,21 +622,20 @@ class TaskService : Service() {
                 executionMode.takeIf { it != ExecutionMode.VirtualDisplay }?.let { EXTRA_EXECUTION_MODE to it.wire })
 
         /**
-         * 用户明确选了「排队」:先在调用方把原话写进持久账本,再让服务认领。
-         * 后台起服务被系统挡下时排队项也已经安全保存,下次打开对话再跑。
-         * [startIfIdle] 为假只落盘:原话任务还在等前一个不相关任务收尾,不能抢在它前面开始。
+         * 持久化的是防重摘要，不是用户原话。仅同一进程、同一授权代际可交接。
+         * [startIfIdle] 为假时只保留预约，不主动唤醒。
          */
         fun enqueueFollowUp(context: Context, conversationId: String, messageId: String, text: String,
             source: QueuedSource = QueuedSource.Explicit, startIfIdle: Boolean = true): Boolean {
-            if (text.isBlank() || FeatureFlags.get(context).quitRequested() || MikaPause.get(context).paused()) return false
+            if (text.isBlank() || source != QueuedSource.Explicit ||
+                FeatureFlags.get(context).quitRequested() || MikaPause.get(context).paused()) return false
             val app = context.applicationContext as? com.wangzan101.mika.MikaApp ?: return false
             val item = QueuedFollowUp(messageId, conversationId, text, System.currentTimeMillis(), source)
             if (!app.followUpQueue.add(item)) return false
             if (startIfIdle) runCatching {
                 context.startService(
                     Intent(context, TaskService::class.java).setAction(ACTION_ENQUEUE_FOLLOWUP)
-                        .putExtra(EXTRA_GOAL, text).putExtra(EXTRA_CONVERSATION, conversationId)
-                        .putExtra(EXTRA_MESSAGE_ID, messageId).putExtra(EXTRA_SOURCE, source.name),
+                        .putExtra(EXTRA_CONVERSATION, conversationId).putExtra(EXTRA_MESSAGE_ID, messageId),
                 )
             }
             return true

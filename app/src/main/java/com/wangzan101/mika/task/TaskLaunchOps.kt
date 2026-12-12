@@ -71,7 +71,22 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null, messageId: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, triggerCondition: String? = null, workflowAttemptId: String? = null,
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
-    reservation: String? = null, requiresCloudClaim: Boolean = false) {
+    reservation: String? = null, requiresCloudClaim: Boolean = false, localOwner: Any? = null) {
+    val app = application as com.wangzan101.mika.MikaApp
+    // A scheduler/MCP/channel envelope is not a current foreground user's
+    // instruction. Old entries cannot acquire a new owner's grant by waiting
+    // for a later service start. Do not ACK an unbound channel message.
+    if (!requiresCloudClaim && (localOwner == null || localOwner !== app.cloud.queueIdentity() ||
+            provenance != RunProvenance() || channelPeer != null || channelMessageId != null ||
+            triggerKey != null || mcpExternalId != null || workflowAttemptId != null)) {
+        holdFollowUpForReview()
+        triggerKey?.let { TriggerRuntime.interrupted(this, it, "fresh owner required") }
+        workflowAttemptId?.let(app::workflowInterrupted)
+        mcpExternalId?.let {
+            app.remoteTasks.ended(it, TaskState.Failed(tr(R.string.task_interrupted), FailKind.Interrupted), emptyList())
+        }
+        return
+    }
     if (pausedBlocks()) {
         finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp = null)
         return
@@ -83,80 +98,43 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
         }
         return
     }
-    // 同一对话里正在执行或排队的任务收到新原话时，交给它的 Inbox(Mode A: 微信/渠道同样即时改道，不等当前任务跑完)。
-    if (requestedConversation != null) {
-        if (provenance.origin == RunOrigin.Channel && channelMessageId != null &&
-            center.store.all().any { it.channelMessageId == channelMessageId && it.channelPeer == channelPeer }) {
-            acknowledgeChannel(channelPeer, channelMessageId)
-            return
-        }
-        val store = ConversationStore.shared(this)
-        val existing = center.byConversation(requestedConversation)
-            ?: if (provenance.origin == RunOrigin.Channel) {
-                center.running().lastOrNull { store.deskParent(it.conversationId) == requestedConversation }
-            } else null
-        if (existing != null) {
-            if (provenance.origin == RunOrigin.Ui && reservation == null && messageId != null) {
-                existing.steer(newGoal, messageId)
-                keepForeground()
-                return
-            }
-            if (provenance.origin == RunOrigin.Channel) {
-                if (existing.startReservationId != null) return // no authority to amend a cloud claim
-                // 清理该会话下尚未开跑的过期渠道排队任务，保证最新一条消息为最高优先级基准。
-                center.queued()
-                    .filter { it.conversationId == existing.conversationId && it !== existing && it.provenance.origin == RunOrigin.Channel }
-                    .forEach { stale -> if (center.cancelIfQueued(stale)) cancelQueued(stale) }
-                val steerId = channelMessageId ?: messageId ?: java.util.UUID.randomUUID().toString()
-                existing.steer(newGoal, steerId)
-                notifyChannelSteered(channelPeer, steerId, existing)
-                acknowledgeChannel(channelPeer, channelMessageId)
-                keepForeground()
-                return
-            }
-        }
-    }
-    // 插话到的时候那个任务已经收尾:作为这个对话的下一件事,不因服务还在收尾而丢掉。
-    // 走同一个持久队列:即使对话刚好空着,也先写盘再认领和开始。
-    if (messageId != null && requestedConversation != null) {
-        val item = QueuedFollowUp(messageId, requestedConversation, newGoal, System.currentTimeMillis(), QueuedSource.Fallback,
-            provenance = provenance, channelPeer = channelPeer, channelMessageId = channelMessageId)
-        startFollowUp(item)
-        keepForeground()
-        return
-    }
-    if (triggerKey != null && center.runs().any { it.triggerWindowKey == triggerKey &&
-            it.conditionCheck == (triggerActionGoal != null) }) {
-        keepForeground()
+    // Only the current foreground user's live amendment can enter this run.
+    // Missing or late amendments do not become a second standalone request.
+    if (messageId != null) {
+        val existing = requestedConversation?.let(center::byConversation)
+        if (!requiresCloudClaim && localOwner != null && localOwner === app.cloud.queueIdentity() &&
+            existing != null && !existing.stopPressed && !app.cloud.isRunStopRequested(existing.key)) {
+            existing.steer(newGoal, messageId)
+            keepForeground()
+        } else holdFollowUpForReview()
         return
     }
     startNew(newGoal, requestedConversation, provenance, triggerKey, triggerActionGoal, triggerThreadId, mcpExternalId,
         triggerCondition = triggerCondition, channelPeer = channelPeer, channelMessageId = channelMessageId, workflowAttemptId = workflowAttemptId,
         brief = brief, preauthorizedCallNumber = preauthorizedCallNumber, executionMode = executionMode,
-        reservation = reservation, requiresCloudClaim = requiresCloudClaim)
+        reservation = reservation, requiresCloudClaim = requiresCloudClaim, localOwner = localOwner)
 }
 
 /**
- * 活任务检查之后的公共部分:建/排一个任务。[followUp] 是排队里取出来的项(或引导 fallback):
- * 运行真正 `markRunning` 时才结束它的持久排队生命周期;这个对话刚好又有任务时,tryStart 会在同一个锁里把它放回队列。
+ * 这里只处理原始发起或已鉴权领单。排队项单独走一次性、绑定身份的交接。
  */
 internal fun cloudHandoffReason(code: String): String = when (code) {
     "DAILY_QUOTA_EXHAUSTED", "QUOTA_EXCEEDED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
     "NO_CLOUD_WORKFLOW", "GOAL_SCOPE_UNSUPPORTED" -> "当前不能安全执行这项需求。请具体说明想查询的应用和内容。"
     "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，这次任务没有开始。"
-    else -> "没能交给云端（$code），这次任务没有开始。"
+    else -> "暂未核实云端是否已接收，请先查看任务记录，不要重复提交。"
 }
 
 internal fun TaskService.startNew(newGoal: String, requestedConversation: String?,
     provenance: RunProvenance = RunProvenance(), triggerKey: String? = null,
     triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null,
-    followUp: QueuedFollowUp? = null, triggerCondition: String? = null,
+    triggerCondition: String? = null,
     channelPeer: ChannelPeer? = null, channelMessageId: String? = null, workflowAttemptId: String? = null,
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
-    reservation: String? = null, requiresCloudClaim: Boolean = false) {
+    reservation: String? = null, requiresCloudClaim: Boolean = false, localOwner: Any? = null) {
     val cloud = (application as com.wangzan101.mika.MikaApp).cloud
-    if (!center.store.acceptsNewRuns) {
+    if (!center.store.acceptsNewRuns || !outbox.available) {
         // Do not hand off a possibly replayed goal, ACK an external channel,
         // or acquire a new phone seat when deduplication evidence was lost.
         if (reservation != null) TaskService.releaseStartReservation(reservation)
@@ -168,23 +146,19 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     if (!cloud.hasAssignment(reservation)) {
         // A cloud-claim delivery is not a new user instruction, even if its one-shot reservation expired.
         if (requiresCloudClaim) return
-        val goalForCloud = newGoal
-        val queued = followUp
-        scope.launch {
-            val error = cloud.handOffToCloud(goalForCloud)
-            if (queued != null) {
-                // 已交给云端的后续消息从队列移除；没交出去的放回队列，等下次再试，不留在已取走状态。
-                if (error == null) center.followUps.remove(queued.id) else center.followUps.add(queued)
+        if (localOwner == null || localOwner !== cloud.queueIdentity()) {
+            holdFollowUpForReview()
+            return
+        }
+        launchCloudHandoff {
+            if (pausedBlocks() || teachingBlocks()) {
+                holdFollowUpForReview()
+                return@launchCloudHandoff
             }
+            val error = cloud.handOffQueued(newGoal, localOwner)
             if (error != null) {
                 val reason = cloudHandoffReason(error)
-                triggerKey?.let { TriggerRuntime.actionFailed(this@startNew, it, reason) }
-                mcpExternalId?.let {
-                    (application as com.wangzan101.mika.MikaApp).remoteTasks.ended(
-                        it, TaskState.Failed(reason, FailKind.Environment), emptyList(),
-                    )
-                }
-                if (provenance.origin == RunOrigin.Ui) withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
                     Toast.makeText(this@startNew, reason, Toast.LENGTH_LONG).show()
                 }
             }
@@ -192,13 +166,12 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
         return
     }
     if (pausedBlocks()) {
-        finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp)
+        finishPausedStart(provenance, triggerKey, mcpExternalId, workflowAttemptId, channelPeer, channelMessageId, followUp = null)
         return
     }
     if (teachingBlocks()) {
         finishRejectedStart(triggerKey, mcpExternalId)
-        if (followUp != null) center.followUps.add(followUp)
-        else if (provenance.origin == RunOrigin.Ui) {
+        if (provenance.origin == RunOrigin.Ui) {
             android.widget.Toast.makeText(this, tr(R.string.teach_blocked_task), android.widget.Toast.LENGTH_LONG).show()
         }
         return
@@ -209,7 +182,7 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     // 定时和电脑交来的任务不丢:这个对话还有任务时排在它后面
     val queueHere = provenance.origin == RunOrigin.Trigger || provenance.origin == RunOrigin.Mcp || provenance.origin == RunOrigin.Channel
     when (val r = center.tryStart(conversationId, newGoal, queueInConversation = queueHere,
-        channelPeer = channelPeer, channelMessageId = channelMessageId, followUp = followUp, reservation = reservation)) {
+        channelPeer = channelPeer, channelMessageId = channelMessageId, reservation = reservation)) {
         StartResult.DuplicateChannelMessage -> acknowledgeChannel(channelPeer, channelMessageId)
         StartResult.DuplicateFollowUp -> keepForeground()
         StartResult.AlreadyRunningInConversation -> keepForeground()
@@ -220,8 +193,7 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
         StartResult.DeviceBusy -> {
             val app = application as com.wangzan101.mika.MikaApp
             val message = "${DeviceTaskAdmission.BUSY_CODE}：${DeviceTaskAdmission.BUSY_MESSAGE}"
-            if (followUp != null) center.followUps.add(followUp)
-            else if (provenance.origin == RunOrigin.Ui && workflowAttemptId == null) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            if (provenance.origin == RunOrigin.Ui && workflowAttemptId == null) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             triggerKey?.let { TriggerRuntime.actionFailed(this, it, message) }
             mcpExternalId?.let { app.remoteTasks.ended(it, TaskState.Failed(message, FailKind.Environment), emptyList()) }
             workflowAttemptId?.let { scope.launch(Dispatchers.IO) { app.workflows.complete(it, false, "", DeviceTaskAdmission.BUSY_CODE) } }

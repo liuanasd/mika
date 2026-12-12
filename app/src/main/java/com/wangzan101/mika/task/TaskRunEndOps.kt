@@ -67,7 +67,17 @@ internal fun TaskService.summarizeFailure(run: TaskRun, runId: String, reason: S
 /** 任务收尾之后:都结束了就退出前台;还有别的任务就把前台交给它们,并放出排队的任务。 */
 internal suspend fun TaskService.onRunEnded(run: TaskRun, store: ConversationStore, afterRelease: suspend () -> Unit) {
     val wasShown = taskState.shownRun === run
-    val started = center.onEnded(run)
+    val app = application as com.wangzan101.mika.MikaApp
+    val interrupted = center.interruptIncomplete(run)
+    // A local TaskState or a notification ACK is not an independently
+    // verified receipt for an accepted cloud claim. Its feedback is async.
+    val canDrain = !interrupted && run.startReservationId == null &&
+        run.state.value is TaskState.Succeeded && !run.stopPressed && !pausedBlocks() && !teachingBlocks()
+    if (!canDrain) {
+        val removed = center.followUps.interrupt(run.conversationId)
+        if (interrupted || removed) app.runRecovery.settleInterrupted()
+    }
+    val started = center.onEnded(run, allowQueuedStarts = canDrain)
     // 收尾时替接班的拿着的屏幕锁交给第一个放出来的;没有放出来的(排着的被取消、同一对话还有任务在跑)就放开
     run.wakeHandoff?.let { lease ->
         run.wakeHandoff = null
@@ -77,9 +87,10 @@ internal suspend fun TaskService.onRunEnded(run: TaskRun, store: ConversationSto
     afterRelease()
     if (wasShown) started.firstOrNull { it.conversationId == run.conversationId }?.show()
     // 对话空出来就开始留给它的下一件,不等别的对话的任务
-    val ready = center.takeReady(run.conversationId)
+    val ready = if (canDrain) center.takeReady(run.conversationId) else emptyList()
     if (center.runs().isEmpty()) {
         if (ready.isNotEmpty()) {
+            taskState._busy.value = false
             ready.forEach(::startFollowUp)
             return
         }
@@ -106,7 +117,6 @@ internal suspend fun TaskService.onRunEnded(run: TaskRun, store: ConversationSto
         taskState._busy.value = false
         stopSelf(id)
         // 定时任务跑完、没别的任务、Mika 界面也不在前台:用户开了「跑完后退出」就退(闹钟照排,#962)
-        val app = application as com.wangzan101.mika.MikaApp
         val flags = com.wangzan101.mika.settings.FeatureFlags.get(app)
         if (run.provenance.origin == RunOrigin.Trigger && flags.exitAfterScheduled() && !flags.quitRequested() &&
             !app.foreground.visible.value) com.wangzan101.mika.MikaQuit.exitAfterSchedule(app)

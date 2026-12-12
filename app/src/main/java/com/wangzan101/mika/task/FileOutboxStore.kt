@@ -23,6 +23,7 @@ import java.io.File
 class FileOutboxStore(private val file: File) : OutboxStore {
     private val records = linkedMapOf<String, DeliveryRecord>()
     private var writable = true
+    override val available: Boolean @Synchronized get() = writable
 
     init {
         if (file.exists()) try {
@@ -49,7 +50,7 @@ class FileOutboxStore(private val file: File) : OutboxStore {
                 }
                 val state = DeliveryState.valueOf(o.getValue("state").jsonPrimitive.content)
                 records[id] = DeliveryRecord(peer, delivery,
-                    if (state == DeliveryState.Attempting) DeliveryState.Uncertain else state)
+                    if (state == DeliveryState.Attempting || state == DeliveryState.Pending) DeliveryState.Uncertain else state)
             }
         } catch (_: Exception) {
             // Parser diagnostics can contain message bodies. Preserve the
@@ -69,6 +70,7 @@ class FileOutboxStore(private val file: File) : OutboxStore {
     @Synchronized override fun saveAll(records: List<DeliveryRecord>) {
         if (records.isEmpty()) return
         check(writable) { "delivery ledger needs reconciliation" }
+        require(records.map { it.delivery.id }.distinct().size == records.size)
         val next = LinkedHashMap(this.records)
         for (record in records) {
             val id = record.delivery.id
@@ -78,13 +80,16 @@ class FileOutboxStore(private val file: File) : OutboxStore {
             check(old == null || old.peer == record.peer && old.delivery == record.delivery)
             check(when (old?.state) {
                 null -> record.state == DeliveryState.Pending
-                DeliveryState.Pending -> record.state == DeliveryState.Attempting || record.state == DeliveryState.Failed
+                DeliveryState.Pending -> record.state == DeliveryState.Attempting ||
+                    record.state == DeliveryState.Failed || record.state == DeliveryState.Uncertain
                 DeliveryState.Attempting -> record.state == DeliveryState.Delivered ||
                     record.state == DeliveryState.Failed || record.state == DeliveryState.Uncertain
                 else -> false
             }) { "delivery receipt is closed" }
             next[id] = record
         }
+        // Any error after this point leaves persistence uncertain, including a late rename failure.
+        writable = false
         file.parentFile?.mkdirs()
         val json = JsonArray(next.values.map { r -> buildJsonObject {
             val d = r.delivery
@@ -111,6 +116,7 @@ class FileOutboxStore(private val file: File) : OutboxStore {
         check(AtomicFiles.write(file, json, durable = true, move = AtomicFiles.Move.Rename)) { "outbox rename failed" }
         this.records.clear()
         this.records.putAll(next)
+        writable = true
     }
 
     private companion object {

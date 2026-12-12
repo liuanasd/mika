@@ -19,6 +19,8 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Delivery
 import com.wangzan101.mika.core.run.DeliveryState
+import com.wangzan101.mika.core.run.Outbox
+import kotlinx.coroutines.isActive
 import com.wangzan101.mika.takeover.Takeover
 import com.wangzan101.mika.takeover.TakeoverActivity
 import com.wangzan101.mika.chat.ui.ScreenCopy
@@ -237,17 +239,27 @@ internal fun TaskService.answerAction(run: TaskRun, option: String, index: Int):
     return Notification.Action.Builder(null, option, pi).build()
 }
 
-internal suspend fun TaskService.prepareResult(run: TaskRun, end: TaskState, deliveryId: String): Delivery.Result {
+// A task's original channel and an old ACK do not authorize a new external
+// send. The current cloud lane only has authority for a local notification.
+private fun TaskService.localResultCurrent(run: TaskRun): Boolean =
+    run.channelPeer == null && run.job?.isActive == true && scope.isActive &&
+        !run.stopPressed && !pausedBlocks() && run.state.value != TaskState.Cancelled &&
+        !(application as com.wangzan101.mika.MikaApp).cloud.isRunStopRequested(run.key)
+
+internal suspend fun TaskService.prepareResult(run: TaskRun, end: TaskState, deliveryId: String): Outbox.Prepared {
+    check(localResultCurrent(run)) { "result delivery has no current local owner" }
     val result = resultDelivery(deliveryId, run.conversationId, end, failureStreak(run, end))
-    val peer = run.channelPeer ?: ChannelPeer(LocalChannel.ID, "phone-owner", run.conversationId)
-    ResultDelivery.prepare(outbox, channelFor(peer, run.triggerWindowKey != null), peer, result, run.sharedFiles.value)
-    return result
+    val peer = ChannelPeer(LocalChannel.ID, "phone-owner", run.conversationId)
+    return ResultDelivery.prepare(outbox, channelFor(peer, run.triggerWindowKey != null), peer, result, emptyList())
 }
 
-internal suspend fun TaskService.notifyResult(run: TaskRun, result: Delivery.Result): DeliveryState {
-    val peer = run.channelPeer ?: ChannelPeer(LocalChannel.ID, "phone-owner", run.conversationId)
+internal suspend fun TaskService.notifyResult(run: TaskRun, batch: Outbox.Prepared): DeliveryState {
+    val result = batch.first as? Delivery.Result ?: return DeliveryState.Uncertain
+    val peer = ChannelPeer(LocalChannel.ID, "phone-owner", run.conversationId)
     val started = SystemClock.elapsedRealtime()
-    val delivered = ResultDelivery.send(outbox, channelFor(peer, run.triggerWindowKey != null), peer, result)
+    val delivered = ResultDelivery.send(outbox, channelFor(peer, run.triggerWindowKey != null), peer, result, batch) {
+        localResultCurrent(run) && center.deliveryCurrent(run, peer, result.id, run.conditionCheck)
+    }
     val finished = SystemClock.elapsedRealtime()
     val sinceReady = if (run.resultReadyAtMs > 0) finished - run.resultReadyAtMs else -1
     Log.i(TAG, "result $delivered: delivery ${finished - started} ms, since ready $sinceReady ms")

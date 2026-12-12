@@ -47,8 +47,10 @@ class FileChildRunStore(private val file: File) : ChildRunStore {
         }
         val next = LinkedHashMap(records)
         next[record.id] = record
+        writable = false
         persist(next)
         records = next
+        writable = true
     }
     @Synchronized override fun get(id: String) = records[id]
     @Synchronized override fun all() = records.values.toList()

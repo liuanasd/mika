@@ -7,6 +7,7 @@ import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunPhase
 import com.wangzan101.mika.core.run.RunStore
 import com.wangzan101.mika.core.run.StoredRun
+import com.wangzan101.mika.core.run.interrupted
 import com.wangzan101.mika.core.screen.uistate.AppWait
 import kotlinx.coroutines.CancellationException
 
@@ -158,14 +159,14 @@ class TaskCenter<R : Any>(
 
     /** 任务结束(或排队时被取消);返回因此从队里放出来、该开始跑的任务。 */
     @Synchronized
-    fun onEnded(run: R): List<R> {
+    fun onEnded(run: R, allowQueuedStarts: Boolean = true): List<R> {
         if (queued.removeAll { it === run }) return emptyList()
         if (!running.removeAll { it === run }) return emptyList()
         resources.releaseOwner(keyOf(run))
         seats.release(keyOf(run))
         admissionTickets.remove(keyOf(run))?.let { admission?.finish(it) }
         val started = mutableListOf<R>()
-        while (queued.isNotEmpty() && running.size < limit().max && store.acceptsNewRuns) {
+        while (allowQueuedStarts && queued.isNotEmpty() && running.size < limit().max && store.acceptsNewRuns) {
             val index = queued.indexOfFirst { candidate ->
                 val conv = conversationOf(candidate)
                 val ws = workspaceOf(candidate)
@@ -217,6 +218,39 @@ class TaskCenter<R : Any>(
             ?: throw CancellationException("delivery checkpoint no longer current")
     }
 
+    /** A late channel callback cannot revive an old result or cross the service boundary. */
+    @Synchronized
+    fun deliveryCurrent(run: R, peer: ChannelPeer, deliveryId: String, condition: Boolean): Boolean {
+        if (running.none { it === run }) return false
+        val row = store.get(RunId(keyOf(run))) ?: return false
+        if (row.threadId != conversationOf(run) || row.threadId != peer.threadId) return false
+        val expectedPeer = row.channelPeer ?: ChannelPeer(LocalChannel.ID, "phone-owner", row.threadId)
+        if (expectedPeer != peer || !row.roundInProgress) return false
+        return if (condition) {
+            deliveryId == "condition:${row.id.value}" && row.phase == RunPhase.Running && row.deliveryId == null
+        } else {
+            deliveryId == "result:${row.id.value}" && row.phase == RunPhase.Aftercare && row.deliveryId == deliveryId
+        }
+    }
+
+    /** Close only this owner. No successful delivery, no permission to drain pending instructions. */
+    @Synchronized fun interruptIncomplete(run: R): Boolean {
+        if (running.none { it === run }) return true
+        return try {
+            synchronized(store) {
+                val row = store.get(RunId(keyOf(run))) ?: return@synchronized true
+                if (row.threadId != conversationOf(run)) return@synchronized true
+                if (row.phase == RunPhase.Ended) return@synchronized false
+                if (row.phase != RunPhase.Interrupted) store.save(row.interrupted())
+                true
+            }
+        } catch (_: Exception) {
+            // The file store has already fenced admissions. A storage failure
+            // must not prevent releasing the foreground service's resources.
+            true
+        }
+    }
+
     @Synchronized fun markDelivered(run: R) {
         if (running.none { it === run }) return
         // A condition check can finish directly without an outbound result.
@@ -224,13 +258,11 @@ class TaskCenter<R : Any>(
     }
 
     /**
-     * 收尾边界收到、已经不能注入原 Run 的用户原话:这个对话此刻没有任务就返回 true(调用方尝试开始);
-     * 还有就先写持久队列,写成功返回 false,写失败也返回 true 让调用方走带并发保护的持久化重试。
-     * 查与留在同一把锁里,和 [onEnded] 不会错开。
+     * 临近收尾的消息不能自动获得新授权。返回 true 时由调用方提示人工核对。
      */
     @Synchronized fun deferOrStart(threadId: String, text: String, id: String, source: QueuedSource = QueuedSource.Fallback): Boolean {
         if (byConversation(threadId) == null) return true
-        // 写失败也交给 startFollowUp 再试一次;tryStart 会在同一把锁里阻止并发,绝不把未落盘项报告成已排队。
+        if (source != QueuedSource.Explicit) return true
         return !followUps.add(QueuedFollowUp(id, threadId, text, System.currentTimeMillis(), source))
     }
 
@@ -238,9 +270,9 @@ class TaskCenter<R : Any>(
     @Synchronized fun persistFollowUp(item: QueuedFollowUp): Boolean {
         if (store.all().any { it.followUpId == item.id }) {
             followUps.remove(item.id)
-            return true
+            return false
         }
-        return followUps.containsId(item.id) || followUps.add(item)
+        return followUps.matchesCurrent(item)
     }
 
     /** 这个对话的下一件;只取一件,所在对话没有任务时才取。 */
