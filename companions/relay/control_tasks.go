@@ -405,6 +405,10 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlError(w, status, code)
 		return
 	}
+	if err = c.bindStopClaimTx(ctx, tx, r, identity, task, contract, firstClaim, now.Unix()); err != nil {
+		controlError(w, http.StatusForbidden, "STOP_BINDING_UNAVAILABLE")
+		return
+	}
 	if tx.Commit() != nil {
 		controlStorageError(w)
 		return
@@ -503,6 +507,12 @@ func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, 
 }
 
 func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
+	// A fence receipt is an independent, strictly post-cancellation operation.
+	// In particular a missing signature must never gate an ordinary STOP.
+	if len(r.Header.Values(stopHeader)) != 0 {
+		c.stopEvidence(w, r, identity)
+		return
+	}
 	var input struct {
 		TaskID     string            `json:"task_id"`
 		Status     string            `json:"status"`

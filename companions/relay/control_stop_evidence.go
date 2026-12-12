@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const stopLeaseSeconds = 30
+
+// No caller-chosen owner, task revision, stop epoch, disposition, key
+// material or receipt status. Duplicate keys and mixed forms fail closed.
+func parseStopEvidence(w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
+	kind, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	if kind != "application/json" || len(r.Header.Values("Content-Type")) != 1 ||
+		len(r.Header.Values("Content-Encoding")) != 0 || r.ContentLength > 2048 {
+		return nil, false
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil, false
+	}
+	m := make(map[string]string, 4)
+	for dec.More() {
+		key, e := dec.Token()
+		k, ok := key.(string)
+		if e != nil || !ok || len(m) >= 4 {
+			return nil, false
+		}
+		if _, exists := m[k]; exists {
+			return nil, false
+		}
+		value, e := dec.Token()
+		v, ok := value.(string)
+		if e != nil || !ok || v == "" {
+			return nil, false
+		}
+		m[k] = v
+	}
+	if token, err := dec.Token(); err != nil || token != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF || !workflowIDPattern.MatchString(m["task_id"]) {
+		return nil, false
+	}
+	switch m["op"] {
+	case "stop_challenge":
+		return m, len(m) == 2
+	case "stop_fence":
+		return m, len(m) == 4 && validDigest(m["nonce"]) && len(m["signature"]) >= 10 && len(m["signature"]) <= 96
+	case "":
+		return m, len(m) == 2 && m["status"] == stateCancelled
+	}
+	return nil, false
+}
+
+// A challenge can be requested only AFTER the original authenticated
+// cancellation committed. No credential, prompt, raw proof or lease secret
+// is logged, returned by task status, or retained as training material.
+func (c *controlPlane) stopEvidence(w http.ResponseWriter, r *http.Request, id controlIdentity) {
+	w.Header().Set("Cache-Control", "no-store")
+	in, ok := parseStopEvidence(w, r)
+	if !ok {
+		controlError(w, http.StatusBadRequest, "INVALID_STOP_EVIDENCE")
+		return
+	}
+	if in["status"] == stateCancelled {
+		// Even an incidental negotiation header cannot turn an ordinary STOP
+		// into a possession challenge. Its scope is still RELAY_TASK_ONLY.
+		c.cancelLegacyTask(w, r, id, in["task_id"])
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	defer tx.Rollback()
+	out, err := c.stopEvidenceTx(ctx, tx, r, id, in)
+	if err != nil {
+		controlError(w, http.StatusForbidden, "STOP_EVIDENCE_UNAVAILABLE")
+		return
+	}
+	if tx.Commit() != nil {
+		controlStorageError(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type stopEvidenceLease struct {
+	epoch, stop, issued, expires, startMS int64
+	scope, salt                           string
+}
+
+// This is a single-use lease to report one fact, NOT a device execution
+// lease, dispatch authorization, v2 COMMAND_ACK or claim of OS quiescence.
+// Deadlines use both wall and process-monotonic time; restart rotates the
+// private MAC key as well as service_id. There is no extension or renewal.
+func (c *controlPlane) stopLeaseTx(ctx context.Context, tx *sql.Tx, taskID, scope string, terminal, epoch, expiry int64, issue bool) (stopEvidenceLease, error) {
+	var l stopEvidenceLease
+	err := tx.QueryRowContext(ctx, `SELECT lease_epoch,stop_epoch,scope_digest,salt,issued_at,expires_at,issued_ms
+        FROM control_v1_stop_leases WHERE task_id=?`, taskID).
+		Scan(&l.epoch, &l.stop, &l.scope, &l.salt, &l.issued, &l.expires, &l.startMS)
+	now := c.now().Unix()
+	if errors.Is(err, sql.ErrNoRows) && issue {
+		if terminal <= 0 || now < terminal || now-terminal >= stopLeaseSeconds || now+stopLeaseSeconds > expiry {
+			return l, errStopUnavailable
+		}
+		l = stopEvidenceLease{stop: epoch, scope: scope, salt: digest(secret()), issued: now, expires: now + stopLeaseSeconds, startMS: time.Since(c.stopOrigin).Milliseconds()}
+		err = tx.QueryRowContext(ctx, `INSERT INTO control_v1_stop_leases
+            (task_id,stop_epoch,scope_digest,salt,issued_at,expires_at,issued_ms) VALUES(?,?,?,?,?,?,?) RETURNING lease_epoch`,
+			taskID, l.stop, l.scope, l.salt, l.issued, l.expires, l.startMS).Scan(&l.epoch)
+	}
+	elapsed := time.Since(c.stopOrigin).Milliseconds() - l.startMS
+	if err != nil || l.epoch < 1 || l.scope != scope || l.stop != epoch || l.issued < terminal || l.issued-terminal >= stopLeaseSeconds ||
+		l.expires-l.issued != stopLeaseSeconds ||
+		!validDigest(l.salt) || l.expires > expiry || now < l.issued || now >= l.expires || elapsed < 0 || elapsed >= stopLeaseSeconds*1000 {
+		return l, errStopUnavailable
+	}
+	return l, nil
+}
+
+func (c *controlPlane) stopEvidenceTx(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, in map[string]string) (map[string]any, error) {
+	deny := errStopUnavailable
+	now := c.now().Unix()
+	p, err := c.stopPrincipalTx(ctx, tx, r, id, now, false)
+	if err != nil {
+		return nil, deny
+	}
+	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskFields+` FROM control_tasks
+        WHERE id=? AND device_id=? AND tenant_id=? AND status='CANCELLED' AND terminal_source='authenticated_device_state'
+        AND terminal_at IS NOT NULL AND rowid=(SELECT MAX(rowid) FROM control_tasks WHERE device_id=?)`,
+		in["task_id"], id.id, id.tenant, id.id))
+	if err != nil {
+		return nil, deny
+	}
+	epoch, err := claimReceiptTx(ctx, tx, r, id, task.ID, false)
+	if err != nil || epoch < 2 {
+		return nil, deny
+	}
+	wf, err := loadTaskContract(ctx, tx, c.store, task)
+	if err != nil {
+		return nil, deny
+	}
+	binding, claimed, err := c.stopBindingTx(ctx, tx, id, p, task, wf)
+	if err != nil {
+		return nil, deny
+	}
+	var terminal int64
+	if tx.QueryRowContext(ctx, `SELECT t.terminal_at FROM control_v1_stop_bindings b JOIN control_tasks t ON t.id=b.task_id
+        WHERE b.task_id=? AND b.key_id=? AND b.service_id=? AND b.binding_digest=? AND b.claimed_at=?`,
+		task.ID, p.keyID, p.service, binding, claimed).Scan(&terminal) != nil || terminal < claimed || terminal > now {
+		return nil, deny
+	}
+	scope := c.stopMAC("scope", binding, task.ID, claimed, terminal, stateCancelled, epoch)
+	if !validDigest(scope) {
+		return nil, deny
+	}
+	issue := in["op"] == "stop_challenge"
+	l, err := c.stopLeaseTx(ctx, tx, task.ID, scope, terminal, epoch, p.expires, issue)
+	if err != nil {
+		return nil, deny
+	}
+	nonce := c.stopMAC("nonce", scope, l.epoch, l.startMS, l.issued, l.expires, l.salt)
+	if !validDigest(nonce) {
+		return nil, deny
+	}
+	var old string
+	err = tx.QueryRowContext(ctx, `SELECT proof_digest FROM control_v1_stop_proofs WHERE task_id=? AND
+        lease_epoch=? AND stop_epoch=? AND scope_digest=?`, task.ID, l.epoch, l.stop, l.scope).Scan(&old)
+	fresh := errors.Is(err, sql.ErrNoRows)
+	if !fresh && err != nil {
+		return nil, deny
+	}
+	if issue {
+		if !fresh {
+			return nil, deny
+		}
+		return map[string]any{"task_id": task.ID, "boot_id": p.boot, "session_id": p.session, "key_id": p.keyID,
+			"scope_digest": l.scope, "service_id": p.service, "lease_epoch": l.epoch, "stop_epoch": l.stop,
+			"nonce": nonce, "expires_at": l.expires}, nil
+	}
+	if !hmac.Equal([]byte(nonce), []byte(in["nonce"])) {
+		return nil, deny
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(in["signature"])
+	if err != nil || len(sig) > 72 || base64.RawURLEncoding.EncodeToString(sig) != in["signature"] {
+		return nil, deny
+	}
+	msg := strings.Join([]string{"mika/stop/fence/v1", task.ID, p.boot, p.session, p.keyID, l.scope, p.service,
+		strconv.FormatInt(l.epoch, 10), strconv.FormatInt(l.stop, 10), nonce, strconv.FormatInt(l.expires, 10),
+		"NO_NEW_ADMISSION", "UNKNOWN"}, "\n")
+	hash := sha256.Sum256([]byte(msg))
+	if !ecdsa.VerifyASN1(p.public, hash[:], sig) {
+		return nil, deny
+	}
+	proof := digest("mika/stop/proof/v1\x00" + msg + "\x00" + in["signature"])
+	now = c.now().Unix()
+	elapsed := time.Since(c.stopOrigin).Milliseconds() - l.startMS
+	if now < l.issued || now >= l.expires || elapsed < 0 || elapsed >= stopLeaseSeconds*1000 {
+		return nil, deny
+	}
+	if fresh {
+		result, err := tx.ExecContext(ctx, `INSERT INTO control_v1_stop_proofs
+            (task_id,lease_epoch,stop_epoch,scope_digest,proof_digest,device_fence,in_flight_outcome,verified_at)
+            VALUES(?,?,?,?,?,'NO_NEW_ADMISSION','UNKNOWN',?)`, task.ID, l.epoch, l.stop, l.scope, proof, now)
+		if err != nil {
+			return nil, deny
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return nil, deny
+		}
+	} else if !hmac.Equal([]byte(old), []byte(proof)) {
+		return nil, deny
+	}
+	// Exact same signed retry only, within the original deadline. This
+	// projection does not change the prior cancellation or its provenance.
+	return map[string]any{"task_id": task.ID, "status": stateCancelled, "scope": "DEVICE_ADMISSION_ONLY",
+		"device_fence": "NO_NEW_ADMISSION", "in_flight_outcome": "UNKNOWN", "lease_epoch": l.epoch,
+		"stop_epoch": l.stop, "scope_digest": l.scope}, nil
+}

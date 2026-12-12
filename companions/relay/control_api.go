@@ -20,6 +20,8 @@ import (
 
 type controlPlane struct {
 	store           *controlStore
+	stopOrigin      time.Time
+	stopSecret      []byte // per-process STOP evidence, never an execution credential
 	ownerHash       string
 	redeemKey       []byte
 	otaDir          string
@@ -46,6 +48,7 @@ type controlIdentity struct {
 func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstream *stepUpstream) *controlPlane {
 	return &controlPlane{
 		store: store, ownerHash: digest(owner), redeemKey: []byte(owner), otaDir: otaDir, publicURL: publicURL,
+		stopOrigin: time.Now(), stopSecret: []byte(secret()),
 		now: time.Now, upstream: upstream, limits: make(map[string]limitEntry),
 		stepIngress: make(chan struct{}, 1),
 		runIngress:  newTelemetryLane(runActiveSlots, runWaitingSlots), feedbackIngress: newTelemetryLane(feedbackActiveSlots, feedbackWaitingSlots),
@@ -166,7 +169,12 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		controlError(w, http.StatusForbidden, "DEVICE_REQUIRED")
 		return
 	}
-	if !identity.owner && c.limit(identity.id+":"+path, 4, time.Second) {
+	bucket := identity.id + ":" + path
+	// Optional post-cancel evidence must not consume the ordinary STOP bucket.
+	if path == "/api/v1/tasks/state" && len(r.Header.Values(stopHeader)) != 0 {
+		bucket += ":stop-evidence"
+	}
+	if !identity.owner && c.limit(bucket, 4, time.Second) {
 		w.Header().Set("Retry-After", "1")
 		controlError(w, http.StatusTooManyRequests, "RATE_LIMITED")
 		return
@@ -433,6 +441,9 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 	projection := map[string]any{"device_id": identity.id, "daily_quota": identity.quota, "remaining_tasks": remaining}
 	if c.knowledgeCapable(r, identity) {
 		projection["knowledge_capability"] = true
+	}
+	if c.stopCapable(r, identity) {
+		projection["stop_capability"] = true
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, projection)

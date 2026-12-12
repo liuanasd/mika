@@ -195,6 +195,9 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = ensureKnowledgeSchema(ctx, db); err != nil {
 		return fail(err)
 	}
+	if err = ensureStopEvidenceSchema(ctx, db); err != nil {
+		return fail(err)
+	}
 	password := sha256.Sum256([]byte("mika-control-workflows-v1:" + key))
 	block, err := aes.NewCipher(password[:])
 	if err != nil {
