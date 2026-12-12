@@ -491,7 +491,11 @@ class AgentLoop(
         private var openGroups = tools.expanded
         private val extra = listOfNotNull(BatchRunner.spec(tools.batchable()).takeIf { flags.batchSteps })
         var current = emptyList<ToolSpec>()
-            internal set
+            private set
+        // A retry can recover an admitted plugin, but must not pick up a new
+        // group, declaration or permission. Keep policy separate from health.
+        var eligible = emptyList<ToolSpec>()
+            private set
 
         private fun keep(spec: ToolSpec): Boolean {
             val verb = tools.verb(spec.name)
@@ -500,14 +504,17 @@ class AgentLoop(
 
         fun recordPromptVersion(): List<String> {
             // 提示词版本按每组都展开的样子算:同一版提示词不因这次展开了哪几组而不同
-            val everything = tools.offeredNow(extra, all = true).filter(::keep)
+            val policy = tools.requestCandidates(extra, all = true).filter(::keep)
+            val everything = tools.retainLiveOffers(policy)
             emit(RunEvent.PromptVersion(now(), PromptVersion.of(SystemPrompt.assemble(basePrompt, tools.promptSections(everything, all = true)), everything)))
-            return everything.map { it.name }
+            // Local leak detection must also recognize a later recovered tool.
+            return policy.map { it.name }
         }
 
         // 每次问模型之前:展开了新的组时,工具和系统提示词跟着换;没展开就一字不变
         fun refresh() {
-            val offer = tools.offeredNow(extra).filter(::keep)
+            eligible = java.util.Collections.unmodifiableList(tools.requestCandidates(extra).filter(::keep))
+            val offer = tools.retainLiveOffers(eligible)
             if (offer == current) return
             current = offer
             caller.systemPrompt = SystemPrompt.assemble(basePrompt, tools.promptSections(current))
@@ -852,6 +859,7 @@ class AgentLoop(
             appendRuntimeState(history, place, labels, step, progress.pending(step, afterFirstTool = firstToolStep == step - 1))
             _state.value = TaskState.Running(step, note, progress = progress.state(step))
             offer.refresh()
+            val requestSpecs = offer.eligible
             try { metrics.markCapture(now() - captureStart) } catch (_: Exception) { }
             var asked = now()
             // 开局耗时在等用户交还控制之前记:手动接管的时间不算进开局
@@ -873,7 +881,7 @@ class AgentLoop(
             pendingVisionMessage = null
             incomingVision?.let { history.add(it) }
             val routed = try {
-                routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step), thinkingFor(step))
+                routedOrRedirect(inbox, history, requestSpecs, track, step, { asked = it }, previewFor(step), thinkingFor(step))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ModelWaitTimedOut) {
@@ -896,7 +904,7 @@ class AgentLoop(
                     history.addAll(stripped)
                     try {
                         asked = now()
-                        routedOrRedirect(inbox, history, offer.current, track, step, { asked = it }, previewFor(step), thinkingFor(step))
+                        routedOrRedirect(inbox, history, requestSpecs, track, step, { asked = it }, previewFor(step), thinkingFor(step))
                     } catch (retryEx: CancellationException) {
                         throw retryEx
                     } catch (retryEx: Exception) {

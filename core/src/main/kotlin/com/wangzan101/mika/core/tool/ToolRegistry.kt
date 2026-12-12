@@ -73,32 +73,41 @@ internal class ToolRegistry(
         fun ready(tool: LiveGatedTool) = results.getOrPut(tool.gate) { tool.ready() }
     }
 
-    private fun currentSlots(): List<ToolGroups.Slot> {
+    private fun currentSlots(deferLive: Boolean = false): List<ToolGroups.Slot> {
         val checks = OfferChecks()
         return frozen.filter { (tool, _) ->
             when {
-                tool is LiveGatedTool -> checks.ready(tool)
+                tool is LiveGatedTool -> deferLive || checks.ready(tool)
                 !dynamic(tool) -> true
                 else -> tool.available(ctx) && tool.offered(ctx)
             }
         }.map { it.slot }
     }
 
-    /** A wait, prompt hook or retry can outlive an offer. Only subtract from
-     * that exact request; never rebuild it from the wider declaration list. */
+    /** Start from this request's policy-filtered, uncompressed definitions
+     * on every attempt, never from a previous availability result. A name or
+     * even a structurally identical copy cannot stand in for an admitted slot. */
     private val liveTools = all.filterIsInstance<LiveGatedTool>().associateBy { it.name }
+    private val liveSlots by lazy {
+        frozen.filter { it.tool is LiveGatedTool }.associate { it.tool.name to it.slot }
+    }
     fun retainLive(specs: List<ToolSpec>): List<ToolSpec> {
         if (liveTools.isEmpty()) return specs
         val checks = OfferChecks()
-        return specs.filter { spec -> liveTools[spec.name]?.let(checks::ready) != false }
+        return specs.filter { spec ->
+            val tool = liveTools[spec.name] ?: return@filter true
+            val slot = liveSlots[spec.name] ?: return@filter false
+            (slot.full === spec || slot.entry === spec) && checks.ready(tool)
+        }
     }
 
     /** 本任务此刻提供的全部工具(每组都展开、全文)。 */
     fun definitions(): List<ToolSpec> = currentSlots().map { it.full }
 
-    /** 此刻发给模型的工具:只展开 [expanded] 里的组(见 [ToolGroups.layout])。 */
-    fun layered(expanded: Set<String>, extra: Map<String, List<ToolSpec>>): List<ToolSpec> =
-        ToolGroups.layout(currentSlots(), expanded, extra)
+    /** Apply the exact group layout first. Only a previously admitted
+     * LiveGatedTool can defer its transient check; this is NOT a wire offer. */
+    fun requestSlots(expanded: Set<String>, extra: Map<String, List<ToolSpec>>): List<ToolSpec> =
+        ToolGroups.layout(currentSlots(deferLive = true), expanded, extra)
 
     /** 组 [group] 里此刻有发给模型的入口工具。 */
     fun hasEntry(group: String): Boolean = currentSlots().any { it.group == group && it.entry != null }

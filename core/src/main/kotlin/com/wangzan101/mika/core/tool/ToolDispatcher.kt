@@ -157,7 +157,11 @@ class ToolDispatcher internal constructor(
      * [screenExtra] 是循环自己另给的、随有屏幕的组一起出现的定义(一次多步)。[all] 时当每组都展开了。
      */
     fun offeredNow(screenExtra: List<ToolSpec> = emptyList(), all: Boolean = false): List<ToolSpec> =
-        registry.layered(if (all) folding.toSet() + ToolGroups.SCREENS else openSet(), if (screenGroups.isEmpty()) emptyMap() else mapOf(ToolGroups.SCREENS to screenExtra)).let {
+        retainLiveOffers(requestCandidates(screenExtra, all))
+
+    /** Internal input to the loop's request policy, not permission to advertise or execute. */
+    internal fun requestCandidates(screenExtra: List<ToolSpec>, all: Boolean = false): List<ToolSpec> =
+        registry.requestSlots(if (all) folding.toSet() + ToolGroups.SCREENS else openSet(), if (screenGroups.isEmpty()) emptyMap() else mapOf(ToolGroups.SCREENS to screenExtra)).let {
             if (screenGroups.isEmpty()) it + screenExtra else it
         }
 

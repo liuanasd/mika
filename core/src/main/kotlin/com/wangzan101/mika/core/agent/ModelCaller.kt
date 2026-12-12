@@ -115,7 +115,7 @@ internal class ModelCaller(
     private fun effectiveSpecsOf(raw: List<ToolSpec>, compact: Boolean): List<ToolSpec> {
         if (!compact) return raw
         if (raw == cachedRawSpecs && cachedCompactSpecs != null) return cachedCompactSpecs!!
-        return PromptTokenOptimizer.compactToolSpecs(raw).also {
+        return java.util.Collections.unmodifiableList(PromptTokenOptimizer.compactToolSpecs(raw)).also {
             cachedRawSpecs = raw
             cachedCompactSpecs = it
         }
@@ -426,8 +426,13 @@ internal class ModelCaller(
         while (true) {
             val useCompactPrompt = flags.leanContext
             val effectivePrompt = effectivePromptOf(systemPrompt, useCompactPrompt)
-            val effectiveSpecs = effectiveSpecsOf(specs, useCompactPrompt)
-            val overhead = TokenEstimate.of(effectivePrompt) + effectiveSpecs.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
+            // Reserve enough room for every policy-eligible tool, including one
+            // that could recover during a rate-limit wait or the prompt hook.
+            val budgetSpecs = effectiveSpecsOf(specs, useCompactPrompt)
+            fun overheadFor(list: List<ToolSpec>) = TokenEstimate.of(effectivePrompt) +
+                list.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
+            val overhead = overheadFor(budgetSpecs)
+            var sentOverhead = overhead
             val current = ContextRecovery.ensure(history, compressor.current(history, contextTokens))
             val currentTokens = requestTokens(current, using, overhead, compressor.scale)
             val raw = compressor.compress(
@@ -486,7 +491,13 @@ internal class ModelCaller(
                     ): ModelReply {
                     val prompt = promptTransform?.invoke(effectivePrompt) ?: effectivePrompt
                     measuredStep?.request(callMessages)
-                    val offered = tools.retainLiveOffers(effectiveSpecs)
+                    // Re-evaluate the same raw slots for every actual send,
+                    // including retries. Compaction copies specs, so gate first.
+                    val live = tools.retainLiveOffers(specs)
+                    val offered = if (live.size == specs.size) budgetSpecs else effectiveSpecsOf(live, useCompactPrompt)
+                    // Usage anchors must count what was offered, not the larger
+                    // reservation, or a recovery on the next turn is undercounted.
+                    sentOverhead = if (offered === budgetSpecs) overhead else overheadFor(offered)
                     val result = if (onText == null) using.complete(prompt, callMessages, offered)
                     else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, offered, onText)
                     else using.complete(prompt, callMessages, offered).also { result ->
@@ -569,8 +580,8 @@ internal class ModelCaller(
                 }
                 return reply.also { r ->
                     RateLimitGovernor.reportSuccess(using.name)
-                    lastOverhead[using] = overhead
-                    r.usage?.let { compressor.calibrate(sent.estimate + overhead, it.inputTokens) }
+                    lastOverhead[using] = sentOverhead
+                    r.usage?.let { compressor.calibrate(sent.estimate + sentOverhead, it.inputTokens) }
                 }
             } catch (e: ModelError.ContextTooLong) {
                 outerText?.invoke("")
