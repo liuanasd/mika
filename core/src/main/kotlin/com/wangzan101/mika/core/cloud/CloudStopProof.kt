@@ -33,7 +33,11 @@ class CloudStatusRead internal constructor(
     val relayCancellation: Boolean,
     internal val pauseAck: JsonObject? = null,
     val controlOnly: Boolean = false,
-)
+    val observation: Observation? = null,
+) {
+    // Non-authoritative metadata; never substituted for the task status.
+    enum class Observation { ACTIVE, WAITING }
+}
 
 class CloudFenceReceipt internal constructor(
     val taskId: String, val leaseEpoch: Long, val stopEpoch: Long, val digest: String,

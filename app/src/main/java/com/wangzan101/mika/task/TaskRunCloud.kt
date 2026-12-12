@@ -11,6 +11,7 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.cloud.CloudAssignment
 import com.wangzan101.mika.core.cloud.CloudActionReceipt
 import com.wangzan101.mika.core.cloud.CloudFeedback
+import com.wangzan101.mika.core.cloud.CloudGuardEvent
 import com.wangzan101.mika.core.cloud.CloudOutcome
 import com.wangzan101.mika.core.cloud.CloudPauseChange
 import com.wangzan101.mika.core.cloud.CloudRunGuard
@@ -52,11 +53,14 @@ internal class TaskRunCloud(
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
     private val pauseRevision = java.util.concurrent.atomic.AtomicLong()
-    private var requestedPause = false
-    private var requestedHold: com.wangzan101.mika.core.cloud.CloudGuardEvent? = null
+    private class PauseIntent(val revision: Long, val paused: Boolean, val hold: CloudGuardEvent?)
+    private class Transition(val intent: PauseIntent, val proof: CloudPauseChange?)
+    private var requested = PauseIntent(0L, false, null) // guarded by pauseRevision
+    private var lastHold: PauseIntent? = null
+    @Volatile private var automatic: () -> Boolean = { false }
     private var relayEpoch = 1L
-    private class Awaiting(val change: CloudPauseChange, val hold: com.wangzan101.mika.core.cloud.CloudGuardEvent?)
-    private var awaiting: Awaiting? = null // guarded by sync
+    private var awaiting: Transition? = null // guarded by sync
+    private var confirmed: Transition? = null
     @Volatile private var appliedPauseRevision = 0L
     @Volatile private var cloudPaused = false
     @Volatile private var pausePending = false
@@ -65,7 +69,6 @@ internal class TaskRunCloud(
     private val dispatching = AtomicBoolean()
     @Volatile private var requireRunningStatus = false
     private var movementCount = 0
-    private var deliveredHold: com.wangzan101.mika.core.cloud.CloudGuardEvent? = null
     private var scopedDisplayLease: AutoCloseable? = null
     private var reportVersion = "unknown"
     private var completionVersion: String? = null
@@ -212,6 +215,7 @@ internal class TaskRunCloud(
     }
 
     fun watch(a: RunAssembly, state: kotlinx.coroutines.flow.StateFlow<TaskState>, manual: ManualControl) {
+        automatic = { state.value is TaskState.Running && manual.state.value == ManualControl.State.Automatic }
         fun held(task: TaskState) = task is TaskState.WaitingTakeover || task is TaskState.WaitingConfirmation ||
             task is TaskState.WaitingInput || task is TaskState.Held && task.reason.needsYou
         a.side.launch {
@@ -219,72 +223,108 @@ internal class TaskRunCloud(
                 held(task) || control == ManualControl.State.Manual
             }.distinctUntilChanged().collect { paused -> syncState(paused) }
         }
-        // Reuse the existing authenticated owner poll. Never retry POST or
-        // launch another task, model step or native action from reconciliation.
+        // The same authenticated owner GET may settle one previously sent
+        // transition. It must never reissue that write, create an intent,
+        // dispatch a task, run a model step or perform a native action.
         val reads = runtime.pauseReadbacks(assignment, runKey) ?: return
         a.side.launch {
             reads.collect { read ->
                 if (read != null) sync.withLock {
-                    val prior = awaiting ?: return@withLock
-                    val change = prior.change
-                    if (reads.value !== read || !isOpen() || change.revision != pauseRevision.get() ||
-                        !change.matches(assignment, read)) return@withLock
-                    if (!change.paused && (held(state.value) || manual.state.value != ManualControl.State.Automatic ||
-                            runtime.pauseRequested(assignment, runKey))) return@withLock
-                    applyPause(change.revision, change.paused, prior.hold, change)
+                    val pending = awaiting
+                    val prior = pending ?: confirmed?.takeIf {
+                        appliedPauseRevision != pauseRevision.get()
+                    } ?: return@withLock
+                    val proof = prior.proof ?: return@withLock
+                    val expectedEpoch = if (pending != null) relayEpoch + 1 else relayEpoch
+                    if (reads.value !== read || !isOpen() || proof.epoch != expectedEpoch ||
+                        !proof.matches(assignment, read)) return@withLock
+                    settlePause(prior)
+                    sendLatestLocked()
                 }
             }
         }
     }
 
-    private fun applyPause(revision: Long, paused: Boolean, hold: com.wangzan101.mika.core.cloud.CloudGuardEvent?,
-                           proof: CloudPauseChange?) {
-        if (proof != null) {
-            relayEpoch = proof.epoch
+    private fun locallyReady() = isOpen() && automatic() && !runtime.pauseRequested(assignment, runKey)
+
+    // sync owns the Relay watermark. A superseding intent does not erase
+    // evidence of the preceding write, but only its own ACK may open motion.
+    private fun settlePause(ack: Transition) {
+        val intent = ack.intent
+        if (awaiting === ack) {
+            ack.proof?.let { relayEpoch = it.epoch }
             awaiting = null
+            confirmed = ack
+            cloudPaused = intent.paused
         }
-        cloudPaused = paused
-        deliveredHold = hold
-        // Movement also checks equality of both revision counters, so a newer
-        // local hold immediately closes admission even during this projection.
-        pausePending = paused || revision != pauseRevision.get()
-        appliedPauseRevision = revision
+        val ready = intent.paused || locallyReady()
+        synchronized(pauseRevision) {
+            if (!ready || intent.revision != pauseRevision.get()) {
+                pausePending = true
+                return
+            }
+            appliedPauseRevision = intent.revision
+            pausePending = intent.paused
+        }
+    }
+
+    // At most one real intervening hold plus the newest local intent. If
+    // RESUME(n) committed while PAUSE(n+1) and RESUME(n+2) arrived, never
+    // treat RUNNING(n) as RUNNING(n+2): the hold must cross the wire first.
+    private suspend fun sendLatestLocked() {
+        repeat(2) {
+            if (!isOpen() || awaiting != null) return
+            val last = confirmed?.intent
+            val sent = last?.revision ?: 0L
+            val target = synchronized(pauseRevision) {
+                if (requested.revision <= sent) return
+                val barrier = lastHold
+                if (!requested.paused && !cloudPaused && barrier != null && barrier.revision > sent)
+                    barrier else requested
+            }
+            if (target.paused == cloudPaused) {
+                // Coalescing two identical holds cannot authorize a resume.
+                if (target.paused && target.hold == last?.hold) {
+                    pausePending = true
+                    appliedPauseRevision = target.revision
+                }
+                return
+            }
+            if (!target.paused && !locallyReady()) return
+            try {
+                val proof = CloudPauseChange.prepare(assignment, target.paused, target.revision, relayEpoch)
+                val transition = Transition(target, proof)
+                synchronized(pauseRevision) {
+                    if (requested !== target && (!target.paused || lastHold !== target)) return
+                    awaiting = transition
+                }
+                val accepted = withTimeoutOrNull(3_500) {
+                    sessionApi.setPaused(assignment.taskId, target.paused, target.hold, proof)
+                    true
+                }
+                if (accepted != true || !isOpen()) return
+                settlePause(transition)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // No bare RUNNING, credential switch or missing proof can
+                // resolve an ambiguous write, including unversioned v1.
+                return
+            }
+        }
     }
 
     suspend fun syncState(paused: Boolean) {
         val receipt = if (workflow.scopedV3 && paused) guard?.currentHold else null
-        val change = synchronized(pauseRevision) {
-            // The guard and the state watcher can report the same edge.
-            // Do not supersede its nonce or submit a duplicate transition.
-            if (requestedPause == paused && requestedHold == receipt) return
-            requestedPause = paused
-            requestedHold = receipt
-            if (paused) pausePending = true
-            pauseRevision.incrementAndGet()
-        }
-        sync.withLock {
-            if (!isOpen() || change != pauseRevision.get()) return@withLock
-            // A newer revision cannot infer a previous write from a bare
-            // RUNNING/PAUSED state. Remain closed if its outcome is unknown.
-            if (awaiting != null) return@withLock
-            if (paused == cloudPaused && (paused || !pausePending) && (receipt == null || receipt == deliveredHold)) {
-                appliedPauseRevision = change
-                return@withLock
+        synchronized(pauseRevision) {
+            // The guard and watcher may report the very same edge.
+            if (requested.paused != paused || requested.hold != receipt) {
+                pausePending = true
+                requested = PauseIntent(pauseRevision.incrementAndGet(), paused, receipt)
+                if (paused) lastHold = requested
             }
-            try {
-                val proof = CloudPauseChange.prepare(assignment, paused, change, relayEpoch)
-                awaiting = proof?.let { Awaiting(it, receipt) }
-                val accepted = withTimeoutOrNull(3_500) {
-                    sessionApi.setPaused(assignment.taskId, paused, receipt, proof)
-                    true
-                }
-                if (accepted == true && isOpen()) {
-                    applyPause(change, paused, receipt, proof)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) { }
         }
+        sync.withLock { sendLatestLocked() }
     }
 
     fun diagnostics(summaryLine: String) {

@@ -457,6 +457,7 @@ private fun guardLabel(category: String) = when (category) {
 }
 
 private fun userStatus(status: String) = when (status) {
+    "CONTROL_ONLY" -> "需更新，仅可查看或停止"
     "QUEUED" -> "等待设备领取"
     "RUNNING" -> "执行中"
     "PAUSED_FOR_HUMAN" -> "等待你处理"

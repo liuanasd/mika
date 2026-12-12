@@ -828,6 +828,23 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		}
 	}
 	ack := readPauseAckTx(ctx, tx, r, identity, task)
+	// A legacy poller may completely ignore control_only and treat the
+	// ordinary status as movement authority. Keep the actual live state
+	// in a separate, observation-only field, never in that projection.
+	// No change to the stored task, and no synthetic hold or terminal.
+	var relayStatus string
+	if identity.cutoverOnly {
+		ack = nil
+		switch task.Status {
+		case stateRunning, stateHuman:
+			relayStatus, task.Status, summary = task.Status, "CONTROL_ONLY", ""
+		case stateVerified, statePartial, stateFalse, stateScope, stateFailed, stateCancelled:
+			// Terminal receipts cannot refresh local execution.
+		default:
+			controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		controlStorageError(w)
 		return
@@ -839,5 +856,6 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		StopReceipt *legacyStopReceipt `json:"stop_receipt,omitempty"`
 		Ack         *pauseAck          `json:"pause_ack,omitempty"`
 		ControlOnly bool               `json:"control_only,omitempty"`
-	}{task, summary, events, legacyStopFor(task.Status), ack, identity.cutoverOnly})
+		RelayStatus string             `json:"relay_status,omitempty"`
+	}{task, summary, events, legacyStopFor(task.Status), ack, identity.cutoverOnly, relayStatus})
 }

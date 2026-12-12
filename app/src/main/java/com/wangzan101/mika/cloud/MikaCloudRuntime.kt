@@ -333,17 +333,18 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 it.id == receipt.workflowId && it.version == receipt.workflowVersion
             } else row != null && row.workflowId == receipt.workflowId && row.workflowVersion == receipt.workflowVersion
             if (!expected) return
-            val terminal = receipt.status !in setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN")
+            val terminal = receipt.status !in setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN", "CONTROL_ONLY")
+            val drainNow = terminal || read.controlOnly
             // Publish a RAM barrier before any history write or status projection.
             // Neither a late RUNNING read nor a backwards wall clock may undo it.
-            if (receipt.status == "CANCELLED" || (terminal && run != null)) {
+            if (receipt.status == "CANCELLED" || receipt.status == "CONTROL_ONLY" || (terminal && run != null)) {
                 run?.stopRequested = true
                 latchLocalStop(id)
             }
             history.record(origin.owner, receipt,
-                if (terminal) maxOf(observedAt, row?.checkedAtMs ?: 0L) else observedAt)
+                if (drainNow) maxOf(observedAt, row?.checkedAtMs ?: 0L) else observedAt)
             if (terminal && receipt.status != "CANCELLED") proofLinks.remove(id)
-            if (terminal) run?.runKey else null
+            if (drainNow) run?.runKey else null
         }
         if (drain != null) runCatching { TaskService.cancel(app, drain) }
         if (read.relayCancellation) sendStopProof(origin, id)

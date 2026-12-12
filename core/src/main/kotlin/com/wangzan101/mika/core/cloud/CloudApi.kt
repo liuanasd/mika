@@ -88,7 +88,10 @@ data class CloudTaskReceipt(
     val summary: String? = null,
     @SerialName("guard_events") val guardEvents: List<CloudGuardEvent> = emptyList(),
 ) {
-    fun isValid() = ID.matches(taskId) && ID.matches(workflowId) && workflowVersion > 0 && status in STATUSES
+    private fun validScope() = ID.matches(taskId) && ID.matches(workflowId) && workflowVersion > 0
+    fun isValid() = validScope() && status in STATUSES
+    // Nonterminal and cancellable only. Never an accepted dispatch or claim result.
+    fun isStatusProjection() = isValid() || status == "CONTROL_ONLY" && validScope()
 
     /** Never render or cache unrecognized server strings; contradictory summary/status pairs are not receipts. */
     val publicSummary: String? get() = summary?.takeIf { code ->
@@ -376,12 +379,28 @@ class CloudApi private constructor(
         val root = wire.parseToJsonElement(body) as JsonObject
         require(root.toString() == body.trimEnd('\r', '\n'))
         val receipt = wire.decodeFromJsonElement(CloudTaskReceipt.serializer(), root)
-        require(receipt.isValid() && receipt.taskId == taskId && root["task_id"] == JsonPrimitive(taskId) &&
+        require(receipt.isStatusProjection() && receipt.taskId == taskId && root["task_id"] == JsonPrimitive(taskId) &&
             root["workflow_id"] == JsonPrimitive(receipt.workflowId) &&
             root["workflow_version"] == JsonPrimitive(receipt.workflowVersion) &&
             root["status"] == JsonPrimitive(receipt.status))
+        val restricted = root["control_only"] == JsonPrimitive(true)
+        require("control_only" !in root || restricted)
+        require(!restricted || "pause_ack" !in root)
+        val observed = if (receipt.status == "CONTROL_ONLY") {
+            require(restricted)
+            when (root["relay_status"]) {
+                JsonPrimitive("RUNNING") -> CloudStatusRead.Observation.ACTIVE
+                JsonPrimitive("PAUSED_FOR_HUMAN") -> CloudStatusRead.Observation.WAITING
+                else -> throw CloudHttpError(410, "INVALID_CONTROL_RECEIPT")
+            }
+        } else {
+            require("relay_status" !in root)
+            if (restricted && receipt.status in setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN"))
+                throw CloudHttpError(410, "INVALID_CONTROL_RECEIPT")
+            null
+        }
         return CloudStatusRead(receipt, receipt.status == "CANCELLED" && relayCancellation(body, taskId),
-            root["pause_ack"] as? JsonObject, "control_only" in root && root["control_only"] != JsonPrimitive(false))
+            root["pause_ack"] as? JsonObject, restricted, observed)
     }
 
     suspend fun claim(requestId: String): CloudAssignment? = claim(requestId, null)

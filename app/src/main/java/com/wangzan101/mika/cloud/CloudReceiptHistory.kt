@@ -25,8 +25,8 @@ internal data class CloudReceiptEntry(
     val guardEvents: List<CloudGuardEvent> = emptyList(),
     val guardCount: Int = 0,
 ) {
-    val inProgress: Boolean get() = status in setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN")
-    fun valid() = CloudTaskReceipt(taskId, workflowId, workflowVersion, status).isValid() &&
+    val inProgress: Boolean get() = status in setOf("QUEUED", "RUNNING", "PAUSED_FOR_HUMAN", "CONTROL_ONLY")
+    fun valid() = CloudTaskReceipt(taskId, workflowId, workflowVersion, status).isStatusProjection() &&
         receivedAtMs > 0 && checkedAtMs >= receivedAtMs && guardCount in guardEvents.size..30 &&
         guardEvents.all { CloudTaskReceipt.publicEvent(it) } &&
         (publicSummary == null || CloudTaskReceipt(taskId, workflowId, workflowVersion, status, publicSummary).publicSummary == publicSummary) &&
@@ -65,10 +65,11 @@ internal class CloudReceiptHistory(
     }
 
     @Synchronized fun record(device: String?, data: CloudTaskReceipt, observedAtMs: Long = clock()) {
-        if (device == null || device != owner || !data.isValid()) return
+        if (device == null || device != owner || !data.isStatusProjection()) return
         val old = current.value.firstOrNull { it.taskId == data.taskId }
         if (old != null && (old.workflowId != data.workflowId || old.workflowVersion != data.workflowVersion ||
                 observedAtMs < old.checkedAtMs || (!old.inProgress && old.status != data.status) ||
+                (old.status == "CONTROL_ONLY" && data.status in setOf("RUNNING", "PAUSED_FOR_HUMAN")) ||
                 (old.status != "QUEUED" && data.status == "QUEUED"))) return
         val observed = observedAtMs.coerceAtLeast(1)
         val previous = old?.takeIf { it.status == data.status }
