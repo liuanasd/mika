@@ -119,6 +119,8 @@ object TriggerRuntime {
 
     @Synchronized fun delivered(context: Context, key: String, runId: String? = null) {
         val store = store(context)
+        if (store.windows().none { it.key == key && (it.state == TriggerWindowState.Dispatched ||
+                it.state == TriggerWindowState.ActionDispatched) }) return
         persistDelivery(context, store, key, runId)
         store.mark(key, TriggerWindowState.Delivered)
         store.retireDeliveredOneShots()
@@ -168,18 +170,22 @@ object TriggerRuntime {
         }
         outcome as ConditionOutcome.Checked
         // 检查办完时用户已暂停:不执行动作,也不记这次检查的结论(恢复后的下一次检查照常比较)
-        if (MikaPause.get(context).paused()) {
+        if (MikaPause.get(context).paused() || FeatureFlags.get(context).schedulesSuspended()) {
             store.mark(window.key, TriggerWindowState.Skipped, PauseFlag.REASON)
             return
         }
         val trigger = store.get(window.triggerId) ?: return
+        if (trigger.threadId != threadId || trigger.goal != goal || trigger.conditionGoal == null) {
+            store.mark(key, TriggerWindowState.Skipped, "schedule binding changed")
+            return
+        }
         val decision = trigger.afterCheck(outcome, System.currentTimeMillis(), slotMs = window.dueAtMs)
         store.upsert(decision.next)
         if (!decision.fire) {
             store.mark(window.key, TriggerWindowState.Skipped, decision.reason)
             return
         }
-        store.mark(window.key, TriggerWindowState.ActionDispatched)
+        if (!store.mark(window.key, TriggerWindowState.ActionDispatched)) return
         try { TaskService.startTrigger(context, goal, threadId, key, null, null, trigger.preauthorizedCallNumber) }
         catch (e: Exception) { reportStartFailure(context, store, trigger, window.key, e, before = trigger) }
     }
@@ -217,13 +223,14 @@ object TriggerRuntime {
     @Synchronized fun runNow(context: Context, id: String) {
         val store = store(context)
         val trigger = store.get(id) ?: error(tr(R.string.trigger_deleted))
-        if (MikaPause.get(context).paused()) error(tr(R.string.pause_blocked_plan))
+        if (MikaPause.get(context).paused() || FeatureFlags.get(context).schedulesSuspended())
+            error(tr(R.string.pause_blocked_plan))
         val window = store.claimNow(id, System.currentTimeMillis()) ?: error(tr(R.string.trigger_busy))
+        if (!store.mark(window.key, TriggerWindowState.Dispatched)) error(tr(R.string.trigger_busy))
         try {
             if (trigger.reminderText != null) deliverReminder(context, store, trigger, window.key)
             else TaskService.startTrigger(context, trigger.goal, trigger.threadId, window.key,
                 trigger.conditionCheckGoal(ZoneId.systemDefault()), trigger.conditionGoal, trigger.preauthorizedCallNumber)
-            store.mark(window.key, TriggerWindowState.Dispatched)
         } catch (e: Exception) {
             reportStartFailure(context, store, trigger, window.key, e)
             throw e
@@ -246,15 +253,12 @@ object TriggerRuntime {
             TriggerWindowState.Claimed, TriggerWindowState.Dispatched, TriggerWindowState.ActionDispatched,
         ) }.forEach {
             val trigger = store.get(it.triggerId)
-            if (trigger?.reminderText != null) {
-                runCatching { deliverReminder(context, store, trigger, it.key) }
-                    .onFailure { error -> store.mark(it.key, TriggerWindowState.Unknown, error::class.simpleName) }
-            } else {
-                store.mark(it.key, TriggerWindowState.Unknown, reason)
-                if (trigger != null && !hasSavedResult(context, it.key))
-                    runCatching { reportUncertain(context, trigger, it.key) }
-                        .onFailure { error -> Log.w("MikaTrigger", "could not report recovered task", error) }
-            }
+            // A crash can fall between notification delivery and the receipt.
+            // Do not play a reminder again or act on a stale model request.
+            if (!store.mark(it.key, TriggerWindowState.Unknown, reason)) return@forEach
+            if (trigger != null && !hasSavedResult(context, it.key))
+                runCatching { reportUncertain(context, trigger, it.key) }
+                    .onFailure { Log.w("MikaTrigger", "could not report recovered task") }
         }
     }
 

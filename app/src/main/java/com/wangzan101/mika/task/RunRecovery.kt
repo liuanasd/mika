@@ -30,7 +30,7 @@ interface TriggerOutcomes {
 }
 
 /**
- * 对「中断了的运行」的善后:补送已有的回复、状态不明的不重发、否则告知「运行中断」并写进对话。
+ * 中断善后只允许本机提示。外部渠道只读已送达凭据，不补发回复、附件或通知。
  * 两个入口:进程重启后的 [recover](App 启动和任务服务启动都会调,进程里只做一次,后到的什么都不做;
  * App 先于进程里任何服务起来,所以第一次调用时不会有本进程新开的运行被误判),
  * 以及任务服务被销毁、进程还在时的 [settleInterrupted]。**从不从中间续跑**:屏幕状态回不去。
@@ -70,7 +70,16 @@ class RunRecovery(
         scope.launch {
             lock.withLock {
                 store.all().filter { it.phase == RunPhase.Interrupted && !told(it) }
-                    .forEach { run -> runCatching { settle(run) } }
+                    .forEach { run ->
+                        try {
+                            settle(run)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Leave this run interrupted; one damaged ledger
+                            // entry must not block the remaining local notices.
+                        }
+                    }
             }
         }
     }
@@ -85,21 +94,37 @@ class RunRecovery(
     private fun told(run: StoredRun) = noticeIds(run).any { outbox.get(it) != null }
 
     private suspend fun settle(run: StoredRun) {
+        if (store.get(run.id) != run) return
         run.triggerWindowKey?.let { triggers.interrupted(it, "run interrupted before the result was confirmed") }
         val peer = run.channelPeer ?: ChannelPeer(LocalChannel.ID, "phone-owner", run.threadId)
+        if (peer.threadId != run.threadId) return
+        val deliveryId = resultId(run)
+        if (deliveryId != null && deliveryId != "result:${run.id.value}") return
+        val prior = deliveryId?.let(outbox::get)
+        if (prior != null && (prior.peer != peer || prior.delivery !is Delivery.Result)) return
+        // A stored channel/peer is not a current grant. Neither resolve the
+        // external channel nor emit a new result, notice or attachment on
+        // restart. Only an already delivered, bound batch can close a run.
+        if (peer.channelId != LocalChannel.ID) {
+            val receipt = prior ?: return
+            val result = receipt.delivery as? Delivery.Result ?: return
+            if (run.deliveryId != result.id || run.runSucceeded == null || receipt.state != DeliveryState.Delivered) return
+            if (outbox.records().any { it.delivery.id.startsWith("${result.id}:image:") &&
+                    (it.delivery !is Delivery.Image || it.peer != peer || it.state != DeliveryState.Delivered) }) return
+            finish(run)
+            return
+        }
         val scheduledChannel = scheduledLocalChannel.takeIf {
             peer.channelId == LocalChannel.ID && run.triggerWindowKey != null
         }
         val channel = scheduledChannel ?: channels(peer.channelId) ?: return
-        val deliveryId = resultId(run)
-        val prior = deliveryId?.let(outbox::get)
         val reply = run.reply ?: (prior?.delivery as? Delivery.Result)?.text
         if (reply != null && deliveryId != null) {
             val result = prior?.delivery as? Delivery.Result
                 ?: Delivery.Result(deliveryId, run.threadId, reply, restored = true, title = tr(R.string.recovered_result))
             val state = ResultDelivery.send(outbox, channel, peer, result)
             when (state) {
-                DeliveryState.Delivered -> finish(run, reply)
+                DeliveryState.Delivered -> finish(run)
                 else -> Unit // ResultDelivery has recorded the failure/uncertainty notice for the entire batch.
             }
         } else {
@@ -130,11 +155,10 @@ class RunRecovery(
         return text.take(RECOVERY_SUMMARY_CHARS) + if (text.length > RECOVERY_SUMMARY_CHARS) "…" else ""
     }
 
-    private fun finish(run: StoredRun, reply: String) {
-        store.save(run.copy(phase = RunPhase.Ended, roundInProgress = false))
-        run.triggerWindowKey?.let { key ->
-            if (run.runSucceeded == false) triggers.actionFailed(key, reply) else triggers.delivered(key)
-        }
+    private fun finish(run: StoredRun) {
+        store.closeInterruptedDelivery(run)
+        // Delivery alone cannot stand in for an independently reconciled
+        // business outcome. The interrupted schedule window stays unknown.
     }
 
     private companion object {

@@ -433,6 +433,11 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 			controlStorageError(w)
 			return
 		}
+	} else if err = checkpointFeedbackTx(ctx, tx, task.ID, c.now()); err != nil {
+		// A committed child receipt must never leave its parent behind on a
+		// second connection, or need to be replayed after a process restart.
+		controlStorageError(w)
+		return
 	}
 	if tx.Commit() != nil {
 		controlStorageError(w)

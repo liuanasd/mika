@@ -22,12 +22,15 @@ import java.io.File
 /** 送达账本持久化；Attempting 在进程重启后是结果不明，不能自动重发。 */
 class FileOutboxStore(private val file: File) : OutboxStore {
     private val records = linkedMapOf<String, DeliveryRecord>()
+    private var writable = true
 
     init {
-        if (file.isFile) runCatching {
+        if (file.exists()) try {
+            check(file.isFile && file.length() in 1L..MAX_BYTES.toLong())
             Json.parseToJsonElement(file.readText()).jsonArray.forEach { item ->
                 val o = item.jsonObject
                 val id = o.getValue("id").jsonPrimitive.content
+                check(id.isNotBlank() && id !in records)
                 val threadId = o.getValue("threadId").jsonPrimitive.content
                 val peer = ChannelPeer(o.getValue("channelId").jsonPrimitive.content,
                     o.getValue("peerId").jsonPrimitive.content, threadId)
@@ -41,13 +44,19 @@ class FileOutboxStore(private val file: File) : OutboxStore {
                     "image" -> Delivery.Image(id, threadId, o.getValue("uri").jsonPrimitive.content,
                         o.getValue("name").jsonPrimitive.content, o.getValue("size").jsonPrimitive.content.toLong(),
                         o["sha256"]?.jsonPrimitive?.contentOrNull)
-                    else -> Delivery.Notice(id, threadId, text)
+                    "notice" -> Delivery.Notice(id, threadId, text)
+                    else -> error("unknown receipt type")
                 }
-                records[id] = DeliveryRecord(peer, delivery, DeliveryState.valueOf(o.getValue("state").jsonPrimitive.content))
+                val state = DeliveryState.valueOf(o.getValue("state").jsonPrimitive.content)
+                records[id] = DeliveryRecord(peer, delivery,
+                    if (state == DeliveryState.Attempting) DeliveryState.Uncertain else state)
             }
-        }.onFailure {
-            Log.e("MikaOutbox", "outbox could not be read; preserving damaged file", it)
-            AtomicFiles.quarantine(file, AtomicFiles.Quarantine.CopyCorrupt)
+        } catch (_: Exception) {
+            // Parser diagnostics can contain message bodies. Preserve the
+            // original, but don't duplicate it or allow missing dedupe state
+            // to become authority to send again.
+            Log.e("MikaOutbox", "outbox unavailable; delivery blocked pending reconciliation")
+            writable = false
             records.clear()
         }
     }
@@ -59,8 +68,23 @@ class FileOutboxStore(private val file: File) : OutboxStore {
 
     @Synchronized override fun saveAll(records: List<DeliveryRecord>) {
         if (records.isEmpty()) return
+        check(writable) { "delivery ledger needs reconciliation" }
         val next = LinkedHashMap(this.records)
-        records.forEach { next[it.delivery.id] = it }
+        for (record in records) {
+            val id = record.delivery.id
+            require(id.isNotBlank() && record.peer.threadId == record.delivery.threadId)
+            val old = next[id]
+            if (old == record) continue
+            check(old == null || old.peer == record.peer && old.delivery == record.delivery)
+            check(when (old?.state) {
+                null -> record.state == DeliveryState.Pending
+                DeliveryState.Pending -> record.state == DeliveryState.Attempting || record.state == DeliveryState.Failed
+                DeliveryState.Attempting -> record.state == DeliveryState.Delivered ||
+                    record.state == DeliveryState.Failed || record.state == DeliveryState.Uncertain
+                else -> false
+            }) { "delivery receipt is closed" }
+            next[id] = record
+        }
         file.parentFile?.mkdirs()
         val json = JsonArray(next.values.map { r -> buildJsonObject {
             val d = r.delivery
@@ -82,9 +106,14 @@ class FileOutboxStore(private val file: File) : OutboxStore {
                 }
                 is Delivery.Notice -> { put("kind", "notice"); put("text", d.text) }
             }
-        } }).toString()
+        } }).toString().encodeToByteArray()
+        check(json.size <= MAX_BYTES) { "delivery ledger full" }
         check(AtomicFiles.write(file, json, durable = true, move = AtomicFiles.Move.Rename)) { "outbox rename failed" }
         this.records.clear()
         this.records.putAll(next)
+    }
+
+    private companion object {
+        const val MAX_BYTES = 8 * 1024 * 1024
     }
 }

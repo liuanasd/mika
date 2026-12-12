@@ -6,9 +6,8 @@ import com.wangzan101.mika.core.run.ResourceScope
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunInbox
 import com.wangzan101.mika.core.run.RunSpec
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -64,11 +63,22 @@ class ChildAgentRunner(
     private suspend fun runChild(spec: RunSpec, format: String?, resources: ResourceScope): ChildResult {
         require(spec.parent != null && spec.provenance.origin == com.wangzan101.mika.core.run.RunOrigin.Child)
         val parent = spec.parent
+        currentCoroutineContext().ensureActive()
+        if (!ownerAlive(parent)) return ChildResult(spec.id, ChildPhase.Interrupted, INTERRUPTED)
         val agent = create(spec, resources)
         val goal = spec.goal.take(200)
         synchronized(active) { active.getOrPut(parent) { mutableSetOf() } += agent }
+        val started = ChildRecord(spec.id.value, parent.value, ChildPhase.Running, atMs = clock(), goal = goal)
+        var reserved = false
         try {
-            store.save(ChildRecord(spec.id.value, parent.value, ChildPhase.Running, atMs = clock(), goal = goal))
+            // Never invoke the child before reserving its ID durably.
+            store.save(started)
+            reserved = true
+            currentCoroutineContext().ensureActive()
+            if (!ownerAlive(parent)) {
+                store.save(started.copy(phase = ChildPhase.Interrupted, result = INTERRUPTED, atMs = clock()))
+                return ChildResult(spec.id, ChildPhase.Interrupted, INTERRUPTED)
+            }
             val end = agent.run(spec, RunInbox())
             val raw = when (end) {
                 is TaskState.Succeeded -> end.answer
@@ -81,20 +91,27 @@ class ChildAgentRunner(
             val phase = when (end) {
                 is TaskState.Failed -> ChildPhase.Failed
                 TaskState.Cancelled -> ChildPhase.Interrupted
-                else -> ChildPhase.Completed
+                is TaskState.Succeeded -> ChildPhase.Completed
+                else -> ChildPhase.Unknown
             }
             val checked = if (format == "json" && runCatching { Json.parseToJsonElement(raw) }.isFailure)
                 "$raw\n(the child run's JSON did not pass validation; the original text is kept)" else raw
             // 只截短落盘预览;交回父 Run 的原文由 spawn_agent 按本次请求的额度截断并报告原长。
             val preview = checked.take(MAX_RESULT_CHARS)
-            store.save(ChildRecord(spec.id.value, parent.value, phase, preview, clock(), goal = goal))
-            if (!ownerAlive(parent)) {
-                store.save(ChildRecord(spec.id.value, parent.value, ChildPhase.Unknown, preview, clock(), goal = goal))
-                return ChildResult(spec.id, ChildPhase.Unknown, checked)
+            currentCoroutineContext().ensureActive()
+            val finalPhase = if (ownerAlive(parent)) phase else ChildPhase.Unknown
+            store.save(started.copy(phase = finalPhase, result = preview, atMs = clock()))
+            return ChildResult(spec.id, finalPhase, checked)
+        } catch (e: Exception) {
+            // Cancellation or a crash in a child does not prove that its last
+            // action was not performed. Don't settle it or allocate a retry.
+            if (reserved) {
+                try {
+                    store.save(started.copy(phase = ChildPhase.Unknown, atMs = clock()))
+                } catch (writeFailure: Exception) {
+                    e.addSuppressed(writeFailure)
+                }
             }
-            return ChildResult(spec.id, phase, checked)
-        } catch (e: CancellationException) {
-            withContext(NonCancellable) { store.save(ChildRecord(spec.id.value, parent.value, ChildPhase.Interrupted, INTERRUPTED, clock(), goal = goal)) }
             throw e
         } finally {
             synchronized(active) { active[parent]?.remove(agent); if (active[parent]?.isEmpty() == true) active.remove(parent) }

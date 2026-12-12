@@ -43,9 +43,9 @@ private data class ConditionPlanSnapshot(
     val previous: ConditionPlanVersion? = null,
 ) {
     fun forPrimary(hash: String): Map<String, ConditionPlanState> = when {
-        primaryHash == null || primaryHash == hash -> states
+        primaryHash == hash -> states
         previous?.primaryHash == hash -> previous.states
-        else -> emptyMap()
+        else -> error("unbound schedule restrictions")
     }
 }
 
@@ -118,6 +118,7 @@ class FileTriggerStore(
 ) : TriggerStore {
     private data class Committed(val primaryHash: String?, val snapshot: TriggerSnapshot)
 
+    private var writable = true
     private var committed = load()
     private var memory = MemoryTriggerStore(committed.snapshot)
 
@@ -137,36 +138,40 @@ class FileTriggerStore(
 
     private fun load(): Committed {
         val empty = Committed(null, TriggerSnapshot(emptyList(), emptyList()))
-        if (!file.isFile) return empty
-        val bytes: ByteArray
-        val snapshot: TriggerSnapshot
-        try {
-            bytes = file.readBytes()
-            snapshot = Json.decodeFromString<TriggerSnapshot>(bytes.toString(Charsets.UTF_8))
+        if (!file.exists() && !conditionFile.exists()) return empty
+        return try {
+            check(file.isFile && file.length() in 1L..MAX_BYTES)
+            check(conditionFile.isFile && conditionFile.length() in 1L..MAX_BYTES)
+            val bytes = file.readBytes()
+            val snapshot = Json.decodeFromString<TriggerSnapshot>(bytes.toString(Charsets.UTF_8))
+            val hash = bytes.sha256()
+            val states = CONDITION_JSON.decodeFromString<ConditionPlanSnapshot>(conditionFile.readText()).forPrimary(hash)
+            check(snapshot.triggers.size == states.size && snapshot.triggers.map { it.id }.toSet() == states.keys)
+            check(snapshot.windows.map { it.key }.toSet().size == snapshot.windows.size)
+            check(snapshot.windows.all { it.triggerId in states })
+            val plans = snapshot.triggers.map { trigger ->
+                val state = states.getValue(trigger.id)
+                val restored = trigger.withConditionState(state)
+                check(state.executionWindows == restored.executionWindows &&
+                    state.executionWindowZone == restored.executionWindowZone &&
+                    state.calendarTimes == restored.calendarTimes &&
+                    state.cooldownMs == restored.cooldownMs &&
+                    state.preauthorizedCallNumber == restored.preauthorizedCallNumber)
+                restored
+            }
+            Committed(hash, snapshot.copy(triggers = plans))
         } catch (_: Exception) {
-            AtomicFiles.quarantine(file, AtomicFiles.Quarantine.CopyCorrupt)
-            return empty
-        }
-        val hash = bytes.sha256()
-        val states = readConditionSnapshot().forPrimary(hash)
-        return Committed(hash, snapshot.copy(
-            triggers = snapshot.triggers.map { it.withConditionState(states[it.id]) },
-        ))
-    }
-
-    private fun readConditionSnapshot(): ConditionPlanSnapshot {
-        if (!conditionFile.isFile) return ConditionPlanSnapshot()
-        return runCatching {
-            CONDITION_JSON.decodeFromString<ConditionPlanSnapshot>(conditionFile.readText())
-        }.getOrElse {
-            AtomicFiles.quarantine(conditionFile, AtomicFiles.Quarantine.CopyCorrupt)
-            ConditionPlanSnapshot()
+            // An absent, stale or corrupt sidecar cannot mean "run at any
+            // time". Keep both files for reconciliation, never overwrite.
+            writable = false
+            empty
         }
     }
 
     private fun save() {
         val snapshot = memory.snapshot()
         try {
+            check(writable) { "schedule ledger needs reconciliation" }
             val bytes = Json.encodeToString(snapshot.copy(triggers = snapshot.triggers.map { it.legacy() }))
                 .toByteArray(Charsets.UTF_8)
             val hash = bytes.sha256()
@@ -175,7 +180,9 @@ class FileTriggerStore(
             val state = ConditionPlanSnapshot(snapshot.conditionStates(), hash, previous)
             // Publish both versions before switching the primary. For identical primary contents,
             // the sidecar replacement itself commits edits to the extension fields.
-            writeAtomic(conditionFile, CONDITION_JSON.encodeToString(state).toByteArray(Charsets.UTF_8))
+            val sidecar = CONDITION_JSON.encodeToString(state).toByteArray(Charsets.UTF_8)
+            check(bytes.size <= MAX_BYTES && sidecar.size <= MAX_BYTES) { "schedule ledger full" }
+            writeAtomic(conditionFile, sidecar)
             if (committed.primaryHash != hash) writeAtomic(file, bytes)
             committed = Committed(hash, snapshot)
         } catch (e: Exception) {
@@ -187,5 +194,9 @@ class FileTriggerStore(
     private fun writeAtomic(target: File, bytes: ByteArray) {
         target.parentFile?.mkdirs()
         AtomicFiles.write(target, bytes, durable = true, move = AtomicFiles.Move.Atomic)
+    }
+
+    private companion object {
+        const val MAX_BYTES = 8L * 1024 * 1024
     }
 }

@@ -20,6 +20,7 @@ sealed interface StartResult<out R> {
     /** 这个对话已经有任务(在跑或在排队):照 M1 规则不收,由对话自己排队。 */
     data object AlreadyRunningInConversation : StartResult<Nothing>
     data object DeviceBusy : StartResult<Nothing>
+    data object LedgerUnavailable : StartResult<Nothing>
 }
 
 /**
@@ -57,6 +58,10 @@ class TaskCenter<R : Any>(
     fun tryStart(conversationId: String, goal: String, queueInConversation: Boolean = false,
         channelPeer: ChannelPeer? = null, channelMessageId: String? = null,
         followUp: QueuedFollowUp? = null, reservation: String? = null): StartResult<R> {
+        if (!store.acceptsNewRuns) {
+            if (reservation != null) admission?.releaseReservation(reservation)
+            return StartResult.LedgerUnavailable
+        }
         if (channelMessageId != null && store.all().any {
             it.channelMessageId == channelMessageId && it.channelPeer == channelPeer
         }) return StartResult.DuplicateChannelMessage

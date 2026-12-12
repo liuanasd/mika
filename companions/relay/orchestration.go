@@ -381,6 +381,7 @@ func transitionHoldParentTx(ctx context.Context, tx *sql.Tx, taskID, next string
 	err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(p.id),''), COALESCE(MIN(p.status),''), COALESCE(MIN(c.status),'')
 		FROM control_parent_children c JOIN control_tasks t ON t.id=c.child_task_id
 		LEFT JOIN control_parent_tasks p ON p.id=c.parent_id AND p.device_id=t.device_id AND p.tenant_id=t.tenant_id
+			AND p.workflow_id=t.workflow_id
 		WHERE c.child_task_id=?`, taskID).Scan(&count, &parentID, &parentState, &childState)
 	if err != nil || count == 0 {
 		return err
@@ -448,8 +449,11 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 		return 0, err
 	}
 	defer tx.Rollback()
+	// Expiry also runs on the request path. Bound each transaction so a
+	// backlog cannot monopolise the control connection or delay STOP.
 	rows, err := tx.QueryContext(ctx, `SELECT task_id FROM control_human_holds
- WHERE resolved_at IS NULL AND circuit_broken=0 AND timeout_at<=?`, now.Unix())
+ WHERE resolved_at IS NULL AND circuit_broken=0 AND timeout_at<=?
+ ORDER BY timeout_at,task_id LIMIT 16`, now.Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -468,8 +472,9 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 	}
 	expired := 0
 	for _, id := range ids {
-		if _, err = tx.ExecContext(ctx, `UPDATE control_human_holds SET circuit_broken=1, resolved_at=?, resume_observe_pending=0 WHERE task_id=?`,
-			now.Unix(), id); err != nil {
+		if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_human_holds SET circuit_broken=1, resolved_at=?, resume_observe_pending=0
+			WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0 AND timeout_at<=?`,
+			now.Unix(), id, now.Unix())); err != nil {
 			return 0, err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED',terminal_source='relay_hold_timeout',terminal_at=? WHERE id=? AND status=?`, now.Unix(), id, stateHuman)
@@ -500,6 +505,19 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 // recordRuleFailure increments consecutive failures and demotes to stale at threshold.
 // Demotion only: never promotes. Generates a re-collection request.
 func recordRuleFailure(ctx context.Context, db *sql.DB, table, ruleID, workflowID, app, anchor string, threshold int, now time.Time) (stale bool, err error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	stale, err = recordRuleFailureTx(ctx, tx, table, ruleID, workflowID, app, anchor, threshold, now)
+	if err != nil {
+		return false, err
+	}
+	return stale, tx.Commit()
+}
+
+func recordRuleFailureTx(ctx context.Context, tx *sql.Tx, table, ruleID, workflowID, app, anchor string, threshold int, now time.Time) (stale bool, err error) {
 	if threshold <= 0 {
 		threshold = 3
 	}
@@ -508,15 +526,10 @@ func recordRuleFailure(ctx context.Context, db *sql.DB, table, ruleID, workflowI
 	default:
 		return false, fmt.Errorf("unsupported rule table %q", table)
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
 	var fails int
 	err = tx.QueryRowContext(ctx, `SELECT consecutive_failures FROM control_rule_health WHERE rule_table=? AND rule_id=?`, table, ruleID).Scan(&fails)
 	if errors.Is(err, sql.ErrNoRows) {
-		fails = 0
+		fails = 1
 		_, err = tx.ExecContext(ctx, `INSERT INTO control_rule_health(rule_table,rule_id,consecutive_failures,last_outcome,updated_at)
  VALUES(?,?,1,'failure',?)`, table, ruleID, now.Unix())
 	} else if err == nil {
@@ -528,7 +541,7 @@ func recordRuleFailure(ctx context.Context, db *sql.DB, table, ruleID, workflowI
 		return false, err
 	}
 	if fails < threshold {
-		return false, tx.Commit()
+		return false, nil
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET status='stale' WHERE id=? AND status IN ('active','canary')`, ruleID); err != nil {
 		return false, err
@@ -541,10 +554,12 @@ func recordRuleFailure(ctx context.Context, db *sql.DB, table, ruleID, workflowI
  VALUES(?,?,?,?,?,?,?,?)`, newOrchestrationID("rcl_"), table, ruleID, workflowID, app, anchor, "consecutive_failures", now.Unix()); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	return true, nil
 }
 
-func recordRuleSuccess(ctx context.Context, db *sql.DB, table, ruleID string, now time.Time) error {
+func recordRuleSuccess(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, table, ruleID string, now time.Time) error {
 	_, err := db.ExecContext(ctx, `INSERT INTO control_rule_health(rule_table,rule_id,consecutive_failures,last_outcome,updated_at)
  VALUES(?,?,0,'success',?)
  ON CONFLICT(rule_table,rule_id) DO UPDATE SET consecutive_failures=0, last_outcome='success', updated_at=excluded.updated_at`,

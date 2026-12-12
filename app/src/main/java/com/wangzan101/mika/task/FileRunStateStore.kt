@@ -21,12 +21,18 @@ import android.util.Log
 /** App 私有目录里的运行账本；每次转阶段后原子替换，异常重启不会把半份 JSON 当成记录。 */
 class FileRunStateStore(private val file: File) : RunStore {
     private val records = linkedMapOf<RunId, StoredRun>()
+    private var writable = true
+
+    override val acceptsNewRuns: Boolean
+        @Synchronized get() = writable && file.length() < ADMISSION_BYTES
 
     init {
-        if (file.isFile) runCatching {
+        if (file.exists()) try {
+            check(file.isFile && file.length() in 1L..MAX_BYTES)
             Json.parseToJsonElement(file.readText()).jsonArray.forEach { item ->
                 val o = item.jsonObject
                 val id = RunId(o.getValue("id").jsonPrimitive.content)
+                check(id.value.isNotBlank() && id !in records)
                 records[id] = StoredRun(
                     id, o.getValue("threadId").jsonPrimitive.content, o.getValue("goal").jsonPrimitive.content,
                     phase(o.getValue("phase").jsonPrimitive.content),
@@ -41,14 +47,17 @@ class FileRunStateStore(private val file: File) : RunStore {
                     o["recordId"]?.jsonPrimitive?.contentOrNull,
                 )
             }
-        }.onFailure {
-            Log.e("MikaRunStore", "run store could not be read; preserving damaged file", it)
-            AtomicFiles.quarantine(file, AtomicFiles.Quarantine.CopyCorrupt)
+        } catch (_: Exception) {
+            // Do not leak JSON/parser excerpts, duplicate private files, or
+            // silently resume an incoming message whose old record was lost.
+            Log.e("MikaRunStore", "run ledger unavailable; new admissions blocked")
+            writable = false
             records.clear()
         }
     }
 
     @Synchronized override fun save(record: StoredRun) {
+        check(writable && (record.id in records || acceptsNewRuns)) { "run ledger unavailable" }
         // 先写盘再改内存(和送达账本一样):写失败时内存仍和盘上一致
         val next = LinkedHashMap(records).apply { put(record.id, record) }
         file.parentFile?.mkdirs()
@@ -66,7 +75,8 @@ class FileRunStateStore(private val file: File) : RunStore {
             put("userText", r.userText)
             put("followUpId", r.followUpId)
             put("recordId", r.recordId)
-        } }).toString()
+        } }).toString().encodeToByteArray()
+        check(json.size <= MAX_BYTES) { "run ledger full" }
         check(AtomicFiles.write(file, json, durable = true, move = AtomicFiles.Move.Rename)) { "run store rename failed" }
         records[record.id] = record
     }
@@ -75,11 +85,9 @@ class FileRunStateStore(private val file: File) : RunStore {
     @Synchronized override fun all(): List<StoredRun> = records.values.toList()
 
     private fun channelPeer(o: JsonObject): ChannelPeer? {
-        val peer = o["channelPeer"] as? JsonObject ?: return null
-        return runCatching {
-            ChannelPeer(peer.getValue("channelId").jsonPrimitive.content,
-                peer.getValue("peerId").jsonPrimitive.content, peer.getValue("threadId").jsonPrimitive.content)
-        }.getOrNull()
+        val peer = o["channelPeer"]?.jsonObject ?: return null
+        return ChannelPeer(peer.getValue("channelId").jsonPrimitive.content,
+            peer.getValue("peerId").jsonPrimitive.content, peer.getValue("threadId").jsonPrimitive.content)
     }
 
     private fun code(phase: RunPhase): String = when (phase) {
@@ -105,6 +113,14 @@ class FileRunStateStore(private val file: File) : RunStore {
         "finishing" -> RunPhase.Finishing
         "aftercare" -> RunPhase.Aftercare
         "ended" -> RunPhase.Ended
-        else -> RunPhase.Interrupted
+        "interrupted" -> RunPhase.Interrupted
+        else -> error("unsupported run phase")
+    }
+
+    private companion object {
+        // Keep room for closing the current run. Never trim dedupe evidence
+        // automatically when a ledger reaches its admission threshold.
+        const val ADMISSION_BYTES = 8L * 1024 * 1024
+        const val MAX_BYTES = 2 * ADMISSION_BYTES
     }
 }

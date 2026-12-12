@@ -23,15 +23,25 @@ data class StoredRun(
 )
 
 interface RunStore {
+    /** Evidence unavailable is a distinct admission failure, not an empty ledger. */
+    val acceptsNewRuns: Boolean get() = true
     fun save(record: StoredRun)
     fun get(id: RunId): StoredRun?
     fun all(): List<StoredRun>
 
     /** 重启时逐个标记中断，不能静默把工具调用再跑一遍。[live] 里是此刻还在跑的运行,不动它们。 */
-    fun interruptUnfinished(live: Set<RunId> = emptySet()): List<StoredRun> {
+    fun interruptUnfinished(live: Set<RunId> = emptySet()): List<StoredRun> = synchronized(this) {
         val interrupted = all().filter { it.phase != RunPhase.Ended && it.phase != RunPhase.Interrupted && it.id !in live }
         interrupted.forEach { save(it.copy(phase = RunPhase.Interrupted)) }
-        return interrupted
+        interrupted
+    }
+
+    /** Compare with the same immutable snapshot after any suspending local delivery. */
+    fun closeInterruptedDelivery(snapshot: StoredRun): Boolean = synchronized(this) {
+        if (snapshot.phase != RunPhase.Interrupted || snapshot.runSucceeded == null ||
+            get(snapshot.id) != snapshot) return@synchronized false
+        save(snapshot.copy(phase = RunPhase.Ended, roundInProgress = false))
+        true
     }
 }
 

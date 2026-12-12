@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.PowerManager
 import com.wangzan101.mika.core.agent.TaskState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -38,6 +39,11 @@ class KeepAwake(
     private var closed = false
     private var enabled = initiallyEnabled
     private var latestState: TaskState = TaskState.Idle
+    private var ownerCompletion: DisposableHandle? = null
+
+    init {
+        ownerCompletion = scope.coroutineContext[Job]?.invokeOnCompletion { close() }
+    }
 
     @Synchronized
     fun onState(state: TaskState) {
@@ -62,9 +68,14 @@ class KeepAwake(
         if (enabled) onState(latestState) else release()
     }
 
-    private fun hold() {
-        pendingRelease?.cancel()
+    private fun cancelRelease() {
+        val old = pendingRelease
         pendingRelease = null
+        old?.cancel()
+    }
+
+    private fun hold() {
+        cancelRelease()
         if (!held) {
             lock.acquire()
             held = true
@@ -75,7 +86,11 @@ class KeepAwake(
         if (held && pendingRelease == null) {
             pendingRelease = scope.launch {
                 delay(GRACE_MS)
+                val timer = coroutineContext[Job]
                 synchronized(this@KeepAwake) {
+                    // The old timer may already be waiting for this monitor
+                    // when a later Running state cancels its grace period.
+                    if (pendingRelease !== timer) return@synchronized
                     pendingRelease = null
                     release()
                 }
@@ -85,8 +100,7 @@ class KeepAwake(
 
     @Synchronized
     fun release() {
-        pendingRelease?.cancel()
-        pendingRelease = null
+        cancelRelease()
         if (held) {
             lock.release()
             held = false
@@ -97,6 +111,8 @@ class KeepAwake(
     @Synchronized
     fun close() {
         closed = true
+        ownerCompletion?.dispose()
+        ownerCompletion = null
         release()
     }
 
@@ -118,16 +134,18 @@ class SharedWakeLock(private val lock: WakeLockPort) {
         override fun acquire() {
             synchronized(this@SharedWakeLock) {
                 if (held) return
+                if (count == 0) lock.acquire()
+                count++
                 held = true
-                if (count++ == 0) lock.acquire()
             }
         }
 
         override fun release() {
             synchronized(this@SharedWakeLock) {
                 if (!held) return
+                if (count == 1) lock.release()
+                count--
                 held = false
-                if (--count == 0) lock.release()
             }
         }
     }

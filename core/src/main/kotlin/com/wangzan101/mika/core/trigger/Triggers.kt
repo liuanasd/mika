@@ -80,6 +80,13 @@ data class TriggerDefinition(
 @Serializable
 enum class TriggerWindowState { Claimed, Dispatched, ActionDispatched, Delivered, Skipped, Failed, Unknown }
 
+// No timers, schedule edits or "run now" calls may interpret loss of the
+// result as permission to perform the next occurrence. Unknown is a fence,
+// not one of the bounded, completed history entries.
+private fun TriggerWindowState.blocksDispatch() = this == TriggerWindowState.Claimed ||
+    this == TriggerWindowState.Dispatched || this == TriggerWindowState.ActionDispatched ||
+    this == TriggerWindowState.Unknown
+
 @Serializable
 data class TriggerWindow(
     val triggerId: String,
@@ -168,8 +175,7 @@ class MemoryTriggerStore(initial: TriggerSnapshot = TriggerSnapshot(emptyList(),
     @Synchronized override fun windows() = ledger.values.toList()
 
     @Synchronized override fun claimDue(nowMs: Long, eligible: (TriggerDefinition) -> Boolean): List<TriggerWindow> {
-        val active = ledger.values.filter { it.state == TriggerWindowState.Claimed ||
-            it.state == TriggerWindowState.Dispatched || it.state == TriggerWindowState.ActionDispatched }
+        val active = ledger.values.filter { it.state.blocksDispatch() }
             .map { it.triggerId }.toSet()
         val due = triggers.values.filter { it.enabled && it.id !in active && it.nextAtMs <= nowMs &&
             ledger["${it.id}:${it.nextAtMs}"] == null && eligible(it) } // 和 TriggerDefinition.slotTaken 一致
@@ -189,15 +195,17 @@ class MemoryTriggerStore(initial: TriggerSnapshot = TriggerSnapshot(emptyList(),
     }
 
     @Synchronized override fun claimNow(id: String, nowMs: Long): TriggerWindow? {
-        if (triggers[id] == null || ledger.values.any { it.triggerId == id && it.state in setOf(
-                TriggerWindowState.Claimed, TriggerWindowState.Dispatched, TriggerWindowState.ActionDispatched) }) return null
+        if (triggers[id] == null || ledger.values.any { it.triggerId == id && it.state.blocksDispatch() }) return null
         val at = generateSequence(nowMs) { it + 1 }.first { "$id:$it" !in ledger }
         return TriggerWindow(id, at, nowMs).also { ledger[it.key] = it }
     }
 
     @Synchronized override fun mark(key: String, state: TriggerWindowState, reason: String?): Boolean {
         val old = ledger[key] ?: return false
-        if (old.state == TriggerWindowState.Delivered || old.state == TriggerWindowState.Skipped || old.state == TriggerWindowState.Failed) return false
+        if (!old.state.blocksDispatch() || old.state == TriggerWindowState.Unknown) return false
+        if (state == TriggerWindowState.Claimed ||
+            state == TriggerWindowState.Dispatched && old.state != TriggerWindowState.Claimed ||
+            state == TriggerWindowState.ActionDispatched && old.state != TriggerWindowState.Dispatched) return false
         ledger[key] = old.copy(state = state, reason = reason)
         if (state == TriggerWindowState.Delivered || state == TriggerWindowState.Skipped ||
             state == TriggerWindowState.Failed || state == TriggerWindowState.Unknown)
@@ -207,8 +215,7 @@ class MemoryTriggerStore(initial: TriggerSnapshot = TriggerSnapshot(emptyList(),
 
     private fun pruneCompleted(id: String) {
         ledger.values.filter { it.triggerId == id && it.state in setOf(
-            TriggerWindowState.Delivered, TriggerWindowState.Skipped, TriggerWindowState.Failed,
-            TriggerWindowState.Unknown) }
+            TriggerWindowState.Delivered, TriggerWindowState.Skipped, TriggerWindowState.Failed) }
             .sortedByDescending { it.dueAtMs }.drop(100).forEach { ledger.remove(it.key) }
     }
 
@@ -225,7 +232,7 @@ class MemoryTriggerStore(initial: TriggerSnapshot = TriggerSnapshot(emptyList(),
  * 一次性计划认领后下次时间不往前走,就是这样;循环的计划认领时就换到下一个时段了。
  */
 fun TriggerDefinition.slotTaken(windows: List<TriggerWindow>): Boolean =
-    windows.any { it.triggerId == id && it.dueAtMs == nextAtMs }
+    windows.any { it.triggerId == id && (it.dueAtMs == nextAtMs || it.state == TriggerWindowState.Unknown) }
 
 /**
  * 计划页的开关能不能拨:已启用的总能暂停;已停用的看这次时段跑过没有,和 [TriggerEngine.setEnabled] 一致。
@@ -376,9 +383,13 @@ class TriggerEngine(private val store: TriggerStore, private val scheduleAlarm: 
         val idle = isIdle()
         store.claimDue(nowMs) { (!it.idleOnly || idle) && it.executionAtOrAfter(nowMs) == nowMs }.forEach { window ->
             val trigger = store.get(window.triggerId) ?: return@forEach
+            if (paused.paused()) {
+                store.mark(window.key, TriggerWindowState.Skipped, PauseFlag.REASON)
+                return@forEach
+            }
+            if (!store.mark(window.key, TriggerWindowState.Dispatched)) return@forEach
             try {
                 dispatch(trigger, window)
-                store.mark(window.key, TriggerWindowState.Dispatched)
             } catch (e: Exception) {
                 store.mark(window.key, TriggerWindowState.Unknown, e::class.simpleName)
             }

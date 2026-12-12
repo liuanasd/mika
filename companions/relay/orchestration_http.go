@@ -10,129 +10,133 @@ import (
 	"time"
 )
 
-// createParentWithFirstChild creates a VPS parent, the first phone-visible child
-// task, and attaches it to the first slot. Used by HTTP and acceptance.
-func createParentWithFirstChild(ctx context.Context, store *controlStore, tenantID, deviceID, workflowID, requestID, input string, slots []string, now time.Time) (parentID, childID string, err error) {
-	if tenantID == "" {
-		tenantID = "default"
+var (
+	errParentPaused    = errors.New("parent dispatch unavailable")
+	errParentBusy      = errors.New("parent device busy")
+	errParentQuota     = errors.New("parent quota exhausted")
+	errParentDuplicate = errors.New("parent request conflict")
+)
+
+type parentReceipt struct {
+	ParentID     string `json:"parent_id"`
+	ChildID      string `json:"child_task_id"`
+	Status       string `json:"status"`
+	Continuation string `json:"continuation"`
+	replayed     bool
+}
+
+// A v1 owner request authorizes the first named task only. Generic slot names
+// are not instructions or grants to run the same task again with empty input.
+func createParentWithFirstChild(ctx context.Context, store *controlStore, tenantID, deviceID, workflowID, requestID, input string, slots []string, now time.Time) (parentReceipt, error) {
+	var result parentReceipt
+	if !validTenantID(tenantID) || tenantID != strings.TrimSpace(tenantID) || workflowID == generalID {
+		return result, sql.ErrNoRows
 	}
-	if !validTenantID(tenantID) && tenantID != "default" {
-		return "", "", errors.New("invalid tenant")
-	}
-	if err = validParentSlots(slots); err != nil {
-		return "", "", err
+	if err := validParentSlots(slots); err != nil {
+		return result, err
 	}
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", "", err
+		return result, err
 	}
 	defer tx.Rollback()
+	// Scope is established by the current device/user binding, never the
+	// tenant supplied by the owner in isolation. No expiry of another task
+	// here: a timed-out lease is not evidence about the prior native action.
+	var quota, used int
+	var paused bool
+	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota,
+		(SELECT COUNT(*) FROM control_tasks WHERE device_id=d.id AND quota_day=?),
+		COALESCE((SELECT lower(value) FROM control_settings WHERE key=?),'0') NOT IN ('0','false')
+		FROM control_devices d JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id
+		WHERE d.id=? AND d.tenant_id=? AND d.revoked=0`, store.quotaDay(now), settingDispatchPaused, deviceID, tenantID).
+		Scan(&quota, &used, &paused)
+	if err != nil {
+		return result, err
+	}
+	requestBytes, err := json.Marshal([]any{"parent-first-v1", tenantID, deviceID, workflowID, requestID, input, slots})
+	if err != nil {
+		return result, err
+	}
+	reqHash := digest(string(requestBytes))
+	result.Continuation = "NONE"
+	if len(slots) > 1 {
+		result.Continuation = "FRESH_STAGE_AUTHORITY_REQUIRED"
+	}
+	var previousHash string
+	err = tx.QueryRowContext(ctx, `SELECT t.request_hash,t.id,COALESCE(p.id,''),COALESCE(p.status,'')
+		FROM control_tasks t
+		LEFT JOIN control_parent_children c ON c.child_task_id=t.id AND c.slot_index=0
+		LEFT JOIN control_parent_tasks p ON p.id=c.parent_id AND p.device_id=t.device_id
+			AND p.tenant_id=t.tenant_id AND p.workflow_id=t.workflow_id
+			AND (SELECT COUNT(*) FROM control_parent_children WHERE child_task_id=t.id)=1
+		WHERE t.device_id=? AND t.tenant_id=? AND t.request_id=?`, deviceID, tenantID, requestID).
+		Scan(&previousHash, &result.ChildID, &result.ParentID, &result.Status)
+	if err == nil {
+		if previousHash != reqHash || result.ParentID == "" {
+			return parentReceipt{}, errParentDuplicate
+		}
+		result.replayed = true
+		return result, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return result, err
+	}
+	if paused {
+		return result, errParentPaused
+	}
+	var busy bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM control_tasks
+		WHERE device_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN'))`, deviceID).Scan(&busy); err != nil {
+		return result, err
+	}
+	if busy {
+		return result, errParentBusy
+	}
+	if used >= quota {
+		return result, errParentQuota
+	}
 	var version int
 	var encrypted []byte
 	err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1", workflowID).Scan(&version, &encrypted)
 	if err != nil {
-		return "", "", err
+		return result, err
 	}
 	contract, err := store.unprotect(workflowID, version, encrypted)
 	if err != nil {
-		return "", "", err
+		return result, err
 	}
-	parentID = newOrchestrationID("par_")
+	if contract.ID != workflowID || contract.Version != version || contract.ExecutionPolicy != nil ||
+		contract.Pre.TargetPackage != settingsPkg || contract.Completion.Post.Package != settingsPkg ||
+		len(contract.Scope.AllowedPackages) != 1 || contract.Scope.AllowedPackages[0] != settingsPkg ||
+		!validWorkflow(&contract) {
+		return result, sql.ErrNoRows
+	}
+	result.ParentID = newOrchestrationID("par_")
+	result.ChildID = "task_" + secret()[:25]
+	result.Status = stateRunning
 	if _, err = tx.ExecContext(ctx, `INSERT INTO control_parent_tasks(id,device_id,workflow_id,status,session_vars,created_at,updated_at,tenant_id)
- VALUES(?,?,?,'QUEUED','{}',?,?,?)`, parentID, deviceID, workflowID, now.Unix(), now.Unix(), tenantID); err != nil {
-		return "", "", err
+		VALUES(?,?,?,'RUNNING','{}',?,?,?)`, result.ParentID, deviceID, workflowID, now.Unix(), now.Unix(), tenantID); err != nil {
+		return result, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO control_tasks
+		(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day,tenant_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		result.ChildID, deviceID, requestID, reqHash, workflowID, version, input, stateQueued, now.Unix(), store.quotaDay(now), tenantID); err != nil {
+		return result, err
 	}
 	for i, kind := range slots {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO control_parent_children(parent_id,slot_index,slot_kind,status)
- VALUES(?,?,?,'PENDING')`, parentID, i, kind); err != nil {
-			return "", "", err
+		var childID any
+		status := "PENDING"
+		if i == 0 {
+			childID, status = result.ChildID, stateQueued
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO control_parent_children(parent_id,slot_index,slot_kind,child_task_id,status)
+			VALUES(?,?,?,?,?)`, result.ParentID, i, kind, childID, status); err != nil {
+			return result, err
 		}
 	}
-	if err = expireQueued(ctx, tx, deviceID, now); err != nil {
-		return "", "", err
-	}
-	var busy bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM control_tasks
- WHERE device_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN'))`, deviceID).Scan(&busy); err != nil {
-		return "", "", err
-	}
-	if busy {
-		return "", "", errors.New("device busy")
-	}
-	childID = "task_" + secret()[:25]
-	reqHash := digest(requestID + ":" + workflowID + ":child0")
-	if _, err = tx.ExecContext(ctx, `INSERT INTO control_tasks
- (id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day,tenant_id)
- VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		childID, deviceID, requestID, reqHash, contract.ID, contract.Version, input, stateQueued, now.Unix(), store.quotaDay(now), tenantID); err != nil {
-		return "", "", err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE control_parent_children SET child_task_id=?, status='QUEUED' WHERE parent_id=? AND slot_index=0`,
-		childID, parentID); err != nil {
-		return "", "", err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE control_parent_tasks SET status='RUNNING', updated_at=? WHERE id=?`, now.Unix(), parentID); err != nil {
-		return "", "", err
-	}
-	if err = tx.Commit(); err != nil {
-		return "", "", err
-	}
-	return parentID, childID, nil
-}
-
-// advanceParentAfterChild creates and queues the next PENDING child when the
-// previous child verified-done and the parent is still RUNNING.
-func advanceParentAfterChild(ctx context.Context, store *controlStore, childTaskID string, now time.Time) (nextChildID string, err error) {
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-	var parentID, parentStatus, deviceID, workflowID, tenantID string
-	err = tx.QueryRowContext(ctx, `SELECT p.id,p.status,p.device_id,p.workflow_id,p.tenant_id
- FROM control_parent_children c JOIN control_parent_tasks p ON p.id=c.parent_id
- WHERE c.child_task_id=?`, childTaskID).Scan(&parentID, &parentStatus, &deviceID, &workflowID, &tenantID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if parentStatus != "RUNNING" {
-		return "", nil
-	}
-	var slotIndex int
-	var slotKind string
-	err = tx.QueryRowContext(ctx, `SELECT slot_index,slot_kind FROM control_parent_children
- WHERE parent_id=? AND status='PENDING' ORDER BY slot_index LIMIT 1`, parentID).Scan(&slotIndex, &slotKind)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	var version int
-	err = tx.QueryRowContext(ctx, "SELECT version FROM control_workflows WHERE id=? AND active=1", workflowID).Scan(&version)
-	if err != nil {
-		return "", err
-	}
-	nextChildID = "task_" + secret()[:25]
-	reqID := "child_" + slotKind + "_" + newOrchestrationID("")
-	reqHash := digest(reqID)
-	if _, err = tx.ExecContext(ctx, `INSERT INTO control_tasks
- (id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day,tenant_id)
- VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		nextChildID, deviceID, reqID, reqHash, workflowID, version, "{}", stateQueued, now.Unix(), store.quotaDay(now), tenantID); err != nil {
-		return "", err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE control_parent_children SET child_task_id=?, status='QUEUED' WHERE parent_id=? AND slot_index=?`,
-		nextChildID, parentID, slotIndex); err != nil {
-		return "", err
-	}
-	if err = tx.Commit(); err != nil {
-		return "", err
-	}
-	return nextChildID, nil
+	return result, tx.Commit()
 }
 
 func (c *controlPlane) createParentTaskHTTP(w http.ResponseWriter, r *http.Request) {
@@ -152,33 +156,33 @@ func (c *controlPlane) createParentTaskHTTP(w http.ResponseWriter, r *http.Reque
 		controlError(w, http.StatusBadRequest, "INVALID_PARENT_REQUEST")
 		return
 	}
-	if input.TenantID == "" {
-		input.TenantID = "default"
+	if !validTenantID(input.TenantID) {
+		controlError(w, http.StatusBadRequest, "INVALID_PARENT_TENANT")
+		return
 	}
-	if dispatchPaused(r.Context(), c.store.db) {
+	if err := validParentSlots(input.Slots); err != nil {
+		controlError(w, http.StatusBadRequest, "INVALID_PARENT_SLOTS")
+		return
+	}
+	receipt, err := createParentWithFirstChild(r.Context(), c.store, input.TenantID, input.DeviceID, input.WorkflowID, input.RequestID, input.Input, input.Slots, c.now())
+	switch {
+	case errors.Is(err, errParentPaused):
 		controlError(w, http.StatusServiceUnavailable, "DISPATCH_PAUSED")
-		return
-	}
-	parentID, childID, err := createParentWithFirstChild(r.Context(), c.store, input.TenantID, input.DeviceID, input.WorkflowID, input.RequestID, input.Input, input.Slots, c.now())
-	if err != nil {
-		if strings.Contains(err.Error(), "slot") || strings.Contains(err.Error(), "parent") {
-			controlError(w, http.StatusBadRequest, "INVALID_PARENT_SLOTS")
-			return
-		}
-		if strings.Contains(err.Error(), "device busy") {
-			controlError(w, http.StatusConflict, "DEVICE_BUSY")
-			return
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			controlError(w, http.StatusNotFound, "WORKFLOW_NOT_AVAILABLE")
-			return
-		}
+	case errors.Is(err, errParentBusy):
+		controlError(w, http.StatusConflict, "DEVICE_BUSY")
+	case errors.Is(err, errParentQuota):
+		controlError(w, http.StatusTooManyRequests, "DAILY_QUOTA_EXHAUSTED")
+	case errors.Is(err, errParentDuplicate):
+		controlError(w, http.StatusConflict, "REQUEST_ID_CONFLICT")
+	case errors.Is(err, sql.ErrNoRows):
+		controlError(w, http.StatusNotFound, "PARENT_SCOPE_NOT_AVAILABLE")
+	case err != nil:
 		controlStorageError(w)
-		return
+	case receipt.replayed:
+		writeJSON(w, http.StatusOK, receipt)
+	default:
+		writeJSON(w, http.StatusCreated, receipt)
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"parent_id": parentID, "child_task_id": childID, "status": "RUNNING",
-	})
 }
 
 func (c *controlPlane) setDispatchPauseHTTP(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +203,31 @@ func (c *controlPlane) setDispatchPauseHTTP(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"dispatch_paused": input.Paused})
 }
 
+// The legacy tenant store is not an opt-in for learning. It must never
+// fall back to the shared default tenant if a binding disappears.
+func (c *controlPlane) boundL3Tx(w http.ResponseWriter, r *http.Request, identity controlIdentity) *sql.Tx {
+	if !validTenantID(identity.tenant) || !hasControlDeviceBindingHeaders(r, identity) {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return nil
+	}
+	tx, err := c.store.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		controlStorageError(w)
+		return nil
+	}
+	bound, err := liveControlDeviceBinding(r.Context(), tx, r, identity)
+	if err != nil || !bound {
+		_ = tx.Rollback()
+		if err != nil {
+			controlStorageError(w)
+		} else {
+			controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		}
+		return nil
+	}
+	return tx
+}
+
 func (c *controlPlane) putL3MemoryHTTP(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
 	var input struct {
 		Key   string          `json:"memory_key"`
@@ -211,17 +240,19 @@ func (c *controlPlane) putL3MemoryHTTP(w http.ResponseWriter, r *http.Request, i
 		controlError(w, http.StatusBadRequest, "INVALID_L3_MEMORY")
 		return
 	}
-	tenant := identity.tenant
-	if tenant == "" {
-		tenant = "default"
+	tx := c.boundL3Tx(w, r, identity)
+	if tx == nil {
+		return
 	}
+	defer tx.Rollback()
+	tenant := identity.tenant
 	now := c.now().Unix()
 	id := newOrchestrationID("l3_")
-	_, err := c.store.db.ExecContext(r.Context(), `INSERT INTO l3_tenant_memories(id,tenant_id,memory_key,memory_value,created_at,updated_at)
+	_, err := tx.ExecContext(r.Context(), `INSERT INTO l3_tenant_memories(id,tenant_id,memory_key,memory_value,created_at,updated_at)
  VALUES(?,?,?,?,?,?)
  ON CONFLICT(tenant_id,memory_key) DO UPDATE SET memory_value=excluded.memory_value, updated_at=excluded.updated_at`,
 		id, tenant, input.Key, string(input.Value), now, now)
-	if err != nil {
+	if err != nil || tx.Commit() != nil {
 		controlStorageError(w)
 		return
 	}
@@ -234,18 +265,20 @@ func (c *controlPlane) getL3MemoryHTTP(w http.ResponseWriter, r *http.Request, i
 		controlError(w, http.StatusBadRequest, "INVALID_L3_MEMORY")
 		return
 	}
-	tenant := identity.tenant
-	if tenant == "" {
-		tenant = "default"
+	tx := c.boundL3Tx(w, r, identity)
+	if tx == nil {
+		return
 	}
+	defer tx.Rollback()
+	tenant := identity.tenant
 	var value string
-	err := c.store.db.QueryRowContext(r.Context(), `SELECT memory_value FROM l3_tenant_memories WHERE tenant_id=? AND memory_key=?`,
+	err := tx.QueryRowContext(r.Context(), `SELECT memory_value FROM l3_tenant_memories WHERE tenant_id=? AND memory_key=?`,
 		tenant, key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "L3_NOT_FOUND")
 		return
 	}
-	if err != nil {
+	if err != nil || tx.Commit() != nil {
 		controlStorageError(w)
 		return
 	}
@@ -255,66 +288,75 @@ func (c *controlPlane) getL3MemoryHTTP(w http.ResponseWriter, r *http.Request, i
 // applyFeedbackOrchestration handles only terminal feedback after commit.
 // NEED_HUMAN is recorded atomically by the authenticated feedback writer.
 func applyFeedbackOrchestration(ctx context.Context, store *controlStore, report feedbackReport, workflowID, app, anchor string, now time.Time) {
-	vars := sessionVars{}
-	if report.Status == stateVerified {
-		vars["last_verified_package"] = report.Package
+	if report.Status != stateFailed && report.Status != stateFalse && report.Status != statePartial && report.Status != stateVerified {
+		return
 	}
-	_ = onChildTerminal(ctx, store.db, report.TaskID, report.Status, vars, now)
-	if report.Status == stateVerified {
-		_, _ = advanceParentAfterChild(ctx, store, report.TaskID, now)
+	// Legacy checkpoints cannot identify a general_explore task key, a
+	// global rule grant or a specific inferred page. Never use fallback
+	// "feedback" text to change another task's rule health.
+	if workflowID == generalID || app == "" || report.Version == "" || len(report.Checkpoints) == 0 || anchor != report.Checkpoints[0] {
+		return
 	}
-	if report.Status == stateFailed || report.Status == stateFalse || report.Status == statePartial {
-		threshold := driftFailureThreshold(ctx, store.db)
-		applyDriftOnFailure(ctx, store.db, workflowID, app, anchor, threshold, now)
-	} else if report.Status == stateVerified {
-		applyDriftOnSuccess(ctx, store.db, workflowID, app, anchor, now)
+	threshold := driftFailureThreshold(ctx, store.db)
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
 	}
-}
-
-func applyDriftOnFailure(ctx context.Context, db *sql.DB, workflowID, app, anchor string, threshold int, now time.Time) {
-	tables := []string{"error_taxonomy", "exception_playbooks", "golden_trajectories"}
-	for _, table := range tables {
-		rows, err := db.QueryContext(ctx, `SELECT id FROM `+table+`
- WHERE workflow_id=? AND app_package=? AND page_anchor=? AND status IN ('active','canary')`,
-			workflowID, app, anchor)
+	defer tx.Rollback()
+	var tenant string
+	err = tx.QueryRowContext(ctx, `SELECT t.tenant_id FROM control_tasks t
+		JOIN control_feedback f ON f.task_id=t.id AND f.status=t.status
+		JOIN control_devices d ON d.id=t.device_id AND d.tenant_id=t.tenant_id AND d.revoked=0
+		JOIN control_users u ON u.id=d.user_id AND u.tenant_id=t.tenant_id
+		WHERE t.id=? AND t.status=? AND t.terminal_source='device_terminal_feedback'
+			AND t.workflow_id=? AND f.package_name=?`, report.TaskID, report.Status, workflowID, app).Scan(&tenant)
+	if err != nil || !validTenantID(tenant) {
+		return
+	}
+	// Health is best-effort and separate from a committed device receipt.
+	// On ambiguous scope or overflow, abandon the whole update. Never hold
+	// a read cursor while opening another connection to this single DB.
+	for _, table := range []string{"error_taxonomy", "exception_playbooks", "golden_trajectories"} {
+		// M4's current grants/reviews are mandatory even for demotion.
+		// If the views or a grant are missing, no history is mutated.
+		rows, err := tx.QueryContext(ctx, `SELECT r.id FROM `+table+` r
+			WHERE r.tenant_id=? AND r.workflow_id=? AND r.app_package=? AND r.page_anchor=?
+				AND r.status IN ('active','canary') AND EXISTS (
+					SELECT 1 FROM control_knowledge_live_reviews a
+					JOIN control_knowledge_current_consent g ON g.task_id=? AND g.purpose='private_reuse'
+						AND g.app_version=? AND g.app_version=a.app_version AND g.user_id=a.user_id
+						AND g.task_key=a.task_key AND g.workflow_id=a.workflow_id AND g.workflow_version=a.base_version
+						AND g.app_package=a.app_package AND g.tenant_id=a.tenant_id
+					WHERE a.asset_type=? AND a.asset_id=r.id AND a.candidate_id=r.source_cand_id
+						AND a.asset_version=r.version AND a.stage=r.status AND a.reviewed_at=r.approved_at
+						AND a.workflow_id=r.workflow_id AND a.page_anchor=r.page_anchor
+						AND a.app_package=r.app_package AND a.tenant_id=r.tenant_id
+				) LIMIT 9`, tenant, workflowID, app, anchor, report.TaskID, report.Version, table)
 		if err != nil {
-			continue
+			return
 		}
 		var ids []string
 		for rows.Next() {
 			var id string
-			if rows.Scan(&id) == nil {
-				ids = append(ids, id)
+			if rows.Scan(&id) != nil {
+				rows.Close()
+				return
+			}
+			ids = append(ids, id)
+		}
+		if rows.Close() != nil || rows.Err() != nil || len(ids) > 8 {
+			return
+		}
+		for _, id := range ids {
+			if report.Status == stateVerified {
+				err = recordRuleSuccess(ctx, tx, table, id, now)
+			} else {
+				_, err = recordRuleFailureTx(ctx, tx, table, id, workflowID, app, anchor, threshold, now)
+			}
+			if err != nil {
+				return
 			}
 		}
-		rows.Close()
-		for _, id := range ids {
-			_, _ = recordRuleFailure(ctx, db, table, id, workflowID, app, anchor, threshold, now)
-		}
 	}
-}
-
-func applyDriftOnSuccess(ctx context.Context, db *sql.DB, workflowID, app, anchor string, now time.Time) {
-	tables := []string{"error_taxonomy", "exception_playbooks", "golden_trajectories"}
-	for _, table := range tables {
-		rows, err := db.QueryContext(ctx, `SELECT id FROM `+table+`
- WHERE workflow_id=? AND app_package=? AND page_anchor=? AND status IN ('active','canary')`,
-			workflowID, app, anchor)
-		if err != nil {
-			continue
-		}
-		// Collect IDs first, then write. Holding the SELECT cursor open while
-		// recordRuleSuccess begins a write transaction deadlocks SQLite.
-		var ids []string
-		for rows.Next() {
-			var id string
-			if rows.Scan(&id) == nil {
-				ids = append(ids, id)
-			}
-		}
-		rows.Close()
-		for _, id := range ids {
-			_ = recordRuleSuccess(ctx, db, table, id, now)
-		}
-	}
+	_ = tx.Commit()
 }

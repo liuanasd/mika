@@ -156,6 +156,14 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
     brief: String? = null, preauthorizedCallNumber: String? = null, executionMode: ExecutionMode = ExecutionMode.VirtualDisplay,
     reservation: String? = null, requiresCloudClaim: Boolean = false) {
     val cloud = (application as com.wangzan101.mika.MikaApp).cloud
+    if (!center.store.acceptsNewRuns) {
+        // Do not hand off a possibly replayed goal, ACK an external channel,
+        // or acquire a new phone seat when deduplication evidence was lost.
+        if (reservation != null) TaskService.releaseStartReservation(reservation)
+        triggerKey?.let { TriggerRuntime.interrupted(this, it, "run ledger unavailable") }
+        if (provenance.origin == RunOrigin.Ui) Toast.makeText(this, tr(R.string.terminal_unavailable), Toast.LENGTH_LONG).show()
+        return
+    }
     // 全部交给云端：没有云端派单的发起不在手机本地执行，改为交给云端派单，由云端领单后带派单凭据启动。
     if (!cloud.hasAssignment(reservation)) {
         // A cloud-claim delivery is not a new user instruction, even if its one-shot reservation expired.
@@ -205,6 +213,10 @@ internal fun TaskService.startNew(newGoal: String, requestedConversation: String
         StartResult.DuplicateChannelMessage -> acknowledgeChannel(channelPeer, channelMessageId)
         StartResult.DuplicateFollowUp -> keepForeground()
         StartResult.AlreadyRunningInConversation -> keepForeground()
+        StartResult.LedgerUnavailable -> {
+            triggerKey?.let { TriggerRuntime.interrupted(this, it, "run ledger unavailable") }
+            keepForeground()
+        }
         StartResult.DeviceBusy -> {
             val app = application as com.wangzan101.mika.MikaApp
             val message = "${DeviceTaskAdmission.BUSY_CODE}：${DeviceTaskAdmission.BUSY_MESSAGE}"

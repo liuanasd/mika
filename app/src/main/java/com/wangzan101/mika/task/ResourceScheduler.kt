@@ -17,7 +17,8 @@ class ResourceScheduler(
     /** App(包名,另一份用户的写成「包名@用户」)→ 占着它的任务。 */
     private val apps = HashMap<String, String>()
     /** 正在等别的任务放开 App 的任务 → 它等的那个 App。 */
-    private val waiting = HashMap<String, String>()
+    private class Wait(val pkg: String)
+    private val waiting = HashMap<String, Wait>()
     /** 有任务放开了它占着的 App 就加一:等着的任务据此马上再看一眼,不用等到下一次轮询。 */
     private val released = MutableStateFlow(0L)
 
@@ -37,15 +38,15 @@ class ResourceScheduler(
     }
 
     @Synchronized fun releaseOwner(owner: String) {
-        waiting.remove(owner)
-        if (apps.values.removeAll { it == owner }) released.value++
+        val cancelled = waiting.remove(owner) != null
+        if (apps.values.removeAll { it == owner } || cancelled) released.value++
     }
 
     @Synchronized fun appHolder(packageName: String): String? = apps[packageName]
 
     /**
      * [owner] 等 [packageName] 被放开,最多 [timeoutMs]。[free] 是调用方的完整判断(登记之外还看别的屏上有没有它),
-     * 每 [pollMs] 看一次,有任务放开 App 时马上再看。只等不占:等到了调用方自己再去占、去开。
+     * 有界退避至 [pollMs]，有任务放开 App 时马上再看。只等不占，随后需重新核验再占。
      *
      * 互相等的不等:占着它的任务(顺着「谁在等谁手里的 App」一路找下去)最后在等 [owner] 手里的 App 时,
      * 返回 [AppWait.WouldDeadlock];查与登记在同一把锁里,两个任务同时开始等时后来的那个看得见先来的。
@@ -55,28 +56,37 @@ class ResourceScheduler(
         packageName: String, owner: String, timeoutMs: Long,
         holderActive: (String) -> Boolean, free: suspend () -> Boolean, pollMs: Long = POLL_MS,
     ): AppWait {
-        if (!startWaiting(owner, packageName, holderActive)) return AppWait.WouldDeadlock
+        val wait = Wait(packageName)
+        if (!startWaiting(owner, wait, holderActive)) return AppWait.WouldDeadlock
         try {
             return withTimeoutOrNull(timeoutMs) {
-                while (!free()) {
+                // Probe briefly on contention, then back off. A release or
+                // explicit cancellation still wakes us immediately.
+                val ceiling = pollMs.coerceIn(1L, POLL_MS)
+                var interval = minOf(100L, ceiling)
+                while (isWaiting(owner, wait)) {
                     val seen = released.value
-                    withTimeoutOrNull(pollMs) { released.first { it != seen } }
+                    if (free()) break
+                    withTimeoutOrNull(interval) { released.first { it != seen } }
+                    interval = minOf(interval * 2, ceiling)
                 }
-                AppWait.Free
+                if (isWaiting(owner, wait)) AppWait.Free else AppWait.TimedOut
             } ?: AppWait.TimedOut
         } finally {
-            stopWaiting(owner)
+            stopWaiting(owner, wait)
         }
     }
 
-    @Synchronized private fun startWaiting(owner: String, packageName: String, holderActive: (String) -> Boolean): Boolean {
-        if (wouldDeadlock(owner, packageName, holderActive)) return false
-        waiting[owner] = packageName
+    @Synchronized private fun startWaiting(owner: String, wait: Wait, holderActive: (String) -> Boolean): Boolean {
+        if (owner in waiting || wouldDeadlock(owner, wait.pkg, holderActive)) return false
+        waiting[owner] = wait
         return true
     }
 
-    @Synchronized private fun stopWaiting(owner: String) {
-        waiting.remove(owner)
+    @Synchronized private fun isWaiting(owner: String, wait: Wait) = waiting[owner] === wait
+
+    @Synchronized private fun stopWaiting(owner: String, wait: Wait) {
+        if (waiting[owner] === wait) waiting.remove(owner)
     }
 
     /** 从 [packageName] 的占用者起,顺着「它在等谁手里的 App」往下找,绕回 [owner] 就是互相等。 */
@@ -85,7 +95,7 @@ class ResourceScheduler(
         var holder = holderOf(packageName)?.takeIf { it != owner } ?: return false
         val seen = HashSet<String>()
         while (seen.add(holder)) {
-            val next = holderOf(waiting[holder] ?: return false) ?: return false
+            val next = holderOf(waiting[holder]?.pkg ?: return false) ?: return false
             if (next == owner) return true
             holder = next
         }
