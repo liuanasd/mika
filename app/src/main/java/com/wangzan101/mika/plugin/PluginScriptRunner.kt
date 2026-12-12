@@ -41,13 +41,34 @@ class PluginScriptRunner internal constructor(
         }
     }
 
+    /** One proof per admitted supervisor. Never discard a receipt obtained
+     * before cancellation, a timeout or loss of the script's output pipes. */
+    private class OwnedExit(val process: Process) {
+        private var receipt: ReapReceipt? = null
+        val hasReceipt get() = receipt != null
+
+        // Only after Process.waitFor has observed the verified supervisor's exit.
+        fun readReceipt(): ReapReceipt? = receipt ?: ReapReceipt.read(process)?.also { receipt = it }
+
+        fun awaitCleanup() {
+            if (hasReceipt) return
+            // Signal the supervisor first; forcibly killing it loses its verdict.
+            runCatching {
+                if (process.isAlive) process.destroy()
+                if (process.waitFor(14, TimeUnit.SECONDS)) readReceipt() else null
+            }
+        }
+    }
+
     private val closed = AtomicBoolean()
-    private val unknown = AtomicBoolean()
+    private val outcomeUnknown = AtomicBoolean()
+    private val missingReap = AtomicBoolean()
     private val jobs = ConcurrentHashMap.newKeySet<Job>()
 
     // A failed cleanup is sticky for the whole run. Do not advertise "stopped"
     // merely because the caller cancelled or the direct child exited.
-    val terminationUnverified get() = unknown.get() || jobs.isNotEmpty()
+    val terminationUnverified get() = jobs.isNotEmpty() || missingReap.get()
+    val outcomeUnverified get() = outcomeUnknown.get()
 
     internal suspend fun canTransform(): Boolean {
         checkRunning()
@@ -106,27 +127,29 @@ class PluginScriptRunner internal constructor(
             }
             checkRunning()
             val process = builder.start()
+            val owned = OwnedExit(process)
             try {
                 checkRunning() // STOP racing start takes the same cleanup path
-                collect(process, stdin, timeoutMs)
+                collect(owned, stdin, timeoutMs)
             } catch (cancelled: CancellationException) {
+                outcomeUnknown.set(true) // STOP does not establish what the script already did.
                 throw cancelled
             } catch (_: Exception) {
                 // Process admission happened; do not suggest replay on broken
                 // pipes, lost output, or missing launcher receipts.
                 uncertain()
             } finally {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    // Signal the supervisor first. Forcibly killing it here
-                    // could strand its descendants or lose the reap verdict.
-                    val reaped = runCatching {
-                        if (process.isAlive) process.destroy()
-                        process.waitFor(14, TimeUnit.SECONDS) && ReapReceipt.read(process) != null
-                    }.getOrDefault(false)
-                    if (!reaped) unknown.set(true)
-                    runCatching { process.inputStream.close() }
-                    runCatching { process.errorStream.close() }
-                    runCatching { process.outputStream.close() }
+                try {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        owned.awaitCleanup()
+                        runCatching { process.inputStream.close() }
+                        runCatching { process.errorStream.close() }
+                        runCatching { process.outputStream.close() }
+                    }
+                } finally {
+                    // Sticky across all tools and hooks; another process's
+                    // verified cleanup must never clear a missing receipt.
+                    if (!owned.hasReceipt) missingReap.set(true)
                 }
             }
         } finally {
@@ -136,15 +159,18 @@ class PluginScriptRunner internal constructor(
 
     private suspend fun checkRunning() {
         currentCoroutineContext().ensureActive()
-        if (closed.get() || stopped() || unknown.get()) throw CancellationException("Plugin admission closed")
+        if (closed.get() || stopped() || missingReap.get() || outcomeUnknown.get()) {
+            throw CancellationException("Plugin admission closed")
+        }
     }
 
     private fun uncertain(timedOut: Boolean = false): ScriptResult {
-        unknown.set(true)
+        outcomeUnknown.set(true)
         return ScriptResult(-1, "", "Plugin outcome unverified", timedOut, outcomeUnknown = true)
     }
 
-    private suspend fun collect(process: Process, stdin: String?, timeoutMs: Long): ScriptResult {
+    private suspend fun collect(owned: OwnedExit, stdin: String?, timeoutMs: Long): ScriptResult {
+        val process = owned.process
         // Drain both pipes while stdin is being written. Reader/writer tasks
         // are local to this one process, never detached on the common pool.
         val pipes = Executors.newFixedThreadPool(3)
@@ -156,7 +182,7 @@ class PluginScriptRunner internal constructor(
             }
             val finished = runInterruptible { process.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }
             if (!finished) return uncertain(timedOut = true)
-            val code = when (ReapReceipt.read(process)) {
+            val code = when (owned.readReceipt()) {
                 ReapReceipt.OK -> 0
                 ReapReceipt.ERROR -> 1
                 ReapReceipt.TIMEOUT -> return uncertain(timedOut = true)

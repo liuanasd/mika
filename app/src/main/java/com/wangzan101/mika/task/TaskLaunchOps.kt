@@ -365,10 +365,14 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
         } catch (e: Exception) {
             TaskState.Failed(tr(R.string.task_error, e.message ?: e::class.simpleName), FailKind.Environment)
         }
-        // shell 进程没了,虚拟屏和上面的 App 一起没了;任务没法接着做
+        // Reaping and the script's side effects are separate verdicts. STOP
+        // is reportable only with cleanup evidence; it never certifies success.
+        val plugins = run.taskPluginRunner
         val end = when {
-            run.taskPluginRunner?.terminationUnverified == true ->
-                TaskState.Failed("插件运行结果或退出状态未确认，请先核实，勿重复执行。", FailKind.Environment)
+            plugins?.terminationUnverified == true ->
+                TaskState.Failed("插件进程是否已全部退出尚未确认。请先核实，勿重复执行。", FailKind.Environment)
+            plugins?.outcomeUnverified == true && !(run.stopPressed && result == TaskState.Cancelled) ->
+                TaskState.Failed("插件进程已回收，但操作结果未知。请先核实，勿重复执行。", FailKind.Guard)
             run.shellDied && result !is TaskState.Succeeded -> TaskState.Failed(SHELL_DIED, FailKind.Environment)
             else -> result
         }
