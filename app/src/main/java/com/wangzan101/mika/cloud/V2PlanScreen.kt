@@ -150,7 +150,7 @@ internal class V2PlanScreen(
             "APP_CHANGED", "目标应用的签名或版本已变化。")
         val entries = rows(root, pkg, win.id).filter { it.node.isVisibleToUser }
         val digest = MessageDigest.getInstance("SHA-256")
-        val display = app.resources.displayMetrics
+        val display = service.resources.displayMetrics
         val scratch = ArrayList<UiElement>()
         val names = mutableMapOf<Row, String>()
         val values = mutableMapOf<Row, String>()
