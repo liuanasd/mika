@@ -96,6 +96,33 @@ internal class PlanJournal(app: MikaApp) {
         if (!prefs.edit().remove(scope).commit()) failed = true
         check(!failed)
     }
+
+    /** Prior builds journaled a launch like a possible edit. Only clear its
+     * local write barrier after matching all three fields to a closed,
+     * launch-only UNKNOWN. No native operation or task result is changed. */
+    suspend fun reconcileLaunch(scope: String, id: String, api: CloudApi, current: () -> Boolean): Boolean {
+        val entry = synchronized(this) { if (failed) null else prefs.getString(scope, null) } ?: return false
+        if (!Regex("task_[a-f0-9]{32}[|]act_[a-f0-9]{32}[|]1").matches(entry) ||
+            entry.substringBefore('|') != id || !current()) return false
+        val matches = try {
+            withTimeoutOrNull(4_000) {
+                val status = api.restrictedTo(current).planStatusV2(id)
+                planState(status, id, 1) == "UNKNOWN" &&
+                    status.string("unknown_open_digest") == planHash(("mika/unknown-open/v2|" + entry).toByteArray())
+            } == true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (!matches || !current()) return false
+        return synchronized(this) {
+            if (failed || prefs.getString(scope, null) != entry) false else {
+                settle(scope, id)
+                true
+            }
+        }
+    }
 }
 
 /** One newly generated ID per submission/revision. No reconstruction of an old grant on process

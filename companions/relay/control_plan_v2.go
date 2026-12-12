@@ -309,6 +309,11 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stop()
 	if ctx.Err() != nil && err == nil {
+		// The model completed but this request was abandoned *before*
+		// issue. Never save provisional targets as a native proposal.
+		p := run.Pending
+		run.Pending = planV2Pending{ID: p.ID, Before: p.Before, EnteredText: p.EnteredText,
+			OldLabels: p.OldLabels, RetiredFrames: p.RetiredFrames, Checkpoint: p.Checkpoint}
 		err = context.Canceled
 	}
 	if e := c.issuePlanV2(finish, r, id, &in, &run, &out, err); e != nil {

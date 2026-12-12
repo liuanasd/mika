@@ -187,3 +187,32 @@ func (c *controlPlane) resumePlanV2(ctx context.Context, tx *sql.Tx, r *http.Req
 	}
 	return savePlanV2(ctx, tx, run)
 }
+
+// A single interrupted launch cannot include a Mika edit. This is NOT a
+// successful launch, a goal receipt, an action ticket or authority to retry.
+// Called only after same-snapshot authentication, tenant and binding checks.
+func (run *planV2Run) planV2EntryOnly(ctx context.Context, tx *sql.Tx) string {
+	t := run.Trace
+	if run.Step != 1 || t.Revision != 1 || t.State != planV2Unknown || t.FailureCode != planV2Unknown ||
+		t.Confirmed || t.Guarded || t.Unresolved != 1 || len(t.Steps) != 1 || run.Pending.ID != "" {
+		return ""
+	}
+	s := t.Steps[0]
+	if s.Number != 1 || s.ActionType != "open_app" || s.Result != planV2Unknown ||
+		s.TargetResource != "" || !planV2ActionID.MatchString(s.EvidenceID) {
+		return ""
+	}
+	var closed bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM control_tasks t JOIN control_plan_v2 p ON p.task_id=t.id
+		JOIN control_steps s ON s.task_id=t.id JOIN control_feedback f ON f.task_id=t.id
+		WHERE t.id=? AND t.status='UNKNOWN' AND p.state=t.status AND t.step_count=p.step_no AND p.step_no=1
+		AND t.terminal_source='device_terminal_feedback' AND f.status=t.status AND f.error_code='UNKNOWN'
+		AND f.worker_status='v2_recorded' AND json_extract(f.report,'$.confirmed')=0
+		AND s.step_id=? AND s.finished=1 AND (SELECT COUNT(*) FROM control_steps WHERE task_id=t.id)=1
+		AND NOT EXISTS(SELECT 1 FROM control_general_guard_audit WHERE task_id=t.id))`, t.TaskID, s.EvidenceID).Scan(&closed)
+	if err != nil || !closed {
+		return ""
+	}
+	return digest("mika/unknown-open/v2|" + t.TaskID + "|" + s.EvidenceID + "|1")
+}

@@ -86,10 +86,12 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
     }
 
     /** Called only by the dashboard's trusted submission path while holding device admission. */
-    fun start(goal: String, scope: String, source: ScreenAccessibility, api: CloudApi,
+    suspend fun start(goal: String, scope: String, source: ScreenAccessibility, api: CloudApi,
               reviewRequested: Boolean, ticket: String, bindingCurrent: () -> Boolean): String? {
         val pending = runCatching { journal.pending(scope) }.getOrElse { return "E_STORAGE_UNAVAILABLE" }
-        if (pending != null) {
+        if (pending != null && !journal.reconcileLaunch(scope, pending, api) {
+                !busy && app.cloud.consentScope == scope && bindingCurrent()
+            }) {
             mutable.value = PlanStatus(pending, scope, 0, "UNKNOWN", "上次操作没有完整回执，请先核对手机实际结果。", true)
             return "TASK_FENCED"
         }
@@ -161,11 +163,14 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
                             }
                             run.stopped.set(true)
                         }
-                        val uncertain = runCatching { journal.pending(scope) == run.id }.getOrDefault(true)
                         val cancel = run.stopped.get() || current == null || current.state == "UNKNOWN"
                         val remote = if (cancel && run.attempted) withTimeoutOrNull(6_000) {
                             runCatching { planState(api.cancelPlanV2(run.id), run.id) }.getOrNull()
                         } else null
+                        if (remote == "UNKNOWN" && current?.step == 1 && valid()) {
+                            runCatching { journal.reconcileLaunch(scope, run.id, api, ::valid) }
+                        }
+                        val uncertain = runCatching { journal.pending(scope) == run.id }.getOrDefault(true)
                         val result = if (run.stopped.get() || current == null) {
                             val stopped = if (!run.attempted) "已停止，未向云端提交。"
                                 else if (remote == "CANCELLED") "本机已停止后续操作，云端已确认取消。"

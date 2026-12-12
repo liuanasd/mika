@@ -472,6 +472,11 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 	if in.State == "STATUS" && in.ActionID == "" && run.canResumePlanV2(c.now()) && !dispatchPaused(ctx, tx) {
 		status["next_observation_in_ms"] = max(int64(0), run.Pending.Checkpoint.ReadyAt-c.now().UnixMilli())
 	}
+	if in.State == "STATUS" && in.ActionID == "" && run.Trace.State == planV2Unknown {
+		if proof := run.planV2EntryOnly(ctx, tx); proof != "" {
+			status["unknown_open_digest"] = proof
+		}
+	}
 	if tx.Commit() != nil {
 		controlStorageError(w)
 		return
