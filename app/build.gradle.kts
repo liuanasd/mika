@@ -82,8 +82,10 @@ abstract class BuildMikarun : DefaultTask() {
             check(bytes.take(6) == listOf<Byte>(127, 69, 76, 70, 2, 1) &&
                 bytes[16] == 3.toByte() && bytes[17] == 0.toByte() &&
                 (bytes[18].toInt() and 255) == 183 && bytes[19] == 0.toByte() &&
-                bytes.toString(Charsets.ISO_8859_1).contains("--require-owned-lifetime")) {
-                "NO-GO: expected arm64 ELF PIE with lifetime checks"
+                bytes.toString(Charsets.ISO_8859_1).run {
+                    contains("--require-owned-lifetime") && contains("--plugin-reap-v1")
+                }) {
+                "NO-GO: expected arm64 ELF PIE with lifetime and plugin reap protocols"
             }
             check(runtimeFiles.files.map { it.name }.toSet() == setOf("libproot.so", "libproot_loader.so") &&
                 runtimeFiles.files.all { it.isFile }) { "NO-GO: unexpected PRoot inputs" }

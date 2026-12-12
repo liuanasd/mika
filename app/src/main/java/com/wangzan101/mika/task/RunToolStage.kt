@@ -101,21 +101,22 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
     // 对话里有通知提醒(第三方文字)时和电脑交来的任务一样:不管「自主模式」开没开,付款照样先问
     val runApproval = approvalControl.start(alwaysAsk = provenance.origin == RunOrigin.Mcp || noticeTainted || a.cloud != null).also { approval = it }
     // 插件:环境变量、工具规格、提示词钩子共用同一个脚本入口
-    val allowPlugins = !conditionCheck && a.cloud == null
+    val launcher = mem.pluginLauncher?.takeIf { !conditionCheck && a.cloud == null && it.currentFile() != null }
     val pluginRunner = resources.acquire(
         kotlinx.coroutines.Dispatchers.IO,
         com.wangzan101.mika.plugin.PluginScriptRunner::close,
     ) {
         com.wangzan101.mika.plugin.PluginScriptRunner(
-            envProvider = { com.wangzan101.mika.settings.EnvVarStore.get(service).all() },
-            launcher = if (allowPlugins) SandboxDirs(service).lib("libmikarun.so") else null,
+            envProvider = { com.wangzan101.mika.settings.EnvVarStore.get(service).pluginEnvironment() },
+            launcher = launcher,
             stopped = { stopPressed || job?.isActive != true },
         ).also { taskPluginRunner = it }
     }
-    val pluginTools = if (allowPlugins) (service.application as MikaApp).plugins.toolSpecs() else emptyList()
-    val promptHook = com.wangzan101.mika.plugin.PluginPromptHook(
-        (service.application as MikaApp).plugins, pluginRunner, { model.name },
-        { com.wangzan101.mika.settings.EnvVarStore.get(service).all() })
+    val pluginTools = if (launcher != null) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        (service.application as MikaApp).plugins.toolSpecs(launcher)
+    } else emptyList()
+    val promptHook = if (launcher == null) null else com.wangzan101.mika.plugin.PluginPromptHook(
+        (service.application as MikaApp).plugins, pluginRunner, { model.name })
     // 一个任务里沙箱命令累计时长上限(设置 › 干活时,默认 30 分钟);主任务和它派的子任务同档,各自独立累计
     val sandboxBudgetMs = FeatureFlags.get(service).sandboxBudgetMinutes() * 60_000L
     // 子代理(spawn_agent):手机上的对话和电脑交来的任务(MCP)都给;子任务和主任务同一套确认,MCP 里付款照样先问
@@ -142,7 +143,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
                 enablePhoneUiFuse = true,
                 // 子任务跟着询问 / 自主;询问时它也过关卡,子任务里花钱的一步一律不做
                 confirmations = runApproval.gate(), approvals = runApproval, autonomous = runApproval.startedAutonomous,
-                promptTransform = { promptHook.transform(it) },
+                promptTransform = if (promptHook == null) null else ({ base -> promptHook.transform(base) }),
                 reviewFinalAnswer = false, flags = speed, outwardPacing = if (pace.antiBanEnabled) OutwardPacing.human() else OutwardPacing.Off, personaLabel = personaLabel)
         },
         store = (service.application as MikaApp).childRuns,
@@ -283,7 +284,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         // 看/操作 Mika 自己;开关关着时只给只读状态
         self = selfPort,
         selfOperate = selfPort?.takeIf { FeatureFlags.get(service).selfOperate() },
-        pluginTools = pluginTools, pluginScriptRunner = pluginRunner,
+        pluginTools = pluginTools, pluginScriptRunner = if (launcher != null) pluginRunner else null,
         pluginArgsDir = java.io.File(service.cacheDir, "plugin-args"))
     dispatcher = tools
     tools.sensitiveGate = taskGate.sensitiveActions(key, pendingActionsDir, sensitiveJournal)

@@ -12,9 +12,9 @@ class EnvVarStoreTest {
 
     @Test fun roundtripPersists() {
         val s = EnvVarStore(tmp.root)
-        s.set("MIKA_TRANSLATE_BASE", "https://x/chat/completions")
+        s.set("MIKA_TRANSLATE_TARGET", "English")
         val s2 = EnvVarStore(tmp.root)
-        assertEquals("https://x/chat/completions", s2.all()["MIKA_TRANSLATE_BASE"])
+        assertEquals("English", s2.all()["MIKA_TRANSLATE_TARGET"])
     }
 
     @Test fun removeAndClear() {

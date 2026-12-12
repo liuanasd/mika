@@ -152,16 +152,24 @@ internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone, cloud: B
     val utterances = UserUtterances()
     // 改名前沉淀的个人技能:里面的旧工具名载入时换成现在的
     // 插件技能取任务开始时的快照:任务中途启停插件,下一次任务才生效
+    // No cloud task reaches this point. Resolve off the main thread before
+    // advertising scripted skills; carry this run's installation evidence.
+    val (pluginLauncher, pluginSkills) = withContext(Dispatchers.IO) {
+        val registry = (service.application as MikaApp).plugins
+        val launcher = if (!conditionCheck && registry.enabledPlugins().isNotEmpty())
+            com.wangzan101.mika.plugin.VerifiedPluginLauncher.resolve(service) else null
+        launcher to registry.skillsSnapshot(launcher)
+    }
     val catalog = GuideCatalog.withPersonal(
         skills, memoryRuntime.skills(), legacyNames()::rewrite,
-        plugins = (service.application as MikaApp).plugins.skillsSnapshot(),
+        plugins = pluginSkills,
     )
     val startupMemory = if (switches.useMemory && !conditionCheck) withContext(Dispatchers.IO) {
         runCatching { memoryRuntime.startupTaskPrefix(conversationId, appHints) }
             .onFailure { Log.w(TAG, "task memory prefix unavailable", it) }.getOrNull()
     } else null
     return RunMemory(apps, speed, switches, memory, taskMemory, profileSnapshot, utterances, catalog,
-        portraitText, mistakeIds, mistakePromptText, reusedTaskMemoryText, startupMemory)
+        portraitText, mistakeIds, mistakePromptText, reusedTaskMemoryText, startupMemory, pluginLauncher)
 }
 
 internal suspend fun TaskRun.assembleWeb(a: RunAssembly, ph: RunPhone): LazyWebPort? {

@@ -17,11 +17,14 @@ class PluginPromptHook(
     private val cache = mutableMapOf<String, String>()
 
     suspend fun transform(prompt: String): String {
+        if (runner is PluginScriptRunner && !runner.canTransform()) return prompt
         val key = "$prompt\u0000${modelName()}"
         cache[key]?.let { return it }
         var out = prompt
         for (record in registry.enabledPlugins()) {
+            if (record.id == TRANSLATE_PLUGIN) continue // segmenter never gets a system prompt
             val m = registry.manifest(record.id) ?: continue
+            if (m.id != record.id || m.version != record.version) continue
             val scriptPath = m.promptTransform ?: continue
             val dir = registry.pluginDir(record.id) ?: continue
             val result = runner.runStdin(File(dir, scriptPath), out, env() + ("MIKA_MODEL" to modelName()), timeoutMs)

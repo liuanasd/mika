@@ -41,6 +41,7 @@ class PluginSkillsProvider(
             val manifest = runCatching { PluginManifest.parse(File(dir, "manifest.json").readText()) }
                 .onFailure { log("could not read manifest of ${record.id}", it) }
                 .getOrNull() ?: continue
+            if (manifest.id != record.id || manifest.version != record.version) continue
             for (skill in manifest.skills) {
                 runCatching { ref(record, dir, skill) }
                     .onFailure { log("could not load skill ${record.id}/${skill.name}", it) }
@@ -85,6 +86,7 @@ class PluginSkillsProvider(
 
     private fun readFile(ref: SkillRef, file: String): String? {
         if (file != SKILL_FILE) return null
+        if (ref.pluginId == TRANSLATE_PLUGIN && !offlineTranslationBundle(File(root, ref.pluginId))) return null
         return runCatching {
             FrontMatter.parse(ref.markdown.readText()).second.takeIf { it.isNotBlank() }
         }.onFailure { log("could not read ${ref.info.name}", it) }.getOrNull()

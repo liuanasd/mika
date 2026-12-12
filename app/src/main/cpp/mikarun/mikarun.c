@@ -17,6 +17,7 @@
  * 改窗口大小(内核会给前台进程组发 SIGWINCH)。
  * 退出码:命令自身的退出码;超时 124;命令被信号 N 杀死 128+N;
  *         启动器自身出错 125,原因写在标准错误最后一行,以 "mikarun:" 开头。
+ * 插件专用 --plugin-reap-v1 不透传命令退出码，仅在已确认回收时返回下列监督回执。
  */
 
 #ifndef _GNU_SOURCE
@@ -57,6 +58,22 @@
 #define EXIT_TIMEOUT 124
 #define EXIT_LAUNCHER_ERROR 125
 
+/* Keep the exact parsed protocol names in the packaged image even when
+ * clang folds a short strcmp into immediate constants at -O2. */
+static const char owned_option[] __attribute__((used)) = "--require-owned-lifetime";
+static const char plugin_option[] __attribute__((used)) = "--plugin-reap-v1";
+
+/* Plugin mode NEVER forwards the child's numeric status. Only the supervisor
+ * after waitpid(child) + ECHILD may emit these receipts. Keep below 124 and
+ * outside the signal-termination space. See PluginScriptRunner.ReapReceipt. */
+enum plugin_receipt {
+	PLUGIN_REAPED_OK = 81,
+	PLUGIN_REAPED_ERROR = 82,
+	PLUGIN_REAPED_STOPPED = 83,
+	PLUGIN_REAPED_TIMEOUT = 84,
+	PLUGIN_REAPED_UNCERTAIN = 85
+};
+
 /* aarch64 的系统调用号(过滤器只认这一种架构) */
 #define NR_IOCTL_AARCH64 29
 #define NR_SOCKET_AARCH64 198
@@ -73,6 +90,8 @@
 
 struct options {
 	int self_test;
+	int owned_lifetime;
+	int plugin_reap;
 	long timeout_sec;  /* 0 = 不限时 */
 	int net_off;
 	long nice;
@@ -135,8 +154,14 @@ static int parse_options(int argc, char **argv, struct options *opts)
 		}
 		/* Old launchers reject this marker instead of silently running a
 		 * task without the parent binding / kernel reap checks below. */
-		if (strcmp(arg, "--require-owned-lifetime") == 0)
+		if (strcmp(arg, owned_option) == 0) {
+			opts->owned_lifetime = 1;
 			continue;
+		}
+		if (strcmp(arg, plugin_option) == 0) {
+			opts->plugin_reap = 1;
+			continue;
+		}
 		if (strcmp(arg, "--self-test") == 0) {
 			opts->self_test = 1;
 			continue;
@@ -189,6 +214,12 @@ static int parse_options(int argc, char **argv, struct options *opts)
 		break; /* 第一个非选项参数即命令 */
 	}
 
+	if (opts->plugin_reap &&
+	    (!opts->owned_lifetime || opts->self_test || !opts->net_off || opts->pty ||
+	     opts->timeout_sec == 0 || argc - i < 2 || argc - i > 3 ||
+	     strcmp(argv[i], "/system/bin/sh") != 0 || argv[i + 1][0] != '/' ||
+	     (argc - i == 3 && argv[i + 2][0] != '/')))
+		return fail("invalid supervised plugin invocation", NULL), -1;
 	if (opts->self_test)
 		return 0;
 	if (i >= argc)
@@ -1034,6 +1065,19 @@ static int run(const struct options *opts)
 	/* 命令正常结束时也清一遍:留在后台的进程不能活过这条命令 */
 	if (kill_tree(child, &status, &have_status) != 0)
 		return EXIT_LAUNCHER_ERROR;
+	if (opts->plugin_reap) {
+		if (!have_status || (!WIFEXITED(status) && !WIFSIGNALED(status)))
+			return EXIT_LAUNCHER_ERROR;
+		/* A verified reap is not proof of the script's business outcome.
+		 * A signal killing this supervisor never passes through this branch. */
+		if (terminated)
+			return PLUGIN_REAPED_STOPPED;
+		if (timed_out)
+			return PLUGIN_REAPED_TIMEOUT;
+		if (!WIFEXITED(status) || WEXITSTATUS(status) >= EXIT_TIMEOUT)
+			return PLUGIN_REAPED_UNCERTAIN;
+		return WEXITSTATUS(status) == 0 ? PLUGIN_REAPED_OK : PLUGIN_REAPED_ERROR;
+	}
 	if (timed_out)
 		return EXIT_TIMEOUT;
 	if (have_status) {

@@ -34,7 +34,10 @@ class PluginRegistry(
 
     val plugins: StateFlow<List<PluginRecord>> = _plugins.asStateFlow()
 
-    private val skills = PluginSkillsProvider({ _plugins.value }, root, log)
+    private fun skillsFor(launcher: VerifiedPluginLauncher?) =
+        PluginSkillsProvider({ enabledPlugins().filter { available(it, launcher) } }, root, log)
+
+    private val skills = skillsFor(null)
 
     /** 给技能目录用的只读来源:每次查找现读启停状态。 */
     val skillsProvider: PluginSkills get() = skills
@@ -44,7 +47,21 @@ class PluginRegistry(
     }
 
     /** 任务开始时固定一份,本次任务里启用/停用从下一次任务生效。 */
-    fun skillsSnapshot(): PluginSkills = skills.snapshot()
+    internal fun skillsSnapshot(launcher: VerifiedPluginLauncher? = null): PluginSkills = skillsFor(launcher).snapshot()
+
+    /** Unsupported packages remain listed for removal, never task admission. */
+    internal fun available(record: PluginRecord, launcher: VerifiedPluginLauncher?): Boolean =
+        availableManifest(record, launcher) != null
+
+    private fun availableManifest(record: PluginRecord, launcher: VerifiedPluginLauncher?): PluginManifest? {
+        val m = manifest(record.id) ?: return null
+        if (m.id != record.id || m.version != record.version || m.validate(appVersion).isNotEmpty()) return null
+        if (m.id == TRANSLATE_PLUGIN) {
+            if (m.version != OFFLINE_TRANSLATE_VERSION || launcher == null ||
+                !launcher.supportsOfflineSegments() || !offlineTranslationBundle(File(root, record.id))) return null
+        }
+        return m.takeIf { (it.tools.isEmpty() && it.promptTransform == null) || launcher?.currentFile() != null }
+    }
 
     fun enabledPlugins(): List<PluginRecord> = _plugins.value.filter { it.enabled }
 
@@ -58,21 +75,22 @@ class PluginRegistry(
     }
 
     /** 启用插件的工具规格(名字拼成 `plugin_<id去点>_<工具名>`);脚本目录是插件目录。 */
-    fun toolSpecs(): List<PluginToolSpec> = enabledPlugins().flatMap { record ->
-        val m = manifest(record.id) ?: return@flatMap emptyList<PluginToolSpec>()
-        val dir = pluginDir(record.id) ?: return@flatMap emptyList<PluginToolSpec>()
-        m.tools.map { tool ->
-            PluginToolSpec(
-                name = "plugin_${record.id.replace('.', '_')}_${tool.name}",
-                description = tool.description,
-                scriptPath = tool.script ?: "",
-                scriptDir = dir,
-                inputSchema = tool.inputSchema ?: JsonObject(emptyMap()),
-                timeoutSec = tool.timeoutSec,
-                risk = tool.risk.toRisk(),
-            )
-        }.distinctBy { it.name }
-    }
+    internal fun toolSpecs(launcher: VerifiedPluginLauncher? = null): List<PluginToolSpec> =
+        enabledPlugins().flatMap { record ->
+            val m = availableManifest(record, launcher) ?: return@flatMap emptyList<PluginToolSpec>()
+            val dir = pluginDir(record.id) ?: return@flatMap emptyList<PluginToolSpec>()
+            m.tools.map { tool ->
+                PluginToolSpec(
+                    name = "plugin_${record.id.replace('.', '_')}_${tool.name}",
+                    description = tool.description,
+                    scriptPath = tool.script ?: "",
+                    scriptDir = dir,
+                    inputSchema = tool.inputSchema ?: JsonObject(emptyMap()),
+                    timeoutSec = tool.timeoutSec,
+                    risk = tool.risk.toRisk(),
+                )
+            }.distinctBy { it.name }
+        }
 
     /** 重新扫目录对账;启动时和安装后调用。 */
     fun reload() = synchronized(lock) {
@@ -112,10 +130,10 @@ class PluginRegistry(
     }
 
     /** 安装器成功把目录换入后登记;同 id 升级保留原来的启用状态和安装时间。 */
-    fun install(record: PluginRecord) = synchronized(lock) {
+    fun install(record: PluginRecord, enableAllowed: Boolean = true) = synchronized(lock) {
         val old = _plugins.value.firstOrNull { it.id == record.id }
         val merged = record.copy(
-            enabled = old?.enabled ?: true,
+            enabled = enableAllowed && (old?.enabled ?: true),
             installedAt = old?.installedAt ?: record.installedAt,
         )
         val next = (_plugins.value.filter { it.id != merged.id } + merged).sortedBy { it.name.lowercase() }

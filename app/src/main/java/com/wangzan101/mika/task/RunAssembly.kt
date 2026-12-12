@@ -131,8 +131,9 @@ internal class RunMemory(
     val mistakePromptText: String? = null,
     val reusedTaskMemoryText: String? = null,
     val genericStartupMemory: String? = null,
+    val pluginLauncher: com.wangzan101.mika.plugin.VerifiedPluginLauncher? = null,
 )
 
 internal class RunPrompt(val userScreens: UserScreenSource, val basePrompt: String, val personaLabel: String?, val runSpec: RunSpec)
 
-internal class RunTools(val runApproval: RunApproval, val promptHook: com.wangzan101.mika.plugin.PluginPromptHook, val tools: ToolDispatcher)
+internal class RunTools(val runApproval: RunApproval, val promptHook: com.wangzan101.mika.plugin.PluginPromptHook?, val tools: ToolDispatcher)

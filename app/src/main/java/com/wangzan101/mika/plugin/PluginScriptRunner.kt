@@ -22,12 +22,25 @@ import java.util.concurrent.atomic.AtomicBoolean
  * mikarun owns the process group and acts as a subreaper. Never fall back to
  * direct sh: losing the immediate shell is not a descendant-exit receipt.
  */
-class PluginScriptRunner(
+class PluginScriptRunner internal constructor(
     private val shell: String = "/system/bin/sh",
-    private val envProvider: () -> Map<String, String> = { emptyMap() },
-    private val launcher: File? = null,
+    private val envProvider: () -> Map<String, String>? = { emptyMap() },
+    private val launcher: VerifiedPluginLauncher? = null,
     private val stopped: () -> Boolean = { false },
 ) : ScriptRunner, AutoCloseable {
+    // Only mikarun --plugin-reap-v1 emits these after observing both its
+    // direct child and ECHILD. No child status, signal number or script text
+    // is itself a receipt. Clean shutdown is distinct from business success.
+    private enum class ReapReceipt(val wire: Int) {
+        OK(81), ERROR(82), STOPPED(83), TIMEOUT(84), UNCERTAIN(85);
+        companion object {
+            fun read(process: Process): ReapReceipt? {
+                val status = process.exitValue()
+                return entries.singleOrNull { it.wire == status }
+            }
+        }
+    }
+
     private val closed = AtomicBoolean()
     private val unknown = AtomicBoolean()
     private val jobs = ConcurrentHashMap.newKeySet<Job>()
@@ -35,6 +48,11 @@ class PluginScriptRunner(
     // A failed cleanup is sticky for the whole run. Do not advertise "stopped"
     // merely because the caller cancelled or the direct child exited.
     val terminationUnverified get() = unknown.get() || jobs.isNotEmpty()
+
+    internal suspend fun canTransform(): Boolean {
+        checkRunning()
+        return launcher?.currentFile() != null
+    }
 
     override fun close() {
         closed.set(true)
@@ -54,19 +72,34 @@ class PluginScriptRunner(
         jobs.add(owner)
         try {
             checkRunning()
-            val supervisor = launcher?.takeIf { it.isFile && it.canExecute() }
+            val supervisor = launcher?.currentFile()
             if (supervisor == null || shell != "/system/bin/sh" || timeoutMs !in 1L..3_600_000L) {
                 return@withContext ScriptResult(-1, "", "Plugin supervisor unavailable", false)
             }
             val command = mutableListOf(
-                supervisor.absolutePath, "--require-owned-lifetime", "--timeout", ((timeoutMs + 999) / 1000).toString(),
+                supervisor.absolutePath, "--require-owned-lifetime", "--plugin-reap-v1",
+                "--timeout", ((timeoutMs + 999) / 1000).toString(),
                 "--net", "off", "--", shell, script.absolutePath,
             )
             args?.let { command.add(it.absolutePath) }
+            val settings = envProvider()
+                ?: return@withContext ScriptResult(-1, "", "Plugin settings unavailable", false)
             val builder = ProcessBuilder(command)
             builder.environment().apply {
-                putAll(envProvider())
-                putAll(env)
+                if (script.parentFile?.parentFile?.name == TRANSLATE_PLUGIN) {
+                    if (keys.any(::retiredTranslateSetting) || settings.keys.any(::retiredTranslateSetting) ||
+                        env.keys.any(::retiredTranslateSetting) || launcher?.supportsOfflineSegments() != true ||
+                        !offlineTranslationScript(script)) {
+                        return@withContext ScriptResult(-1, "", "Offline segments unavailable", false)
+                    }
+                    clear()
+                    put("PATH", "/system/bin")
+                    settings["MIKA_TRANSLATE_TARGET"]?.let { put("MIKA_TRANSLATE_TARGET", it) }
+                } else {
+                    keys.filter(::retiredTranslateSetting).forEach { remove(it) }
+                    putAll(settings.filterKeys { !retiredTranslateSetting(it) })
+                    putAll(env.filterKeys { !retiredTranslateSetting(it) })
+                }
                 keys.filter { it.startsWith("LD_") || it in setOf("ENV", "BASH_ENV", "SHELLOPTS") }
                     .forEach { remove(it) }
                 args?.let { put("MIKA_ARGS_FILE", it.absolutePath) }
@@ -88,7 +121,7 @@ class PluginScriptRunner(
                     // could strand its descendants or lose the reap verdict.
                     val reaped = runCatching {
                         if (process.isAlive) process.destroy()
-                        process.waitFor(14, TimeUnit.SECONDS) && process.exitValue() in 0..124
+                        process.waitFor(14, TimeUnit.SECONDS) && ReapReceipt.read(process) != null
                     }.getOrDefault(false)
                     if (!reaped) unknown.set(true)
                     runCatching { process.inputStream.close() }
@@ -123,8 +156,12 @@ class PluginScriptRunner(
             }
             val finished = runInterruptible { process.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }
             if (!finished) return uncertain(timedOut = true)
-            val code = process.exitValue()
-            if (code !in 0..123) return uncertain(timedOut = code == 124)
+            val code = when (ReapReceipt.read(process)) {
+                ReapReceipt.OK -> 0
+                ReapReceipt.ERROR -> 1
+                ReapReceipt.TIMEOUT -> return uncertain(timedOut = true)
+                ReapReceipt.STOPPED, ReapReceipt.UNCERTAIN, null -> return uncertain()
+            }
             val result = runInterruptible {
                 input.get(2, TimeUnit.SECONDS)
                 ScriptResult(code, out.get(2, TimeUnit.SECONDS), err.get(2, TimeUnit.SECONDS), false)

@@ -39,4 +39,7 @@
     <string name="plugins_rules">Prompt rules</string>
     <string name="plugins_rules_view">View</string>
     <string name="plugins_rules_restore">Restore default</string>
+    <string name="plugin_retired_setting">Translation endpoint retired. Remove this setting. Do not enter credentials.</string>
+    <string name="plugin_translation_unavailable">Offline segmentation only. Requires the offline plug-in, supported launcher and system utilities. Remove any legacy endpoint settings.</string>
+    <string name="plugin_supervisor_unavailable">Scripts and prompt hooks unavailable: verified arm64 supervisor required (Android 11 or newer).</string>
 </resources>

@@ -37,4 +37,7 @@
     <string name="plugins_rules">提示词规则</string>
     <string name="plugins_rules_view">查看</string>
     <string name="plugins_rules_restore">还原默认</string>
+    <string name="plugin_retired_setting">翻译端点已停用。请删除此项，不要填写凭据。</string>
+    <string name="plugin_translation_unavailable">仅支持离线分段。请使用离线版插件并删除旧端点配置；还需要可验证的启动器和系统工具。</string>
+    <string name="plugin_supervisor_unavailable">当前无法使用脚本与提示词钩子：需 Android 11 以上且通过校验的 arm64 启动器。</string>
 </resources>

@@ -1,7 +1,6 @@
 package com.wangzan101.mika.plugin
 
 import kotlinx.coroutines.CancellationException
-import com.wangzan101.mika.core.tool.Risk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -41,7 +40,7 @@ class PluginScriptRunnerTest {
         assertTrue(hook.exceptionOrNull() is CancellationException)
     }
 
-    @Test fun toolSpecsMapEnabledPluginTools() {
+    @Test fun enabledPluginDoesNotAdvertiseToolsWithoutVerifiedSupervisor() {
         val files = tmp.newFolder("files")
         val dir = File(files, "plugins/com.mika.purge-lite")
         dir.mkdirs()
@@ -50,10 +49,7 @@ class PluginScriptRunnerTest {
         )
         val registry = PluginRegistry(files, CoroutineScope(Dispatchers.Unconfined), appVersion = "0.1.45")
         val specs = registry.toolSpecs()
-        assertEquals(listOf("plugin_com_mika_purge-lite_scan", "plugin_com_mika_purge-lite_patch"), specs.map { it.name })
-        assertEquals(Risk.Read, specs[0].risk)
-        assertEquals(Risk.Write, specs[1].risk)
-        assertEquals("scripts/scan.sh", specs[0].scriptPath)
+        assertTrue(specs.isEmpty())
     }
 
     @Test fun readCappedLimitsOutput() {

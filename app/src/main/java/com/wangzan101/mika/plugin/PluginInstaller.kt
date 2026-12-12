@@ -103,6 +103,9 @@ class PluginInstaller(
             }
 
             val m = manifest!!
+            if (m.id == TRANSLATE_PLUGIN && (m.version != OFFLINE_TRANSLATE_VERSION || !offlineTranslationBundle(staging))) {
+                throw PluginInstallException(PluginErrors.INVALID_MANIFEST, "Offline segmentation release required")
+            }
             for (s in m.skills) {
                 if (!File(staging, "${s.path}/SKILL.md").isFile) {
                     throw PluginInstallException(PluginErrors.INVALID_MANIFEST, "skill ${s.name} has no SKILL.md")

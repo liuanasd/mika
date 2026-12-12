@@ -2,6 +2,7 @@ package com.wangzan101.mika.settings
 
 import android.content.Context
 import com.wangzan101.mika.core.workspace.AtomicFiles
+import com.wangzan101.mika.plugin.retiredTranslateSetting
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,8 +15,7 @@ import kotlinx.serialization.json.put
 import java.io.File
 
 /**
- * 设置 › 环境变量:名字=值 的键值对,插件脚本和提示词钩子跑起来时经它拿到(如 `MIKA_TRANSLATE_BASE/KEY/MODEL`)。
- * 值可能含密钥,但按「功能前置、安全后置」暂存明文;加密留作后置项。
+ * 仅保存非敏感的插件设置。旧翻译端点配置只允许删除，禁止再写或传给脚本。
  */
 class EnvVarStore(private val dir: File) {
     private val file = File(dir, FILE)
@@ -33,8 +33,18 @@ class EnvVarStore(private val dir: File) {
         return m
     }
 
+    /** Never interpret unreadable settings as permission to execute defaults. */
+    @Synchronized internal fun pluginEnvironment(): Map<String, String>? = runCatching {
+        if (file.exists()) {
+            check(file.isFile && file.length() <= 128 * 1024L)
+            val obj = Json.parseToJsonElement(file.readText()) as JsonObject
+            obj.mapValues { (_, value) -> (value as JsonPrimitive).also { check(it.isString) }.content }
+        } else emptyMap()
+    }.getOrNull()
+
     /** 存下 [k]=[v];[v] 为空等于删掉这一条。 */
     fun set(k: String, v: String) {
+        require(v.isEmpty() || !retiredTranslateSetting(k)) { "Translation endpoints are retired" }
         synchronized(this) {
             val next = all().toMutableMap()
             if (v.isEmpty()) next.remove(k) else next[k] = v
@@ -63,7 +73,7 @@ class EnvVarStore(private val dir: File) {
     private fun write(m: Map<String, String>) {
         dir.mkdirs()
         val obj = buildJsonObject { m.forEach { (k, v) -> put(k, v) } }
-        AtomicFiles.write(file, obj.toString(), durable = false)
+        check(AtomicFiles.write(file, obj.toString(), durable = false)) { "Could not save plugin settings" }
         cached = m
         _changes.value = m
     }

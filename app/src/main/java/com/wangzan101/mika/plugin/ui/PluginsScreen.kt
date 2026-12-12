@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -29,6 +30,8 @@ import com.wangzan101.mika.plugin.PluginManifest
 import com.wangzan101.mika.plugin.PluginRecord
 import com.wangzan101.mika.plugin.PluginRegistry
 import com.wangzan101.mika.plugin.disclosure
+import com.wangzan101.mika.plugin.TRANSLATE_PLUGIN
+import com.wangzan101.mika.plugin.VerifiedPluginLauncher
 import com.wangzan101.mika.ui.components.FooterNote
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.GroupLabel
@@ -48,12 +51,20 @@ import java.io.File
 fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
     val plugins by registry.plugins.collectAsState()
     val context = LocalContext.current
+    val available by produceState<Set<PluginRecord>>(emptySet(), plugins, context) {
+        value = emptySet()
+        if (plugins.isNotEmpty()) value = withContext(Dispatchers.IO) {
+            val supervisor = VerifiedPluginLauncher.resolve(context)
+            plugins.filter { registry.available(it, supervisor) }.toSet()
+        }
+    }
     val scope = rememberCoroutineScope()
     val installer = remember { PluginInstaller(context.filesDir) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var installing by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<Throwable?>(null) }
     var pendingDisclosure by remember { mutableStateOf<PluginDisclosure?>(null) }
+    var unavailableInstall by remember { mutableStateOf<PluginRecord?>(null) }
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -63,8 +74,13 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
                 installer.install(uri, context.contentResolver)
             }
             result.onSuccess { record ->
-                registry.install(record)
-                registry.manifest(record.id)?.disclosure()?.let { d ->
+                val supported = withContext(Dispatchers.IO) {
+                    registry.available(record, VerifiedPluginLauncher.resolve(context))
+                }
+                registry.install(record, enableAllowed = supported)
+                if (!supported) {
+                    unavailableInstall = record
+                } else registry.manifest(record.id)?.disclosure()?.let { d ->
                     if (d.tools.isNotEmpty() || d.rewritesPrompt) pendingDisclosure = d
                 }
             }.onFailure { failure = it }
@@ -78,6 +94,7 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
         PluginDetail(
             record = selected,
             registry = registry,
+            available = selected in available,
             onBack = { selectedId = null },
             onRemoved = { selectedId = null },
         )
@@ -100,12 +117,13 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
                         ListRow(
                             MikaIcons.Spark,
                             record.name,
-                            subtitle = "${stringResource(R.string.plugins_version, record.version)} · " +
+                            subtitle = if (record !in available) unavailableText(record)
+                                else "${stringResource(R.string.plugins_version, record.version)} · " +
                                 trPlural(R.plurals.plugins_skill_count, record.skillNames.size),
                             first = i == 0,
                             onClick = { selectedId = record.id },
                         ) {
-                            MikaSwitch(record.enabled, null)
+                            MikaSwitch(record.enabled && record in available, null, enabled = record in available)
                             RowChevron()
                         }
                     }
@@ -120,6 +138,15 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
             title = { Text(stringResource(R.string.plugins_title)) },
             text = { Text(installErrorText(e)) },
             confirmButton = { TextButton({ failure = null }) { Text(stringResource(R.string.done)) } },
+        )
+    }
+
+    unavailableInstall?.let { record ->
+        AlertDialog(
+            onDismissRequest = { unavailableInstall = null },
+            title = { Text(stringResource(R.string.plugins_disclosure_title)) },
+            text = { Text(unavailableText(record) + "\n\n" + stringResource(R.string.plugins_disclosure_reads)) },
+            confirmButton = { TextButton({ unavailableInstall = null }) { Text(stringResource(R.string.done)) } },
         )
     }
 
@@ -142,24 +169,29 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
 }
 
 @Composable
-private fun PluginDetail(record: PluginRecord, registry: PluginRegistry, onBack: () -> Unit, onRemoved: () -> Unit) {
+private fun unavailableText(record: PluginRecord) = stringResource(
+    if (record.id == TRANSLATE_PLUGIN) R.string.plugin_translation_unavailable else R.string.plugin_supervisor_unavailable
+)
+
+@Composable
+private fun PluginDetail(record: PluginRecord, registry: PluginRegistry, available: Boolean, onBack: () -> Unit, onRemoved: () -> Unit) {
     val scope = rememberCoroutineScope()
     var confirmUninstall by remember { mutableStateOf(false) }
     var viewingRules by remember { mutableStateOf(false) }
     val manifest = remember(record.id) { registry.manifest(record.id) }
-    val hasRules = manifest?.promptTransform != null
+    val hasRules = available && manifest?.promptTransform != null
     PageScaffold(record.name, onBack) {
         GroupCard {
             ListRow(
                 null,
                 stringResource(R.string.plugins_version, record.version),
-                subtitle = record.description?.takeIf { it.isNotBlank() },
+                subtitle = if (available) record.description?.takeIf { it.isNotBlank() } else unavailableText(record),
                 first = true,
             )
             ListRow(null, stringResource(R.string.plugins_enabled)) {
-                MikaSwitch(record.enabled, { on ->
+                MikaSwitch(record.enabled && available, { on ->
                     scope.launch(Dispatchers.IO) { registry.setEnabled(record.id, on) }
-                }, Modifier.testTag("plugin-enabled"))
+                }, Modifier.testTag("plugin-enabled"), enabled = available)
             }
             ListRow(
                 null,
@@ -170,7 +202,7 @@ private fun PluginDetail(record: PluginRecord, registry: PluginRegistry, onBack:
         }
         GroupLabel(stringResource(R.string.plugins_skills))
         GroupCard {
-            if (record.skillNames.isEmpty()) {
+            if (!available || record.skillNames.isEmpty()) {
                 ListRow(null, stringResource(R.string.plugins_no_skills), first = true)
             } else {
                 record.skillNames.forEachIndexed { i, name ->

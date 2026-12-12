@@ -18,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.settings.EnvVarStore
+import com.wangzan101.mika.plugin.retiredTranslateSetting
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.ListRow
 import com.wangzan101.mika.ui.components.MikaDialog
@@ -25,7 +26,7 @@ import com.wangzan101.mika.ui.components.PageScaffold
 import com.wangzan101.mika.ui.components.RowChevron
 import com.wangzan101.mika.ui.theme.MikaTheme
 
-/** 设置 › 环境变量:插件脚本(如 translate)读的名字=值键值对;增删改,空值即删除。 */
+/** 设置 › 环境变量:非敏感的脚本设置;增删改,空值即删除。 */
 @Composable
 fun EnvVarSettingsScreen(store: EnvVarStore, onBack: () -> Unit) {
     val vars by store.changes.collectAsState(initial = store.all())
@@ -40,7 +41,8 @@ fun EnvVarSettingsScreen(store: EnvVarStore, onBack: () -> Unit) {
         } else {
             GroupCard {
                 vars.entries.forEachIndexed { i, (k, v) ->
-                    ListRow(null, k, v, first = i == 0) {
+                    val display = if (retiredTranslateSetting(k)) stringResource(R.string.plugin_retired_setting) else v
+                    ListRow(null, k, display, first = i == 0) {
                         Text(
                             "✕",
                             Modifier.clickable { store.remove(k) }.padding(horizontal = 12.dp, vertical = 4.dp),
@@ -67,7 +69,9 @@ fun EnvVarSettingsScreen(store: EnvVarStore, onBack: () -> Unit) {
                         label = { Text(stringResource(R.string.env_vars_name)) },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    MikaTextField(
+                    if (retiredTranslateSetting(name)) {
+                        Text(stringResource(R.string.plugin_retired_setting), color = MikaTheme.colors.bad)
+                    } else MikaTextField(
                         value = value, onValueChange = { value = it }, singleLine = true,
                         label = { Text(stringResource(R.string.env_vars_value)) },
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -75,7 +79,9 @@ fun EnvVarSettingsScreen(store: EnvVarStore, onBack: () -> Unit) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { if (name.isNotBlank()) { store.set(name.trim(), value); adding = false } }) {
+                TextButton(enabled = name.isNotBlank() && !retiredTranslateSetting(name), onClick = {
+                    if (!retiredTranslateSetting(name)) { store.set(name.trim(), value); adding = false }
+                }) {
                     Text(stringResource(R.string.env_vars_add))
                 }
             },
