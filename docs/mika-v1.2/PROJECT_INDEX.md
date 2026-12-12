@@ -23,6 +23,7 @@
 | B03 | [SAFETY_POLICY_V1](SAFETY_POLICY_V1.md)、[LEGACY_ENTRY_HARDENING](LEGACY_ENTRY_HARDENING.md)、[LEGACY_CREDENTIAL_CLEANUP](LEGACY_CREDENTIAL_CLEANUP.md)、[NATIVE_BINDING_B033A](NATIVE_BINDING_B033A.md)、[PROMPT_TRUST_B033B](PROMPT_TRUST_B033B.md) |
 | B14 | [MODEL_GATEWAY_REQUIREMENTS](MODEL_GATEWAY_REQUIREMENTS.md)，仅需求输入；另见 [能力投影候选](B14_CAPABILITY_PROJECTION.md)，未接运行时 |
 ## 4. 当前检查点
+- **批次 04 源码候选**：[Relay 取消回执](P0_RELAY_CANCEL_RECEIPT.md)只证明云端取消；Android 账本适配器只会拒绝，未接入派发。仍缺可信会话/租约、设备停机回执与独立验真宿主。
 - **M1 开发中。** [批次 02](VNEXT_PARALLEL_BATCH_02.md) 已合并至 [952f667](https://github.com/liuanasd/mika/commit/952f66710f2cde4e5e7e1b6271db5a9c2e0c5a4a)。运行中撤权、租户回执读取和旧轨迹准入已局部收紧；不是整个 M1 完成，也不是功能验收。
 - **批次 03 源码候选**：[详情](VNEXT_PARALLEL_BATCH_03.md)。终态回执绑定及去重已修改；本地动作账本尚未接入 Android 派发。
 - [批次 01](VNEXT_PARALLEL_BATCH_01.md)、[v1 领取投影](P0_LEGACY_CLAIM_PROJECTION.md) 和下列审计均是前序依据，不是新的起点。

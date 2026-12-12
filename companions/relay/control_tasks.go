@@ -386,6 +386,92 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 	}{task, goal, clientFacingContract(contract)})
 }
 
+// The v1 cancel endpoint can establish only a Relay task disposition.
+// A device credential is not proof of a native stop fence, a human Stop tap,
+// or the outcome of an action already handed to Android. In particular this
+// projection is never a v2 COMMAND_ACK or permission to retry an action.
+type legacyStopReceipt struct {
+	Scope           string `json:"scope"`
+	DeviceFence     string `json:"device_fence"`
+	InFlightOutcome string `json:"in_flight_outcome"`
+}
+
+func legacyStopFor(status string) *legacyStopReceipt {
+	if status != stateCancelled {
+		return nil
+	}
+	return &legacyStopReceipt{Scope: "RELAY_TASK_ONLY", DeviceFence: "UNVERIFIED", InFlightOutcome: "UNKNOWN"}
+}
+
+func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, identity controlIdentity, taskID string) {
+	if !hasControlDeviceBindingHeaders(r, identity) {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
+	ctx := r.Context()
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	defer tx.Rollback()
+	bound, err := liveControlDeviceBinding(ctx, tx, r, identity)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if !bound {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
+	var current, workflowID string
+	err = tx.QueryRowContext(ctx, `SELECT status,workflow_id FROM control_tasks
+		WHERE id=? AND device_id=? AND tenant_id=?`, taskID, identity.id, identity.tenant).Scan(&current, &workflowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+		return
+	}
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if workflowID == generalID && !checkGenericAccess(identity) {
+		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
+		return
+	}
+	switch current {
+	case stateCancelled:
+		// Same-scope retry: preserve the original terminal time and provenance.
+	case stateQueued, stateRunning, stateHuman:
+		result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source='authenticated_device_state',terminal_at=?
+			WHERE id=? AND device_id=? AND tenant_id=? AND status=?`,
+			stateCancelled, c.now().Unix(), taskID, identity.id, identity.tenant, current)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		if n != 1 {
+			controlError(w, http.StatusConflict, "TASK_ALREADY_TERMINAL")
+			return
+		}
+	default:
+		controlError(w, http.StatusConflict, "TASK_ALREADY_TERMINAL")
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		controlStorageError(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task_id": taskID, "status": stateCancelled, "stop_receipt": legacyStopFor(stateCancelled),
+	})
+}
+
 func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
 	var input struct {
 		TaskID     string            `json:"task_id"`
@@ -408,6 +494,10 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	}
 	ctx := r.Context()
 	_, _ = circuitBreakExpiredHolds(ctx, c.store.db, c.now())
+	if input.Status == stateCancelled {
+		c.cancelLegacyTask(w, r, identity, input.TaskID)
+		return
+	}
 	var owner, cur, workflowID string
 	if err := c.store.db.QueryRowContext(ctx, `SELECT device_id,status,workflow_id FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?`, input.TaskID, identity.id, identity.tenant).Scan(&owner, &cur, &workflowID); err != nil {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
@@ -419,22 +509,6 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	}
 	if owner == identity.id && workflowID == generalID && !checkGenericAccess(identity) {
 		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
-		return
-	}
-	if owner == identity.id && input.Status == stateCancelled {
-		// Compare-and-swap: cancellation cannot overwrite a verified receipt, and a late terminal report cannot reopen it.
-		// The device credential identifies the ingress, not a person tapping Stop.
-		result, err := c.store.db.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source='authenticated_device_state',terminal_at=?
-			WHERE id=? AND device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, stateCancelled, c.now().Unix(), input.TaskID, identity.id, identity.tenant)
-		if err != nil {
-			controlStorageError(w)
-			return
-		}
-		if n, _ := result.RowsAffected(); n != 1 && cur != stateCancelled {
-			controlError(w, http.StatusConflict, "TASK_ALREADY_TERMINAL")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"task_id": input.TaskID, "status": stateCancelled})
 		return
 	}
 	if owner != identity.id || (cur != stateRunning && cur != stateHuman) {
@@ -618,5 +692,6 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		controlTask
 		Summary     string             `json:"summary,omitempty"`
 		GuardEvents []deviceGuardEvent `json:"guard_events,omitempty"`
-	}{task, summary, events})
+		StopReceipt *legacyStopReceipt `json:"stop_receipt,omitempty"`
+	}{task, summary, events, legacyStopFor(task.Status)})
 }
