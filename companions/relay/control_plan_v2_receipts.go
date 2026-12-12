@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 )
@@ -85,19 +84,40 @@ func (run *planV2Run) audit(ctx context.Context, tx *sql.Tx, source, event, code
 	return a, err
 }
 
-func planV2Reason(r *planV2Receipt) string {
-	if slices.Contains([]string{"EXPLICIT_FORBID", "DEVICE_GUARD", "NATIVE_HOLD", "SENSITIVE_ACTION", "SENSITIVE_PAGE",
-		"FORBIDDEN_ACTION", "USER_FORBID", "FINANCIAL", "PRIVACY", "CAPTCHA", "RISK_CONTROL", "AUTHENTICATION", "HUMAN_REQUIRED",
-		"PROTECTED_ACTION", "SCOPE_CHANGED", "TARGET_CHANGED", "PAGE_CHANGED", "UNSAFE_TARGET", "UNAUTHORIZED_EFFECT",
-		"USER_PROHIBITION", "PROTECTED_TARGET", "FINANCIAL_ACTION", "EFFECT_OUTSIDE_GOAL",
-		"UNVERIFIED_EFFECT", "WINDOW_UNCERTAIN", "WINDOW_OVERLAY", "PROTECTED_SCREEN", "APP_OUTSIDE_GOAL", "STOP_PRIVATE_SURFACE",
-		"FINANCIAL_BLOCK", "ACCOUNT_BLOCK", "USER_RESTRICTION", "EXPLICIT_PROHIBITION"}, r.Reason) {
-		return r.Reason
+// The signed-in device reports a code, not a fact the Relay observed.
+// Only literals owned by this server reach the trace, feedback or guard audit;
+// an unrecognized/missing value is never misattributed to a specific guard.
+func planV2Reason(r *planV2Receipt) (code, provenance string) {
+	var allowed []string
+	switch r.Result {
+	case "NO_CHANGE":
+		allowed = []string{"LAUNCH_DENIED", "LAUNCH_TIMEOUT", "NO_EFFECT", "PAGE_CHANGED", "DEVICE_GUARD", "NOT_ISSUED"}
+	case "HELD", "REJECTED", "FAILED", "UNKNOWN":
+		allowed = []string{
+			"EXPLICIT_FORBID", "DEVICE_GUARD", "NATIVE_HOLD", "SENSITIVE_ACTION", "SENSITIVE_PAGE",
+			"FORBIDDEN_ACTION", "USER_FORBID", "FINANCIAL", "PRIVACY", "CAPTCHA", "RISK_CONTROL", "AUTHENTICATION", "HUMAN_REQUIRED",
+			"PROTECTED_ACTION", "SCOPE_CHANGED", "TARGET_CHANGED", "PAGE_CHANGED", "UNSAFE_TARGET", "UNAUTHORIZED_EFFECT",
+			"USER_PROHIBITION", "PROTECTED_TARGET", "FINANCIAL_ACTION", "EFFECT_OUTSIDE_GOAL",
+			"UNVERIFIED_EFFECT", "WINDOW_UNCERTAIN", "WINDOW_OVERLAY", "PROTECTED_SCREEN", "APP_OUTSIDE_GOAL", "STOP_PRIVATE_SURFACE",
+			"FINANCIAL_BLOCK", "ACCOUNT_BLOCK", "USER_RESTRICTION", "EXPLICIT_PROHIBITION",
+			"DUPLICATE_EFFECT", "INPUT_UNKNOWN", "RESULT_UNKNOWN", "NATIVE_NOT_ACKNOWLEDGED", "TOGGLE_NOT_OBSERVED",
+			"EFFECT_NOT_OBSERVED", "UNSTABLE_SCREEN", "NO_SAFE_SURFACE", "SCREEN_CHANGED", "STALE_FRAME", "EXPIRED_FRAME",
+			"WINDOW_TRANSITION", "NO_ACTION_SUPPORT", "NO_WINDOW", "NO_PACKAGE", "APP_CHANGED", "APP_NOT_REQUESTED",
+			"APP_UNAVAILABLE", "APP_IDENTITY_UNKNOWN", "SESSION_CHANGED", "STALE_TASK", "UNKNOWN_TARGET", "STALE_ENTRY",
+			"EVIDENCE_MISSING", "NO_PATH", "UNSUPPORTED", "PLAN_INTERRUPTED",
+		}
+	default:
+		return "", ""
 	}
-	if r.Result == "HELD" {
-		return "NATIVE_HOLD"
+	for _, name := range allowed {
+		if r.Reason == name {
+			return name, "device_reported"
+		}
 	}
-	return "DEVICE_GUARD"
+	if r.Reason == "" {
+		return "REASON_MISSING", "relay_fallback"
+	}
+	return "REASON_UNRECOGNIZED", "relay_fallback"
 }
 
 func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2Run, state, code, source string, event *planV2Audit) error {
@@ -151,8 +171,19 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 				return e
 			}
 		}
-		report, _ := json.Marshal(map[string]any{"task_id": t.TaskID, "status": state, "package_name": t.AppPackage,
-			"target_app_version": t.AppVersion, "error_code": code, "guard_events": events, "steps": run.Step, "confirmed": t.Confirmed})
+		feedback := map[string]any{"task_id": t.TaskID, "status": state, "package_name": t.AppPackage,
+			"target_app_version": t.AppVersion, "error_code": code, "guard_events": events, "steps": run.Step, "confirmed": t.Confirmed}
+		if n := len(t.Steps); n > 0 {
+			last := t.Steps[n-1]
+			if last.Number == run.Step && last.ReasonSource != "" {
+				// This describes the associated native step, not necessarily the
+				// final Relay outcome (for example a hold followed by cancellation).
+				feedback["step_result"] = last.Result
+				feedback["step_reason"] = last.Reason
+				feedback["step_reason_source"] = last.ReasonSource
+			}
+		}
+		report, _ := json.Marshal(feedback)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO control_feedback(task_id,status,package_name,target_app_version,error_code,report,stored_at,worker_status)
    VALUES(?,?,?,?,?,?,?,'v2_recorded')`, t.TaskID, state, t.AppPackage, t.AppVersion, code, string(report), now.Unix()); err != nil {
 			return err
@@ -164,6 +195,7 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 
 func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2Input, run *planV2Run) error {
 	r := in.Receipt
+	reason, reasonSource := planV2Reason(r)
 	p := run.Pending
 	t := &run.Trace
 	state, code := stateRunning, ""
@@ -206,7 +238,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 				kind = stateHuman
 			}
 			var err error
-			event, err = run.audit(ctx, tx, "device_feedback", kind, planV2Reason(r))
+			event, err = run.audit(ctx, tx, "device_feedback", kind, reason)
 			if err != nil {
 				return err
 			}
@@ -249,20 +281,12 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	// An unconfirmed launch or navigation cannot be a successful result,
 	// but neither is it an unresolved native write. A missing receipt after
 	// one-shot preflight of a tap/edit is different: never blindly repeat it.
-	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text")) {
+	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text") || (r.Result == "NO_CHANGE" && reason == "NOT_ISSUED")) {
 		state, code = stateFailed, "NATIVE_RECEIPT_MISSING"
 		t.Unresolved--
 	}
-	var reason string
-	if r.Result == "NO_CHANGE" {
-		switch r.Reason {
-		case "LAUNCH_DENIED", "LAUNCH_TIMEOUT", "NO_EFFECT", "PAGE_CHANGED", "DEVICE_GUARD":
-			reason = r.Reason
-		default:
-			reason = "NO_EFFECT"
-		}
-	}
 	t.Steps = append(t.Steps, planV2TraceStep{
+		ReasonSource:        reasonSource,
 		Reason:              reason,
 		ExternalSeedRelease: p.ExternalSeedRelease,
 		Number:              run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,

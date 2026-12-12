@@ -130,6 +130,7 @@ type planV2Trace struct {
 	Metrics                                                     *planV2Metrics `json:",omitempty"`
 }
 type planV2TraceStep struct {
+	ReasonSource                                                                         string `json:",omitempty"`
 	Reason                                                                               string `json:",omitempty"`
 	Number                                                                               int
 	ActionType, AppPackage, BeforeAnchor, PageAnchor, TargetResource, Result, EvidenceID string

@@ -114,7 +114,9 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, hint string) planV2Con
 		ValidRefs: make(map[string][]string),
 		Older:     make(map[string]int),
 	}
-	if t.Unchanged {
+	if n := len(t.Steps); n > 0 && t.Steps[n-1].Result == "NO_CHANGE" && t.Steps[n-1].Reason == "NOT_ISSUED" {
+		data.Notice = "The last action was not handed to Android. Re-evaluate the fresh screen; never reuse a previous target reference."
+	} else if t.Unchanged {
 		data.Notice = "No material UI change. Reassess the visible state, wait for a slow launch, scroll or try another path. Do not repeat a possibly committed write."
 	}
 	if hint != "" && planV2Public(hint, 800) {

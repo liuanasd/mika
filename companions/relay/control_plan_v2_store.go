@@ -261,6 +261,26 @@ func savePlanV2(ctx context.Context, tx *sql.Tx, run *planV2Run) error {
 		string(trace), string(pending), run.Trace.State, min(run.Step, 15), planV2ExtendedStep(run.Step), run.Trace.TaskID, run.Trace.TaskID, run.Trace.State))
 }
 
+// A ticket may be spent during a successful preflight but never handed
+// to Android if the live window changed. It can only be retired; any next
+// proposal needs a fresh frame, a new decision, a new ID and its own preflight.
+// An applied, rejected, or uncertain edit is never retried by this path.
+func (p planV2Pending) acceptsNoChange(r *planV2Receipt) bool {
+	if !p.Checked {
+		return false
+	}
+	switch r.Reason {
+	case "NOT_ISSUED":
+		return p.Action == "tap" || p.Action == "input_text"
+	case "LAUNCH_DENIED", "LAUNCH_TIMEOUT":
+		return p.Action == "open_app"
+	case "NO_EFFECT", "PAGE_CHANGED":
+		return slices.Contains([]string{"open_app", "tap", "scroll", "back"}, p.Action)
+	default:
+		return false
+	}
+}
+
 func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input) (planV2Run, error) {
 	var run planV2Run
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -306,8 +326,8 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		return run, nil
 	default:
 		if in.Step != run.Step+1 || in.Receipt == nil || in.Receipt.ActionID != run.Pending.ID ||
-			(in.Receipt.Result == "NO_CHANGE" && !slices.Contains([]string{"open_app", "tap", "scroll", "back"}, run.Pending.Action)) ||
-			((in.Receipt.Result == "APPLIED" || in.Receipt.Result == "NO_CHANGE") && run.Pending.requiresPreflight() && !run.Pending.Checked) ||
+			(in.Receipt.Result == "NO_CHANGE" && !run.Pending.acceptsNoChange(in.Receipt)) ||
+			(in.Receipt.Result == "APPLIED" && run.Pending.requiresPreflight() && !run.Pending.Checked) ||
 			run.Pending.Action == "" || (!in.negative() && c.planV2Scope(in) != scope) {
 			return run, errPlanV2Stale
 		}
