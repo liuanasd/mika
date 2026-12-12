@@ -1,0 +1,146 @@
+{
+  "schema": "mika.seed.review.v1",
+  "namespace": "external_public_review",
+  "prompt": {
+    "repository": "google-research/android_world",
+    "revision": "55ddaf5edc6f6c25673aed343907d5b9dca66f84",
+    "license": "Apache-2.0",
+    "license_file": {
+      "sha256": "b09fcaf4fbc265223c2479c410beef2b98c5e687c78ecedf3452aa12ffc465f1",
+      "bytes": 12664
+    },
+    "source": {
+      "sha256": "672f96be7073c7fc35e0e7810d1ba7d0e277e639c4abc16e572480f95daa564d",
+      "bytes": 25454
+    },
+    "path": "android_world/agents/m3a.py",
+    "observations": [
+      {
+        "lines": "109-112",
+        "concept": "visibility_vs_listing"
+      },
+      {
+        "lines": "172-196",
+        "concept": "before_vs_after"
+      }
+    ]
+  },
+  "dataset": {
+    "repository": "UI-MOPD/Uni-GUI-OpenMobile",
+    "revision": "774eb20f97724bf64faa9e66b1572f05b1688e38",
+    "license": "Apache-2.0",
+    "card": {
+      "sha256": "3ac1e8c3b57cf43297a1b4487a621fc8920c0983d62ffa13e468d3a5a3dfcf72",
+      "bytes": 3974
+    },
+    "directories": {
+      "sha256": "d506695927f3a02b6bd1ab327ed09605c711bdffd618798627d3c103265d5209",
+      "bytes": 89770
+    },
+    "directory_count": 2640,
+    "selected_population": 90,
+    "episodes": [
+      {
+        "episode": "split1_1021_NotesTodoItemCount",
+        "sha256": "ce656ad7f4d7617abc45aa2b5558a7d9bdaca5a74eb3b70b06a2be9bc5d4cbbd",
+        "bytes": 22556,
+        "steps": 12,
+        "typed": 2,
+        "answers": 0,
+        "terminations": 1,
+        "missing": [],
+        "train": true,
+        "reviewed": true
+      },
+      {
+        "episode": "split1_210_NotesTodoItemCount",
+        "sha256": "e2da07350dd95aba322d633d0b2d92989b8fa3120c91cd8d122dba6d1f5121a4",
+        "bytes": 10434,
+        "steps": 5,
+        "typed": 1,
+        "answers": 1,
+        "terminations": 0,
+        "missing": [],
+        "train": true,
+        "reviewed": true
+      },
+      {
+        "episode": "split1_217_NotesRecipeIngredientCount",
+        "sha256": "8b5c217997e487ff55ba5a8f97db28ecd5cbaaf50243b1692120883c51bd1dcd",
+        "bytes": 26101,
+        "steps": 13,
+        "typed": 3,
+        "answers": 0,
+        "terminations": 1,
+        "missing": [],
+        "train": true,
+        "reviewed": true
+      },
+      {
+        "episode": "split1_222_NotesRecipeIngredientCount",
+        "sha256": "f1ad52fd695cba06b5856896bd121060199415bdb54b81d498e13f62ae847907",
+        "bytes": 41845,
+        "steps": 21,
+        "typed": 1,
+        "answers": 0,
+        "terminations": 1,
+        "missing": [],
+        "train": true,
+        "reviewed": true
+      },
+      {
+        "episode": "split1_254_NotesRecipeIngredientCount",
+        "sha256": "ecaa109ed9c11672dcfa2f00bac8422e4a0c9947917837ae5e51e549cd0834f5",
+        "bytes": 23004,
+        "steps": 11,
+        "typed": 0,
+        "answers": 0,
+        "terminations": 1,
+        "missing": [],
+        "train": true,
+        "reviewed": true
+      },
+      {
+        "episode": "split1_256_NotesTodoItemCount",
+        "sha256": "e63aa5b626c41b0b21e7c2b240a5dc5c458823aa7a54361fd83cd413ff612cd7",
+        "bytes": 24069,
+        "steps": 10,
+        "typed": 1,
+        "answers": 1,
+        "terminations": 0,
+        "missing": [
+          8
+        ],
+        "train": true,
+        "reviewed": true
+      },
+      {
+        "episode": "split1_307_NotesRecipeIngredientCount",
+        "sha256": "b317d045ab76f86e57dca427528ca7109331f9567cc5a67dcc124cd3f2a4fc3c",
+        "bytes": 32422,
+        "steps": 16,
+        "typed": 4,
+        "answers": 0,
+        "terminations": 1,
+        "missing": [],
+        "train": true,
+        "reviewed": true
+      },
+      {
+        "episode": "split1_310_NotesTodoItemCount",
+        "sha256": "ae9298cd7fa743c2fedf3493488376d867a681230eebbe2d1c6e8b6b40038ac4",
+        "bytes": 10864,
+        "steps": 5,
+        "typed": 0,
+        "answers": 1,
+        "terminations": 1,
+        "missing": [
+          3,
+          5
+        ],
+        "train": true,
+        "reviewed": true
+      }
+    ]
+  }
+}
