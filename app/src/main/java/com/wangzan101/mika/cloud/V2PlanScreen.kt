@@ -114,7 +114,34 @@ internal class V2PlanScreen(
         var descendants = 0
         val labels = mutableListOf<String>()
         var switch: Row? = null
+        var radioCount = 0
+        var radioChild: Row? = null
+        val radio: Boolean get() = node.className?.toString()?.substringAfterLast('.') == "RadioButton"
     }
+
+    // Radios can lose isCheckable when an OEM redraws the theme. Bind selection only
+    // within a small, unambiguous option, not its multi-option group.
+    private fun radioRow(row: Row): Row? {
+        if (row.radio) return row
+        if (row.node.isEditable || row.node.isScrollable || (row.node.isCheckable && row.radioCount != 1)) return null
+        return sequenceOf(row).plus(generateSequence(row.parent) { it.parent }).take(4)
+            .takeWhile { it.parent != null && !it.node.isScrollable && !it.node.isEditable &&
+                !it.dangerous && it.radioCount <= 1 && it.descendants <= 4 }
+            .firstNotNullOfOrNull { it.radioChild?.takeIf { child -> !child.directlyBlocked } }
+    }
+
+    private fun radioLabel(radio: Row): String? =
+        generateSequence(radio.parent) { it.parent }.take(3)
+            .takeWhile { it.parent != null && !it.node.isScrollable && !it.node.isEditable &&
+                !it.dangerous && it.radioCount == 1 && it.descendants <= 4 }
+            .firstNotNullOfOrNull { it.labels.distinct().singleOrNull() }
+
+    private fun radioChecked(radio: Row): Boolean =
+        radio.node.isChecked || radio.node.isSelected ||
+            generateSequence(radio.parent) { it.parent }.take(3)
+                .takeWhile { it.parent != null && !it.node.isScrollable && !it.node.isEditable &&
+                    !it.dangerous && it.radioCount == 1 && it.descendants <= 4 }
+                .any { it.node.isSelected || (it.node.isCheckable && it.node.isChecked) }
 
     private fun window(): AccessibilityWindowInfo {
         checkLease()
@@ -204,6 +231,14 @@ internal class V2PlanScreen(
         if (direct != null) planRequire(PlanApplications.bind(app, pkg, direct.label) == direct,
             "APP_CHANGED", "目标应用的签名或版本已变化。")
         val entries = rows(root, pkg, win.id).filter { it.node.isVisibleToUser }
+        for (radio in entries.filter { it.radio }) {
+            generateSequence(radio.parent) { it.parent }.take(3)
+                .takeWhile { it.parent != null && !it.node.isEditable && !it.node.isScrollable }
+                .forEach { ancestor ->
+                    ancestor.radioCount++
+                    ancestor.radioChild = radio.takeIf { ancestor.radioCount == 1 }
+                }
+        }
         val digest = MessageDigest.getInstance("SHA-256")
         val display = service.resources.displayMetrics
         val scratch = ArrayList<UiElement>()
@@ -248,7 +283,7 @@ internal class V2PlanScreen(
             }
             if (blocked || name.length > 160 || !role.matches(className) || box.width() < 4 || box.height() < 4 ||
                 !Rect.intersects(box, Rect(0, 0, display.widthPixels, display.heightPixels + 256))) continue
-            val trusted = n.isEditable || n.isCheckable || n.isClickable || n.isScrollable || goal.contains(name, ignoreCase = true) ||
+            val trusted = row.radio || n.isEditable || n.isCheckable || n.isClickable || n.isScrollable || goal.contains(name, ignoreCase = true) ||
                 (projectedScalar.matches(name) && (stableId.containsMatchIn(resource) || name.length <= 24)) ||
                 row.parent?.node?.isClickable == true && name.length <= 32
             if (!trusted) continue
@@ -267,7 +302,7 @@ internal class V2PlanScreen(
         var budget = 0
         val ordered = entries.filter { it in names }.sortedByDescending {
             when {
-                it.node.isEditable || it.node.isCheckable -> 4
+                it.radio || it.node.isEditable || it.node.isCheckable -> 4
                 it.node.isScrollable -> 3
                 it.node.isClickable || it.parent?.node?.isClickable == true -> 2
                 else -> 1
@@ -289,12 +324,21 @@ internal class V2PlanScreen(
                 click?.node?.isCheckable == true -> click
                 else -> click?.switch
             }
+            val radio = radioRow(row)
+            val checked = radio?.let(::radioChecked) ?: toggle?.node?.isChecked ?:
+                n.isSelected.takeIf { cls == "ToggleButton" }
             val name = names.getValue(row).ifBlank {
-                if (toggle == null || editable || scrollable) "" else
-                    (click?.labels?.firstOrNull() ?: row.parent?.labels?.firstOrNull()).orEmpty().take(160)
+                when {
+                    editable || scrollable -> ""
+                    radio != null -> radioLabel(radio).orEmpty().take(160)
+                    toggle != null -> (click?.labels?.firstOrNull() ?: row.parent?.labels?.firstOrNull())
+                        .orEmpty().take(160)
+                    else -> ""
+                }
             }
             val hint = hints[row].orEmpty()
-            if (name.isBlank() && !editable && !scrollable && toggle == null) continue
+            if (name.isBlank() && !editable && !scrollable && toggle == null &&
+                !(radio === row && resource.isNotBlank())) continue
             val ref = "e" + (items.size + 1)
             val clickable = !editable && !scrollable && n.isEnabled && (click != null || n.isCheckable)
             val node = click?.node?.takeIf { clickable } ?: n
@@ -302,7 +346,7 @@ internal class V2PlanScreen(
                 node.contentDescription?.take(160), n.contentDescription?.take(160),
                 click?.labels?.joinToString(" ")).filterNotNull().joinToString(" ")
             val control = PlanControl(ref, resource, name, cls, clickable, editable, scrollable,
-                hint, toggle?.node?.isChecked ?: n.isSelected.takeIf { cls == "RadioButton" || cls == "ToggleButton" },
+                hint, checked,
                 searchField.containsMatchIn("$resource $name $hint"), row.path,
                 click?.dangerous == true, actionLabel)
             val cost = control.projected().toString().toByteArray().size + 1
