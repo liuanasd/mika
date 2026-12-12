@@ -24,7 +24,8 @@ import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
 
 /**
  * 与 VPS 本地守护进程 `aura-sandboxd` 及兼容云沙盒 API 通信的轻量 HTTP 客户端。
@@ -45,6 +46,29 @@ class DaemonHttpClient(
             proxy(Proxy.NO_PROXY)
         }
     }.build()
+
+    // No automatic request-body replay or credential-bearing redirects. In
+    // particular, a Retry-After response is not an authorization to rerun exec.
+    private val control = http.newBuilder()
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .authenticator(okhttp3.Authenticator.NONE)
+        .proxyAuthenticator(okhttp3.Authenticator.NONE)
+        .build()
+    private val urgent = control.newBuilder().callTimeout(4, TimeUnit.SECONDS).build()
+
+    private fun once(payload: String) = object : RequestBody() {
+        private val bytes = payload.toByteArray(StandardCharsets.UTF_8)
+        override fun contentType() = jsonMedia
+        override fun contentLength() = bytes.size.toLong()
+        override fun isOneShot() = true
+        override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
+    }
+
+    private companion object {
+        val TASK_ID = Regex("[A-Za-z0-9_-]{1,80}")
+    }
 
     suspend fun health(
         resolveBaseUrl: suspend () -> String,
@@ -82,7 +106,7 @@ class DaemonHttpClient(
 
     /**
      * 执行命令，遇到 HTTP 202 长任务转异步轮询 `GET /tasks/{task_id}`。
-     * 若轮询过程中因 Android 切网/退后台导致隧道短暂断开，会调用 [recoverBaseUrl] 静默重建隧道并继续拉取同一 `task_id`，不丢失执行结果。
+     * 若轮询过程中因 Android 切网/退后台导致隧道短暂断开，会调用 [recoverBaseUrl] 重建隧道并继续核对同一 `task_id`；不能确认时返回 UNKNOWN，不重发。
      */
     suspend fun exec(
         resolveBaseUrl: suspend () -> String,
@@ -105,82 +129,80 @@ class DaemonHttpClient(
             if (!sync) put("sync_wait_ms", 8_000)
         }.toString()
 
-        var currentBase = resolveBaseUrl().trimEnd('/')
-        val initialResp = withContext(Dispatchers.IO) {
-            try {
-                postJson(currentBase, "/exec", token, payload)
-            } catch (e: IOException) {
-                if (recoverBaseUrl != null) {
-                    currentBase = recoverBaseUrl().trimEnd('/')
-                    postJson(currentBase, "/exec", token, payload)
-                } else {
-                    throw e
-                }
-            }
-        }
-        val (code, rawBody) = initialResp
-        val obj = parseObj(rawBody)
-            ?: return SandboxExecResult(ok = false, status = "http_$code", error = "守护进程响应格式无效 (HTTP $code)")
-        val initial = obj.toExecResult()
-        if (code == 200 || initial.status != "running" || initial.taskId.isBlank()) {
-            return if (code in 200..299) initial else initial.copy(ok = false, error = initial.error ?: "HTTP $code")
-        }
-
-        val taskId = initial.taskId
-        val deadlineMs = System.currentTimeMillis() + (clampedTimeout + 15) * 1000L
-        var consecutiveErrors = 0
+        val firstBase = resolveBaseUrl().trimEnd('/')
+        var currentBase = firstBase
+        var observedId = ""
+        fun unknown() = SandboxExecResult(
+            ok = false, taskId = observedId, status = "UNKNOWN",
+            error = "远端命令结果未确认。请核对原任务和工作区，不要重复提交。",
+        )
+        fun poll(base: String, id: String): Pair<Int, String> =
+            executeCall(Request.Builder().url("$base/tasks/$id").header("Authorization", "Bearer $token").get().build())
 
         try {
-            while (System.currentTimeMillis() < deadlineMs) {
+            // No client-assigned idempotency identifier in this protocol. Once the POST may
+            // have crossed the wire, even an IOException or an empty response is ambiguous.
+            val initial = withContext(Dispatchers.IO) {
+                val (code, raw) = postJson(firstBase, "/exec", token, payload)
+                val snap = verifiedSnapshot(code, raw, safeSid, null) ?: return@withContext null
+                // Capture identity before the cancellable handoff back from IO.
+                observedId = snap.taskId
+                snap
+            } ?: return unknown()
+            if (initial.status != "running") return initial
+            val taskId = observedId
+            val started = System.nanoTime()
+            val budgetNanos = TimeUnit.SECONDS.toNanos(clampedTimeout + 15L)
+            while (System.nanoTime() - started < budgetNanos) {
                 delay(800)
-                val poll = withContext(Dispatchers.IO) {
+                val (code, raw) = withContext(Dispatchers.IO) {
                     try {
-                        val req = Request.Builder()
-                            .url("$currentBase/tasks/$taskId")
-                            .header("Authorization", "Bearer $token")
-                            .get()
-                            .build()
-                        executeCall(req)
+                        poll(currentBase, taskId)
                     } catch (e: IOException) {
-                        if (recoverBaseUrl != null) {
-                            currentBase = recoverBaseUrl().trimEnd('/')
-                            val req = Request.Builder()
-                                .url("$currentBase/tasks/$taskId")
-                                .header("Authorization", "Bearer $token")
-                                .get()
-                                .build()
-                            executeCall(req)
-                        } else {
-                            throw e
-                        }
+                        val reconnect = recoverBaseUrl ?: throw e
+                        currentBase = reconnect().trimEnd('/')
+                        poll(currentBase, taskId)
                     }
                 }
-                consecutiveErrors = 0
-                val pCode = poll.first
-                val pObj = parseObj(poll.second)
-                if (pCode == 404) {
-                    return SandboxExecResult(ok = false, taskId = taskId, status = "not_found", error = "远端任务记录不存在或已过期")
-                }
-                if (pCode !in 200..299 || pObj == null) {
-                    return SandboxExecResult(ok = false, taskId = taskId, status = "http_$pCode", error = pObj?.str("error") ?: "轮询任务状态失败 (HTTP $pCode)")
-                }
-                val snap = pObj.toExecResult()
-                if (snap.status != "running") {
-                    return snap
-                }
+                val snap = verifiedSnapshot(code, raw, safeSid, taskId) ?: return unknown()
+                if (snap.status != "running") return snap
             }
-            // 超出客户端预期截止仍未结束时发送 kill
-            killQuietly(currentBase, token, taskId)
-            return SandboxExecResult(ok = false, taskId = taskId, status = "timed_out", timedOut = true, exitCode = 124, error = "等待远端命令执行超时")
+            // This timeout bounds our observation, not the remote execution. A cancel
+            // request is not an exit status. Never manufacture exit code 124 or 137.
+            withContext(NonCancellable + Dispatchers.IO) { killQuietly(currentBase, token, taskId) }
+            return unknown()
         } catch (ce: CancellationException) {
-            withContext(NonCancellable + Dispatchers.IO) {
-                killQuietly(currentBase, token, taskId)
+            if (observedId.isNotEmpty()) withContext(NonCancellable + Dispatchers.IO) {
+                killQuietly(currentBase, token, observedId)
             }
             throw ce
-        } catch (io: IOException) {
-            consecutiveErrors++
-            return SandboxExecResult(ok = false, taskId = taskId, status = "transport_error", error = io.message ?: "连接沙盒守护进程失败")
+        } catch (_: Exception) {
+            return unknown()
         }
+    }
+
+    private fun verifiedSnapshot(code: Int, raw: String, session: String, expectedId: String?): SandboxExecResult? {
+        if (code != 200 && (code != 202 || expectedId != null)) return null
+        val obj = parseObj(raw) ?: return null
+        val id = obj.str("task_id") ?: return null
+        if (!TASK_ID.matches(id) || expectedId != null && id != expectedId || obj.str("session_id") != session) return null
+        val reply = obj.toExecResult()
+        if (obj["ok"] != JsonPrimitive(reply.ok) || obj["exit_code"] != JsonPrimitive(reply.exitCode) ||
+            obj["timed_out"] != JsonPrimitive(reply.timedOut)) return null
+        val termination = obj.str("termination")
+        if ("termination" in obj && termination == null) return null
+        val stopping = reply.status in setOf("timed_out", "killed", "cancelled_before_start")
+        if (!stopping && termination != null && termination != "not_requested") return null
+        if (code == 202 && reply.status != "running") return null
+        val valid = when (reply.status) {
+            "running" -> !reply.ok && !reply.timedOut && reply.exitCode == -1 && code == (if (expectedId == null) 202 else 200)
+            "completed" -> reply.ok && !reply.timedOut && reply.exitCode == 0 && reply.error == null
+            "failed" -> !reply.ok && !reply.timedOut && reply.exitCode > 0
+            "timed_out" -> !reply.ok && reply.timedOut && reply.exitCode == -1 && termination == "confirmed"
+            "killed", "cancelled_before_start" -> !reply.ok && !reply.timedOut && reply.exitCode == -1 && termination == "confirmed"
+            else -> false
+        }
+        return reply.takeIf { valid }
     }
 
     suspend fun writeFile(
@@ -218,7 +240,7 @@ class DaemonHttpClient(
             Request.Builder()
                 .url("$base/files/upload")
                 .header("Authorization", "Bearer $token")
-                .post(payload.toRequestBody(jsonMedia))
+                .post(once(payload))
                 .build()
         }
         val obj = parseObj(raw)
@@ -302,10 +324,11 @@ class DaemonHttpClient(
         buildReq: (String) -> Request,
     ): Pair<Int, String> {
         val base = resolveBaseUrl().trimEnd('/')
+        val request = buildReq(base)
         return try {
-            executeCall(buildReq(base))
+            executeCall(request)
         } catch (io: IOException) {
-            if (recoverBaseUrl == null) throw io
+            if (recoverBaseUrl == null || request.method != "GET") throw io
             val recovered = recoverBaseUrl().trimEnd('/')
             executeCall(buildReq(recovered))
         }
@@ -317,10 +340,12 @@ class DaemonHttpClient(
         sessionId: String,
     ): SandboxResetResult = withContext(Dispatchers.IO) {
         val base = resolveBaseUrl().trimEnd('/')
-        val body = buildJsonObject { put("session_id", SandboxSessionIds.sanitize(sessionId)) }.toString()
+        if (!Regex("[A-Za-z0-9_-]{1,64}").matches(sessionId))
+            return@withContext SandboxResetResult(ok = false, error = "拒绝重置未指定或无效的会话")
+        val body = buildJsonObject { put("session_id", sessionId) }.toString()
         val (code, raw) = postJson(base, "/sandbox/reset", token, body)
         val obj = parseObj(raw)
-        if (code !in 200..299 || obj == null) {
+        if (code != 200 || obj == null || obj["ok"] != JsonPrimitive(true) || obj.str("status") != "reset") {
             return@withContext SandboxResetResult(ok = false, error = obj?.str("error") ?: "重置失败 (HTTP $code)")
         }
         SandboxResetResult(
@@ -338,13 +363,13 @@ class DaemonHttpClient(
         val req = Request.Builder()
             .url("$base$path")
             .header("Authorization", "Bearer $token")
-            .post(payload.toRequestBody(jsonMedia))
+            .post(once(payload))
             .build()
         return executeCall(req)
     }
 
     private fun executeCall(req: Request): Pair<Int, String> =
-        http.newCall(req).execute().use { resp ->
+        (if (req.url.encodedPath.endsWith("/kill")) urgent else control).newCall(req).execute().use { resp ->
             resp.code to (resp.body?.string() ?: "")
         }
 

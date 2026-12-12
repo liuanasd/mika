@@ -101,9 +101,18 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
     // 对话里有通知提醒(第三方文字)时和电脑交来的任务一样:不管「自主模式」开没开,付款照样先问
     val runApproval = approvalControl.start(alwaysAsk = provenance.origin == RunOrigin.Mcp || noticeTainted || a.cloud != null).also { approval = it }
     // 插件:环境变量、工具规格、提示词钩子共用同一个脚本入口
-    val pluginRunner = com.wangzan101.mika.plugin.PluginScriptRunner(
-        envProvider = { com.wangzan101.mika.settings.EnvVarStore.get(service).all() })
-    val pluginTools = (service.application as MikaApp).plugins.toolSpecs()
+    val allowPlugins = !conditionCheck && a.cloud == null
+    val pluginRunner = resources.acquire(
+        kotlinx.coroutines.Dispatchers.IO,
+        com.wangzan101.mika.plugin.PluginScriptRunner::close,
+    ) {
+        com.wangzan101.mika.plugin.PluginScriptRunner(
+            envProvider = { com.wangzan101.mika.settings.EnvVarStore.get(service).all() },
+            launcher = if (allowPlugins) SandboxDirs(service).lib("libmikarun.so") else null,
+            stopped = { stopPressed || job?.isActive != true },
+        ).also { taskPluginRunner = it }
+    }
+    val pluginTools = if (allowPlugins) (service.application as MikaApp).plugins.toolSpecs() else emptyList()
     val promptHook = com.wangzan101.mika.plugin.PluginPromptHook(
         (service.application as MikaApp).plugins, pluginRunner, { model.name },
         { com.wangzan101.mika.settings.EnvVarStore.get(service).all() })

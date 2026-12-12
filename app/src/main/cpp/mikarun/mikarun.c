@@ -133,6 +133,10 @@ static int parse_options(int argc, char **argv, struct options *opts)
 			i++;
 			break;
 		}
+		/* Old launchers reject this marker instead of silently running a
+		 * task without the parent binding / kernel reap checks below. */
+		if (strcmp(arg, "--require-owned-lifetime") == 0)
+			continue;
 		if (strcmp(arg, "--self-test") == 0) {
 			opts->self_test = 1;
 			continue;
@@ -240,11 +244,20 @@ static int install_net_filter(char *reason, size_t reason_len)
 	return 0;
 }
 
+/* Capture the launcher's pid BEFORE fork. Reading the expected parent from the
+ * child would accept an already reparented process. No work on a failed arm. */
+static int bind_child_lifetime(pid_t launcher)
+{
+	if (launcher <= 1 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
+		return -1;
+	return getppid() == launcher ? 0 : -1;
+}
+
 /* 在子进程里装过滤器并实测:AF_INET 被拒、AF_UNIX 可用。返回 0 可用,否则 reason 写原因。 */
 static int probe_net_filter(char *reason, size_t reason_len)
 {
 	int fds[2];
-	pid_t pid;
+	pid_t pid, launcher = getpid();
 	int status;
 	ssize_t n;
 
@@ -263,6 +276,8 @@ static int probe_net_filter(char *reason, size_t reason_len)
 		char msg[128] = "";
 		int s;
 
+		if (bind_child_lifetime(launcher) != 0)
+			_exit(2);
 		close(fds[0]);
 		if (install_net_filter(msg, sizeof(msg)) == 0) {
 			s = socket(AF_INET, SOCK_STREAM, 0);
@@ -510,7 +525,7 @@ static int signal_descendants(int sig)
 /* ---------- 运行与清场 ---------- */
 
 /* 回收所有已结束的直接子进程(包括挂回来的孤儿);主子进程的状态记下来。 */
-static void reap(pid_t child, int *status, int *have_status)
+static int reap(pid_t child, int *status, int *have_status)
 {
 	pid_t p;
 	int st;
@@ -521,6 +536,9 @@ static void reap(pid_t child, int *status, int *have_status)
 			*have_status = 1;
 		}
 	}
+	/* Only ECHILD proves the subreaper has no live children. In particular
+	 * /proc may be incomplete and WNOHANG returning zero means still alive. */
+	return p < 0 && errno == ECHILD;
 }
 
 static void sleep_ms(long ms)
@@ -531,31 +549,30 @@ static void sleep_ms(long ms)
 }
 
 /* 先给进程组和所有后代发 SIGTERM,等 GRACE_MS;还在的后代 SIGKILL,循环到一个不剩。 */
-static void kill_tree(pid_t child, int *status, int *have_status)
+static int kill_tree(pid_t child, int *status, int *have_status)
 {
 	long waited;
 	int round;
 
-	reap(child, status, have_status);
-	if (signal_descendants(0) == 0)
-		return;
+	if (reap(child, status, have_status))
+		return 0;
 	kill(-getpid(), SIGTERM); /* 本进程也在组里;SIGTERM 已被屏蔽,不影响自己 */
 	signal_descendants(SIGTERM);
 	for (waited = 0; waited < GRACE_MS; waited += POLL_MS) {
 		sleep_ms(POLL_MS);
-		reap(child, status, have_status);
-		if (signal_descendants(0) == 0)
-			return;
+		if (reap(child, status, have_status))
+			return 0;
 	}
 	for (round = 0; round < KILL_ROUNDS_MAX; round++) {
 		if (!pidfd_usable)
 			signal_descendants(SIGSTOP); /* 先冻住整棵树,下面重扫得到的进程号不会再变 */
-		if (signal_descendants(SIGKILL) == 0)
-			return;
+		signal_descendants(SIGKILL);
 		sleep_ms(POLL_MS);
-		reap(child, status, have_status);
+		if (reap(child, status, have_status))
+			return 0;
 	}
 	fprintf(stderr, "mikarun: warning: descendants still present after SIGKILL\n");
+	return -1;
 }
 
 static long now_ms(void)
@@ -876,7 +893,7 @@ static int prepare(const struct options *opts)
 	long used;
 
 	/* 父进程在读到 PPID 之前就没了:已被过继给 init,父死信号再也不会来 */
-	if (parent == 1)
+	if (parent <= 1)
 		return fail("parent exited", NULL);
 	if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0)
 		return fail("PR_SET_PDEATHSIG", strerror(errno));
@@ -918,7 +935,7 @@ static int run(const struct options *opts)
 	int pty_master = -1, pty_slave = -1;
 	char pty_reason[160];
 	long deadline = 0;
-	pid_t child;
+	pid_t child, launcher = getpid();
 
 	if (check_proot_loader(opts->command[0]) != 0)
 		return EXIT_LAUNCHER_ERROR;
@@ -944,13 +961,13 @@ static int run(const struct options *opts)
 		return fail("fork", strerror(errno));
 	}
 	if (child == 0) {
-		sigprocmask(SIG_SETMASK, &orig_set, NULL);
 		/*
 		 * 启动器被直接 SIGKILL 时没机会清场:PRoot 靠 PDEATHSIG 跟着死,PRoot 打了补丁带
 		 * PTRACE_O_EXITKILL,它一死所有被跟踪的进程都被内核杀掉。Mika 整个进程被系统杀掉时,
 		 * 安卓按 App 的 cgroup 把同一 cgroup 里的进程(包括这里所有沙箱进程)一起杀掉,这是最后一道。
 		 */
-		prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+		if (bind_child_lifetime(launcher) != 0 || sigprocmask(SIG_SETMASK, &orig_set, NULL) != 0)
+			_exit(EXIT_LAUNCHER_ERROR);
 		set_oom_score_adj("1000");
 		if (opts->pty) {
 			/*
@@ -974,6 +991,8 @@ static int run(const struct options *opts)
 			close(pty_master);
 		}
 		close_inherited_fds();
+		if (getppid() != launcher)
+			_exit(EXIT_LAUNCHER_ERROR);
 		execv(opts->command[0], opts->command);
 		fprintf(stderr, "mikarun: exec failed: %s\n", strerror(errno));
 		_exit(EXIT_LAUNCHER_ERROR);
@@ -1013,7 +1032,8 @@ static int run(const struct options *opts)
 	}
 
 	/* 命令正常结束时也清一遍:留在后台的进程不能活过这条命令 */
-	kill_tree(child, &status, &have_status);
+	if (kill_tree(child, &status, &have_status) != 0)
+		return EXIT_LAUNCHER_ERROR;
 	if (timed_out)
 		return EXIT_TIMEOUT;
 	if (have_status) {

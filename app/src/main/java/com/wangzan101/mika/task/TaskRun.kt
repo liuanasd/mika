@@ -343,6 +343,15 @@ class TaskRun(
     @Volatile private var cancelRequested = false
     /** 用户点了停止:还没交给模型的插话一起作废,不当成下一件事。 */
     @Volatile internal var stopPressed = false
+        set(value) {
+            field = value
+            if (value) taskPluginRunner?.close()
+        }
+    @Volatile internal var taskPluginRunner: com.wangzan101.mika.plugin.PluginScriptRunner? = null
+        set(value) {
+            field = value
+            if (stopPressed || cancelRequested) value?.close()
+        }
     @Volatile internal var loop: AgentLoop? = null
     val activeAsk: Delivery.Ask? get() = runControl.activeAsk
     @Volatile internal var gate: TaskGate? = null
@@ -366,6 +375,7 @@ class TaskRun(
         // Notification and overlay stops bypass the dashboard. Close cloud retry/resume eligibility
         // immediately as well; cancelling the job alone does not revoke the accepted assignment.
         (service.application as MikaApp).cloud.fenceRun(key)
+        taskPluginRunner?.close()
         runControl.cancel()
         if (manualControl.state.value != com.wangzan101.mika.core.run.ManualControl.State.Automatic) {
             scope.launch { manualControl.close() }

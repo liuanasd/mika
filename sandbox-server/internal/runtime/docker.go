@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,16 +90,17 @@ type ExecRequest struct {
 }
 
 type TaskSnapshot struct {
-	OK         bool   `json:"ok"`
-	TaskID     string `json:"task_id"`
-	SessionID  string `json:"session_id"`
-	Status     string `json:"status"` // running | completed | failed | timed_out | killed
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	ExitCode   int    `json:"exit_code"`
-	TimedOut   bool   `json:"timed_out"`
-	DurationMs int64  `json:"duration_ms"`
-	Error      string `json:"error,omitempty"`
+	OK          bool   `json:"ok"`
+	TaskID      string `json:"task_id"`
+	SessionID   string `json:"session_id"`
+	Status      string `json:"status"`
+	Termination string `json:"termination,omitempty"` // requested | unconfirmed | confirmed (never infer from docker CLI exit)
+	Stdout      string `json:"stdout"`
+	Stderr      string `json:"stderr"`
+	ExitCode    int    `json:"exit_code"`
+	TimedOut    bool   `json:"timed_out"`
+	DurationMs  int64  `json:"duration_ms"`
+	Error       string `json:"error,omitempty"`
 }
 
 type SandboxRuntime interface {
@@ -128,13 +128,14 @@ type containerEntry struct {
 }
 
 type managedTask struct {
-	mu       sync.RWMutex
-	snapshot TaskSnapshot
-	started  time.Time
-	finished time.Time
-	doneCh   chan struct{}
-	cancel   context.CancelFunc
-	cName    string
+	mu          sync.RWMutex
+	snapshot    TaskSnapshot
+	started     time.Time
+	finished    time.Time
+	doneCh      chan struct{}
+	cancel      context.CancelFunc
+	cName       string
+	containerID string // immutable generation, not the reusable container name
 }
 
 type DockerRuntime struct {
@@ -161,9 +162,11 @@ func NewDockerRuntime(workspaceRoot, image string) (*DockerRuntime, error) {
 	if strings.TrimSpace(image) == "" {
 		image = DefaultImage
 	}
-	if err := os.MkdirAll(workspaceRoot, 0o755); err != nil {
-		return nil, fmt.Errorf("create workspace root: %w", err)
+	root, err := sbfs.PrepareBase(workspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("verify workspace root: %w", err)
 	}
+	workspaceRoot = root
 
 	totalMB, _ := readProcMemMB()
 	memCap, pidsCap := quotaForMemory(totalMB)
@@ -297,14 +300,8 @@ func (r *DockerRuntime) sessionWorkspaceDir(rawSessionID string) (string, string
 	if err != nil {
 		return "", "", err
 	}
-	wsDir := filepath.Join(r.workspaceRoot, sid)
-	if err := os.MkdirAll(wsDir, 0o755); err != nil {
-		return "", "", err
-	}
-	if os.Geteuid() == 0 {
-		_ = os.Chown(wsDir, 1000, 1000)
-	}
-	return sid, wsDir, nil
+	dir, err := sbfs.PrepareSession(r.workspaceRoot, sid)
+	return sid, dir, err
 }
 
 func containerNameFor(sid string, allowNetwork bool) string {
@@ -404,6 +401,16 @@ func (r *DockerRuntime) Exec(ctx context.Context, req ExecRequest) (TaskSnapshot
 		return TaskSnapshot{}, false, err
 	}
 
+	// A name can be recycled by reset. Execution and cancellation must agree
+	// on the exact same Docker object or fail before dispatch.
+	rawID, err := exec.CommandContext(prepCtx, "docker", "inspect", "--type", "container", "-f", "{{.Id}}", cName).Output()
+	if err != nil {
+		return TaskSnapshot{}, false, fmt.Errorf("identify sandbox container: %w", err)
+	}
+	containerID := strings.TrimSpace(string(rawID))
+	if _, err = hex.DecodeString(containerID); err != nil || len(containerID) != 64 {
+		return TaskSnapshot{}, false, errors.New("invalid sandbox container identity")
+	}
 	taskID := newTaskID()
 	taskCtx, taskCancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
 	t := &managedTask{
@@ -414,10 +421,11 @@ func (r *DockerRuntime) Exec(ctx context.Context, req ExecRequest) (TaskSnapshot
 			Status:    "running",
 			ExitCode:  -1,
 		},
-		started: time.Now(),
-		doneCh:  make(chan struct{}),
-		cancel:  taskCancel,
-		cName:   cName,
+		started:     time.Now(),
+		doneCh:      make(chan struct{}),
+		cancel:      taskCancel,
+		cName:       cName,
+		containerID: containerID,
 	}
 
 	r.mu.Lock()
@@ -468,7 +476,7 @@ func (r *DockerRuntime) runCommandTask(ctx context.Context, t *managedTask, comm
 		"-i",
 		"-e", "TERM=dumb",
 		"-e", "AURA_TASK_ID="+t.snapshot.TaskID,
-		t.cName,
+		t.containerID,
 		"/bin/sh", "-lc", command,
 	)
 	cmd.Stdout = &stdout
@@ -481,10 +489,20 @@ func (r *DockerRuntime) runCommandTask(ctx context.Context, t *managedTask, comm
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	wasKilled := t.snapshot.Status == "killed"
+	wasKilled := t.snapshot.Status == "kill_requested"
 	timedOut := !wasKilled && errors.Is(ctx.Err(), context.DeadlineExceeded)
+	confirmed := false
 	if timedOut || wasKilled {
-		killInContainer(t.cName, t.snapshot.TaskID)
+		t.snapshot.Status = "kill_requested"
+		t.snapshot.Termination = "requested"
+		t.snapshot.TimedOut = timedOut
+		t.mu.Unlock()
+		// Best effort only. A local CLI exit or absence of the task's env tag
+		// does not prove that the command and its descendants have exited.
+		killInContainer(t.containerID, t.snapshot.TaskID)
+		confirmed = containerExited(t.containerID)
+		t.mu.Lock()
+		elapsed = time.Since(t.started).Milliseconds()
 	}
 
 	exitCode := 0
@@ -501,16 +519,19 @@ func (r *DockerRuntime) runCommandTask(ctx context.Context, t *managedTask, comm
 	ok := exitCode == 0
 	errMsg := ""
 	switch {
-	case wasKilled:
-		status = "killed"
+	case timedOut || wasKilled:
 		ok = false
-		exitCode = 137
-		errMsg = "task killed"
-	case timedOut:
-		status = "timed_out"
-		ok = false
-		exitCode = 124
-		errMsg = "command timed out"
+		exitCode = -1 // not the guest's exit status
+		status = "termination_unknown"
+		t.snapshot.Termination = "unconfirmed"
+		errMsg = "termination unconfirmed; do not retry"
+		if confirmed {
+			t.snapshot.Termination = "confirmed"
+			status, errMsg = "killed", "container exit confirmed after kill request"
+			if timedOut {
+				status, errMsg = "timed_out", "container exit confirmed after timeout"
+			}
+		}
 	case exitCode != 0:
 		status = "failed"
 		ok = false
@@ -527,6 +548,16 @@ func (r *DockerRuntime) runCommandTask(ctx context.Context, t *managedTask, comm
 	if errMsg != "" {
 		t.snapshot.Error = errMsg
 	}
+}
+
+// Only an authoritative stopped state for this exact container generation
+// is positive evidence. A failed inspection or a missing object is unknown.
+func containerExited(id string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "--type", "container",
+		"-f", "{{.Id}} {{.State.Status}} {{.State.Pid}}", id).Output()
+	return err == nil && strings.TrimSpace(string(out)) == id+" exited 0"
 }
 
 func killInContainer(cName, taskID string) {
@@ -549,7 +580,7 @@ func (r *DockerRuntime) GetTask(taskID string) (TaskSnapshot, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	snap := t.snapshot
-	if snap.Status == "running" {
+	if snap.Status == "running" || snap.Status == "kill_requested" {
 		snap.DurationMs = time.Since(t.started).Milliseconds()
 	}
 	return snap, true
@@ -564,9 +595,9 @@ func (r *DockerRuntime) KillTask(ctx context.Context, taskID string) (TaskSnapsh
 	}
 	t.mu.Lock()
 	if t.snapshot.Status == "running" {
-		t.snapshot.Status = "killed"
+		t.snapshot.Status = "kill_requested"
+		t.snapshot.Termination = "requested"
 		t.cancel()
-		go killInContainer(t.cName, taskID)
 	}
 	t.mu.Unlock()
 
@@ -587,20 +618,7 @@ func (r *DockerRuntime) WriteFile(sessionID, relPath string, data []byte) (strin
 	if err != nil {
 		return "", err
 	}
-	rel, err := sbfs.WriteFile(wsDir, relPath, data)
-	if err != nil {
-		return "", err
-	}
-	if os.Geteuid() == 0 {
-		if target, rerr := sbfs.ResolveSafePath(wsDir, rel); rerr == nil {
-			_ = os.Chown(target, 1000, 1000)
-			// Ensure parent directories inside wsDir are also owned by 1000:1000.
-			for dir := filepath.Dir(target); len(dir) > len(wsDir); dir = filepath.Dir(dir) {
-				_ = os.Chown(dir, 1000, 1000)
-			}
-		}
-	}
-	return rel, nil
+	return sbfs.WriteFile(wsDir, relPath, data)
 }
 
 func (r *DockerRuntime) ReadFile(sessionID, relPath string) ([]byte, error) {
@@ -620,7 +638,7 @@ func (r *DockerRuntime) ListFiles(sessionID, relPath string) ([]sbfs.FileEntry, 
 }
 
 func (r *DockerRuntime) Reset(ctx context.Context, sessionID string) error {
-	sid, err := sbfs.SanitizeSessionID(sessionID)
+	sid, err := sbfs.ResetSessionID(sessionID)
 	if err != nil {
 		return err
 	}
@@ -632,8 +650,7 @@ func (r *DockerRuntime) Reset(ctx context.Context, sessionID string) error {
 		r.mu.Unlock()
 	}
 
-	wsDir := filepath.Join(r.workspaceRoot, sid)
-	if err := os.RemoveAll(wsDir); err != nil {
+	if err := sbfs.RemoveSession(r.workspaceRoot, sid); err != nil {
 		return fmt.Errorf("remove session workspace: %w", err)
 	}
 	if _, _, err := r.ensureContainer(ctx, sid, false); err != nil {
@@ -682,7 +699,7 @@ func (r *DockerRuntime) pruneOldTasksLocked() {
 	now := time.Now()
 	for id, t := range r.tasks {
 		t.mu.RLock()
-		done := t.snapshot.Status != "running"
+		done := !t.finished.IsZero()
 		fin := t.finished
 		t.mu.RUnlock()
 		if done && !fin.IsZero() && now.Sub(fin) > TaskRetentionTTL {
@@ -694,7 +711,7 @@ func (r *DockerRuntime) pruneOldTasksLocked() {
 		var oldestTime time.Time
 		for id, t := range r.tasks {
 			t.mu.RLock()
-			done := t.snapshot.Status != "running"
+			done := !t.finished.IsZero()
 			fin := t.finished
 			t.mu.RUnlock()
 			if done && (oldestID == "" || fin.Before(oldestTime)) {
@@ -824,4 +841,3 @@ func (r *DockerRuntime) ensureIsolatedBridgeReady(ctx context.Context) error {
 	}
 	return nil
 }
-

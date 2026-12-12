@@ -41,6 +41,7 @@ object ProcRunner {
         pty: Boolean = false, ptyCols: Int = 80, ptyRows: Int = 24, ptySizePath: File? = null,
     ): List<String> = buildList {
         add(dirs.lib("libmikarun.so").path)
+        add("--require-owned-lifetime")
         if (timeoutSec > 0) addAll(listOf("--timeout", timeoutSec.toString()))
         addAll(listOf("--net", if (network) "on" else "off"))
         if (pty) addAll(listOf("--pty", "--pty-cols", ptyCols.toString(), "--pty-rows", ptyRows.toString()))

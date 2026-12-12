@@ -42,7 +42,9 @@ interface ScriptRunner {
 }
 
 /** 脚本跑完的样子:退出码、输出、有没有超时被掐掉。 */
-data class ScriptResult(val exitCode: Int, val stdout: String, val stderr: String, val timedOut: Boolean)
+data class ScriptResult(val exitCode: Int, val stdout: String, val stderr: String, val timedOut: Boolean,
+    val outcomeUnknown: Boolean = false,
+)
 
 /**
  * 插件工具:把参数 JSON 写进临时文件,交给 [runner] 跑脚本,再把脚本的 stdout(JSON)当结果。
@@ -70,6 +72,7 @@ internal class PluginScriptTool(
         } finally {
             argsFile.delete()
         }
+        if (result.outcomeUnknown) return fail("UNKNOWN", "Plugin outcome unverified; do not retry")
         if (result.timedOut) return fail("timed_out", "script did not finish within ${spec.timeoutSec}s")
         if (result.exitCode != 0) return fail("script_failed", result.stderr.ifBlank { result.stdout }.take(2000))
         val parsed = runCatching { Json.parseToJsonElement(result.stdout) as? JsonObject }.getOrNull()

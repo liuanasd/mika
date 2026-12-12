@@ -23,8 +23,31 @@ type uploadRequest struct {
 	ContentText   string `json:"content_text"`
 }
 
-type resetRequest struct {
-	SessionID string `json:"session_id"`
+// A destructive reset has no implicit default. Read one object with one exact
+// field and consume EOF; ordinary struct decoding accepts duplicates and nulls.
+func resetSession(w http.ResponseWriter, r *http.Request) (string, error) {
+	if r.Body == nil {
+		return "", sbfs.ErrInvalidSession
+	}
+	defer r.Body.Close()
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return "", sbfs.ErrInvalidSession
+	}
+	if key, err := d.Token(); err != nil || key != "session_id" {
+		return "", sbfs.ErrInvalidSession
+	}
+	var sid string
+	if err := d.Decode(&sid); err != nil {
+		return "", sbfs.ErrInvalidSession
+	}
+	if t, err := d.Token(); err != nil || t != json.Delim('}') {
+		return "", sbfs.ErrInvalidSession
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return "", sbfs.ErrInvalidSession
+	}
+	return sbfs.ResetSessionID(sid)
 }
 
 func NewHandler(token string, rt runtime.SandboxRuntime) http.Handler {
@@ -98,6 +121,10 @@ func NewHandler(token string, rt runtime.SandboxRuntime) http.Handler {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if snap.Status == "kill_requested" {
+			writeJSON(w, http.StatusAccepted, snap)
+			return
+		}
 		writeJSON(w, http.StatusOK, snap)
 	})
 
@@ -163,11 +190,12 @@ func NewHandler(token string, rt runtime.SandboxRuntime) http.Handler {
 	})
 
 	mux.HandleFunc("POST /sandbox/reset", func(w http.ResponseWriter, r *http.Request) {
-		var req resetRequest
-		if r.Body != nil {
-			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req)
+		sid, err := resetSession(w, r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "explicit canonical session_id required")
+			return
 		}
-		if err := rt.Reset(r.Context(), req.SessionID); err != nil {
+		if err := rt.Reset(r.Context(), sid); err != nil {
 			code := http.StatusInternalServerError
 			if errors.Is(err, sbfs.ErrInvalidSession) {
 				code = http.StatusBadRequest

@@ -17,6 +17,13 @@
    - 预装工具（`python:3.11-slim` 五脏俱全精简版）：APT 含 `jq`、`sqlite3`、`zip`/`unzip`、`git`、`curl`、`procps`、`poppler-utils`、`tesseract-ocr`、`tesseract-ocr-chi-sim`、`fonts-wqy-zenhei`、`fontconfig`；Python 含 `numpy`、`pandas`、`sympy`、`pillow`、`matplotlib`、`qrcode`、`openpyxl`、`python-docx`、`python-pptx`、`pypdf`、`pdfplumber`、`reportlab`、`requests`、`httpx`、`beautifulsoup4`、`lxml`、`pyyaml`；配置 `HOME=/workspace` 与 `PIP_TARGET=/workspace/.pylib`，联网时可直接临时 `pip install` 且随会话重置一并清理；
    - 根据宿主机内存自动配额：1G 级 VPS 限制 `384m` / `pids-limit=64`；2G+ VPS 限制 `768m` / `pids-limit=128`；空闲 15 分钟自动回收容器（保留 `/workspace` 文件）。
 
+## 工作区与任务回执边界
+
+- 宿主要求 Linux 5.6+ 的 `openat2`、支持 `renameat2` 的文件系统，以及可信、不可由被挂载会话改写的工作区父目录。需要固定版本 `golang.org/x/sys`（见 go.mod / go.sum）。不支持目录句柄约束时拒绝服务，不回退到字符串路径检查。宿主只对新建文件与目录的描述符设定所有者，不修复已有文件的所有者。
+- `POST /sandbox/reset` 必须且只能含显式、规范的 `session_id`（1–64 位 ASCII 字母、数字、下划线或连字符），包括默认会话也要明写。异常请求在触发任何清理前拒绝。目录过深或条目超限时报告失败，不保证已开始的清理可逆。
+- `POST /exec` 只提交一次。缺失有效回执为 `UNKNOWN`，不得自动重发；只按已验证的原任务与会话标识对账。`kill_requested/requested` 只说明请求已发起；不能证明进程退出时返回 `termination_unknown/unconfirmed`。只有对原容器 ID 独立确认退出后才能报告 `killed` 或 `timed_out` 和 `termination=confirmed`，绝不将 CLI 退出视为命令退出或已撤销副作用。
+- Android 插件和本机沙箱要求与源码同步重建 `libmikarun.so`（`tools/sandbox/build-native.sh`）。不支持 `--require-owned-lifetime` 的旧库应拒绝启动；插件不回退到裸 shell，禁用网络。以上是接口约束，不代表已完成设备或线上验收。
+
 ## 一行安装（Linux VPS，root 执行）
 
 ```bash

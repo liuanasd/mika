@@ -536,6 +536,7 @@ internal object SandboxListFilesTool : ComputeSandboxTool {
             "walk(base,1) if os.path.isdir(base) else None; print(json.dumps(res,ensure_ascii=False))"
         val b64Py = Base64.getEncoder().encodeToString(py.toByteArray(Charsets.UTF_8))
         val r = provider.exec(cap.safeSessionId(), "python3 -c \"import base64;exec(base64.b64decode('$b64Py').decode())\"", timeoutSec = 15)
+        if (r.status == "UNKNOWN") return failJson("UNKNOWN", "List result unverified; do not retry")
         if (!r.ok) return failJson("list_failed", r.error ?: r.stderr.ifBlank { "Failed to list files." })
         val parsed = runCatching { Json.parseToJsonElement(r.stdout.trim()) as? JsonArray }.getOrNull()
         return ToolExecution(
@@ -648,6 +649,7 @@ internal object SandboxSearchFilesTool : ComputeSandboxTool {
             "print(json.dumps(hits,ensure_ascii=False))"
         val b64Py = Base64.getEncoder().encodeToString(py.toByteArray(Charsets.UTF_8))
         val r = provider.exec(cap.safeSessionId(), "python3 -c \"import base64;exec(base64.b64decode('$b64Py').decode())\"", timeoutSec = 20)
+        if (r.status == "UNKNOWN") return failJson("UNKNOWN", "Search result unverified; do not retry")
         if (!r.ok) return failJson("search_failed", r.error ?: r.stderr.ifBlank { "Search failed." })
         val arr = runCatching { Json.parseToJsonElement(r.stdout.trim()) as? JsonArray }.getOrNull() ?: buildJsonArray {}
         return ToolExecution(
@@ -712,7 +714,12 @@ internal object SandboxResetSessionTool : ComputeSandboxTool {
     override suspend fun execute(a: Args, ctx: ToolContext): ToolExecution {
         val cap = ctx.computeSandboxCap ?: return unavailable()
         val provider = cap.provider ?: return unavailable()
-        val sid = cap.safeSessionId()
+        val raw = cap.sessionId()
+        val sid = SandboxSessionIds.sanitize(raw)
+        // Only the explicit, canonical workspace may be reset. In particular
+        // blank, truncated or invalid inputs never turn into "default".
+        val canonical = if (Regex("p:[A-Za-z0-9_-]{1,62}").matches(raw)) raw.replace(':', '-') else raw
+        if (canonical.isBlank() || canonical != sid) return failJson("invalid_session", "Explicit session ID required")
         val res = provider.reset(sid)
         return ToolExecution(
             buildJsonObject {

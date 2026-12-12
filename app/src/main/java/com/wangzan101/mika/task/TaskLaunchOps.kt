@@ -366,7 +366,12 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
             TaskState.Failed(tr(R.string.task_error, e.message ?: e::class.simpleName), FailKind.Environment)
         }
         // shell 进程没了,虚拟屏和上面的 App 一起没了;任务没法接着做
-        val end = if (run.shellDied && result !is TaskState.Succeeded) TaskState.Failed(SHELL_DIED, FailKind.Environment) else result
+        val end = when {
+            run.taskPluginRunner?.terminationUnverified == true ->
+                TaskState.Failed("插件运行结果或退出状态未确认，请先核实，勿重复执行。", FailKind.Environment)
+            run.shellDied && result !is TaskState.Succeeded -> TaskState.Failed(SHELL_DIED, FailKind.Environment)
+            else -> result
+        }
         // 停下了:界面当场显示已停止,交代随后补上(先登记「正在整理」,界面收到终态时就知道还有话要来)
         val draft = if (end == TaskState.Cancelled) run.draftText() else null
         val stopRunId = run.runId.value?.takeIf { end == TaskState.Cancelled && !run.conditionCheck && run.hasStopMaterial(draft) }

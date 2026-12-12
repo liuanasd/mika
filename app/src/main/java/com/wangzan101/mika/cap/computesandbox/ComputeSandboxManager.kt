@@ -165,7 +165,7 @@ class ComputeSandboxManager(
         }
     }
 
-    suspend fun resetSandbox(sessionId: String = "default"): SandboxResetResult {
+    suspend fun resetSandbox(sessionId: String): SandboxResetResult {
         val p = activeProviderOrNull()
             ?: return SandboxResetResult(ok = false, error = "计算沙盒尚未启用或未通过自检")
         val res = runCatching { p.reset(sessionId) }

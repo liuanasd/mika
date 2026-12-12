@@ -25,6 +25,7 @@ class PluginPromptHook(
             val scriptPath = m.promptTransform ?: continue
             val dir = registry.pluginDir(record.id) ?: continue
             val result = runner.runStdin(File(dir, scriptPath), out, env() + ("MIKA_MODEL" to modelName()), timeoutMs)
+            if (result.outcomeUnknown) throw kotlinx.coroutines.CancellationException("Plugin outcome unverified")
             if (!result.timedOut && result.exitCode == 0) out = result.stdout
         }
         cache[key] = out
