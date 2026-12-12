@@ -145,12 +145,7 @@ object TriggerRuntime {
     @Synchronized fun interrupted(context: Context, key: String, reason: String) {
         val store = store(context)
         if (!store.mark(key, TriggerWindowState.Unknown, reason)) return
-        store.windows().firstOrNull { it.key == key }?.let { window ->
-            store.get(window.triggerId)?.let { trigger ->
-                if (!hasSavedResult(context, key)) runCatching { reportUncertain(context, trigger, key) }
-                    .onFailure { Log.w("MikaTrigger", "could not report interrupted task", it) }
-            }
-        }
+        reportUncertain(context)
         engine(context, store).rearm(System.currentTimeMillis())
     }
 
@@ -249,17 +244,15 @@ object TriggerRuntime {
     }
 
     private fun recoverActive(context: Context, store: FileTriggerStore, reason: String) {
+        var interrupted = false
         store.windows().filter { it.state in setOf(
             TriggerWindowState.Claimed, TriggerWindowState.Dispatched, TriggerWindowState.ActionDispatched,
         ) }.forEach {
-            val trigger = store.get(it.triggerId)
             // A crash can fall between notification delivery and the receipt.
             // Do not play a reminder again or act on a stale model request.
-            if (!store.mark(it.key, TriggerWindowState.Unknown, reason)) return@forEach
-            if (trigger != null && !hasSavedResult(context, it.key))
-                runCatching { reportUncertain(context, trigger, it.key) }
-                    .onFailure { Log.w("MikaTrigger", "could not report recovered task") }
+            if (store.mark(it.key, TriggerWindowState.Unknown, reason)) interrupted = true
         }
+        if (interrupted) reportUncertain(context)
     }
 
     private fun engine(context: Context, store: FileTriggerStore,
@@ -322,19 +315,11 @@ object TriggerRuntime {
         notifyLocal(context, trigger.threadId, key, tr(R.string.trigger_not_started), message)
     }
 
-    private fun hasSavedResult(context: Context, key: String): Boolean =
-        (context.applicationContext as MikaApp).runStore.all().any {
-            it.triggerWindowKey == key && it.reply != null
-        }
-
-    private fun reportUncertain(context: Context, trigger: TriggerDefinition, key: String) {
-        val message = tr(R.string.trigger_interrupted_body)
-        val conversations = ConversationStore.shared(context)
-        val runId = "schedule-uncertain:$key"
-        if (conversations.turns(trigger.threadId).none { it.runId == runId }) {
-            conversations.append(trigger.threadId, Turn(trigger.goal, message, "unverified", runId = runId))
-        }
-        notifyLocal(context, trigger.threadId, key, tr(R.string.trigger_unconfirmed), message)
+    private fun reportUncertain(context: Context) {
+        // A recovered schedule must not recreate a deleted conversation,
+        // replay a goal into the next model context or deep-link across users.
+        runCatching { RecoveryNotice.Scheduled.post(context, scheduled = true) }
+            .onFailure { Log.w("MikaTrigger", "could not post local recovery notice") }
     }
 
     private fun notifyLocal(context: Context, threadId: String, key: String, title: String, text: String) {

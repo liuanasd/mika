@@ -25,6 +25,17 @@ type parentReceipt struct {
 	replayed     bool
 }
 
+// Binding includes the exact original input and complete ordered plan. A
+// checkpoint inspection re-derives it from the database without sending
+// the goal, prompt, operator credential or device fingerprint back out.
+func parentRequestDigest(tenantID, deviceID, workflowID, requestID, input string, slots []string) (string, error) {
+	wire, err := json.Marshal([]any{"parent-first-v1", tenantID, deviceID, workflowID, requestID, input, slots})
+	if err != nil {
+		return "", err
+	}
+	return digest(string(wire)), nil
+}
+
 // A v1 owner request authorizes the first named task only. Generic slot names
 // are not instructions or grants to run the same task again with empty input.
 func createParentWithFirstChild(ctx context.Context, store *controlStore, tenantID, deviceID, workflowID, requestID, input string, slots []string, now time.Time) (parentReceipt, error) {
@@ -54,11 +65,10 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	if err != nil {
 		return result, err
 	}
-	requestBytes, err := json.Marshal([]any{"parent-first-v1", tenantID, deviceID, workflowID, requestID, input, slots})
+	reqHash, err := parentRequestDigest(tenantID, deviceID, workflowID, requestID, input, slots)
 	if err != nil {
 		return result, err
 	}
-	reqHash := digest(string(requestBytes))
 	result.Continuation = "NONE"
 	if len(slots) > 1 {
 		result.Continuation = "FRESH_STAGE_AUTHORITY_REQUIRED"
@@ -98,7 +108,7 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	}
 	var version int
 	var encrypted []byte
-	err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1", workflowID).Scan(&version, &encrypted)
+	err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1 AND candidate_id IS NULL", workflowID).Scan(&version, &encrypted)
 	if err != nil {
 		return result, err
 	}
@@ -106,10 +116,7 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	if err != nil {
 		return result, err
 	}
-	if contract.ID != workflowID || contract.Version != version || contract.ExecutionPolicy != nil ||
-		contract.Pre.TargetPackage != settingsPkg || contract.Completion.Post.Package != settingsPkg ||
-		len(contract.Scope.AllowedPackages) != 1 || contract.Scope.AllowedPackages[0] != settingsPkg ||
-		!validWorkflow(&contract) {
+	if contract.ID != workflowID || contract.Version != version || !v1SettingsRead(contract) || !validWorkflow(&contract) {
 		return result, sql.ErrNoRows
 	}
 	result.ParentID = newOrchestrationID("par_")
@@ -139,15 +146,19 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	return result, tx.Commit()
 }
 
+type parentCommand struct {
+	Operation  json.RawMessage `json:"operation"`
+	ParentID   string          `json:"parent_id"`
+	DeviceID   string          `json:"device_id"`
+	WorkflowID string          `json:"workflow_id"`
+	RequestID  string          `json:"request_id"`
+	Input      string          `json:"input"`
+	Slots      []string        `json:"slots"`
+	TenantID   string          `json:"tenant_id"`
+}
+
 func (c *controlPlane) createParentTaskHTTP(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		DeviceID   string   `json:"device_id"`
-		WorkflowID string   `json:"workflow_id"`
-		RequestID  string   `json:"request_id"`
-		Input      string   `json:"input"`
-		Slots      []string `json:"slots"`
-		TenantID   string   `json:"tenant_id"`
-	}
+	var input parentCommand
 	if !decodeControl(w, r, 8192, &input) {
 		return
 	}
@@ -156,8 +167,14 @@ func (c *controlPlane) createParentTaskHTTP(w http.ResponseWriter, r *http.Reque
 		controlError(w, http.StatusBadRequest, "INVALID_PARENT_REQUEST")
 		return
 	}
-	if !validTenantID(input.TenantID) {
+	if !validTenantID(input.TenantID) || strings.TrimSpace(input.TenantID) != input.TenantID {
 		controlError(w, http.StatusBadRequest, "INVALID_PARENT_TENANT")
+		return
+	}
+	// This endpoint is owner-only. A recovery operation (including an
+	// explicitly null or unknown operation) must never fall through to create.
+	if input.Operation != nil || input.ParentID != "" {
+		c.inspectParentHTTP(w, r, input)
 		return
 	}
 	if err := validParentSlots(input.Slots); err != nil {

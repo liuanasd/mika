@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recovery_ledger">Task records are unavailable or full. New tasks are paused. Check the original outcome before any retry.</string>
+    <string name="recovery_multiple">Some tasks were interrupted. Check what actually happened before repeating any action. Mika will not replay them.</string>
+    <string name="recovery_preparing">A task was interrupted during setup. Mika will not restart it automatically. Check its status first.</string>
+    <string name="recovery_paused">A task was interrupted while waiting for you. No approval was inferred. Check its status first.</string>
+    <string name="recovery_delivery">Delivery was interrupted. Check whether the result arrived. Mika will not resend it automatically.</string>
+    <string name="recovery_unverified">A task was interrupted. Its outcome is unconfirmed. Check the original result before doing anything again.</string>
+</resources>

@@ -1,20 +1,18 @@
 package com.wangzan101.mika.task
 
-import com.wangzan101.mika.R
-import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.chat.ConversationStore
-import com.wangzan101.mika.core.agent.StopSummary
-import com.wangzan101.mika.core.agent.Turn
-import com.wangzan101.mika.core.run.record.RunRecords
 import com.wangzan101.mika.core.run.Channel
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Delivery
 import com.wangzan101.mika.core.run.DeliveryState
+import com.wangzan101.mika.core.run.InterruptionPoint
 import com.wangzan101.mika.core.run.Outbox
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunPhase
 import com.wangzan101.mika.core.run.RunStore
 import com.wangzan101.mika.core.run.StoredRun
+import com.wangzan101.mika.core.run.record.RunRecords
+import com.wangzan101.mika.i18n.tr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -22,7 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** 恢复时要告诉定时触发的几件事;产品里转给 [TriggerRuntime]。 */
+/** 旧接口仅保留源码兼容性；调度器独立核对窗口，恢复通知不得改写窗口。 */
 interface TriggerOutcomes {
     fun interrupted(key: String, reason: String)
     fun delivered(key: String)
@@ -30,31 +28,28 @@ interface TriggerOutcomes {
 }
 
 /**
- * 中断善后只允许本机提示。外部渠道只读已送达凭据，不补发回复、附件或通知。
- * 两个入口:进程重启后的 [recover](App 启动和任务服务启动都会调,进程里只做一次,后到的什么都不做;
- * App 先于进程里任何服务起来,所以第一次调用时不会有本进程新开的运行被误判),
- * 以及任务服务被销毁、进程还在时的 [settleInterrupted]。**从不从中间续跑**:屏幕状态回不去。
- *
- * 「已告知」不另设字段,看送达账本:没有回复的运行记着 `interrupted:<运行>` 的提示,状态不明或送达失败的记着对应的提示;
- * 有记录就不再处理。回复送达了的运行直接转为 Ended。所以两个入口、多次调用都只告知一次。
+ * A persisted reply, runSucceeded flag or delivery receipt is not an
+ * independent witness to the external outcome. Recovery is a local review
+ * signal only: never send, reopen an old conversation, append a turn, query
+ * a remote channel, transition to Ended or release a schedule from Unknown.
  */
 class RunRecovery(
     private val store: RunStore,
     private val outbox: Outbox,
     private val channels: (String) -> Channel?,
-    private val triggers: TriggerOutcomes,
-    private val conversations: ConversationStore,
+    // Source compatibility only. Old scheduling and history callbacks are
+    // not retained or accessed; production no longer supplies them.
+    @Suppress("UNUSED_PARAMETER") triggers: TriggerOutcomes? = null,
+    @Suppress("UNUSED_PARAMETER") conversations: ConversationStore? = null,
     private val scope: CoroutineScope,
-    private val records: RunRecords? = null,
-    private val label: (String) -> String = { it },
-    private val appLabel: (String) -> String = { it },
-    private val languageTag: () -> String? = { null },
+    @Suppress("UNUSED_PARAMETER") records: RunRecords? = null,
     private val scheduledLocalChannel: Channel? = null,
 ) {
     private val done = AtomicBoolean(false)
     private val lock = Mutex()
+    private var notified: RecoveryNotice? = null
 
-    /** 标记在这里同步做完(之后新开的运行不会被碰);善后在 [scope] 里慢慢做。返回这次标为中断的运行,不是第一次调用则为空。 */
+    /** Mark old records before a new run can start. Never interrupt this process's live set. */
     fun recover(live: Set<RunId> = emptySet()): List<StoredRun> {
         if (!done.compareAndSet(false, true)) return emptyList()
         val interrupted = store.interruptUnfinished(live)
@@ -62,106 +57,58 @@ class RunRecovery(
         return interrupted
     }
 
-    /**
-     * 把所有中断了、还没告知过的运行善后一次。任务服务被销毁时当场调(进程还在,用户不必等到下次启动才知道),
-     * 启动时的 [recover] 也会扫一遍,接住当场没做完就被杀的。
-     */
     fun settleInterrupted() {
         scope.launch {
             lock.withLock {
-                store.all().filter { it.phase == RunPhase.Interrupted && !told(it) }
-                    .forEach { run ->
-                        try {
-                            settle(run)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            // Leave this run interrupted; one damaged ledger
-                            // entry must not block the remaining local notices.
-                        }
-                    }
+                val interrupted = store.all().filter { it.phase == RunPhase.Interrupted }
+                // TriggerRuntime independently sweeps its own active windows
+                // at cold start and on service stop. Never replay historical
+                // window keys into that separate scheduler.
+                val issue = when {
+                    !store.acceptsNewRuns -> RecoveryNotice.Ledger
+                    interrupted.isEmpty() -> return@withLock
+                    interrupted.size > 1 -> RecoveryNotice.Multiple
+                    else -> review(interrupted.single())
+                }
+                if (notified == issue) return@withLock
+                // No link to an old user, peer, tenant or conversation. This
+                // is not an entry in the application's outbound delivery queue.
+                val scheduled = interrupted.isNotEmpty() && interrupted.all { it.triggerWindowKey != null }
+                val peer = ChannelPeer(LocalChannel.ID, "phone-owner", "recovery")
+                try {
+                    val local = scheduledLocalChannel.takeIf { scheduled } ?: channels(LocalChannel.ID) ?: return@withLock
+                    if (local.id != LocalChannel.ID) return@withLock
+                    val receipt = local.send(peer, Delivery.Notice(issue.name, peer.threadId, tr(issue.message)))
+                    if (receipt == com.wangzan101.mika.core.run.SendOutcome.Delivered) notified = issue
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Notification permission or posting failure must never
+                    // change the checkpoint, unlock or redeliver the task.
+                }
             }
         }
     }
 
-    private fun resultId(run: StoredRun) = run.deliveryId ?: "result:${run.id.value}"
-        .takeIf { run.channelPeer != null && outbox.get(it)?.delivery is Delivery.Result }
-
-    private fun noticeIds(run: StoredRun) =
-        if (resultId(run) != null) listOf("uncertain:${resultId(run)}", "failed:${resultId(run)}")
-        else listOf("interrupted:${run.id.value}")
-
-    private fun told(run: StoredRun) = noticeIds(run).any { outbox.get(it) != null }
-
-    private suspend fun settle(run: StoredRun) {
-        if (store.get(run.id) != run) return
-        run.triggerWindowKey?.let { triggers.interrupted(it, "run interrupted before the result was confirmed") }
-        val peer = run.channelPeer ?: ChannelPeer(LocalChannel.ID, "phone-owner", run.threadId)
-        if (peer.threadId != run.threadId) return
-        val deliveryId = resultId(run)
-        if (deliveryId != null && deliveryId != "result:${run.id.value}") return
-        val prior = deliveryId?.let(outbox::get)
-        if (prior != null && (prior.peer != peer || prior.delivery !is Delivery.Result)) return
-        // A stored channel/peer is not a current grant. Neither resolve the
-        // external channel nor emit a new result, notice or attachment on
-        // restart. Only an already delivered, bound batch can close a run.
-        if (peer.channelId != LocalChannel.ID) {
-            val receipt = prior ?: return
-            val result = receipt.delivery as? Delivery.Result ?: return
-            if (run.deliveryId != result.id || run.runSucceeded == null || receipt.state != DeliveryState.Delivered) return
-            if (outbox.records().any { it.delivery.id.startsWith("${result.id}:image:") &&
-                    (it.delivery !is Delivery.Image || it.peer != peer || it.state != DeliveryState.Delivered) }) return
-            finish(run)
-            return
-        }
-        val scheduledChannel = scheduledLocalChannel.takeIf {
-            peer.channelId == LocalChannel.ID && run.triggerWindowKey != null
-        }
-        val channel = scheduledChannel ?: channels(peer.channelId) ?: return
-        val reply = run.reply ?: (prior?.delivery as? Delivery.Result)?.text
-        if (reply != null && deliveryId != null) {
-            val result = prior?.delivery as? Delivery.Result
-                ?: Delivery.Result(deliveryId, run.threadId, reply, restored = true, title = tr(R.string.recovered_result))
-            val state = ResultDelivery.send(outbox, channel, peer, result)
-            when (state) {
-                DeliveryState.Delivered -> finish(run)
-                else -> Unit // ResultDelivery has recorded the failure/uncertainty notice for the entire batch.
+    private fun review(run: StoredRun): RecoveryNotice {
+        if (run.triggerWindowKey != null) return RecoveryNotice.Scheduled
+        val resultId = "result:${run.id.value}"
+        val saved = outbox.get(resultId)
+        if (saved != null || run.deliveryId != null || run.interruptionPoint == InterruptionPoint.Delivery) {
+            val peer = run.channelPeer ?: ChannelPeer(LocalChannel.ID, "phone-owner", run.threadId)
+            if (run.deliveryId != resultId || saved == null || saved.peer != peer || peer.threadId != run.threadId ||
+                saved.delivery !is Delivery.Result || saved.state != DeliveryState.Delivered ||
+                outbox.records().any { it.delivery.id.startsWith("$resultId:image:") &&
+                    (it.peer != peer || it.delivery !is Delivery.Image || it.state != DeliveryState.Delivered) }) {
+                return RecoveryNotice.Delivery
             }
-        } else {
-            val said = run.userText ?: run.goal
-            val turnId = "interrupted:${run.id.value}"
-            if (conversations.turns(run.threadId).none { it.runId == turnId }) {
-                val reason = tr(R.string.recover_interrupted_turn)
-                val summary = interruptedSummary(run, said)
-                conversations.append(run.threadId, Turn(said, listOfNotNull(reason, summary).joinToString("\n"), "failed", runId = turnId))
-            }
-            outbox.deliver(channel, peer, Delivery.Notice(turnId, run.threadId,
-                tr(R.string.recover_interrupted, said.take(40))))
+            // The channel ACK alone cannot decide the business result.
+            return RecoveryNotice.Unverified
         }
-    }
-
-    /** 只读上次落盘的事件补交代;记录已清理或读不出时仍保留通用中断原因。 */
-    private suspend fun interruptedSummary(run: StoredRun, said: String): String? {
-        val id = run.recordId ?: return null
-        val events = try {
-            records?.events(id).orEmpty()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return null
+        return when (run.interruptionPoint) {
+            InterruptionPoint.Preparing -> RecoveryNotice.Preparing
+            InterruptionPoint.AwaitingUser -> RecoveryNotice.Paused
+            else -> RecoveryNotice.Unverified
         }
-        if (!StopSummary.worthSaying(events, null)) return null
-        val text = StopSummary.plain(said, events, null, label, appLabel, language = languageTag())
-        return text.take(RECOVERY_SUMMARY_CHARS) + if (text.length > RECOVERY_SUMMARY_CHARS) "…" else ""
-    }
-
-    private fun finish(run: StoredRun) {
-        store.closeInterruptedDelivery(run)
-        // Delivery alone cannot stand in for an independently reconciled
-        // business outcome. The interrupted schedule window stays unknown.
-    }
-
-    private companion object {
-        const val RECOVERY_SUMMARY_CHARS = 2_400
     }
 }

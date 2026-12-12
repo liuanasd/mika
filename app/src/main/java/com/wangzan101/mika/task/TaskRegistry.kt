@@ -8,6 +8,7 @@ import com.wangzan101.mika.core.run.RunPhase
 import com.wangzan101.mika.core.run.RunStore
 import com.wangzan101.mika.core.run.StoredRun
 import com.wangzan101.mika.core.screen.uistate.AppWait
+import kotlinx.coroutines.CancellationException
 
 sealed interface StartResult<out R> {
     data class Started<R>(val run: R) : StartResult<R>
@@ -150,8 +151,7 @@ class TaskCenter<R : Any>(
     @Synchronized
     fun cancelIfQueued(run: R): Boolean {
         if (queued.none { it === run }) return false
-        val record = store.get(RunId(keyOf(run)))
-        record?.let { store.save(it.copy(phase = RunPhase.Ended)) }
+        val record = transition(run, RunPhase.Queued) { it.copy(phase = RunPhase.Ended) }
         record?.followUpId?.let(followUps::remove)
         return queued.removeAll { it === run }
     }
@@ -160,12 +160,12 @@ class TaskCenter<R : Any>(
     @Synchronized
     fun onEnded(run: R): List<R> {
         if (queued.removeAll { it === run }) return emptyList()
-        running.removeAll { it === run }
+        if (!running.removeAll { it === run }) return emptyList()
         resources.releaseOwner(keyOf(run))
         seats.release(keyOf(run))
         admissionTickets.remove(keyOf(run))?.let { admission?.finish(it) }
         val started = mutableListOf<R>()
-        while (queued.isNotEmpty() && running.size < limit().max) {
+        while (queued.isNotEmpty() && running.size < limit().max && store.acceptsNewRuns) {
             val index = queued.indexOfFirst { candidate ->
                 val conv = conversationOf(candidate)
                 val ws = workspaceOf(candidate)
@@ -175,33 +175,52 @@ class TaskCenter<R : Any>(
                     }
             }
             if (index < 0) break
-            val next = queued.removeAt(index)
+            val next = queued[index]
+            val prepared = transition(next, RunPhase.Queued) { it.copy(phase = RunPhase.Preparing) }
+            queued.removeAt(index)
+            // A service shutdown can have interrupted the entire queue
+            // while this older callback was waiting to release its seat.
+            if (prepared == null) continue
             running += next
-            store.get(RunId(keyOf(next)))?.let { store.save(it.copy(phase = RunPhase.Preparing)) }
             started += next
         }
         return started
     }
 
+    // Caller holds the center lock. Compare and persist under the same
+    // monitor as RunStore.interruptUnfinished; late callbacks are not a
+    // reconciliation of the Interrupted state, even if delivery succeeded.
+    private fun transition(run: R, vararg expected: RunPhase, change: (StoredRun) -> StoredRun): StoredRun? =
+        synchronized(store) {
+            val current = store.get(RunId(keyOf(run))) ?: return@synchronized null
+            if (current.phase !in expected || current.threadId != conversationOf(run)) return@synchronized null
+            change(current).also { store.save(it) }
+        }
+
     @Synchronized fun markRunning(run: R) {
-        val record = store.get(RunId(keyOf(run)))
-        record?.let { store.save(it.copy(phase = RunPhase.Running, roundInProgress = true)) }
+        if (running.none { it === run }) throw CancellationException("run no longer current")
+        val record = transition(run, RunPhase.Preparing) { it.copy(phase = RunPhase.Running, roundInProgress = true) }
+            ?: throw CancellationException("run checkpoint no longer current")
         // 到这一步才结束排队项的持久生命周期；此前崩溃由运行账本去重并报告中断。
-        record?.followUpId?.let(followUps::remove)
+        record.followUpId?.let(followUps::remove)
     }
 
-    /** 详细记录已经开出:账本只存它的编号,进程重启后可以读取事件生成交代。 */
+    /** 详细记录已经开出。恢复通知不读取历史正文。 */
     @Synchronized fun markRecord(run: R, recordId: String) {
-        store.get(RunId(keyOf(run)))?.let { store.save(it.copy(recordId = recordId)) }
+        if (running.any { it === run }) transition(run, RunPhase.Running) { it.copy(recordId = recordId) }
     }
 
     @Synchronized fun markResult(run: R, reply: String?, deliveryId: String? = null, successful: Boolean? = null) {
-        store.get(RunId(keyOf(run)))?.let { store.save(it.copy(phase = RunPhase.Aftercare, reply = reply,
-            deliveryId = deliveryId, runSucceeded = successful)) }
+        if (running.none { it === run }) throw CancellationException("run no longer current")
+        transition(run, RunPhase.Running) { it.copy(phase = RunPhase.Aftercare, reply = reply,
+            deliveryId = deliveryId, runSucceeded = successful) }
+            ?: throw CancellationException("delivery checkpoint no longer current")
     }
 
     @Synchronized fun markDelivered(run: R) {
-        store.get(RunId(keyOf(run)))?.let { store.save(it.copy(phase = RunPhase.Ended, roundInProgress = false)) }
+        if (running.none { it === run }) return
+        // A condition check can finish directly without an outbound result.
+        transition(run, RunPhase.Aftercare, RunPhase.Running) { it.copy(phase = RunPhase.Ended, roundInProgress = false) }
     }
 
     /**
@@ -226,7 +245,7 @@ class TaskCenter<R : Any>(
 
     /** 这个对话的下一件;只取一件,所在对话没有任务时才取。 */
     @Synchronized fun takeReady(conversationId: String? = null): List<QueuedFollowUp> {
-        if (admission?.isBusy() == true) return emptyList()
+        if (!store.acceptsNewRuns || admission?.isBusy() == true) return emptyList()
         val started = store.all().mapNotNull { it.followUpId }.toSet()
         started.forEach(followUps::remove)
         return followUps.claimNext({ byConversation(it) == null }, conversationId) { it.id in started }

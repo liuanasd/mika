@@ -2,9 +2,11 @@ package com.wangzan101.mika.task
 
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.ChannelPeer
+import com.wangzan101.mika.core.run.InterruptionPoint
 import com.wangzan101.mika.core.run.RunPhase
 import com.wangzan101.mika.core.run.RunStore
 import com.wangzan101.mika.core.run.StoredRun
+import com.wangzan101.mika.core.run.interrupted
 import com.wangzan101.mika.core.workspace.AtomicFiles
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -33,9 +35,12 @@ class FileRunStateStore(private val file: File) : RunStore {
                 val o = item.jsonObject
                 val id = RunId(o.getValue("id").jsonPrimitive.content)
                 check(id.value.isNotBlank() && id !in records)
+                val phase = phase(o.getValue("phase").jsonPrimitive.content)
+                val point = o["interruptionPoint"]?.jsonPrimitive?.contentOrNull?.let { InterruptionPoint.valueOf(it) }
+                check(point == null || phase == RunPhase.Interrupted)
                 records[id] = StoredRun(
                     id, o.getValue("threadId").jsonPrimitive.content, o.getValue("goal").jsonPrimitive.content,
-                    phase(o.getValue("phase").jsonPrimitive.content),
+                    phase,
                     o["reply"]?.jsonPrimitive?.contentOrNull, o["deliveryId"]?.jsonPrimitive?.contentOrNull,
                     o["roundInProgress"]?.jsonPrimitive?.content == "true",
                     o["triggerWindowKey"]?.jsonPrimitive?.contentOrNull,
@@ -45,6 +50,7 @@ class FileRunStateStore(private val file: File) : RunStore {
                     o["userText"]?.jsonPrimitive?.contentOrNull,
                     o["followUpId"]?.jsonPrimitive?.contentOrNull,
                     o["recordId"]?.jsonPrimitive?.contentOrNull,
+                    if (phase == RunPhase.Interrupted) point ?: InterruptionPoint.Unknown else null,
                 )
             }
         } catch (_: Exception) {
@@ -58,8 +64,38 @@ class FileRunStateStore(private val file: File) : RunStore {
 
     @Synchronized override fun save(record: StoredRun) {
         check(writable && (record.id in records || acceptsNewRuns)) { "run ledger unavailable" }
-        // 先写盘再改内存(和送达账本一样):写失败时内存仍和盘上一致
-        val next = LinkedHashMap(records).apply { put(record.id, record) }
+        val prior = records[record.id]
+        if (prior == record) return
+        // An old service callback racing onDestroy may not revive an
+        // interrupted action or change it to Ended after a late local ACK.
+        check(prior?.phase != RunPhase.Interrupted && prior?.phase != RunPhase.Ended) { "run ledger closed" }
+        check(record.phase == RunPhase.Interrupted || record.interruptionPoint == null)
+        commit(LinkedHashMap(records).apply { put(record.id, record) })
+    }
+
+    @Synchronized override fun interruptUnfinished(live: Set<RunId>): List<StoredRun> {
+        if (!writable) return emptyList()
+        val prior = records.values.filter { it.phase != RunPhase.Ended && it.phase != RunPhase.Interrupted && it.id !in live }
+        if (prior.isEmpty()) return prior
+        // Single replacement: a process death cannot publish a prefix of
+        // the sweep or turn an N-record restart into N complete file writes.
+        val next = LinkedHashMap(records)
+        prior.forEach { next[it.id] = it.interrupted() }
+        return try {
+            commit(next)
+            prior
+        } catch (_: Exception) {
+            // Keep the original on disk and block admissions. Do not crash
+            // every launch or claim an interruption was made durable.
+            Log.e("MikaRunStore", "could not persist interruption checkpoint")
+            emptyList()
+        }
+    }
+
+    private fun commit(next: LinkedHashMap<RunId, StoredRun>) {
+        // Any failure, including serialization or fsync, closes admission
+        // until a fresh process can inspect the on-disk ledger again.
+        writable = false
         file.parentFile?.mkdirs()
         val json = JsonArray(next.values.map { r -> buildJsonObject {
             put("id", r.id.value); put("threadId", r.threadId); put("goal", r.goal)
@@ -75,10 +111,13 @@ class FileRunStateStore(private val file: File) : RunStore {
             put("userText", r.userText)
             put("followUpId", r.followUpId)
             put("recordId", r.recordId)
+            r.interruptionPoint?.let { put("interruptionPoint", it.name) }
         } }).toString().encodeToByteArray()
         check(json.size <= MAX_BYTES) { "run ledger full" }
         check(AtomicFiles.write(file, json, durable = true, move = AtomicFiles.Move.Rename)) { "run store rename failed" }
-        records[record.id] = record
+        records.clear()
+        records.putAll(next)
+        writable = true
     }
 
     @Synchronized override fun get(id: RunId): StoredRun? = records[id]

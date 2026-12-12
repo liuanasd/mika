@@ -1,6 +1,9 @@
 package com.wangzan101.mika.core.run
 
-/** 运行状态的最小持久化记录。运行中断后只告知并允许重跑，不从屏幕中途续跑。 */
+/** A point of interruption, not a proof of what Android or an external recipient did. */
+enum class InterruptionPoint { Preparing, Active, AwaitingUser, Finishing, Delivery, Unknown }
+
+/** 运行状态的最小持久化记录。运行中断后只提示核对，不从屏幕中途续跑。 */
 data class StoredRun(
     val id: RunId,
     val threadId: String,
@@ -18,9 +21,23 @@ data class StoredRun(
     val userText: String? = null,
     /** 持久排队项的编号;恢复时据此防止已登记的运行被再次入队执行。 */
     val followUpId: String? = null,
-    /** 详细运行记录的编号;进程中断后只读它生成交代,不据此重放工具调用。 */
+    /** 详细运行记录的编号；恢复不读取详细正文、不据此重放工具调用。 */
     val recordId: String? = null,
+    /** Keep only a closed phase label, never a pause reason, ask ID, answer or action argument. */
+    val interruptionPoint: InterruptionPoint? = null,
 )
+
+fun StoredRun.interrupted(): StoredRun {
+    val point = when (phase) {
+        RunPhase.Queued, RunPhase.Preparing -> InterruptionPoint.Preparing
+        RunPhase.Running -> InterruptionPoint.Active
+        is RunPhase.WaitingUser, is RunPhase.Parked, is RunPhase.Paused -> InterruptionPoint.AwaitingUser
+        RunPhase.Finishing -> InterruptionPoint.Finishing
+        RunPhase.Aftercare -> InterruptionPoint.Delivery
+        RunPhase.Ended, RunPhase.Interrupted -> return this
+    }
+    return copy(phase = RunPhase.Interrupted, interruptionPoint = point)
+}
 
 interface RunStore {
     /** Evidence unavailable is a distinct admission failure, not an empty ledger. */
@@ -32,16 +49,8 @@ interface RunStore {
     /** 重启时逐个标记中断，不能静默把工具调用再跑一遍。[live] 里是此刻还在跑的运行,不动它们。 */
     fun interruptUnfinished(live: Set<RunId> = emptySet()): List<StoredRun> = synchronized(this) {
         val interrupted = all().filter { it.phase != RunPhase.Ended && it.phase != RunPhase.Interrupted && it.id !in live }
-        interrupted.forEach { save(it.copy(phase = RunPhase.Interrupted)) }
+        interrupted.forEach { save(it.interrupted()) }
         interrupted
-    }
-
-    /** Compare with the same immutable snapshot after any suspending local delivery. */
-    fun closeInterruptedDelivery(snapshot: StoredRun): Boolean = synchronized(this) {
-        if (snapshot.phase != RunPhase.Interrupted || snapshot.runSucceeded == null ||
-            get(snapshot.id) != snapshot) return@synchronized false
-        save(snapshot.copy(phase = RunPhase.Ended, roundInProgress = false))
-        true
     }
 }
 
