@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.cap.computesandbox
 
+import com.wangzan101.mika.core.net.awaitBody
 import java.io.IOException
 import java.net.Proxy
 import java.net.URLEncoder
@@ -109,7 +110,8 @@ class DaemonHttpClient(
 
     /**
      * 执行命令，遇到 HTTP 202 长任务转异步轮询 `GET /tasks/{task_id}`。
-     * 若轮询过程中因 Android 切网/退后台导致隧道短暂断开，会调用 [recoverBaseUrl] 重建隧道并继续核对同一 `task_id`；不能确认时返回 UNKNOWN，不重发。
+     * 运行中可用 [recoverBaseUrl] 重建隧道核对同一 `task_id`。已确认终止请求后，只在原通道
+     * 限时读取同一任务，不能确认时返回 UNKNOWN，不重连、不重发。
      */
     suspend fun exec(
         resolveBaseUrl: suspend () -> String,
@@ -140,8 +142,7 @@ class DaemonHttpClient(
             ok = false, taskId = observedId, status = "UNKNOWN",
             error = "远端命令结果未确认。请核对原任务和工作区，不要重复提交。",
         )
-        fun observe(code: Int, raw: String, expected: String?): SandboxExecResult? {
-            val snap = verifiedSnapshot(code, raw, safeSid, expected) ?: return null
+        fun remember(snap: SandboxExecResult): SandboxExecResult? {
             val stopping = pendingTimeout
             // Once this exact task is stopping, stale running/completed snapshots
             // or a changed timeout reason cannot establish a terminal outcome.
@@ -152,6 +153,8 @@ class DaemonHttpClient(
             if (snap.status == "kill_requested") pendingTimeout = snap.timedOut
             return snap
         }
+        fun observe(code: Int, raw: String, expected: String?) =
+            verifiedSnapshot(code, raw, safeSid, expected)?.let(::remember)
         fun SandboxExecResult.pending() = status == "running" || status == "kill_requested"
 
         try {
@@ -163,34 +166,63 @@ class DaemonHttpClient(
             } ?: return unknown()
             if (!initial.pending()) return initial
             val taskId = observedId
-            val started = System.nanoTime()
-            val budgetNanos = TimeUnit.SECONDS.toNanos(clampedTimeout + 15L)
-            fun remaining() = budgetNanos - (System.nanoTime() - started)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(clampedTimeout + 15L)
+            fun remaining() = deadline - System.nanoTime()
+            fun statusRequest() = Request.Builder().url("$currentBase/tasks/$taskId")
+                .header("Authorization", "Bearer $token").get().build()
+
             fun poll(): SandboxExecResult? {
                 if (remaining() <= 0L) return null
-                val req = Request.Builder().url("$currentBase/tasks/$taskId")
-                    .header("Authorization", "Bearer $token").get().build()
-                val call = control.newCall(req)
-                call.timeout().deadlineNanoTime(started + budgetNanos)
+                val call = control.newCall(statusRequest())
+                call.timeout().deadlineNanoTime(deadline)
                 return call.execute().use { response ->
                     observe(response.code, response.body?.string().orEmpty(), taskId)
                 }
             }
+
+            // No JSch recovery after kill_requested: a blocking reconnect may ignore
+            // coroutine cancellation. Bound queueing, headers AND consuming the body;
+            // a late callback must never publish state after the caller timed out.
+            suspend fun pollStopping(): SandboxExecResult? {
+                val now = System.nanoTime()
+                val cap = minOf(deadline - now, TimeUnit.SECONDS.toNanos(4))
+                if (cap <= 0L) return null
+                val readDeadline = now + cap
+                val call = control.newCall(statusRequest())
+                call.timeout().deadlineNanoTime(readDeadline)
+                val budgetMs = TimeUnit.NANOSECONDS.toMillis(readDeadline - System.nanoTime())
+                if (budgetMs <= 0L) return null
+                val snap = withTimeoutOrNull(budgetMs) {
+                    call.awaitBody { response ->
+                        verifiedSnapshot(response.code, response.body?.string().orEmpty(), safeSid, taskId)
+                    }
+                } ?: return null
+                if (readDeadline - System.nanoTime() <= 0L) return null
+                return remember(snap)
+            }
+
             while (remaining() > 0L) {
-                delay(800)
+                val waitMs = minOf(800L, TimeUnit.NANOSECONDS.toMillis(remaining()))
+                if (waitMs <= 0L) break
+                delay(waitMs)
                 if (remaining() <= 0L) break
-                val snap = withContext(Dispatchers.IO) {
+                val snap = if (pendingTimeout != null) {
+                    // Any transport failure here goes straight to scoped UNKNOWN.
+                    pollStopping()
+                } else withContext(Dispatchers.IO) {
                     try {
                         poll()
                     } catch (e: IOException) {
+                        // Closing a response can fail after observe() has latched STOP.
+                        if (pendingTimeout != null || remaining() <= 0L) return@withContext null
                         val reconnect = recoverBaseUrl ?: throw e
                         currentBase = withTimeoutOrNull(TimeUnit.NANOSECONDS.toMillis(remaining())) {
                             reconnect().trimEnd('/')
                         } ?: return@withContext null
                         poll()
                     }
-                } ?: return unknown()
-                if (remaining() <= 0L) return unknown()
+                }
+                if (snap == null || remaining() <= 0L) return unknown()
                 if (!snap.pending()) return snap
             }
             // This timeout bounds our observation, not the remote execution. A cancel
