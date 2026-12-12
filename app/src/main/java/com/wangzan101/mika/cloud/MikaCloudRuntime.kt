@@ -27,7 +27,10 @@ import com.wangzan101.mika.settings.KeystoreKeyCipher
 import com.wangzan101.mika.settings.MikaPause
 import com.wangzan101.mika.task.TaskService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +43,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** Neither a local request nor a v1 cloud receipt acknowledges the outcome of an Android action. */
+internal enum class StopReceipt { CLOUD_CANCELLED, REQUESTED, NO_MATCH }
 
 internal data class BetaState(
     val device: CloudDevice? = null,
@@ -71,6 +77,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private class Active(val assignment: CloudAssignment, val runKey: String, val owner: String, val epoch: Any) {
         val taskId get() = assignment.taskId
         val general get() = assignment.workflow.id == "general_explore"
+        // A live stop must not wait for a history/prefs lock or expire with the bounded admission cache.
+        @Volatile var stopRequested = false
     }
     private data class Hold(val runKey: String, val state: TaskState.Held, val token: Int, var used: Boolean = false)
     private var held: Hold? = null
@@ -231,9 +239,20 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         val attemptedAt = System.currentTimeMillis()
         try {
             val receipt = identityApi(origin).taskStatus(id)
-            synchronized(this) {
-                if (matchesIdentity(origin)) history.record(origin.owner, receipt, attemptedAt)
+            val drain = synchronized(this) {
+                if (!matchesIdentity(origin)) return
+                history.record(origin.owner, receipt, attemptedAt)
+                // A remote cancellation is a reason to close local admission, not evidence that
+                // a native action was stopped. Ignore mismatched or superseded history rows.
+                if (receipt.status != "CANCELLED" || receipts.value.none {
+                        it.taskId == id && it.status == receipt.status &&
+                            it.workflowId == receipt.workflowId && it.workflowVersion == receipt.workflowVersion
+                    }) return@synchronized null
+                latchLocalStop(id)
+                active?.takeIf { it.taskId == id && it.owner == origin.owner && it.epoch === origin.epoch }
+                    ?.also { it.stopRequested = true }?.runKey
             }
+            if (drain != null) runCatching { TaskService.cancel(app, drain) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -280,22 +299,74 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         } finally { submitting.set(false) }
     }
 
-    /** Stop the exact device run immediately, including an in-flight claim; do not wait for the network to abort it. */
-    suspend fun stopTask(taskId: String): String? = withContext(Dispatchers.IO) {
-        val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
-        val row = receipts.value.firstOrNull { it.taskId == taskId && it.inProgress } ?: return@withContext "TASK_NOT_ACTIVE"
-        val runKey = synchronized(this@MikaCloudRuntime) {
-            latchLocalStop(taskId)
-            active?.takeIf { it.taskId == taskId }?.runKey
+    /** Also called by the service for notification/overlay cancellation, without echoing a new intent. */
+    fun fenceRun(runKey: String) {
+        active?.takeIf { it.runKey == runKey }?.stopRequested = true
+    }
+
+    fun isRunStopRequested(runKey: String): Boolean =
+        active?.takeIf { it.runKey == runKey }?.stopRequested == true
+
+    private class StopTarget(val origin: ClaimIdentity, val workflowId: String, val version: Int)
+
+    /**
+     * Latch on the caller's stack. Network, view lifetime, lost credentials and history eviction must
+     * not keep a live run eligible for more actions. This is an in-process fence, not a durable ACK.
+     */
+    fun stopTask(taskId: String, expectedRunKey: String? = null): Deferred<StopReceipt> {
+        val observed = active?.takeIf { it.taskId == taskId }
+        if (expectedRunKey != null && observed?.runKey != expectedRunKey) {
+            return CompletableDeferred(StopReceipt.NO_MATCH)
         }
-        if (runKey != null) TaskService.cancel(app, runKey)
-        try {
-            api.cancelTask(taskId)
-            // A confirmed ID/status response is evidence; a local tap or a timeout is not.
-            history.record(owner, CloudTaskReceipt(row.taskId, row.workflowId, row.workflowVersion, "CANCELLED"))
-            null
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { refreshReceipt(owner, taskId); code(e) }
+        observed?.stopRequested = true
+        val runKey: String?
+        val target = synchronized(this) {
+            val run = active?.takeIf { it.taskId == taskId }
+            // The addressed run finished or was replaced. Never retarget its stop to the successor.
+            if (observed != null && observed !== run) return CompletableDeferred(StopReceipt.REQUESTED)
+            val row = receipts.value.firstOrNull { it.taskId == taskId }
+            if (run == null && row?.inProgress != true) return CompletableDeferred(StopReceipt.NO_MATCH)
+            run?.stopRequested = true
+            runKey = run?.runKey
+            latchLocalStop(taskId)
+
+            // An active assignment is sufficient even if its row fell out of the 50-entry history.
+            val owner = state.value.device?.id ?: return@synchronized null
+            val credential = deviceToken ?: return@synchronized null
+            if (run != null && !currentClaim(run.owner, run.epoch)) return@synchronized null
+            if (row != null && !row.inProgress) return@synchronized null
+            val origin = ClaimIdentity(owner, identityEpoch, credential)
+            val workflow = run?.assignment?.workflow
+            when {
+                workflow != null -> StopTarget(origin, workflow.id, workflow.version)
+                row != null -> StopTarget(origin, row.workflowId, row.workflowVersion)
+                else -> null
+            }
+        }
+        // Best-effort wake/drain only; a failed service start cannot lift the fence or suppress cancellation.
+        if (runKey != null) runCatching { TaskService.cancel(app, runKey) }
+        if (target == null) return CompletableDeferred(StopReceipt.REQUESTED)
+        return app.appScope.async(Dispatchers.IO) {
+            val origin = target.origin
+            try {
+                identityApi(origin).cancelTask(taskId)
+                synchronized(this@MikaCloudRuntime) {
+                    if (!matchesIdentity(origin)) return@async StopReceipt.REQUESTED
+                    // cancelTask requires the exact task ID and CANCELLED status, not just HTTP 2xx.
+                    history.record(origin.owner, CloudTaskReceipt(taskId, target.workflowId, target.version, "CANCELLED"))
+                }
+                StopReceipt.CLOUD_CANCELLED
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A missing reply is ambiguous. Reconcile by a bound read, never by reissuing the task.
+                refreshReceipt(origin.owner, taskId, origin)
+                synchronized(this@MikaCloudRuntime) {
+                    if (matchesIdentity(origin) && receipts.value.any { it.taskId == taskId && it.status == "CANCELLED" })
+                        StopReceipt.CLOUD_CANCELLED else StopReceipt.REQUESTED
+                }
+            }
+        }
     }
 
     suspend fun rateTask(taskId: String, rating: CloudUserRating): String? = withContext(Dispatchers.IO) {
@@ -325,13 +396,19 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     // Only called under the runtime monitor. A new epoch also fences logout/re-login of the same owner.
     private fun latchLocalStop(taskId: String): Boolean {
         val first = locallyStopped.add(taskId)
-        if (locallyStopped.size > 64) locallyStopped.remove(locallyStopped.first())
+        if (locallyStopped.size > 64) {
+            // Do not resurrect a pending admission when trimming older task fences.
+            locallyStopped.firstOrNull { id ->
+                id != taskId && id != active?.taskId && pending.values.none { it.assignment.taskId == id }
+            }?.let { locallyStopped.remove(it) }
+        }
         return first
     }
 
     private fun retireClaimIdentity() {
         identityEpoch = Any()
         val run = active ?: return
+        run.stopRequested = true
         if (!latchLocalStop(run.taskId)) return
         // The synchronous local fence is authoritative. The service cancel only helps drain the run.
         app.appScope.launch(Dispatchers.Main) {
@@ -379,7 +456,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     @Synchronized fun isActiveClaimCurrent(taskId: String, runKey: String? = null): Boolean {
         val run = active ?: return false
         return run.taskId == taskId && (runKey == null || run.runKey == runKey) &&
-            taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
+            !run.stopRequested && taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
     }
 
     /** Every inference retry and pause transition belongs to one consumed acceptance, never its successor. */
@@ -428,6 +505,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             val run = active?.takeIf { it.assignment === assignment } ?: return
             val identity = deviceToken?.takeIf { currentClaim(run.owner, run.epoch) }
                 ?.let { ClaimIdentity(run.owner, run.epoch, it) }
+            if (run.stopRequested) latchLocalStop(run.taskId)
             active = null
             held = null
             identity ?: return

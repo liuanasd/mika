@@ -140,10 +140,13 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
     val shown = app.taskState.shownRun
     val runKey = shown?.key
     val scope = rememberCoroutineScope()
-    var stopError by remember(runKey) { mutableStateOf<String?>(null) }
+    var stopNotice by remember(runKey) { mutableStateOf<String?>(null) }
     if (task == TaskState.Idle && !active) return
     BetaCard("任务进度") {
-        when (task) {
+        val stopping = shown != null && (shown.stopPressed || app.cloud.isRunStopRequested(shown.key))
+        if (stopping && task !is TaskState.Terminal) {
+            Text("已请求停止，正在等待本机执行结束。")
+        } else when (task) {
             TaskState.Idle -> Text("正在启动任务")
             is TaskState.Running -> {
                 Text(CloudDisplay.text(task.note, "正在执行"))
@@ -193,15 +196,19 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
             }
             is TaskState.Succeeded -> Text(CloudDisplay.text(task.answer, "任务已完成，结果见任务回执。"))
             is TaskState.Failed -> Text(CloudDisplay.text(task.reason, "本次任务未完成，请查看任务回执。"))
-            TaskState.Cancelled -> Text("任务已取消")
+            TaskState.Cancelled -> Text("本次执行已取消，已交给系统的操作结果仍需核对。")
         }
         if (active && runKey != null && task !is TaskState.Terminal) {
             TextButton(onClick = {
                 val taskId = app.cloud.taskIdForRun(runKey)
                 if (taskId == null) TaskService.cancel(context, runKey)
-                else scope.launch { stopError = app.cloud.stopTask(taskId)?.let(::cloudError) }
+                else {
+                    val stop = app.cloud.stopTask(taskId, runKey)
+                    stopNotice = STOP_REQUEST_IN_PROGRESS
+                    scope.launch { stopNotice = stop.await().description() }
+                }
             }) { Text("停止任务") }
-            stopError?.let { Text(it) }
+            stopNotice?.let { Text(it) }
         }
     }
 }

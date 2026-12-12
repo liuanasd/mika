@@ -59,7 +59,14 @@ private val Tint = Color(0xffebf0ff)
 private val Line = Color(0xffdce4f0)
 private val CardShape = RoundedCornerShape(13.dp)
 // The cloud cancellation receipt has no device-fence acknowledgement.
-private const val CLOUD_CANCEL_RECEIPT = "云端已确认取消；这份回执不能确认手机已停止执行。"
+private const val CLOUD_CANCEL_RECEIPT = "云端已确认取消，不能据此确认手机已停止。已交给系统的操作结果仍需核对，请勿重复执行。"
+internal const val STOP_REQUEST_IN_PROGRESS = "已请求停止，正在核对云端状态。已交给系统的操作可能仍然生效。"
+internal fun StopReceipt.description(): String = when (this) {
+    StopReceipt.CLOUD_CANCELLED -> CLOUD_CANCEL_RECEIPT
+    StopReceipt.REQUESTED -> "本机已收到停止请求，云端取消尚未确认。请核对回执和实际结果，勿重复执行。"
+    StopReceipt.NO_MATCH -> "没有找到对应的运行任务，请刷新回执。"
+}
+
 private enum class Section(val label: String, val icon: ImageVector) {
     Home("首页", MikaIcons.Home), History("历史", MikaIcons.Clock), Me("我的", MikaIcons.Person)
 }
@@ -173,7 +180,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                         }
                     }
                     if (item.inProgress) {
-                        TextButton(onClick = { act(CLOUD_CANCEL_RECEIPT) { app.cloud.stopTask(id) } }, enabled = !acting) { Text("停止任务") }
+                        TextButton(onClick = {
+                            val stop = app.cloud.stopTask(id)
+                            acting = true
+                            info = STOP_REQUEST_IN_PROGRESS
+                            scope.launch {
+                                try { info = stop.await().description() }
+                                finally { acting = false }
+                            }
+                        }, enabled = !acting) { Text("停止任务") }
                     } else if (item.userFeedback == null) {
                         Text("这次结果符合你的预期吗？")
                         Row {
@@ -277,9 +292,11 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                         Text("当前任务 · " + userStatus(receipts.first { it.taskId == liveId }.status), color = Ink)
                         TextButton(onClick = {
                             if (!pending) {
+                                val stop = app.cloud.stopTask(liveId)
+                                notice = STOP_REQUEST_IN_PROGRESS
                                 pending = true
                                 scope.launch {
-                                    try { notice = app.cloud.stopTask(liveId)?.let(::cloudError) ?: CLOUD_CANCEL_RECEIPT }
+                                    try { notice = stop.await().description() }
                                     finally { pending = false }
                                 }
                             }

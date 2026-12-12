@@ -363,6 +363,9 @@ class TaskRun(
     /** 已接上的手机侧;浮层恢复声音据此找到当前目标 App,收尾时清空。 */
     @Volatile internal var phone: PhoneSide? = null
     fun cancel() {
+        // Notification and overlay stops bypass the dashboard. Close cloud retry/resume eligibility
+        // immediately as well; cancelling the job alone does not revoke the accepted assignment.
+        (service.application as MikaApp).cloud.fenceRun(key)
         runControl.cancel()
         if (manualControl.state.value != com.wangzan101.mika.core.run.ManualControl.State.Automatic) {
             scope.launch { manualControl.close() }
@@ -787,6 +790,14 @@ class TaskRun(
                 wakeHandoff?.release()
                 wakeHandoff = null
                 return TaskState.Failed("未连接到本次云端任务，已停止，不会改用本地模型。", FailKind.Environment)
+            }
+            if (stopPressed || !app.cloud.isActiveClaimCurrent(cloud.assignment.taskId, key)) {
+                // A stop can land before this run consumed the service reservation.
+                app.cloud.fenceRun(key)
+                wakeHandoff?.release()
+                wakeHandoff = null
+                cloudEnd = TaskState.Cancelled
+                return TaskState.Cancelled
             }
             noticeTainted = NoticeTurn.tainted(priorTurns)
             // 用户在「干活时」关掉了常亮就不拿唤醒锁;开跑就按此刻的状态(准备中)拿上,而且是 execute 的第一件事:

@@ -190,7 +190,11 @@ class TaskService : Service() {
             return START_NOT_STICKY
         }
         // 通知按钮带着任务编号,只作用于那个任务(它已结束就不起作用);应用内的按钮作用于显示中的任务
-        val run = if (intent?.hasExtra(EXTRA_RUN) == true) intent.getStringExtra(EXTRA_RUN)?.let(center::byKey) else taskState.shownRun
+        val addressed = if (intent?.hasExtra(EXTRA_RUN) == true) intent.getStringExtra(EXTRA_RUN)?.let(center::byKey) else taskState.shownRun
+        // A queued notification reply, approval or takeover cannot revive a stopped run.
+        // Keep the cancellation/drain path available even after the synchronous local latch.
+        val run = if (intent?.action == ACTION_CANCEL || intent?.action == ACTION_DECLINE) addressed
+            else addressed?.takeUnless { it.stopPressed || (application as com.wangzan101.mika.MikaApp).cloud.isRunStopRequested(it.key) }
         when (intent?.action) {
             ACTION_WARMUP -> {
                 deskWarmups.incrementAndGet()
@@ -733,7 +737,15 @@ class TaskService : Service() {
         }
 
         /** [runKey] 见 [send];应用内的按钮带着屏上那个对话的任务编号,不会落到别的任务上。 */
-        fun cancel(context: Context, runKey: String? = null) = send(context, ACTION_CANCEL, runKey = runKey)
+        fun cancel(context: Context, runKey: String? = null) {
+            val app = context.applicationContext as com.wangzan101.mika.MikaApp
+            // Capture the displayed run now: an unaddressed delayed service intent could stop its successor.
+            val key = runKey ?: app.taskState.shownRun?.key ?: return
+            // The service intent may arrive late, or be skipped while the reservation is still starting.
+            app.taskState.runs.value.firstOrNull { it.key == key }?.stopPressed = true
+            app.cloud.fenceRun(key)
+            send(context, ACTION_CANCEL, runKey = key)
+        }
 
         /** 用户点了「继续」:被挪走的 App 会被挪回 Mika 的屏幕。 */
         fun resume(context: Context, runKey: String? = null) = send(context, ACTION_RESUME, runKey = runKey)
