@@ -280,6 +280,9 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	// Last check before each attempt. A withdrawal can't recall bytes
 	// already handed to the transport; re-check again before saving a reply.
 	if spec.knowledge != nil && !spec.knowledge.beforeNetwork(ctx) {
+		if spec.planV2 && ctx.Err() != nil {
+			return normalized, ctx.Err()
+		}
 		return normalized, errKnowledgeDecisionDenied
 	}
 	if err := ctx.Err(); err != nil {

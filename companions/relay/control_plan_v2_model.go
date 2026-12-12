@@ -106,6 +106,10 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		switch {
 		case errors.Is(err, errKnowledgeDecisionDenied):
 			return empty, errPlanV2Stale
+		case errors.Is(err, context.Canceled):
+			// A lost HTTP stream before issuing a proposal is not an
+			// application-level stop. The current task check still wins.
+			return empty, context.Canceled
 		case errors.Is(err, errUpstreamRateLimit):
 			return empty, planV2Error{429, stepFailureCode(err)}
 		case errors.Is(err, errUpstreamTimeout), errors.Is(err, errRecoveryTime), errors.Is(err, context.DeadlineExceeded):
