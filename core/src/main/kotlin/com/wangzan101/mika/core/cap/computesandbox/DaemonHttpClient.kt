@@ -315,11 +315,8 @@ class DaemonHttpClient(
         } catch (_: IOException) {
             return@withContext refused()
         }
-        val obj = parseObj(raw) ?: return@withContext refused()
-        // The daemon emits compact JSON. Reject ambiguous duplicate keys as well
-        // as refusals, generic 404s, missing/foreign identity or partial bodies.
-        if (raw.trim() != obj.toString() || obj.str("session_id") != sessionId ||
-            obj.str("path") != path) return@withContext refused()
+        val obj = appendReceipt(raw) ?: return@withContext refused()
+        if (obj.str("session_id") != sessionId || obj.str("path") != path) return@withContext refused()
         val missing = code == 404 && obj.size == 5 && obj["ok"] == JsonPrimitive(false) &&
             obj.str("code") == "LEAF_MISSING" && obj.str("error") == "file not found"
         val suffix = content.toByteArray(Charsets.UTF_8)
@@ -350,13 +347,53 @@ class DaemonHttpClient(
         } catch (_: IOException) {
             return@withContext unknown()
         }
-        val receipt = parseObj(result) ?: return@withContext unknown()
+        val receipt = appendReceipt(result) ?: return@withContext unknown()
         val expected = "/workspace/" + path.removePrefix("/workspace/").removePrefix("./")
-        if (status != 200 || result.trim() != receipt.toString() || receipt["ok"] != JsonPrimitive(true) ||
+        if (status != 200 || receipt["ok"] != JsonPrimitive(true) ||
             receipt.str("path") != expected || receipt["size"] != JsonPrimitive(bytes.size) ||
             receipt.size != (if (missing) 4 else 3) ||
             (missing && receipt["created"] != JsonPrimitive(true))) return@withContext unknown()
         SandboxFileWriteResult(ok = true, path = expected, size = bytes.size)
+    }
+
+    /**
+     * Both append envelopes are flat JSON objects of at most five scalar fields.
+     * Count their member separators outside strings before the JSON decoder
+     * collapses keys. Any duplicate (including escaped spellings of a key)
+     * reduces the distinct decoded key count. Never compare encoders' bytes:
+     * Go may escape HTML characters in otherwise identical path strings.
+     */
+    private fun appendReceipt(raw: String): JsonObject? {
+        var quoted = false
+        var escaped = false
+        var members = 0
+        var opened = false
+        for (ch in raw) {
+            if (quoted) {
+                if (ch < ' ') return null
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> quoted = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> quoted = true
+                    '{' -> {
+                        if (opened) return null
+                        opened = true
+                    }
+                    '[', ']' -> return null
+                    ':' -> {
+                        members++
+                        if (members > 5) return null
+                    }
+                }
+            }
+        }
+        if (!opened || quoted) return null
+        // Syntax, string escapes and complete input are handled by the JSON parser.
+        return parseObj(raw)?.takeIf { it.size == members && it.values.all { v -> v is JsonPrimitive } }
     }
 
     suspend fun readFile(
