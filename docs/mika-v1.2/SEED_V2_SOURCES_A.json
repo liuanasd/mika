@@ -1,0 +1,132 @@
+{
+  "schema": "mika.external-source-audit.v2",
+  "purpose": "audit_only_not_an_import_manifest",
+  "checked_at_utc": "2026-12-12T08:11:05+00:00",
+  "datasets": [
+    {
+      "dataset": "HanXiao1999/UI-Genie-Agent-16k",
+      "revision": "13cf4f3e66e9bd2528f9cf080e72d7983394f27d",
+      "source_tree": "https://huggingface.co/datasets/HanXiao1999/UI-Genie-Agent-16k/tree/13cf4f3e66e9bd2528f9cf080e72d7983394f27d",
+      "license_declared": "mit",
+      "card": {
+        "path": "README.md",
+        "bytes": 324,
+        "sha256": "a748fc7dbb53d5d751c5ee109e437c377e214b1d837762f8d09995349d86cec9"
+      },
+      "admission": "BLOCKED",
+      "materialized_experiences": 0,
+      "metadata_only": {
+        "path": "ui_genie_agent_16k.jsonl",
+        "file_bytes": 74350370,
+        "lfs_oid_sha256": "7a73d4ceff2bb28647991994f16703c2e0ae487330d8288691a9b3d15f9bb63a",
+        "whole_file_verified": false
+      },
+      "sample": {
+        "http_status": 206,
+        "range_inclusive": [
+          0,
+          32767
+        ],
+        "bytes": 32768,
+        "sha256": "642c7722ca0cbc75060a07c375f79bfac5fc6e4068b0284aefb6ce924cb18e71",
+        "lf_terminated_rows": 7,
+        "unique_rows_by_bytes": 7,
+        "message_count": 21,
+        "image_references": 7,
+        "explicit_split_field_rows": 0,
+        "fields": {
+          "messages": "list[{role:str,content:str}]",
+          "images": "list[str]"
+        }
+      },
+      "lineage": "synthetic_exploration",
+      "blockers": [
+        "NO_ROW_SPLIT_PROVENANCE",
+        "EVAL_OVERLAP_UNRESOLVED",
+        "SECONDARY_RIGHTS_UNRESOLVED",
+        "CONTENT_PRIVACY_UNVERIFIED",
+        "PARTIAL_BYTES_ONLY"
+      ]
+    },
+    {
+      "dataset": "HanXiao1999/UI-Genie-RM-517k",
+      "revision": "4e6afee91d44cec47ca5dfd0f1dab0cabcbbabd6",
+      "source_tree": "https://huggingface.co/datasets/HanXiao1999/UI-Genie-RM-517k/tree/4e6afee91d44cec47ca5dfd0f1dab0cabcbbabd6",
+      "license_declared": "mit",
+      "card": {
+        "path": "README.md",
+        "bytes": 320,
+        "sha256": "dddb70b2b6986525f3980cbe50c3241d17f840a81fda9715b01ac3b25dd35d63"
+      },
+      "admission": "BLOCKED",
+      "materialized_experiences": 0,
+      "metadata_only": {
+        "path": "reward_data.jsonl",
+        "file_bytes": 2158764839,
+        "lfs_oid_sha256": "5ee42761161bb29fd7d48b2988277691708230658afed59b0eba3d838bdc0760",
+        "whole_file_verified": false
+      },
+      "sample": {
+        "http_status": 206,
+        "range_inclusive": [
+          0,
+          32767
+        ],
+        "bytes": 32768,
+        "sha256": "1a6f26efe2d55f553265457106a3c139aa66fbf174ed9826d988c6d49f1171fa",
+        "lf_terminated_rows": 6,
+        "unique_rows_by_bytes": 6,
+        "message_count": 18,
+        "image_references": 31,
+        "explicit_split_field_rows": 0,
+        "fields": {
+          "messages": "list[{role:str,content:str}]",
+          "images": "list[str]",
+          "positive": "bool"
+        },
+        "positive_true": 3,
+        "positive_false": 3,
+        "rows_with_amex_substring_in_image_reference": 6
+      },
+      "lineage": "mixed_source_reward_labels",
+      "blockers": [
+        "NO_ROW_SPLIT_PROVENANCE",
+        "EVAL_OVERLAP_UNRESOLVED",
+        "SECONDARY_RIGHTS_UNRESOLVED",
+        "CONTENT_PRIVACY_UNVERIFIED",
+        "PARTIAL_BYTES_ONLY"
+      ]
+    },
+    {
+      "dataset": "UI-MOPD/Uni-GUI-OpenMobile",
+      "revision": "774eb20f97724bf64faa9e66b1572f05b1688e38",
+      "source_tree": "https://huggingface.co/datasets/UI-MOPD/Uni-GUI-OpenMobile/tree/774eb20f97724bf64faa9e66b1572f05b1688e38",
+      "license_declared": "apache-2.0",
+      "card": {
+        "path": "README.md",
+        "bytes": 3974,
+        "sha256": "3ac1e8c3b57cf43297a1b4487a621fc8920c0983d62ffa13e468d3a5a3dfcf72"
+      },
+      "admission": "BLOCKED",
+      "materialized_experiences": 0,
+      "sample": {
+        "path": "split1_254_NotesRecipeIngredientCount/task.json",
+        "http_status": 200,
+        "bytes": 23004,
+        "sha256": "ecaa109ed9c11672dcfa2f00bac8422e4a0c9947917837ae5e51e549cd0834f5",
+        "steps": 11,
+        "train_steps": 11,
+        "reviewed_true_steps": 11,
+        "zero_based_contiguous": true,
+        "whole_dataset_verified": false
+      },
+      "lineage": "androidworld",
+      "blockers": [
+        "EVAL_FAMILY_ANDROIDWORLD"
+      ]
+    }
+  ],
+  "images_fetched": 0,
+  "models_invoked": 0,
+  "raw_rows_exported": 0
+}
