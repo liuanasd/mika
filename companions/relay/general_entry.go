@@ -168,12 +168,13 @@ func withGeneralEntry(ctx context.Context, tx *sql.Tx, c workflowContract, input
     JOIN control_tasks t ON t.id=d.task_id AND t.tenant_id=d.tenant_id AND t.workflow_id='general_explore'
     JOIN control_general_routes r ON r.task_id=t.id AND r.task_key=d.task_key AND r.app_package=d.app_package
     JOIN golden_trajectories g ON g.workflow_id=t.workflow_id AND g.tenant_id=d.tenant_id AND g.task_key=d.task_key AND g.app_package=d.app_package AND g.page_anchor=d.entry_anchor
-    JOIN control_candidates p ON p.id=g.source_cand_id AND p.kind='workflow_proposal' AND p.status NOT IN ('deprecated','stale') AND p.tenant_id=g.tenant_id AND p.task_key=g.task_key AND p.app_package=g.app_package AND p.workflow_id=g.workflow_id
+    `+generalGoldenSourceJoin+`
     JOIN control_general_dispatch_entries src ON src.task_id=p.source_task AND src.tenant_id=d.tenant_id AND src.task_key=d.task_key AND src.app_package=d.app_package AND src.entry_anchor=d.entry_anchor
     WHERE d.task_id=? AND d.entry_anchor=? AND d.tenant_id=? AND d.task_key=? AND d.app_package=?
     AND t.step_count=1 AND t.status='RUNNING' AND (SELECT s.step_id FROM control_steps s WHERE s.task_id=t.id ORDER BY s.rowid LIMIT 1)=?
-    AND g.status='active' AND g.approved_at IS NOT NULL ORDER BY g.version DESC,g.id LIMIT 1`,
-		input.TaskID, generalDashboardAnchor, tenant, c.TaskKey, pkg, input.StepID).Scan(&id, &hint, &anchor, &routes)
+    AND p.page_anchor=json_extract(g.trajectory_json,'$.verified_result_anchor')
+    AND g.status='active' AND g.approved_at IS NOT NULL AND `+generalHintSourceOK+` ORDER BY g.version DESC,g.id LIMIT 1`,
+		input.TaskID, generalDashboardAnchor, tenant, c.TaskKey, pkg, input.StepID, input.TaskID).Scan(&id, &hint, &anchor, &routes)
 	if errors.Is(e, sql.ErrNoRows) {
 		return prior, nil, nil
 	}

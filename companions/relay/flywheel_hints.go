@@ -287,7 +287,7 @@ type hintQuerier interface {
 }
 
 func scopedAdvice(ctx context.Context, q hintQuerier, c workflowContract, input stepInput) (string, error) {
-	return scopedAdviceFor(ctx, q, c, input, false, "default")
+	return scopedAdviceFor(ctx, q, c, input, false, "")
 }
 
 // useCanary=true only for tasks explicitly assigned a canary workflow version.
@@ -297,14 +297,14 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 	if scope.app == "" || scope.anchor == "" {
 		return "", nil
 	}
-	if tenantID == "" {
-		tenantID = "default"
-	}
-	if c.ID == "general_explore" {
-		if !validTenantID(tenantID) || !validGeneralKey(c.TaskKey) || !safeResource(scope.anchor, scope.app) {
+	if c.ID == generalID {
+		if !validTenantID(tenantID) || !generalKeySyntax.MatchString(c.TaskKey) || !safeResource(scope.anchor, scope.app) {
 			return "", nil
 		}
 		return generalScopeAdvice(ctx, q, c, scope, tenantID, input)
+	}
+	if tenantID == "" {
+		tenantID = "default"
 	}
 	args := []any{c.ID, scope.app, scope.anchor, tenantID}
 	tenantClause := `tenant_id IN ('global', ?)`
@@ -445,6 +445,41 @@ func formatGoldenSteps(ids []string) string {
 	return "步骤顺序：" + strings.Join(steps, " → ")
 }
 
+// A reviewed golden is a separate asset. Its original proposal normally stays
+// candidate; neither a missing source nor an unknown/revoked status is usable.
+const generalGoldenSourceJoin = `
+ JOIN control_candidates p ON p.id=g.source_cand_id AND p.kind='workflow_proposal'
+  AND (p.status='candidate' OR (p.status='active' AND p.approved_at IS NOT NULL))
+  AND p.tenant_id=g.tenant_id AND p.task_key=g.task_key AND p.app_package=g.app_package AND p.workflow_id=g.workflow_id`
+
+// Recheck the source and consuming task in the hint query's own snapshot.
+// Do not retain or reread raw reports to do this: those expire independently.
+// For a scoped app, loadTaskContract already verifies the live grant. Also
+// require the source device's current grant and the same signer on both tasks.
+// The only unpinned profile is the built-in Settings reader.
+const generalHintSourceOK = `EXISTS (
+ SELECT 1 FROM control_tasks origin
+ JOIN control_devices od ON od.id=origin.device_id AND od.tenant_id=origin.tenant_id AND od.revoked=0
+ JOIN control_users owner ON owner.id=od.user_id AND owner.tenant_id=origin.tenant_id
+ JOIN control_general_routes old_route ON old_route.task_id=origin.id
+ JOIN control_tasks live ON live.id=? AND live.status='RUNNING' AND live.tenant_id=origin.tenant_id
+  AND live.workflow_id=origin.workflow_id AND live.workflow_version=origin.workflow_version
+ JOIN control_devices ld ON ld.id=live.device_id AND ld.tenant_id=live.tenant_id AND ld.user_id=owner.id AND ld.revoked=0
+ JOIN control_general_routes cur ON cur.task_id=live.id AND cur.task_key=old_route.task_key
+  AND cur.app_package=old_route.app_package AND cur.action=old_route.action AND cur.forbid_json=old_route.forbid_json
+ WHERE origin.id=p.source_task AND origin.tenant_id=p.tenant_id AND origin.workflow_id=p.workflow_id
+  AND origin.workflow_version=p.base_version AND old_route.task_key=p.task_key AND old_route.app_package=p.app_package
+  AND ((p.kind='general_avoidance' AND origin.status IN ('FAILED','CANCELLED','PARTIAL_DONE','FALSE_DONE','OUT_OF_SCOPE','VERIFIED_DONE'))
+   OR (p.kind='workflow_proposal' AND origin.status='VERIFIED_DONE'
+   AND old_route.guard_violations=0 AND old_route.human_holds=0
+   AND NOT EXISTS (SELECT 1 FROM control_task_user_ratings u WHERE u.task_id=origin.id AND u.rating='not_as_expected')))
+  AND ((cur.action='' AND cur.app_package='` + settingsPkg + `') OR (cur.action='` + scopedGeneralProfile + `' AND EXISTS (
+   SELECT 1 FROM control_general_scope_pins op
+   JOIN control_general_scope_pins lp ON lp.task_id=live.id AND lp.signer_sha256=op.signer_sha256
+   JOIN control_general_app_grants grant_src ON grant_src.tenant_id=origin.tenant_id AND grant_src.device_id=od.id
+    AND grant_src.app_package=cur.app_package AND grant_src.signer_sha256=op.signer_sha256
+   WHERE op.task_id=origin.id))))`
+
 // Generic proposals are never directly executable. Read only human-approved,
 // tenant/intent/package/page-exact hints and keep their shared 800-rune budget.
 // Unlike legacy workflows there is deliberately NO "global" fallback.
@@ -460,10 +495,12 @@ func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, 
 	} else {
 		args = append(args, scope.anchor)
 	}
+	args = append(args, input.TaskID)
 	var hints []hintLine
-	rows, e := q.QueryContext(ctx, `SELECT id,json_extract(payload,'$.hint') FROM control_candidates
-         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND `+pageClause+`
-         AND kind='general_avoidance' AND status='active' AND approved_at IS NOT NULL ORDER BY approved_at DESC,id LIMIT 3`, args...)
+	rows, e := q.QueryContext(ctx, `SELECT p.id,json_extract(p.payload,'$.hint') FROM control_candidates p
+         WHERE p.workflow_id=? AND p.tenant_id=? AND p.task_key=? AND p.app_package=? AND p.`+pageClause+`
+         AND p.kind='general_avoidance' AND p.status='active' AND p.approved_at IS NOT NULL
+         AND `+generalHintSourceOK+` ORDER BY p.approved_at DESC,p.id LIMIT 3`, args...)
 	if e != nil {
 		return "", e
 	}
@@ -473,7 +510,7 @@ func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, 
 			rows.Close()
 			return "", e
 		}
-		if reviewedHint(v) {
+		if reviewedHint(v) && scrubUpload(v) == v {
 			hints = append(hints, hintLine{rank: 1, key: id, text: "已审核的同类问题提示：" + v})
 		}
 	}
@@ -482,9 +519,10 @@ func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, 
 	if e != nil {
 		return "", e
 	}
-	rows, e = q.QueryContext(ctx, `SELECT id,json_extract(trajectory_json,'$.hint') FROM golden_trajectories
-         WHERE workflow_id=? AND tenant_id=? AND task_key=? AND app_package=? AND `+pageClause+`
-         AND status='active' AND approved_at IS NOT NULL ORDER BY version DESC,id LIMIT 1`, args...)
+	rows, e = q.QueryContext(ctx, `SELECT g.id,json_extract(g.trajectory_json,'$.hint') FROM golden_trajectories g`+generalGoldenSourceJoin+`
+         WHERE g.workflow_id=? AND g.tenant_id=? AND g.task_key=? AND g.app_package=? AND g.`+pageClause+`
+         AND p.page_anchor=g.page_anchor AND g.status='active' AND g.approved_at IS NOT NULL
+         AND `+generalHintSourceOK+` ORDER BY g.version DESC,g.id LIMIT 1`, args...)
 	if e != nil {
 		return "", e
 	}
@@ -494,7 +532,7 @@ func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, 
 		if e = rows.Scan(&id, &v); e != nil {
 			return "", e
 		}
-		if reviewedHint(v) {
+		if reviewedHint(v) && scrubUpload(v) == v {
 			hints = append(hints, hintLine{rank: 2, key: id, text: "已审核的同类成功路径参考：" + v})
 		}
 	}
