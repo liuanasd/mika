@@ -28,6 +28,7 @@ type controlPlane struct {
 	upstream        *stepUpstream
 	limitsMu        sync.Mutex
 	limits          map[string]limitEntry
+	stepIngress     chan struct{}
 	runIngress      telemetryLane
 	feedbackIngress telemetryLane
 }
@@ -46,7 +47,8 @@ func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstr
 	return &controlPlane{
 		store: store, ownerHash: digest(owner), redeemKey: []byte(owner), otaDir: otaDir, publicURL: publicURL,
 		now: time.Now, upstream: upstream, limits: make(map[string]limitEntry),
-		runIngress: newTelemetryLane(runActiveSlots, runWaitingSlots), feedbackIngress: newTelemetryLane(feedbackActiveSlots, feedbackWaitingSlots),
+		stepIngress: make(chan struct{}, 1),
+		runIngress:  newTelemetryLane(runActiveSlots, runWaitingSlots), feedbackIngress: newTelemetryLane(feedbackActiveSlots, feedbackWaitingSlots),
 	}
 }
 
@@ -183,7 +185,16 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	case "/api/v1/tasks/status":
 		c.taskStatus(w, r, identity)
 	case "/api/v1/agent/step":
-		c.agentStep(w, r, identity)
+		// Limit decoded model bodies and live inference separately from both
+		// telemetry lanes. STOP, status and feedback never wait on this slot.
+		select {
+		case c.stepIngress <- struct{}{}:
+			defer func() { <-c.stepIngress }()
+			c.agentStep(w, r, identity)
+		default:
+			w.Header().Set("Retry-After", "1")
+			controlError(w, http.StatusServiceUnavailable, "MODEL_STEP_BUSY")
+		}
 	case "/api/v1/telemetry/feedback":
 		c.feedbackIngress.serve(w, r, feedbackBodyMax, func() { c.feedback(w, r, identity) })
 	case "/api/v1/auth/topup":
@@ -247,18 +258,23 @@ func (c *controlPlane) minVersion() int {
 }
 
 func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
+	if len(r.Header.Values("Authorization")) != 1 || len(r.Header.Values("Origin")) != 0 {
+		return controlIdentity{}, http.StatusUnauthorized
+	}
 	token := bearer(r)
-	if token != "" && matches(token, c.ownerHash) && r.Header.Get("Origin") == "" {
+	if token != "" && matches(token, c.ownerHash) {
 		return controlIdentity{owner: true}, http.StatusOK
 	}
 	fingerprint := r.Header.Get("X-Mika-Device-Fingerprint")
-	version, _ := strconv.Atoi(r.Header.Get("X-Mika-Version-Code"))
-	if len(token) != 43 || !fingerprintPattern.MatchString(fingerprint) || r.Header.Get("Origin") != "" {
+	version, parseErr := strconv.Atoi(r.Header.Get("X-Mika-Version-Code"))
+	if len(token) != 43 || !fingerprintPattern.MatchString(fingerprint) ||
+		len(r.Header.Values("X-Mika-Device-Fingerprint")) != 1 || len(r.Header.Values("X-Mika-Version-Code")) != 1 ||
+		parseErr != nil || strconv.Itoa(version) != r.Header.Get("X-Mika-Version-Code") {
 		return controlIdentity{}, http.StatusUnauthorized
 	}
 	identity := controlIdentity{version: version, scoped: declaredCapability(r.Header.Values("X-Mika-Capabilities"), version, scopedGeneralMin, scopedGeneralCap), general: hasGeneralCapability(r.Header.Values("X-Mika-Capabilities"), version)}
 	err := c.store.db.QueryRowContext(r.Context(), `
-		SELECT d.id,u.daily_quota,COALESCE(u.tenant_id,'default') FROM control_devices d JOIN control_users u ON u.id=d.user_id
+		SELECT d.id,u.daily_quota,d.tenant_id FROM control_devices d JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id
 		WHERE d.token_hash=? AND d.fingerprint_hash=? AND d.revoked=0`, digest(token), digest(fingerprint)).
 		Scan(&identity.id, &identity.quota, &identity.tenant)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -266,6 +282,9 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 	}
 	if err != nil {
 		return controlIdentity{}, http.StatusServiceUnavailable
+	}
+	if !validTenantID(identity.tenant) || strings.TrimSpace(identity.tenant) != identity.tenant {
+		return controlIdentity{}, http.StatusUnauthorized
 	}
 	if version < c.minVersion() {
 		return controlIdentity{}, http.StatusUpgradeRequired

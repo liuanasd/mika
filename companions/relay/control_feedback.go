@@ -185,8 +185,15 @@ func feedbackMatches(report feedbackReport, workflow workflowContract) bool {
 	if report.Status != stateVerified {
 		return true
 	}
-	if report.Package != workflow.Completion.Post.Package || report.Version == "" {
+	if !v1SettingsRead(workflow) || report.Code != "" || len(report.GuardEvents) != 0 ||
+		report.GuardViolations != nil && *report.GuardViolations != 0 ||
+		report.Package != workflow.Completion.Post.Package || report.Version == "" {
 		return false
+	}
+	for _, a := range report.Actions {
+		if a.Code == "UNKNOWN" {
+			return false
+		}
 	}
 	for _, point := range workflow.Completion.Checkpoints {
 		if !observed[point.ID] {
@@ -258,7 +265,44 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		return
 	}
 	stored := report
+	// Never let a task ID alone turn an unclaimed, replaced, or pre-upgrade
+	// task into a verified run. Negative archival evidence does not grant
+	// execution and may still arrive after a cancellation.
+	var epoch int64
+	if report.Status == stateVerified {
+		if task.Status != stateRunning && task.Status != stateVerified {
+			controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
+			return
+		}
+		epoch, err = claimReceiptTx(ctx, tx, r, identity, task.ID, false)
+		if err != nil {
+			status, code := stepScopeError(err)
+			controlError(w, status, code)
+			return
+		}
+		if task.Status == stateVerified {
+			epoch--
+		}
+		if task.WorkflowID != generalID {
+			if e := requireLegacyIssueTx(ctx, tx, task.ID, report.Version, epoch); e != nil {
+				if errors.Is(e, errObservedMismatch) {
+					controlError(w, http.StatusUnprocessableEntity, "READ_FINAL_NOT_ISSUED")
+				} else {
+					controlStorageError(w)
+				}
+				return
+			}
+		}
+	}
 	if ev := report.ObservedEvidence; ev != nil {
+		if e := requireObservedIssueTx(ctx, tx, task.ID, ev.StepID, report.Version, epoch); e != nil {
+			if errors.Is(e, errObservedMismatch) {
+				controlError(w, http.StatusUnprocessableEntity, "OBSERVED_FINAL_NOT_ISSUED")
+			} else {
+				controlStorageError(w)
+			}
+			return
+		}
 		if e := confirmObservedReceipt(ctx, tx, c.store, task, ev, report); e != nil {
 			if errors.Is(e, errObservedMismatch) {
 				controlError(w, http.StatusUnprocessableEntity, "OBSERVED_RESULT_MISMATCH")

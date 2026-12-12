@@ -2,6 +2,8 @@ package com.wangzan101.mika.core.cloud
 
 import com.wangzan101.mika.core.model.HttpSupport
 import com.wangzan101.mika.core.model.ModelError
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -149,7 +151,7 @@ class CloudApi private constructor(
 
     private class Network(base: String, http: OkHttpClient) {
         val origin = base.toHttpUrl().also { require(it.isHttps && it.encodedPath == "/") }
-        val transport = http.newBuilder().followRedirects(false).followSslRedirects(false)
+        val transport = http.newBuilder().cache(null).followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
         // Only inference uses this private, zero-idle pool. Scoped views reuse the same clients.
         val stepTransport = transport.forCloudStep()
@@ -248,7 +250,19 @@ class CloudApi private constructor(
     /** Authenticated per-device GET of a known ID only; never enumerate other users or tasks. */
     suspend fun taskStatus(taskId: String): CloudTaskReceipt {
         require(CloudTaskReceipt.ID.matches(taskId))
-        val body = checkNotNull(exchange("tasks/status", null, taskId = taskId))
+        requireCurrentSession()
+        val bound = token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")
+        // Only retry this GET on a lost connection. A response (including
+        // 429/Retry-After), a proxy error or cancellation is never replayed.
+        suspend fun fetch() = checkNotNull(exchange("tasks/status", null, taskId = taskId, expectedDeviceToken = bound))
+        val body = withTimeoutOrNull(6_000L) {
+            try {
+                fetch()
+            } catch (_: ModelError.Network) {
+                delay(350L)
+                fetch()
+            }
+        } ?: throw CloudHttpError(504, "STATUS_UNAVAILABLE")
         return wire.decodeFromString<CloudTaskReceipt>(body).also { require(it.isValid() && it.taskId == taskId) }
     }
 
@@ -261,19 +275,35 @@ class CloudApi private constructor(
     }
 
     suspend fun setPaused(taskId: String, paused: Boolean, guardEvent: CloudGuardEvent? = null) {
-        exchange("tasks/state", buildJsonObject {
+        require(CloudTaskReceipt.ID.matches(taskId))
+        val status = if (paused) "PAUSED_FOR_HUMAN" else "RUNNING"
+        val body = read<JsonObject>("tasks/state", buildJsonObject {
             put("task_id", taskId)
-            put("status", if (paused) "PAUSED_FOR_HUMAN" else "RUNNING")
-            if (guardEvent != null && paused && CloudTaskReceipt.publicEvent(guardEvent) && guardEvent.targetResource != null &&
-                guardEvent.verdict == "PAUSED_FOR_HUMAN") put("guard_event", wire.encodeToJsonElement(CloudGuardEvent.serializer(), guardEvent))
+            put("status", status)
+            if (guardEvent != null) {
+                // Do not silently downgrade an invalid button hold to a generic
+                // one and then tell the runtime its evidence was delivered.
+                require(paused && CloudTaskReceipt.publicEvent(guardEvent) && guardEvent.targetResource != null &&
+                    guardEvent.verdict == "PAUSED_FOR_HUMAN")
+                put("guard_event", wire.encodeToJsonElement(CloudGuardEvent.serializer(), guardEvent))
+            }
         })
+        check(body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive(status))
     }
 
     suspend fun feedback(payload: CloudFeedback) = feedback(payload, null)
 
     suspend fun feedback(payload: CloudFeedback, expectedDeviceToken: String?) {
-        exchange("telemetry/feedback", wire.encodeToJsonElement(CloudFeedback.serializer(), payload) as JsonObject,
+        require(CloudTaskReceipt.ID.matches(payload.taskId))
+        val receipt = read<JsonObject>("telemetry/feedback", wire.encodeToJsonElement(CloudFeedback.serializer(), payload) as JsonObject,
             expectedDeviceToken = expectedDeviceToken)
+        check(receipt["accepted"] == JsonPrimitive(true) && receipt["task_id"] == JsonPrimitive(payload.taskId))
+        // A cancelled guard archive acknowledges a negative report only. The
+        // task status read is still authoritative, including any human hold.
+        val archived = payload.status != CloudOutcome.VERIFIED_DONE && payload.observedEvidence == null &&
+            payload.guardEvents.isNotEmpty() && receipt["status"] == JsonPrimitive("CANCELLED") &&
+            receipt["guard_evidence_received"] == JsonPrimitive(true)
+        check(archived || receipt["status"] == JsonPrimitive(payload.status.name))
     }
 
     suspend fun step(taskId: String, role: String, messages: JsonArray, tools: JsonArray, targetAppVersion: String? = null): String = try {
@@ -303,14 +333,14 @@ class CloudApi private constructor(
         if (taskId != null) url.addQueryParameter("task_id", taskId)
         val request = Request.Builder().url(url.build())
             .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
-        if (auth) {
+        val credential = if (auth) token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED") else null
+        if (credential != null) {
             if (clientVersion >= GENERAL_MIN_VERSION) request.header("X-Mika-Capabilities",
                 when {
                     clientVersion >= SCOPED_MIN_VERSION -> "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY,$SCOPED_CAPABILITY"
                     clientVersion >= OBSERVED_MIN_VERSION -> "$GENERAL_CAPABILITY,$OBSERVED_CAPABILITY"
                     else -> GENERAL_CAPABILITY
                 })
-            val credential = token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")
             // Verify the caller's epoch *after* sampling the mutable credential, including same-owner re-login.
             requireCurrentSession()
             if (expectedDeviceToken != null && credential != expectedDeviceToken) {
@@ -330,6 +360,15 @@ class CloudApi private constructor(
         requireCurrentSession()
         val response = HttpSupport.execute(if (isStep) network.stepTransport else network.transport, prepared)
         requireCurrentSession()
+        if (auth && token() != credential) {
+            throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
+        }
+        requireCurrentSession()
+        if (response.status in 200..299 && when (path) {
+                "tasks/state", "tasks/status" -> response.status != 200
+                "telemetry/feedback" -> response.status != 202 && response.status != 200
+                else -> false
+            }) throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
         if (response.status == 204) return null
         if (response.status in 200..299) return response.body
         val code = runCatching {

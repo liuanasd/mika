@@ -127,17 +127,32 @@ func atomProjection(frame *observed, pkg string) map[string]string {
 	}
 	for _, table := range frame.Tables {
 		i, n := slices.Index(table.Cols, "resourceId"), slices.Index(table.Cols, "name")
-		if i < 0 || n < 0 || len(table.Cols) > 24 {
-			continue
+		if i < 0 {
+			continue // No resource IDs can be supplied by this table.
+		}
+		if len(table.Cols) > 24 {
+			return nil
+		}
+		for column, key := range table.Cols {
+			if slices.Index(table.Cols, key) != column {
+				return nil
+			}
 		}
 		editable, hint := slices.Index(table.Cols, "editable"), slices.Index(table.Cols, "hint")
 		for _, row := range table.Rows {
-			if len(row) != len(table.Cols) || (editable >= 0 && !permitted(row[editable])) || (hint >= 0 && !permitted(row[hint])) {
-				continue
+			if len(row) != len(table.Cols) {
+				return nil
 			}
 			var id, v string
-			if json.Unmarshal(row[i], &id) == nil && json.Unmarshal(row[n], &v) == nil {
+			if json.Unmarshal(row[i], &id) != nil {
+				continue
+			}
+			// A duplicate ID on an editable/hidden/non-scalar row is still
+			// ambiguous. Count it just like a duplicate in the flat projection.
+			if n >= 0 && (editable < 0 || permitted(row[editable])) && (hint < 0 || permitted(row[hint])) && json.Unmarshal(row[n], &v) == nil {
 				add(id, v)
+			} else {
+				add(id, "")
 			}
 		}
 	}
@@ -154,29 +169,25 @@ func recordObservedAtoms(ctx context.Context, tx *sql.Tx, s *controlStore, wf wo
 	}
 	// Just the most recent causal tool response counts. Do not resurrect a
 	// matching frame from an older turn after a navigation, error or pending call.
-	var tool modelMessage
-	for i := len(in.Messages) - 1; i >= 0; i-- {
-		m := in.Messages[i]
-		if m.Role == "user" {
-			continue
-		}
-		if m.Role != "tool" {
-			return nil
-		}
-		tool = m
-		break
+	if len(in.Messages) < 2 {
+		return nil
 	}
-	if tool.ToolCallID == "" {
+	tool, assistant := in.Messages[len(in.Messages)-1], in.Messages[len(in.Messages)-2]
+	if tool.Role != "tool" || tool.ToolCallID == "" || assistant.Role != "assistant" || len(assistant.ToolCalls) != 1 {
 		return nil
 	}
 	var priorID string
 	var prev []byte
-	e := tx.QueryRowContext(ctx, `SELECT step_id,response FROM control_steps WHERE task_id=? AND step_id!=? AND finished=1 AND length(response)>0 ORDER BY rowid DESC LIMIT 1`, in.TaskID, in.StepID).Scan(&priorID, &prev)
+	var finished int
+	e := tx.QueryRowContext(ctx, `SELECT step_id,response,finished FROM control_steps WHERE task_id=? AND step_id!=? ORDER BY rowid DESC LIMIT 1`, in.TaskID, in.StepID).Scan(&priorID, &prev, &finished)
 	if errors.Is(e, sql.ErrNoRows) {
 		return nil
 	}
 	if e != nil {
 		return e
+	}
+	if finished != 1 || len(prev) == 0 {
+		return nil
 	}
 	n := s.aead.NonceSize()
 	if len(prev) <= n {
@@ -194,6 +205,22 @@ func recordObservedAtoms(ctx context.Context, tx *sql.Tx, s *controlStore, wf wo
 	if call.ID != tool.ToolCallID || (call.Function.Name != "phone_observe" && call.Function.Name != "phone_list_elements") {
 		return nil
 	}
+	echo := assistant.ToolCalls[0]
+	if echo.Type != "function" || echo.ID != call.ID || echo.Function.Name != call.Function.Name {
+		return nil
+	}
+	// Reject a reused provider ID just as the later readback ACK does.
+	for _, prior := range in.Messages[:len(in.Messages)-2] {
+		if prior.ToolCallID == call.ID || slices.ContainsFunc(prior.ToolCalls, func(c modelToolCall) bool { return c.ID == call.ID }) {
+			return nil
+		}
+	}
+	for _, args := range []string{call.Function.Arguments, echo.Function.Arguments} {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(args), &obj) != nil || obj == nil || len(obj) != 0 {
+			return nil // Evidence/handoff sentinels are not real screen reads.
+		}
+	}
 	var raw string
 	var res observed
 	if json.Unmarshal(tool.Content, &raw) != nil || len(raw) > 128<<10 || json.Unmarshal([]byte(raw), &res) != nil || !res.OK || !stable(&res) {
@@ -203,7 +230,9 @@ func recordObservedAtoms(ctx context.Context, tx *sql.Tx, s *controlStore, wf wo
 	if res.Screen != nil {
 		frame = res.Screen
 	}
-	if !stable(frame) || frame.Snapshot == "" || !scopeAllowed(wf, frame.Current) || frame.Full != nil && !*frame.Full || realJSON(frame.Base) || realJSON(frame.Chooser) || realJSON(frame.Covered) || (frame.Settled != nil && !*frame.Settled) {
+	if res.Switched != "" || realJSON(res.Chooser) || realJSON(res.Covered) || (res.Settled != nil && !*res.Settled) ||
+		(res.Current != "" && res.Current != frame.Current) || !stable(frame) || frame.Switched != "" ||
+		!generalSnapshot.MatchString(frame.Snapshot) || !scopeAllowed(wf, frame.Current) || frame.Full != nil && !*frame.Full || realJSON(frame.Base) || realJSON(frame.Chooser) || realJSON(frame.Covered) || (frame.Settled != nil && !*frame.Settled) {
 		return nil
 	}
 	atoms := atomProjection(frame, frame.Current)
@@ -250,8 +279,14 @@ func recordGeneralResultProposalTx(ctx context.Context, tx *sql.Tx, s *controlSt
 	return nil
 }
 func confirmObservedReceipt(ctx context.Context, tx *sql.Tx, s *controlStore, t controlTask, ev *observedTerminalEvidence, report feedbackReport) error {
-	if t.WorkflowID != "general_explore" || !validObservedTerminal(ev, report) || report.GuardViolations == nil || *report.GuardViolations != 0 || len(report.GuardEvents) != 0 {
+	if t.WorkflowID != generalID || ev == nil || ev.AppPackage != settingsPkg || report.Code != "" ||
+		!validObservedTerminal(ev, report) || report.GuardViolations == nil || *report.GuardViolations != 0 || len(report.GuardEvents) != 0 {
 		return errObservedMismatch
+	}
+	for _, action := range report.Actions {
+		if action.Code != "OK" && action.Code != "FAILED" {
+			return errObservedMismatch
+		}
 	}
 	if !slices.Contains(evidenceNodes(report, ev.AppPackage), ev.Resource) {
 		return errObservedMismatch

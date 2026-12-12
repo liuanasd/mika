@@ -11,29 +11,58 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const localModelEndpoint = "http://127.0.0.1:3000/v1/chat/completions"
 
 type stepUpstream struct {
-	url    string
-	key    string
-	client *http.Client
+	url        string
+	key        string
+	client     *http.Client
+	cooldownMu sync.Mutex
+	retryAfter time.Time
+}
+
+// A Retry-After from our single gateway applies across routes. Do not
+// serialize network I/O or STOP behind this short metadata lock.
+func (u *stepUpstream) inCooldown() bool {
+	u.cooldownMu.Lock()
+	defer u.cooldownMu.Unlock()
+	return time.Now().Before(u.retryAfter)
+}
+
+func (u *stepUpstream) noteRetryAfter(header string) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return
+	}
+	now := time.Now()
+	until, err := http.ParseTime(header)
+	if err != nil {
+		if seconds, parseErr := strconv.ParseUint(header, 10, 32); parseErr == nil {
+			until = now.Add(time.Duration(seconds) * time.Second)
+		} else {
+			// Malformed cooldown is not permission to start a fallback burst.
+			until = now.Add(time.Minute)
+		}
+	}
+	u.cooldownMu.Lock()
+	defer u.cooldownMu.Unlock()
+	if until.After(u.retryAfter) {
+		u.retryAfter = until
+	}
 }
 
 func newStepUpstream(key string) *stepUpstream {
-	// Local acceptance may override the loopback inference URL via
-	// MIKA_MODEL_ENDPOINT so a stub can run on a free port (e.g. not :3000).
-	url := localModelEndpoint
-	if v := strings.TrimSpace(os.Getenv("MIKA_MODEL_ENDPOINT")); v != "" {
-		url = v
-	}
+	// The production credential and scoped request must never be redirected
+	// through an environment-selected model endpoint.
 	return &stepUpstream{
-		url: url, key: key,
+		url: localModelEndpoint, key: key,
 		client: &http.Client{
 			Timeout:       55 * time.Second,
 			Transport:     &http.Transport{IdleConnTimeout: 60 * time.Second, MaxIdleConnsPerHost: 4},
@@ -134,6 +163,9 @@ func stringMessage(role, content string) modelMessage {
 
 func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelResponse, error) {
 	var normalized modelResponse
+	if u.inCooldown() {
+		return normalized, errUpstreamRateLimit
+	}
 	body, err := json.Marshal(spec)
 	if err != nil {
 		return normalized, err
@@ -162,14 +194,19 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		spec.entryUsage.httpOK++
 	}
 	if response.StatusCode == http.StatusTooManyRequests {
+		u.noteRetryAfter(response.Header.Get("Retry-After"))
 		return normalized, errUpstreamRateLimit
 	}
 	if response.StatusCode != http.StatusOK {
 		return normalized, fmt.Errorf("inference HTTP status %d", response.StatusCode)
 	}
-	var wire json.RawMessage
-	if err := json.NewDecoder(io.LimitReader(response.Body, 256<<10)).Decode(&wire); err != nil {
+	const maxModelBytes = 256 << 10
+	wire, err := io.ReadAll(io.LimitReader(response.Body, maxModelBytes+1))
+	if err != nil {
 		return normalized, err
+	}
+	if len(wire) > maxModelBytes {
+		return normalized, errors.New("inference reply too large")
 	}
 	if err := json.Unmarshal(wire, &normalized); err != nil {
 		return normalized, err
@@ -322,11 +359,14 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
 		return
 	}
-	// The existing first-attempt behavior remains unchanged. Only a same-step
-	// correction, if needed, must finish inside the phone's 22s read budget.
+	// Include the first model call and corrections in the same phone budget.
 	recoveryCutoff := time.Now().Add(stepRecoveryBudget)
 	var input stepInput
 	if !decodeControl(w, r, 1<<20, &input) {
+		return
+	}
+	if input.Role == "vision" {
+		controlError(w, http.StatusUnprocessableEntity, "GENERAL_TEXT_ONLY")
 		return
 	}
 	if !validStep(input) {
@@ -346,7 +386,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	}
 	if cached != nil {
 		p, ok := cachedGeneralProposal(cached, input.StepID)
-		if e := c.releaseStep(ctx, r, identity, input, request.stepScope, p, request.generalMode && ok); e != nil {
+		if e := c.releaseStep(ctx, r, identity, input, request.stepScope, p, request.generalMode && ok, request.generalFinalOnly); e != nil {
 			status, code := stepScopeError(e)
 			controlError(w, status, code)
 			return
@@ -357,6 +397,8 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	}
 	var response modelResponse
 	var err error
+	inference, stopInference := context.WithDeadline(ctx, recoveryCutoff)
+	defer stopInference()
 	// A forced observation has already been committed and returned by reserveStep.
 	if !request.generalMode && goldenFastEnabled(ctx, c.store.db) {
 		offered := map[string]bool{}
@@ -366,16 +408,16 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		if hit, ok := tryGoldenFastStack(ctx, c.store.db, request.workflowID, request.appPackage, request.pageAnchor, request.stepIndex, offered, request.tenantID); ok {
 			response = hit
 		} else {
-			response, err = c.upstream.chatPhoneStep(ctx, request, recoveryCutoff)
+			response, err = c.upstream.chatPhoneStep(inference, request, recoveryCutoff)
 		}
 	} else {
-		response, err = c.upstream.chatPhoneStep(ctx, request, recoveryCutoff)
+		response, err = c.upstream.chatPhoneStep(inference, request, recoveryCutoff)
 	}
 	if err == nil && !request.generalFinalOnly && request.onTargetPage && len(response.Choices) > 0 {
 		// Skip open-link guard when we already forced phone_observe.
 		forced := len(response.Choices[0].Message.ToolCalls) == 1 && response.Choices[0].Message.ToolCalls[0].Function.Name == "phone_observe"
 		if !forced {
-			response, err = c.upstream.guardRedundantOpenLink(ctx, request, response, recoveryCutoff)
+			response, err = c.upstream.guardRedundantOpenLink(inference, request, response, recoveryCutoff)
 		}
 	}
 	var observation generalResultProposal
@@ -383,6 +425,13 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	var audit *generalGuardAuditEvent
 	var nativeTarget scopedTarget
 	var targetBound bool
+	if err == nil && inference.Err() != nil {
+		err = errUpstreamTimeout
+	}
+	if err == nil && !request.generalMode && len(response.Choices) == 1 &&
+		len(response.Choices[0].Message.ToolCalls) != 0 && !validateGeneralResponse(request, response) {
+		err = errGeneralAction
+	}
 	if err == nil && request.generalMode {
 		if request.generalScoped && len(response.Choices) == 1 && len(response.Choices[0].Message.ToolCalls) == 1 {
 			nativeTarget, targetBound = boundScopedTarget(request, response.Choices[0].Message.ToolCalls[0])
@@ -409,6 +458,9 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	}
 	if request.generalMode && err == nil {
 		generalUserProjection(&response, request.generalObservedValue)
+	} else if err == nil && len(response.Choices) == 1 {
+		m := response.Choices[0].Message
+		request.stepScope.legacyAnswer = len(m.ToolCalls) == 0 && visibleResponseText(m.Content)
 	}
 	var encrypted []byte
 	if err == nil {
@@ -474,7 +526,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		controlError(w, status, code)
 	} else if err != nil {
 		controlError(w, http.StatusBadGateway, stepFailureCode(err))
-	} else if e := c.releaseStep(finish, r, identity, input, request.stepScope, observation, isProposal); e != nil {
+	} else if e := c.releaseStep(inference, r, identity, input, request.stepScope, observation, isProposal, request.generalFinalOnly); e != nil {
 		status, code := stepScopeError(e)
 		controlError(w, status, code)
 	} else {
@@ -529,8 +581,8 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 	if err != nil {
 		return storage()
 	}
-	if scopedMode(contract) && !(identity.scoped && identity.version >= scopedGeneralMin) {
-		return fail(http.StatusUpgradeRequired, "SCOPED_CAPABILITY_REQUIRED")
+	if !v1SettingsRead(contract) {
+		return fail(http.StatusForbidden, "READ_ONLY_SCOPE_REQUIRED")
 	}
 	if identity.version < contract.MinClient {
 		return fail(http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
@@ -539,7 +591,7 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 	if err != nil {
 		return storage()
 	}
-	if task.WorkflowID == generalID {
+	{
 		if input.Role == "vision" {
 			return fail(http.StatusUnprocessableEntity, "GENERAL_TEXT_ONLY")
 		}
@@ -587,11 +639,15 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 		if err != nil {
 			return storage()
 		}
-		if task.WorkflowID == generalID {
-			var prior modelResponse
-			if json.Unmarshal(clear, &prior) != nil || len(prior.Choices) != 1 {
-				return storage()
-			}
+		cacheRequest := modelRequest{generalMode: task.WorkflowID == generalID, stepScope: scopeBinding}
+		var prior modelResponse
+		if json.Unmarshal(clear, &prior) != nil || len(prior.Choices) != 1 {
+			return storage()
+		}
+		if task.WorkflowID != generalID {
+			m := prior.Choices[0].Message
+			cacheRequest.stepScope.legacyAnswer = len(m.ToolCalls) == 0 && visibleResponseText(m.Content)
+		} else {
 			if len(prior.Choices[0].Message.ToolCalls) == 0 {
 				// An earlier release may have cached an unverified text projection.
 				// Only replay an exact native-ACK final, never a pre-proof or stale final.
@@ -605,9 +661,10 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 				if p.value == "" || !emittedObservedScalar(prior.Choices[0].Message.Content, p.value) {
 					return fail(http.StatusConflict, "PRE_EVIDENCE_FINAL_BLOCKED")
 				}
+				cacheRequest.generalFinalOnly = true
 			}
 		}
-		return modelRequest{generalMode: task.WorkflowID == generalID, stepScope: scopeBinding}, clear, "", http.StatusOK
+		return cacheRequest, clear, "", http.StatusOK
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return storage()
@@ -620,13 +677,8 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 	if inFlight {
 		return fail(http.StatusConflict, "STEP_IN_FLIGHT")
 	}
-	useCanary := false
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM control_workflows w
-		JOIN control_candidates p ON p.id=w.candidate_id AND p.status='canary'
-		WHERE w.id=? AND w.version=?)`, task.WorkflowID, task.WorkflowVersion).Scan(&useCanary); err != nil {
-		return storage()
-	}
+	// No v1 task can prove a cross-tenant canary publication grant.
+	const useCanary = false
 	onTarget := deriveRuleScope(contract, input.Messages).onTarget
 	result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET step_count=step_count+1
 		WHERE id=? AND device_id=? AND tenant_id=? AND status=? AND claimed_at=? AND step_count=? AND step_count<?`,
@@ -643,7 +695,9 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 	var afterNavigation, hasFreshAtoms bool
 	var auditOrdinal int
 	var frame guardScopedFrame
-	if err == nil && task.WorkflowID == generalID {
+	// A post-resume observation precedes any interpretation of old context.
+	// Do not carry across or wait for an ACK from the previous state epoch.
+	if err == nil && task.WorkflowID == generalID && !forceRead {
 		if lastObserved, err = previousGeneralProposal(ctx, tx, c.store, input); err != nil {
 			if errors.Is(err, errGeneralAck) {
 				return fail(http.StatusConflict, "OBSERVED_READBACK_NOT_CONFIRMED")
@@ -702,7 +756,27 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 	generalMode := false
 	var choice json.RawMessage
 	var forbidden, generalAllowed []string
-	if task.WorkflowID == generalID {
+	if task.WorkflowID != generalID {
+		// Legacy device-info tasks retain their own checkpoint verifier. Do
+		// not offer write tools or observed_v2-only sentinels to that path.
+		var reads []modelTool
+		for _, t := range genericTools(input.Tools) {
+			switch t.Function.Name {
+			case "phone_launch_app", "phone_open_link", "phone_observe", "phone_list_elements", "phone_scroll", "end_not_done":
+				reads = append(reads, t)
+			}
+		}
+		input.Tools = reads
+		for _, item := range contract.AppIntents {
+			var link struct {
+				Action      string
+				PackageName string
+			}
+			if json.Unmarshal(item, &link) == nil && link.PackageName == settingsPkg && readonlySettingsActions[link.Action] {
+				generalAllowed = append(generalAllowed, link.Action)
+			}
+		}
+	} else {
 		policy := contract.ExecutionPolicy
 		if !scopedMode(contract) && (policy == nil || policy.VerificationMode != "observed_v2" || len(contract.AppIntents) == 0 || len(contract.AppIntents) > 4) {
 			return storage()

@@ -93,6 +93,10 @@ func (c *controlPlane) userTaskRating(w http.ResponseWriter, r *http.Request, id
 		controlError(w, 400, "INVALID_USER_FEEDBACK")
 		return
 	}
+	if !hasControlDeviceBindingHeaders(r, ident) {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
 	ctx := r.Context()
 	tx, e := c.store.db.BeginTx(ctx, nil)
 	if e != nil {
@@ -101,6 +105,15 @@ func (c *controlPlane) userTaskRating(w http.ResponseWriter, r *http.Request, id
 	}
 	defer tx.Rollback()
 	var status, wf string
+	bound, e := liveControlDeviceBinding(ctx, tx, r, ident)
+	if e != nil {
+		controlStorageError(w)
+		return
+	}
+	if !bound {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
 	e = tx.QueryRowContext(ctx, `SELECT status,workflow_id FROM control_tasks WHERE id=? AND device_id=? AND tenant_id=?`, id, ident.id, ident.tenant).Scan(&status, &wf)
 	if errors.Is(e, sql.ErrNoRows) {
 		controlError(w, 404, "TASK_NOT_FOUND")

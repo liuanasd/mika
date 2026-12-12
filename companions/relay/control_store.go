@@ -179,7 +179,17 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
 		return fail(err)
 	}
-	if _, err = db.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema); err != nil {
+	// The authentication triggers require tenant columns, and the issued
+	// answer FK requires the observed-result schema. Never adopt old claims.
+	tx, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		return fail(err)
+	}
+	if _, err = tx.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema+claimReceiptSchema+observedIssueSchema); err != nil {
+		_ = tx.Rollback()
+		return fail(err)
+	}
+	if err = tx.Commit(); err != nil {
 		return fail(err)
 	}
 	password := sha256.Sum256([]byte("mika-control-workflows-v1:" + key))

@@ -181,7 +181,7 @@ func loadTaskContract(ctx context.Context, tx *sql.Tx, s *controlStore, task con
 	var contract workflowContract
 	if task.WorkflowID != generalID {
 		var sealed []byte
-		if e := tx.QueryRowContext(ctx, "SELECT contract FROM control_workflows WHERE id=? AND version=?", task.WorkflowID, task.WorkflowVersion).Scan(&sealed); e != nil {
+		if e := tx.QueryRowContext(ctx, "SELECT contract FROM control_workflows WHERE id=? AND version=? AND candidate_id IS NULL", task.WorkflowID, task.WorkflowVersion).Scan(&sealed); e != nil {
 			return contract, e
 		}
 		return s.unprotect(task.WorkflowID, task.WorkflowVersion, sealed)
@@ -557,7 +557,10 @@ func validateGeneralResponse(req modelRequest, resp modelResponse) bool {
 			_, ok := boundScopedTarget(req, call)
 			return ok
 		}
-		return len(a) == 2 && generalRef.MatchString(str("ref")) && generalSnapshot.MatchString(str("snapshotId"))
+		_, unique := req.generalGuardFrame.refs[str("ref")]
+		return req.generalMode && unique && len(a) == 2 &&
+			generalRef.MatchString(str("ref")) && generalSnapshot.MatchString(str("snapshotId")) &&
+			req.generalGuardFrame.snap == str("snapshotId")
 	case "phone_launch_app":
 		if req.generalScoped {
 			return len(a) == 1 && str("package") == req.generalPackage && validScopedPackage(req.generalPackage)

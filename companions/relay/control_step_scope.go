@@ -11,10 +11,11 @@ import (
 // Private to one Relay turn. V1 has a server-side claim, not an attested
 // handset boot/lease epoch. Never serialize these fields to the model or app.
 type stepScope struct {
-	bodyHash, requestHash  string
-	claimedAt, deadline    int64
-	count                  int
-	generalRead, humanRead bool
+	bodyHash, requestHash           string
+	claimedAt, deadline, stateEpoch int64
+	count                           int
+	generalRead, humanRead          bool
+	legacyAnswer                    bool
 }
 
 var (
@@ -42,9 +43,14 @@ func stepScopeError(err error) (int, string) {
 // in control_steps.request_hash. A body-only legacy cache cannot prove scope.
 func (c *controlPlane) stepScopeTx(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, taskID, bodyHash string, deadline int64) (stepScope, error) {
 	s := stepScope{bodyHash: bodyHash, deadline: deadline}
+	epoch, err := claimReceiptTx(ctx, tx, r, id, taskID, false)
+	if err != nil {
+		return s, err
+	}
+	s.stateEpoch = epoch
 	var claim, workflow, taskHash, key, pkg, mode, forbids, signer string
 	var version int
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(t.claim_id,''),t.claimed_at,t.workflow_id,t.workflow_version,t.request_hash,t.step_count,
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(t.claim_id,''),t.claimed_at,t.workflow_id,t.workflow_version,t.request_hash,t.step_count,
 		COALESCE(g.task_key,''),COALESCE(g.app_package,''),COALESCE(g.action,''),COALESCE(g.forbid_json,''),
 		COALESCE(g.resume_read,0),COALESCE(h.resume_observe_pending,0)
 		FROM control_tasks t LEFT JOIN control_general_routes g ON g.task_id=t.id
@@ -77,7 +83,7 @@ func (c *controlPlane) stepScopeTx(ctx context.Context, tx *sql.Tx, r *http.Requ
 	}
 	wire, err := json.Marshal([]any{"step-scope-v1", id.tenant, id.id, digest(bearer(r)),
 		digest(r.Header.Get("X-Mika-Device-Fingerprint")), taskID, claim, s.claimedAt,
-		workflow, version, taskHash, key, pkg, mode, forbids, signer, bodyHash})
+		workflow, version, taskHash, key, pkg, mode, forbids, signer, s.stateEpoch, bodyHash})
 	if err != nil {
 		return s, err
 	}
@@ -119,7 +125,7 @@ func (c *controlPlane) checkStepTx(ctx context.Context, tx *sql.Tx, r *http.Requ
 
 // Proposal persistence cannot get a separate, weaker authorization window.
 // In particular both current and cached responses use this same final gate.
-func (c *controlPlane) releaseStep(ctx context.Context, r *http.Request, id controlIdentity, in stepInput, want stepScope, proposal generalResultProposal, isProposal bool) error {
+func (c *controlPlane) releaseStep(ctx context.Context, r *http.Request, id controlIdentity, in stepInput, want stepScope, proposal generalResultProposal, isProposal, isFinal bool) error {
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -128,7 +134,21 @@ func (c *controlPlane) releaseStep(ctx context.Context, r *http.Request, id cont
 	if err = c.checkStepTx(ctx, tx, r, id, in, want, true); err != nil {
 		return err
 	}
-	if isProposal {
+	if want.legacyAnswer {
+		if isProposal || isFinal {
+			return errObservedMismatch
+		}
+		if err = recordLegacyIssueTx(ctx, tx, in, want.stateEpoch); err != nil {
+			return err
+		}
+	} else if isFinal {
+		if isProposal {
+			return errObservedMismatch
+		}
+		if err = recordObservedIssueTx(ctx, tx, c.store, in, want.stateEpoch); err != nil {
+			return err
+		}
+	} else if isProposal {
 		if err = recordGeneralResultProposalTx(ctx, tx, c.store, in.TaskID, in.StepID, settingsPkg, proposal.resource, digest(proposal.value)); err != nil {
 			return err
 		}

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -22,6 +21,21 @@ const (
 	stateFailed    = "FAILED"
 	stateCancelled = "CANCELLED"
 )
+
+// The v1 mobile path has no per-action lease attestation. Only the existing
+// single-package Settings read may run. Neither a capability header nor a
+// reviewed package row can elevate a v1 caller into scoped or v2 execution.
+func v1SettingsRead(c workflowContract) bool {
+	if c.Version < 1 || c.Pre.TargetPackage != settingsPkg || c.Completion.Post.Package != settingsPkg ||
+		len(c.Scope.AllowedPackages) != 1 || c.Scope.AllowedPackages[0] != settingsPkg {
+		return false
+	}
+	if c.ID != generalID {
+		return c.ExecutionPolicy == nil
+	}
+	p := c.ExecutionPolicy
+	return p != nil && p.Profile == "settings_readonly_v1" && p.VerificationMode == "observed_v2"
+}
 
 type controlTask struct {
 	ID              string `json:"task_id"`
@@ -92,10 +106,11 @@ func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, iden
 	}
 	input.dashboardEntry = !identity.owner && identity.general && identity.version >= 83 && input.WorkflowID == "" &&
 		len(r.Header.Values("X-Mika-Entry")) == 1 && r.Header.Get("X-Mika-Entry") == "dashboard_v1"
-	c.storeDispatch(w, r.Context(), input, identity)
+	c.storeDispatch(w, r, input, identity)
 }
 
-func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context, input taskRequest, identity controlIdentity) {
+func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, input taskRequest, identity controlIdentity) {
+	ctx := r.Context()
 	now := c.now()
 	if dispatchPaused(ctx, c.store.db) {
 		controlError(w, http.StatusServiceUnavailable, "DISPATCH_PAUSED")
@@ -107,15 +122,31 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 		return
 	}
 	defer tx.Rollback()
+	if !identity.owner {
+		bound, e := liveControlDeviceBinding(ctx, tx, r, identity)
+		if e != nil {
+			controlStorageError(w)
+			return
+		}
+		if !bound || input.DeviceID != identity.id {
+			controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+			return
+		}
+	}
 	var quota int
 	var tenantID string
-	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota, COALESCE(u.tenant_id,'default') FROM control_devices d
-		JOIN control_users u ON u.id=d.user_id WHERE d.id=? AND d.revoked=0`, input.DeviceID).Scan(&quota, &tenantID)
+	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota,d.tenant_id FROM control_devices d
+		JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id WHERE d.id=? AND d.revoked=0`, input.DeviceID).Scan(&quota, &tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "DEVICE_NOT_FOUND")
 		return
 	}
-	if err != nil || expireQueued(ctx, tx, input.DeviceID, now) != nil {
+	if err != nil || !validTenantID(tenantID) || (!identity.owner && tenantID != identity.tenant) {
+		controlStorageError(w)
+		return
+	}
+	if _, err = tx.ExecContext(ctx, expireQueuedSQL+" AND tenant_id=?", now.Unix(), input.DeviceID,
+		now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix(), tenantID); err != nil {
 		controlStorageError(w)
 		return
 	}
@@ -126,7 +157,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	}
 	requestBytes, _ := json.Marshal(input)
 	requestHash := digest(string(requestBytes))
-	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskFields+" FROM control_tasks WHERE device_id=? AND request_id=?", input.DeviceID, input.RequestID))
+	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskFields+" FROM control_tasks WHERE device_id=? AND tenant_id=? AND request_id=?", input.DeviceID, tenantID, input.RequestID))
 	if err == nil {
 		if requestHash != task.requestHash {
 			controlError(w, http.StatusConflict, "REQUEST_ID_CONFLICT")
@@ -191,6 +222,10 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 				controlError(w, status, code)
 				return
 			}
+			if routed.Package != settingsPkg || routed.Action != "" {
+				controlError(w, http.StatusForbidden, "READ_ONLY_SCOPE_REQUIRED")
+				return
+			}
 			if err = ensureGeneralBase(ctx, tx, c.store, now.Unix()); err != nil {
 				controlStorageError(w)
 				return
@@ -200,9 +235,9 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 	var version int
 	var encrypted []byte
 	if routed == nil {
-		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1", input.WorkflowID).Scan(&version, &encrypted)
+		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1 AND candidate_id IS NULL", input.WorkflowID).Scan(&version, &encrypted)
 	} else {
-		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND version=2 AND active=0", generalID).Scan(&version, &encrypted)
+		err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND version=2 AND active=0 AND candidate_id IS NULL", generalID).Scan(&version, &encrypted)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "WORKFLOW_NOT_AVAILABLE")
@@ -212,33 +247,22 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, ctx context.Context,
 		controlStorageError(w)
 		return
 	}
-	// A stable cohort limits evaluation to roughly one device in ten. The named
-	// workflow stays on its last active version for callers outside the cohort.
-	cohort := sha256.Sum256([]byte(input.DeviceID + "\x00" + input.WorkflowID))
-	if !natural && cohort[0] < 26 {
-		var nextVersion int
-		var nextEncrypted []byte
-		err := tx.QueryRowContext(ctx, `SELECT w.version,w.contract FROM control_workflows w
-			JOIN control_candidates p ON p.id=w.candidate_id AND p.status='canary'
-			WHERE w.id=? AND w.previous_version=? ORDER BY w.version DESC LIMIT 1`, input.WorkflowID, version).Scan(&nextVersion, &nextEncrypted)
-		if err == nil {
-			version, encrypted = nextVersion, nextEncrypted
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			controlStorageError(w)
-			return
-		}
-	}
+	// A device cohort is not permission to receive another tenant's learned
+	// contract. Only an independently published, non-candidate version may run.
 	contract, err := c.store.unprotect(input.WorkflowID, version, encrypted)
 	if err != nil {
 		controlStorageError(w)
 		return
 	}
+	// The encrypted general base is a reservation, not a runnable contract.
+	// Its actual per-task contract is checked at claim and on each step.
+	if routed == nil && !v1SettingsRead(contract) {
+		controlError(w, http.StatusForbidden, "READ_ONLY_SCOPE_REQUIRED")
+		return
+	}
 	if !identity.owner && identity.version < contract.MinClient {
 		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
 		return
-	}
-	if tenantID == "" {
-		tenantID = "default"
 	}
 	task = controlTask{ID: "task_" + secret()[:25], Status: stateQueued, WorkflowID: contract.ID, WorkflowVersion: contract.Version}
 	storedInput := input.Input
@@ -348,8 +372,8 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlStorageError(w)
 		return
 	}
-	if scopedMode(contract) && !identity.scoped {
-		controlError(w, http.StatusUpgradeRequired, "SCOPED_CAPABILITY_REQUIRED")
+	if !v1SettingsRead(contract) {
+		controlError(w, http.StatusForbidden, "READ_ONLY_SCOPE_REQUIRED")
 		return
 	}
 	if identity.version < contract.MinClient {
@@ -361,7 +385,8 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 		controlStorageError(w)
 		return
 	}
-	if task.Status == stateQueued {
+	firstClaim := task.Status == stateQueued
+	if firstClaim {
 		result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='RUNNING',claimed_at=?,claim_id=?
 			WHERE id=? AND device_id=? AND tenant_id=? AND status='QUEUED'`, now.Unix(), input.RequestID, task.ID, identity.id, identity.tenant)
 		if err != nil {
@@ -374,6 +399,11 @@ func (c *controlPlane) claimTask(w http.ResponseWriter, r *http.Request, identit
 			return
 		}
 		task.Status = stateRunning
+	}
+	if _, err = claimReceiptTx(ctx, tx, r, identity, task.ID, firstClaim); err != nil {
+		status, code := stepScopeError(err)
+		controlError(w, status, code)
+		return
 	}
 	if tx.Commit() != nil {
 		controlStorageError(w)
@@ -542,6 +572,14 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	if cur != stateRunning && cur != stateHuman {
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 		return
+	}
+	// An unbound old claim may still stop or restrict a task, never resume it.
+	if input.Status == stateRunning {
+		if _, err = claimReceiptTx(ctx, tx, r, identity, input.TaskID, false); err != nil {
+			status, code := stepScopeError(err)
+			controlError(w, status, code)
+			return
+		}
 	}
 	// Same-state retries may validate an audit receipt, but must not re-arm
 	// observation, increment the hold count or write over a newer state.

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"time"
 )
@@ -20,7 +19,7 @@ var errRecoveryTime = errors.New("empty-response recovery exceeded its remaining
 var errUpstreamRateLimit = errors.New("upstream rate limited")
 var errUpstreamTimeout = errors.New("upstream request timed out")
 
-const stepRecoveryBudget = 24 * time.Second
+const stepRecoveryBudget = 20 * time.Second
 const minRetryWindow = 2 * time.Second
 const sameModelRecoveryMax = 1536
 
@@ -96,7 +95,11 @@ func retryableUpstream(err error) bool {
 // one same-step correction. HTTP 429 and network timeouts may fall back once to
 // the contract recovery model inside the remaining phone-step budget.
 func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cutoff time.Time) (modelResponse, error) {
-	first, err := u.chat(ctx, spec)
+	// Reserve time for one contract-selected retry. Never circulate the
+	// task among an unreviewed list of providers after the bound is spent.
+	firstCtx, stop := context.WithDeadline(ctx, cutoff.Add(-5*time.Second))
+	first, err := u.chat(firstCtx, spec)
+	stop()
 	// A genuine model tried to finish before native evidence existed. Do not
 	// deliver that message (even as sanitized prose), spend another phone step,
 	// retry a refusal, or manufacture an action. Re-ask the same real model once.
@@ -116,7 +119,8 @@ func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cut
 	default:
 		return first, err
 	}
-	if spec.recoveryModel == "" {
+	if spec.recoveryModel == "" || u.inCooldown() ||
+		(errors.Is(err, errUpstreamRateLimit) && spec.recoveryModel == spec.Model) {
 		return first, err
 	}
 	if p, ok := ctx.Deadline(); ok && p.Before(cutoff) {
@@ -141,13 +145,6 @@ func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cut
 	if e != nil {
 		if errors.Is(e, context.DeadlineExceeded) || errors.Is(retryCtx.Err(), context.DeadlineExceeded) {
 			e = errRecoveryTime
-		}
-		// Free-model polling: when a free model was rate limited or timed out and the
-		// recovery model failed the same way, keep rotating through the other free
-		// models and use the first one that answers, inside the same step budget.
-		if reason != "blank_length" && retryableUpstream(e) && !requestHasImage(spec) &&
-			(isFreeModel(spec.Model) || isFreeModel(spec.recoveryModel)) {
-			return u.pollFreeModels(ctx, spec, retryCtx, cutoff, reason, first, second, e)
 		}
 		log.Printf("model_step_recovery reason=%s route=%s attempts=2 outcome=%s", reason, strategy, stepFailureCode(e))
 		return second, e
@@ -223,93 +220,4 @@ func (u *stepUpstream) correctPreEvidenceFinal(ctx context.Context, spec modelRe
 		return stepFailureCode(e)
 	}())
 	return next, e
-}
-
-// defaultFreeModels mirrors the free models the deployment already uses.
-var defaultFreeModels = []string{
-	"cn:hy4flash-free",
-	"cn:deepseek-v4.1-flash",
-	"global:hy4flash-free",
-	"cn:glm-5.4",
-	"deepseek/deepseek-v4.1-flash-1017:free",
-}
-
-// freeModelPool can be overridden with MIKA_FREE_MODEL_POOL (comma separated).
-func freeModelPool() []string {
-	raw := strings.TrimSpace(os.Getenv("MIKA_FREE_MODEL_POOL"))
-	if raw == "" {
-		return defaultFreeModels
-	}
-	var out []string
-	for _, m := range strings.Split(raw, ",") {
-		if m = strings.TrimSpace(m); m != "" {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func isFreeModel(name string) bool {
-	if name == "" {
-		return false
-	}
-	if strings.Contains(strings.ToLower(name), "free") {
-		return true
-	}
-	for _, m := range freeModelPool() {
-		if m == name {
-			return true
-		}
-	}
-	return false
-}
-
-func requestHasImage(spec modelRequest) bool {
-	for _, m := range spec.Messages {
-		if messageHasImage(m.Content) {
-			return true
-		}
-	}
-	return false
-}
-
-func (u *stepUpstream) pollFreeModels(ctx context.Context, spec modelRequest, retryCtx context.Context, cutoff time.Time, reason string, first, last modelResponse, lastErr error) (modelResponse, error) {
-	tried := map[string]bool{spec.Model: true, spec.recoveryModel: true}
-	attempts := 2
-	usage := last.Usage
-	usage.Prompt += first.Usage.Prompt
-	usage.Completion += first.Usage.Completion
-	usage.Total += first.Usage.Total
-	for _, candidate := range freeModelPool() {
-		if tried[candidate] {
-			continue
-		}
-		tried[candidate] = true
-		if ctx.Err() != nil || retryCtx.Err() != nil || time.Until(cutoff) < minRetryWindow {
-			break
-		}
-		next := spec
-		next.Model = candidate
-		attempts++
-		resp, e := u.chat(retryCtx, next)
-		if e == nil {
-			resp.Usage.Prompt += usage.Prompt
-			resp.Usage.Completion += usage.Completion
-			resp.Usage.Total += usage.Total
-			log.Printf("model_step_recovery reason=%s route=free_poll model=%s attempts=%d outcome=usable", reason, candidate, attempts)
-			return resp, nil
-		}
-		usage.Prompt += resp.Usage.Prompt
-		usage.Completion += resp.Usage.Completion
-		usage.Total += resp.Usage.Total
-		last, lastErr = resp, e
-		if !retryableUpstream(e) {
-			break
-		}
-	}
-	if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(retryCtx.Err(), context.DeadlineExceeded) {
-		lastErr = errRecoveryTime
-	}
-	log.Printf("model_step_recovery reason=%s route=free_poll attempts=%d outcome=%s", reason, attempts, stepFailureCode(lastErr))
-	return last, lastErr
 }

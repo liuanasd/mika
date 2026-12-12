@@ -31,7 +31,8 @@ func selectCloudModel(contract workflowContract, input stepInput, scope fwScope,
 		}
 	}
 	if hasImage || input.Role == "vision" {
-		return vision, fast
+		// Never degrade an image-bearing request into a text-only route.
+		return vision, ""
 	}
 	adviceLower := strings.ToLower(advice)
 	needsPlanner := stepCount <= 1 ||
