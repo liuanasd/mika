@@ -209,6 +209,12 @@ func feedbackMatches(report feedbackReport, workflow workflowContract) bool {
 }
 
 func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
+	// Separate decoder: a marker cannot turn an ordinary rating/terminal
+	// report into consent. With no marker decodeControl rejects unknown fields.
+	if len(r.Header.Values(knowledgeDecisionHeader)) != 0 {
+		c.knowledgeFeedback(w, r, identity)
+		return
+	}
 	var wire struct {
 		feedbackReport
 		UserFeedback string `json:"user_feedback,omitempty"`

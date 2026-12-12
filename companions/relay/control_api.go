@@ -430,7 +430,12 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"device_id": identity.id, "daily_quota": identity.quota, "remaining_tasks": remaining})
+	projection := map[string]any{"device_id": identity.id, "daily_quota": identity.quota, "remaining_tasks": remaining}
+	if c.knowledgeCapable(r, identity) {
+		projection["knowledge_capability"] = true
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, projection)
 }
 
 func (c *controlPlane) manageDevice(w http.ResponseWriter, r *http.Request) {

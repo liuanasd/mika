@@ -716,6 +716,11 @@ func (c *controlPlane) reserveStep(r *http.Request, identity controlIdentity, in
 	if err != nil {
 		return storage()
 	}
+	// Optional signed learning decisions are never a navigation grant.
+	// Validate their app version before this step can consult either hint path.
+	if err := c.store.bindKnowledgeVersionTx(ctx, tx, input, scopeBinding.stateEpoch); err != nil {
+		return storage()
+	}
 	advice, hintErr := scopedAdviceFor(ctx, tx, contract, input, useCanary, taskTenant)
 	if hintErr != nil {
 		// Optional guidance is not an authorization source. A failed lookup

@@ -20,6 +20,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -28,6 +29,7 @@ data class CloudDevice(
     @SerialName("device_id") val id: String,
     @SerialName("remaining_tasks") val remaining: Int,
     @SerialName("daily_quota") val quota: Int,
+    @SerialName("knowledge_capability") val knowledgeCapability: Boolean = false,
 )
 
 @Serializable
@@ -155,6 +157,22 @@ class CloudApi private constructor(
             .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
         // Only inference uses this private, zero-idle pool. Scoped views reuse the same clients.
         val stepTransport = transport.forCloudStep()
+        // Do not allow an optional privacy operation to occupy an unbounded
+        // exchange. Check even decompressed/chunked responses before string().
+        val decisionTransport = transport.newBuilder()
+            .callTimeout(7, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                try {
+                    if (response.peekBody(2_049L).use { it.contentLength() > 2_048L }) {
+                        throw IOException("KNOWLEDGE_RESPONSE_TOO_LARGE")
+                    }
+                    response
+                } catch (e: IOException) {
+                    response.close()
+                    throw e
+                }
+            }.build()
     }
 
     private val wire = CloudWorkflow.wire
@@ -234,6 +252,42 @@ class CloudApi private constructor(
         require(CloudTaskReceipt.ID.matches(taskId))
         val body = read<JsonObject>("tasks/state", buildJsonObject { put("task_id", taskId); put("status", "CANCELLED") })
         check(body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive("CANCELLED"))
+    }
+
+    /** Explicit privacy UI only. GET capability and challenge must use one live credential. */
+    suspend fun knowledgeChallenge(
+        taskId: String,
+        purpose: KnowledgePurpose,
+        choice: KnowledgeChoice,
+        keyId: String,
+        decisionId: String,
+        targetVersion: String? = null,
+    ): KnowledgeChallenge {
+        val payload = KnowledgeChallenge.request(taskId, purpose, choice, keyId, decisionId, targetVersion)
+        val bound = knowledgeCredential()
+        if (!device(bound).knowledgeCapability) throw CloudHttpError(403, "KNOWLEDGE_DECISION_UNAVAILABLE")
+        val response = knowledgePost(payload, bound)
+        return KnowledgeChallenge.receive(
+            response, taskId, purpose, choice, keyId, decisionId, targetVersion, bound, fingerprint,
+        )
+    }
+
+    /** Never queue, sign, auto-retry or infer a user decision in this transport. */
+    suspend fun submitKnowledgeDecision(challenge: KnowledgeChallenge, signature: ByteArray): KnowledgeReceipt {
+        val bound = knowledgeCredential()
+        val payload = challenge.submission(signature, bound, fingerprint)
+        return challenge.receipt(knowledgePost(payload, bound))
+    }
+
+    private fun knowledgeCredential(): String {
+        requireCurrentSession()
+        check(clientVersion >= SCOPED_MIN_VERSION && network.origin == DEFAULT_BASE.toHttpUrl())
+        return token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")
+    }
+
+    private suspend fun knowledgePost(payload: JsonObject, bound: String): JsonObject {
+        val raw = checkNotNull(exchange("telemetry/feedback", payload, expectedDeviceToken = bound, knowledge = true))
+        return wire.parseToJsonElement(raw) as JsonObject
     }
 
     /** Subjective rating, not a report from the device verifier. Never sends the answer, goal or free text. */
@@ -327,7 +381,7 @@ class CloudApi private constructor(
         expectedDeviceToken: String? = null): T =
         wire.decodeFromString(checkNotNull(exchange(path, payload, auth, expectedDeviceToken = expectedDeviceToken)))
 
-    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null, dashboardEntry: Boolean = false, expectedDeviceToken: String? = null): String? {
+    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null, dashboardEntry: Boolean = false, expectedDeviceToken: String? = null, knowledge: Boolean = false): String? {
         requireCurrentSession()
         val url = network.origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
@@ -352,13 +406,29 @@ class CloudApi private constructor(
         if (dashboardEntry && auth && path == "tasks/dispatch" && clientVersion >= 83) {
             request.header("X-Mika-Entry", "dashboard_v1")
         }
-        if (payload != null) request.post(wire.encodeToString(payload).toRequestBody(JSON))
+        val negotiate = auth && path == "auth/device" && clientVersion >= SCOPED_MIN_VERSION &&
+            network.origin == DEFAULT_BASE.toHttpUrl()
+        if (knowledge) {
+            check(auth && expectedDeviceToken != null && path == "telemetry/feedback" &&
+                payload != null && payload.size == 1 && payload["knowledge_decision"] is JsonObject)
+        }
+        if (knowledge || negotiate) request.header("X-Mika-Knowledge", "decision_v1")
+        if (payload != null) {
+            val encoded = wire.encodeToString(payload)
+            if (knowledge) require(encoded.toByteArray(Charsets.UTF_8).size <= 2_048)
+            request.post(encoded.toRequestBody(JSON))
+        }
         val isStep = path == "agent/step"
         if (isStep) request.header("Connection", "close")
         val prepared = request.build()
         // A request already handed to the OS cannot be recalled by these checks. Never consume a stale reply.
         requireCurrentSession()
-        val response = HttpSupport.execute(if (isStep) network.stepTransport else network.transport, prepared)
+        val transport = when {
+            isStep -> network.stepTransport
+            knowledge || negotiate -> network.decisionTransport
+            else -> network.transport
+        }
+        val response = HttpSupport.execute(transport, prepared)
         requireCurrentSession()
         if (auth && token() != credential) {
             throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
@@ -366,7 +436,8 @@ class CloudApi private constructor(
         requireCurrentSession()
         if (response.status in 200..299 && when (path) {
                 "tasks/state", "tasks/status" -> response.status != 200
-                "telemetry/feedback" -> response.status != 202 && response.status != 200
+                "telemetry/feedback" -> response.status != 200 && (knowledge || response.status != 202)
+                "auth/device" -> response.status != 200
                 else -> false
             }) throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
         if (response.status == 204) return null
