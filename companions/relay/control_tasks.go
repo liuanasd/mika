@@ -59,6 +59,7 @@ func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) err
 }
 
 type taskRequest struct {
+	PlanKind       string   `json:"plan_kind,omitempty"`
 	dashboardEntry bool     // derived from an authenticated handset dispatch only; not decoded from JSON
 	WorkflowID     string   `json:"workflow_id"`
 	RequestID      string   `json:"request_id"`
@@ -70,6 +71,10 @@ type taskRequest struct {
 func (c *controlPlane) dispatchTask(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
 	var input taskRequest
 	if !decodeControl(w, r, 8192, &input) {
+		return
+	}
+	if input.PlanKind != "" {
+		c.planPrivateFile(w, r, identity, input)
 		return
 	}
 	if !identity.owner && input.DeviceID == "" {
