@@ -25,7 +25,16 @@ def validate_general_review(db, kind, rec):
         return
     if kind != 'golden_trajectories' or not rec['tenant_id'] or rec['tenant_id'] == 'global' or not rec['task_key']:
         raise ValueError('general approval requires exact tenant and intent scope')
-    if rec['page_anchor'] == DASHBOARD_ENTRY:
+    if rec['page_anchor'] == 'entry:plan-v2/' + rec['app_package']:
+        src = db.execute("""SELECT page_anchor,candidate_hash FROM control_plan_learning_reviewable
+            WHERE candidate_id=? AND tenant_id=? AND task_key=? AND app_package=?
+            AND kind='workflow_proposal'""",
+            (rec['source_cand_id'], rec['tenant_id'], rec['task_key'], rec['app_package'])).fetchone()
+        body = json.loads(rec['trajectory_json'])
+        if (not src or body.get('protocol') != 'native_plan_v2' or src[0] != body.get('verified_result_anchor')
+                or body.get('entry_anchor') != rec['page_anchor'] or body.get('candidate_hash') != src[1]):
+            raise ValueError('plan review requires a live source, signed app and matching evidence')
+    elif rec['page_anchor'] == DASHBOARD_ENTRY:
         # A dashboard key is not an Android resource. An actual authenticated
         # source dispatch and verified terminal resource are BOTH required.
         src = db.execute("""SELECT p.page_anchor FROM control_candidates p

@@ -42,7 +42,17 @@ def authorize(db, kind, row, target, review_ref, now):
             or hashlib.sha256(bound['report'].encode()).hexdigest() != bound['report_hash']):
         raise ValueError('source unavailable, expired, revoked or not sufficiently evidenced')
     if row['page_anchor'] != bound['page_anchor']:
-        if (kind != 'golden_trajectories' or bound['kind'] != 'workflow_proposal'
+        if (kind == 'golden_trajectories' and bound['kind'] == 'workflow_proposal'
+                and row['page_anchor'] == 'entry:plan-v2/' + row['app_package']):
+            body = json.loads(row['trajectory_json'])
+            if (body.get('protocol') != 'native_plan_v2' or body.get('candidate_hash') != bound['candidate_hash']
+                    or body.get('entry_anchor') != row['page_anchor']
+                    or body.get('verified_result_anchor') != bound['page_anchor']
+                    or not db.execute("""SELECT 1 FROM control_plan_learning_reviewable
+                        WHERE candidate_id=? AND tenant_id=? AND task_key=? AND receipt_id=?""",
+                        (source,row['tenant_id'],row['task_key'],bound['receipt_id'])).fetchone()):
+                raise ValueError('plan entry requires a verified signed source')
+        elif (kind != 'golden_trajectories' or bound['kind'] != 'workflow_proposal'
                 or row['page_anchor'] != 'entry:com.wangzan101.mika/dashboard_v1'
                 or json.loads(row['trajectory_json']).get('verified_result_anchor') != bound['page_anchor']):
             raise ValueError('page source mismatch')

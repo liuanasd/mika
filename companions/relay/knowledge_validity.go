@@ -12,6 +12,9 @@ import (
 //go:embed knowledge_validity.sql
 var knowledgeValiditySchema string
 
+//go:embed learning_v2.sql
+var planLearningSchema string
+
 //go:embed knowledge_issuer.sql
 var knowledgeIssuerSchema string
 
@@ -26,7 +29,7 @@ func ensureKnowledgeSchema(ctx context.Context, db *sql.DB) error {
 	defer tx.Rollback()
 	// M2's authenticated challenge and registered key schema first. Views
 	// must be replaced, not silently retained from a pre-proof migration.
-	if _, err = tx.ExecContext(ctx, knowledgeDecisionSchema+"\n"+knowledgeValiditySchema+"\n"+knowledgeIssuerSchema); err != nil {
+	if _, err = tx.ExecContext(ctx, knowledgeDecisionSchema+"\n"+knowledgeValiditySchema+"\n"+knowledgeIssuerSchema+"\n"+planLearningSchema); err != nil {
 		return err
 	}
 	for _, table := range []string{"consents", "lineage", "reviews", "revocations", "decisions", "native_versions", "publications"} {

@@ -132,7 +132,8 @@ CREATE VIEW IF NOT EXISTS control_knowledge_reviewable AS
    OR (p.kind IN ('general_avoidance','l2_rule') AND (t.status IN
        ('FAILED','PARTIAL_DONE','FALSE_DONE','OUT_OF_SCOPE','CANCELLED') OR
        (t.status='VERIFIED_DONE' AND EXISTS(SELECT 1 FROM control_task_user_ratings u
-        WHERE u.task_id=p.source_task AND u.rating='not_as_expected')))));
+        WHERE u.task_id=p.source_task AND u.rating='not_as_expected')))))
+ UNION ALL SELECT * FROM control_plan_learning_reviewable;
 
 CREATE VIEW control_knowledge_eligible_reviews AS
  SELECT v.*,a.asset_type,a.asset_id,a.asset_version,a.stage,a.reviewed_at,a.review_ref

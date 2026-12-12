@@ -38,6 +38,7 @@ type knowledgePrincipal struct {
 type verifiedKnowledgeDecision struct {
 	Device, Tenant, User, TaskID, DecisionID                        string
 	Choice, Purpose, ProofDigest, KeyID, ScopeDigest, TargetVersion string
+	TargetPackage                                                   string
 	TermsVersion                                                    int
 	PriorEpoch, ExpiresAt, Now, ClaimEpoch                          int64
 }
@@ -121,7 +122,7 @@ func (c *controlPlane) knowledgeMAC(domain string, values ...any) string {
 func (c *controlPlane) knowledgeScopeTx(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity,
 	p knowledgePrincipal, d knowledgeWire, now int64) (verifiedKnowledgeDecision, error) {
 	v := verifiedKnowledgeDecision{Device: id.id, Tenant: id.tenant, User: p.user, TaskID: d.taskID,
-		DecisionID: d.decisionID, Choice: d.choice, Purpose: d.purpose, KeyID: p.keyID, TermsVersion: 1, Now: now}
+		DecisionID: d.decisionID, Choice: d.choice, Purpose: d.purpose, KeyID: p.keyID, TermsVersion: 1, Now: now, TargetPackage: settingsPkg}
 	prior, err := knowledgeDecisionEpochTx(ctx, tx, d.taskID, d.purpose)
 	if err != nil {
 		return v, err
@@ -151,7 +152,10 @@ func (c *controlPlane) knowledgeScopeTx(ctx context.Context, tx *sql.Tx, r *http
 		if prior == 0 {
 			return v, errKnowledgeDecisionDenied
 		}
-		v.TargetVersion, err = knowledgeDecisionTargetVersionTx(ctx, tx, d.taskID, d.purpose)
+		err = tx.QueryRowContext(ctx, `SELECT k.app_package,k.app_version FROM control_knowledge_consents k
+          JOIN control_knowledge_decisions d ON d.receipt_id=k.receipt_id AND d.choice='grant'
+          WHERE d.task_id=? AND d.purpose=? AND k.task_id=d.task_id AND k.purpose=d.purpose
+          AND k.tenant_id=? AND k.device_id=? AND k.user_id=?`, d.taskID, d.purpose, id.tenant, id.id, p.user).Scan(&v.TargetPackage, &v.TargetVersion)
 		if err != nil {
 			return v, err
 		}
@@ -207,7 +211,7 @@ func (c *controlPlane) knowledgeScopeTx(ctx context.Context, tx *sql.Tx, r *http
 	}
 	v.ScopeDigest = c.knowledgeMAC("scope", v.Tenant, v.User, v.Device, p.binding, p.keyID, id.version,
 		v.TaskID, task.WorkflowID, task.WorkflowVersion, status, created, task.requestHash,
-		policy, v.ClaimEpoch, v.Purpose, v.Choice, v.TermsVersion, v.PriorEpoch, settingsPkg, v.TargetVersion)
+		policy, v.ClaimEpoch, v.Purpose, v.Choice, v.TermsVersion, v.PriorEpoch, v.TargetPackage, v.TargetVersion)
 	if !validDigest(v.ScopeDigest) {
 		return v, errKnowledgeDecisionDenied
 	}

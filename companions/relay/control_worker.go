@@ -42,6 +42,9 @@ func (c *controlPlane) runWorker(ctx context.Context) {
 		if _, err := c.distillUpload(ctx); err != nil && ctx.Err() == nil {
 			log.Print("control run upload worker iteration failed")
 		}
+		if err := c.optimizePlanV2(ctx); err != nil && ctx.Err() == nil {
+			log.Print("private plan review unavailable")
+		}
 		if err := c.rollbackCanaries(ctx); err != nil && ctx.Err() == nil {
 			log.Print("control canary check failed")
 		}
@@ -49,6 +52,7 @@ func (c *controlPlane) runWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-planLearningWake:
 		}
 	}
 }

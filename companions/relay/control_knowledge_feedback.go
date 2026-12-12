@@ -24,6 +24,7 @@ type knowledgeWire struct {
 	challenge                                           bool
 	epoch, expiry                                       int64
 	nonce, signature                                    string
+	plan                                                *planGrantScope
 }
 
 // Parse one exact envelope. A rating, status, duplicate key, null, unknown
@@ -45,7 +46,7 @@ func parseKnowledgeWire(w http.ResponseWriter, r *http.Request) (knowledgeWire, 
 	for dec.More() {
 		k, err := dec.Token()
 		name, ok := k.(string)
-		if err != nil || !ok || len(fields) >= 10 || fields[name] != nil {
+		if err != nil || !ok || len(fields) >= 12 || fields[name] != nil {
 			return d, false
 		}
 		value, err := dec.Token()
@@ -81,6 +82,10 @@ func parseKnowledgeWire(w http.ResponseWriter, r *http.Request) (knowledgeWire, 
 		return d, false
 	}
 	switch str("op") {
+	case "plan_challenge":
+		d.challenge, d.choice, d.version = true, str("choice"), str("target_version")
+		d.plan = &planGrantScope{str("app_package"), d.version, str("signing_digest"), str("goal_digest"), number("learning_epoch")}
+		return d, len(fields) == 12 && d.choice == "grant" && d.purpose != "audit_export" && d.plan.valid(d.taskID)
 	case "challenge":
 		d.challenge = true
 		d.choice = str("choice")
@@ -151,6 +156,9 @@ func knowledgeAck(d knowledgeWire, epoch, expiry int64) map[string]any {
 func (c *controlPlane) processKnowledgeDecisionTx(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity,
 	p knowledgePrincipal, d knowledgeWire, now int64) (map[string]any, error) {
 	denied := errKnowledgeDecisionDenied
+	if d.plan != nil {
+		return c.planChallengeTx(ctx, tx, id, p, d, now)
+	}
 	var requestHash string
 	if !d.challenge {
 		requestHash = c.knowledgeMAC("retry", d.keyID, p.binding, d.decisionID, d.taskID, d.choice, d.purpose, d.epoch, d.expiry, d.nonce, d.signature)
@@ -259,7 +267,7 @@ func (c *controlPlane) processKnowledgeDecisionTx(ctx context.Context, tx *sql.T
 			}
 		}
 		return map[string]any{"decision_id": d.decisionID, "purpose": d.purpose, "choice": d.choice, "task_id": d.taskID,
-			"terms_version": 1, "app_package": settingsPkg, "app_version": v.TargetVersion, "prior_epoch": v.PriorEpoch,
+			"terms_version": 1, "app_package": v.TargetPackage, "app_version": v.TargetVersion, "prior_epoch": v.PriorEpoch,
 			"scope_digest": x.scope, "expires_at": v.ExpiresAt, "challenge_expires_at": x.deadline, "nonce": nonce}, nil
 	}
 	if d.nonce != nonce || d.epoch != x.prior || d.expiry != v.ExpiresAt {
@@ -270,7 +278,7 @@ func (c *controlPlane) processKnowledgeDecisionTx(ctx context.Context, tx *sql.T
 		return nil, denied
 	}
 	msg := strings.Join([]string{"mika/knowledge/decision/v1", d.taskID, d.decisionID, p.keyID, d.purpose, d.choice,
-		"1", settingsPkg, v.TargetVersion, x.scope, strconv.FormatInt(v.PriorEpoch, 10), strconv.FormatInt(v.ExpiresAt, 10),
+		"1", v.TargetPackage, v.TargetVersion, x.scope, strconv.FormatInt(v.PriorEpoch, 10), strconv.FormatInt(v.ExpiresAt, 10),
 		strconv.FormatInt(x.deadline, 10), nonce}, "\n")
 	sum := sha256.Sum256([]byte(msg))
 	if !ecdsa.VerifyASN1(p.public, sum[:], signature) {
