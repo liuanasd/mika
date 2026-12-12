@@ -132,7 +132,7 @@ jobs:
   relay:
     name: relay (Go)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -156,6 +156,16 @@ jobs:
       # relayTest 会先 go build 出真实网关，再在回环上跑 Kotlin→网关→隧道全链路。
       - name: Relay integration test
         run: ./gradlew :core:relayTest --rerun --stacktrace
+      # BuildKit uses the Dockerfile-specific allowlist against the full checkout.
+      # No tags, push, service startup or production configuration are involved.
+      - name: Build final Relay image from repository root (BuildKit)
+        working-directory: ${{ github.workspace }}
+        run: docker buildx build --load --no-cache --progress=plain -f companions/relay/Dockerfile .
+      # The scratch image does not depend on caddy-check. Build it explicitly
+      # so BuildKit cannot prune the Caddyfile validation stage.
+      - name: Build Relay caddy-check from repository root (BuildKit)
+        working-directory: ${{ github.workspace }}
+        run: docker buildx build --load --no-cache --progress=plain --target caddy-check -f companions/relay/Dockerfile .
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v7
