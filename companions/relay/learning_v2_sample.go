@@ -159,12 +159,12 @@ func (j *planLearningJob) source(ctx context.Context, tx *sql.Tx) (planV2Trace, 
 	  FROM control_plan_learning_jobs j JOIN control_plan_learning_live l ON l.task_id=j.task_id
 	  AND l.receipt_id=j.receipt_id AND l.purpose='distill'
 	  JOIN control_tasks t ON t.id=l.task_id AND t.status IN('VERIFIED_DONE','FAILED')
-	  JOIN control_plan_v2 v ON v.task_id=t.id AND v.state=t.status AND v.step_no=t.step_count
+	  JOIN control_plan_v2 v ON v.task_id=t.id AND v.state=t.status AND COALESCE(v.step_no_v2,v.step_no)=t.step_count
 	  JOIN control_feedback f ON f.task_id=t.id AND f.status=t.status AND f.stored_at>=l.issued_at
 	   AND f.worker_status='v2_recorded' AND f.package_name=l.app_package AND f.target_app_version=l.app_version
 	  JOIN control_general_routes r ON r.task_id=t.id AND r.guard_violations=0 AND r.human_holds=0
 	  WHERE j.task_id=? AND j.receipt_id=? AND j.status='pending' AND t.terminal_source='device_terminal_feedback'
-	  AND t.step_count BETWEEN 1 AND 15 AND length(f.report)<=4096 AND length(v.trace_json)<=32768
+	  AND t.step_count BETWEEN 1 AND 30 AND length(f.report)<=4096 AND length(v.trace_json)<=32768
 	  AND NOT EXISTS(SELECT 1 FROM control_general_guard_audit WHERE task_id=t.id)
 	  AND NOT EXISTS(SELECT 1 FROM control_task_user_ratings WHERE task_id=t.id AND rating='not_as_expected')
 	  AND (SELECT count(*) FROM control_steps WHERE task_id=t.id AND finished=1)=t.step_count

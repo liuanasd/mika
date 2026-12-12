@@ -2,7 +2,7 @@ package main
 
 // Native-plan v2: the authenticated handset owns goal authorization, local
 // execution and stop. The Relay cannot send executable programs, credentials,
-// component names, URIs, arbitrary text or screen coordinates. A task UUID
+// component names, executable URIs or screen coordinates. A task UUID
 // denotes one immutable goal revision; an edit cancels it and starts a new UUID.
 
 import (
@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -22,11 +23,28 @@ import (
 )
 
 const (
-	planV2MaxSteps = 15
-	planV2Deadline = 5 * time.Minute
-	planV2TTL      = 15 * time.Second
+	planV2MaxSteps = 30
+	planV2Deadline = 10 * time.Minute
+	planV2TTL      = 60 * time.Second
 	planV2Unknown  = "UNKNOWN"
 )
+
+// Snapshot the optional process override at task creation; a restart cannot
+// shrink a live task's budget or authorize more actions on an older task.
+func planV2ConfiguredSteps() int {
+	n, err := strconv.Atoi(os.Getenv("MIKA_PLAN_V2_MAX_STEPS"))
+	if err == nil && n > 0 && n <= planV2MaxSteps {
+		return n
+	}
+	return planV2MaxSteps
+}
+
+func (t planV2Trace) stepLimit() int {
+	if t.StepLimit < 1 || t.StepLimit > planV2MaxSteps {
+		return 15
+	} // pre-upgrade
+	return t.StepLimit
+}
 
 type planV2App struct {
 	Package string `json:"package_name"`
@@ -39,6 +57,8 @@ type planV2Node struct {
 	Ref        string `json:"ref"`
 	Resource   string `json:"resource_id"`
 	Text       string `json:"text"`
+	Hint       string `json:"hint,omitempty"`
+	Checked    *bool  `json:"checked,omitempty"`
 	Role       string `json:"role"`
 	Clickable  bool   `json:"clickable"`
 	Editable   bool   `json:"editable"`
@@ -60,6 +80,7 @@ type planV2Input struct {
 	ResumeOf     string         `json:"resume_of,omitempty"`
 	Package      string         `json:"app_package"`
 	Version      string         `json:"app_version"`
+	Foreground   *planV2App     `json:"foreground_app,omitempty"`
 	Apps         []planV2App    `json:"apps"`
 	Controls     []planV2Node   `json:"controls"`
 	Capabilities []string       `json:"capabilities"`
@@ -93,6 +114,10 @@ type planV2Output struct {
 // This is also the learning boundary. No prompts, free text, model prose,
 // widget labels, input values, account, frame contents or app inventory.
 type planV2Trace struct {
+	StepLimit                                                   int               `json:",omitempty"`
+	PageMAC                                                     string            `json:",omitempty"`
+	Unchanged                                                   bool              `json:",omitempty"`
+	LinkedPins                                                  map[string]string `json:",omitempty"`
 	TaskID, TenantID, DeviceID, TaskKey                         string
 	EntryPackage, EntryAnchor, EntryVersion, EntrySigningDigest string
 	AppPackage, PageAnchor, AppVersion, SigningDigest           string
@@ -105,6 +130,7 @@ type planV2Trace struct {
 	Metrics                                                     *planV2Metrics `json:",omitempty"`
 }
 type planV2TraceStep struct {
+	Reason                                                                               string `json:",omitempty"`
 	Number                                                                               int
 	ActionType, AppPackage, BeforeAnchor, PageAnchor, TargetResource, Result, EvidenceID string
 	ExternalSeedRelease                                                                  string `json:",omitempty"`
@@ -139,6 +165,24 @@ func (in *planV2Input) app(p string) (planV2App, bool) {
 		if a.Package == p {
 			return a, true
 		}
+	}
+	return planV2App{}, false
+}
+
+func (a planV2App) valid() bool {
+	return packagePattern.MatchString(a.Package) && len(a.Package) <= 160 && !planV2Dashboard(a.Package) &&
+		planV2Public(a.Label, 96) && validDigest(a.Signer) && a.Signer != strings.Repeat("0", 64) &&
+		safeVersion(a.Version) && len(a.Version) <= 32
+}
+
+// The device may observe a second, linked foreground window on launch,
+// redirect or navigation. This card never augments the launch inventory.
+func (in *planV2Input) foregroundApp() (planV2App, bool) {
+	if a, ok := in.app(in.Package); ok {
+		return a, true
+	}
+	if a := in.Foreground; a != nil && a.Package == in.Package {
+		return *a, true
 	}
 	return planV2App{}, false
 }
@@ -180,11 +224,11 @@ func (in *planV2Input) validate() string {
 	}
 	if !planV2TaskID.MatchString(in.TaskID) || !planV2Frame.MatchString(in.FrameID) ||
 		in.Step < 1 || in.Step > planV2MaxSteps+1 || (in.Step == 1) != (in.Receipt == nil) ||
-		len(in.Controls) > 80 || len(in.Apps) > 8 || len(in.Capabilities) > len(planV2ActionTypes) {
+		len(in.Capabilities) > len(planV2ActionTypes) {
 		return "INVALID_PLAN_FRAME"
 	}
 	if r := in.Receipt; r != nil {
-		if !planV2ActionID.MatchString(r.ActionID) || (!in.negative() && r.Result != "APPLIED" && r.Result != "VERIFIED") {
+		if !planV2ActionID.MatchString(r.ActionID) || (!in.negative() && r.Result != "APPLIED" && r.Result != "NO_CHANGE" && r.Result != "VERIFIED") {
 			return "INVALID_PLAN_RECEIPT"
 		}
 		// A local stop/hold must be reportable without exposing an untrusted
@@ -193,17 +237,23 @@ func (in *planV2Input) validate() string {
 			return ""
 		}
 	}
-	if len(in.Apps) < 1 || strings.TrimSpace(in.Goal) == "" || !planV2Public(in.Goal, 320) || planV2Protected.MatchString(in.Goal) {
+	if len(in.Apps) < 1 || strings.TrimSpace(in.Goal) == "" || !planV2Public(in.Goal, 1024) {
 		return "INVALID_PLAN_GOAL"
 	}
 	packages := map[string]bool{}
 	for _, a := range in.Apps {
-		if !packagePattern.MatchString(a.Package) || len(a.Package) > 160 || planV2Dashboard(a.Package) ||
-			packages[a.Package] || !planV2Public(a.Label, 96) || !validDigest(a.Signer) || a.Signer == strings.Repeat("0", 64) ||
-			!safeVersion(a.Version) || len(a.Version) > 32 {
+		if packages[a.Package] || !a.valid() {
 			return "INVALID_PLAN_APP"
 		}
 		packages[a.Package] = true
+	}
+	if a := in.Foreground; a != nil {
+		if a.Package != in.Package || a.Version != in.Version || !a.valid() {
+			return "INVALID_FOREGROUND_APP"
+		}
+		if known, ok := in.app(in.Package); ok && (known.Signer != a.Signer || known.Version != a.Version) {
+			return "APP_FRAME_CHANGED"
+		}
 	}
 	if !safeVersion(in.Version) || len(in.Version) > 32 {
 		return "INVALID_APP_VERSION"
@@ -212,7 +262,7 @@ func (in *planV2Input) validate() string {
 		if len(in.Controls) != 0 {
 			return "INVALID_DASHBOARD_FRAME"
 		}
-	} else if a, ok := in.app(in.Package); !ok || a.Version != in.Version {
+	} else if a, ok := in.foregroundApp(); !ok || a.Version != in.Version {
 		return "APP_FRAME_CHANGED"
 	}
 	caps := map[string]bool{}
@@ -225,22 +275,18 @@ func (in *planV2Input) validate() string {
 	refs := map[string]bool{}
 	filtered := in.Controls[:0]
 	for _, n := range in.Controls {
-		if !planV2Ref.MatchString(n.Ref) || refs[n.Ref] || !planV2Role.MatchString(n.Role) || !boundedText(n.Text, 160) || len(n.Resource) > 160 {
+		if !planV2Ref.MatchString(n.Ref) || refs[n.Ref] || !planV2Role.MatchString(n.Role) || !boundedText(n.Text, 160) || !boundedText(n.Hint, 96) || (!n.Editable && n.Hint != "") || len(n.Resource) > 160 {
 			return "INVALID_PLAN_CONTROL"
 		}
 		refs[n.Ref] = true
 		_, resourceName, _ := strings.Cut(n.Resource, ":id/")
-		if !planV2Public(n.Text, 160) || privateObservationAnchor.MatchString(resourceName) || planV2Protected.MatchString(n.Text) {
+		if !planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) || privateObservationAnchor.MatchString(resourceName) || planV2Protected.MatchString(n.Text+" "+n.Hint+" "+resourceName) {
 			continue
 		}
 		if !resourcePattern.MatchString(n.Resource) || !planV2Public(n.Resource, 160) {
 			n.Resource = ""
 		}
-		// Input contents are never evidence or context. Only an empty field
-		// capability and its reference can be used for a verbatim user span.
-		if n.Editable {
-			n.Text = ""
-		}
+		// Scrubbed ordinary field text is transient planning context, not evidence.
 		filtered = append(filtered, n)
 	}
 	in.Controls = filtered
@@ -259,15 +305,14 @@ func (c *controlPlane) planV2MAC(scope string, values ...any) string {
 
 func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id controlIdentity) {
 	var in planV2Input
-	if !decodeControl(w, r, 48<<10, &in) {
+	if !decodeControl(w, r, 96<<10, &in) {
 		return
 	}
 	if code := in.validate(); code != "" {
 		controlError(w, http.StatusBadRequest, code)
 		return
 	}
-	// A cold, unconfigured service must not charge a new quota slot. Once
-	// a task exists, settle receipts even if the provider is unavailable.
+	// Settle an existing receipt even if the planner has gone offline.
 	if c.upstream == nil && in.Step == 1 && in.ResumeOf == "" {
 		controlError(w, http.StatusServiceUnavailable, "MODEL_UNAVAILABLE")
 		return
@@ -312,8 +357,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		// The model completed but this request was abandoned *before*
 		// issue. Never save provisional targets as a native proposal.
 		p := run.Pending
-		run.Pending = planV2Pending{ID: p.ID, Before: p.Before, EnteredText: p.EnteredText,
-			OldLabels: p.OldLabels, RetiredFrames: p.RetiredFrames, Checkpoint: p.Checkpoint}
+		run.Pending = planV2Pending{ID: p.ID, Before: p.Before, RetiredFrames: p.RetiredFrames, Checkpoint: p.Checkpoint}
 		err = context.Canceled
 	}
 	if e := c.issuePlanV2(finish, r, id, &in, &run, &out, err); e != nil {

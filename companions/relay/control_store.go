@@ -14,16 +14,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	_ "modernc.org/sqlite"
 )
 
 const (
-	defaultDailyQuota = 10
 	controlAPIVersion = 80
 )
 
+// Quota columns and invite rows are retained only for schema compatibility.
 const controlSchema = `
 CREATE TABLE IF NOT EXISTS control_users (
 	id TEXT PRIMARY KEY, tier TEXT NOT NULL DEFAULT 'free', daily_quota INTEGER NOT NULL DEFAULT 10
@@ -117,7 +116,6 @@ func controlDSN(path string) (string, error) {
 type controlStore struct {
 	db   *sql.DB
 	aead cipher.AEAD
-	zone *time.Location
 }
 
 func openControlStore(ctx context.Context, path, key string) (*controlStore, error) {
@@ -199,6 +197,13 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = tx.Commit(); err != nil {
 		return fail(err)
 	}
+	// Keep the original 15-step CHECKs intact for rollback. Extended rows
+	// record the full step separately; a v1 reader sees a saturated counter.
+	for _, table := range []string{"control_plan_v2", "control_general_guard_audit"} {
+		if err = ensureColumn(ctx, db, table, "step_no_v2", "INTEGER CHECK(step_no_v2 BETWEEN 16 AND 30)"); err != nil {
+			return fail(err)
+		}
+	}
 	if err = ensureKnowledgeSchema(ctx, db); err != nil {
 		return fail(err)
 	}
@@ -214,11 +219,7 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err != nil {
 		return fail(err)
 	}
-	return &controlStore{db: db, aead: aead, zone: time.FixedZone("Asia/Shanghai", 8*60*60)}, nil
-}
-
-func (s *controlStore) quotaDay(now time.Time) string {
-	return now.In(s.zone).Format(time.DateOnly)
+	return &controlStore{db: db, aead: aead}, nil
 }
 
 func (s *controlStore) protect(contract workflowContract) ([]byte, error) {

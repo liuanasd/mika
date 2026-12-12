@@ -61,7 +61,7 @@ func controlStorageError(w http.ResponseWriter) {
 
 type taskReceipt struct {
 	controlTask
-	Remaining int `json:"remaining_tasks"`
+	Unlimited bool `json:"unlimited"`
 }
 
 const expireQueuedSQL = `UPDATE control_tasks SET status='FAILED',
@@ -135,10 +135,9 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, inp
 			return
 		}
 	}
-	var quota int
 	var tenantID string
-	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota,d.tenant_id FROM control_devices d
-		JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id WHERE d.id=? AND d.revoked=0`, input.DeviceID).Scan(&quota, &tenantID)
+	err = tx.QueryRowContext(ctx, `SELECT d.tenant_id FROM control_devices d
+		JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id WHERE d.id=? AND d.revoked=0`, input.DeviceID).Scan(&tenantID)
 	if errors.Is(err, sql.ErrNoRows) {
 		controlError(w, http.StatusNotFound, "DEVICE_NOT_FOUND")
 		return
@@ -152,11 +151,6 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, inp
 		controlStorageError(w)
 		return
 	}
-	remaining, err := c.remaining(ctx, tx, input.DeviceID, quota)
-	if err != nil {
-		controlStorageError(w)
-		return
-	}
 	requestBytes, _ := json.Marshal(input)
 	requestHash := digest(string(requestBytes))
 	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskFields+" FROM control_tasks WHERE device_id=? AND tenant_id=? AND request_id=?", input.DeviceID, tenantID, input.RequestID))
@@ -166,7 +160,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, inp
 		} else if tx.Commit() != nil {
 			controlStorageError(w)
 		} else {
-			writeJSON(w, http.StatusOK, taskReceipt{task, remaining})
+			writeJSON(w, http.StatusOK, taskReceipt{task, true})
 		}
 		return
 	}
@@ -183,10 +177,6 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, inp
 	}
 	if active {
 		controlError(w, http.StatusConflict, "DEVICE_BUSY")
-		return
-	}
-	if remaining == 0 {
-		controlError(w, http.StatusTooManyRequests, "DAILY_QUOTA_EXHAUSTED")
 		return
 	}
 	// Natural dispatch is device-authenticated; explicit legacy dispatch stays wire-compatible.
@@ -278,7 +268,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, inp
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_tasks
 		(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day,tenant_id)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, task.ID, input.DeviceID, input.RequestID, requestHash, task.WorkflowID,
-		task.WorkflowVersion, storedInput, task.Status, now.Unix(), c.store.quotaDay(now), tenantID)
+		task.WorkflowVersion, storedInput, task.Status, now.Unix(), "", tenantID)
 	if err == nil && routed != nil {
 		forbids, _ := json.Marshal(routed.Forbidden)
 		_, err = tx.ExecContext(ctx, "INSERT INTO control_general_routes (task_id,task_key,app_package,anchor,action,forbid_json,reviewed_asset_id) VALUES (?,?,?,?,?,?,?)", task.ID, routed.Key, routed.Package, routed.Anchor, routed.Action, string(forbids), routed.ReviewedID)
@@ -290,7 +280,7 @@ func (c *controlPlane) storeDispatch(w http.ResponseWriter, r *http.Request, inp
 		controlStorageError(w)
 		return
 	}
-	writeJSON(w, http.StatusCreated, taskReceipt{task, remaining - 1})
+	writeJSON(w, http.StatusCreated, taskReceipt{task, true})
 }
 
 // These checks are shared by v1 receipt, claim and state changes. Check the stored

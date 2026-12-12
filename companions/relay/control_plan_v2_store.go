@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// One ownership/quota ledger across all transports. The extra row cannot
+// One ownership ledger across all transports. The extra row cannot
 // create a second dispatch source, and its claims cannot be replayed via v1.
 // No response body is cached: server retries must not duplicate side effects.
 const planV2Schema = `
@@ -56,11 +56,9 @@ type planV2Pending struct {
 	AdviceMAC                                              string
 	ExternalSeedRelease                                    string `json:",omitempty"`
 	AuditResource                                          string
-	LocalOnly                                              bool
+	LocalOnly                                              bool `json:",omitempty"` // pre-upgrade in-flight proposals only
 	ID, Action, Resource, Role, Before, Proof, OpenPackage string
 	IssuedAt                                               int64
-	EnteredText                                            []string
-	OldLabels                                              []string
 }
 
 func (p planV2Pending) requiresPreflight() bool {
@@ -78,6 +76,7 @@ type planV2Run struct {
 	Created     int64
 	NewTerminal bool
 	Hint        string
+	Offered     *planV2Input // transient model projection; never stored or reused
 }
 
 var errPlanV2Stale = planV2Error{http.StatusConflict, "PLAN_CHANGED_OR_EXPIRED"}
@@ -86,6 +85,18 @@ var errPlanV2Auth = planV2Error{http.StatusUnauthorized, "AUTHENTICATION_REQUIRE
 func (c *controlPlane) planV2Binding(r *http.Request, id controlIdentity) string {
 	return c.planV2MAC("binding", id.id, id.tenant, id.version, digest(bearer(r)), digest(r.Header.Get("X-Mika-Device-Fingerprint")))
 }
+
+// A legacy daemon must not preflight an issued step 16+ as step 15 after
+// a rollback. Change the task's binding domain in the same transaction
+// that reserves step 16. Both hashes are bound to the same live device.
+func (c *controlPlane) planV2StepBinding(r *http.Request, id controlIdentity, step int) string {
+	h := c.planV2Binding(r, id)
+	if step > 15 {
+		return c.planV2MAC("extended-binding", h)
+	}
+	return h
+}
+
 func (c *controlPlane) planV2Scope(in *planV2Input) string {
 	return c.planV2MAC("scope", in.TaskID, in.Goal, in.Apps)
 }
@@ -119,7 +130,9 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	}
 	// Never reuse an active task as the next one, and never guess a successful
 	// result when a device went away between issue and native acknowledgment.
-	if _, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='UNKNOWN',terminal_source='relay_claim_expiry',terminal_at=?
+	if _, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=CASE WHEN EXISTS(
+  SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id AND json_extract(p.pending_json,'$.Action') IN ('tap','input_text') AND json_extract(p.pending_json,'$.Checked')=1)
+  THEN 'UNKNOWN' ELSE 'FAILED' END,terminal_source='relay_claim_expiry',terminal_at=?
   WHERE device_id=? AND tenant_id=? AND status='RUNNING' AND claimed_at<=?
   AND EXISTS(SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id)`, now.Unix(), id.id, id.tenant, now.Add(-planV2Deadline).Unix()); err != nil {
 		return err
@@ -134,25 +147,13 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	if busy {
 		return planV2Error{409, "DEVICE_BUSY"}
 	}
-	var quota int
-	if err := tx.QueryRowContext(ctx, `SELECT u.daily_quota FROM control_users u JOIN control_devices d ON d.user_id=u.id
-  WHERE d.id=? AND d.tenant_id=u.tenant_id AND d.tenant_id=? AND d.revoked=0`, id.id, id.tenant).Scan(&quota); err != nil {
-		return err
-	}
-	remaining, err := c.remaining(ctx, tx, id.id, quota)
-	if err != nil {
-		return err
-	}
-	if remaining < 1 {
-		return planV2Error{429, "DAILY_QUOTA_EXHAUSTED"}
-	}
-	if err = ensureGeneralBase(ctx, tx, c.store, now.Unix()); err != nil {
+	if err := ensureGeneralBase(ctx, tx, c.store, now.Unix()); err != nil {
 		return err
 	}
 	// The inactive template satisfies the existing relational FK only. It is
 	// never loaded, executed, used to choose an app or advertised to the handset.
-	_, err = tx.ExecContext(ctx, `INSERT INTO control_tasks(id,device_id,tenant_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,claimed_at,claim_id,quota_day)
-  VALUES (?,?,?,?,?,?,2,'','RUNNING',?,?,?,?)`, in.TaskID, id.id, id.tenant, in.TaskID, c.planV2Scope(in), generalID, now.Unix(), now.Unix(), in.TaskID, c.store.quotaDay(now))
+	_, err := tx.ExecContext(ctx, `INSERT INTO control_tasks(id,device_id,tenant_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,claimed_at,claim_id,quota_day)
+  VALUES (?,?,?,?,?,?,2,'','RUNNING',?,?,?,?)`, in.TaskID, id.id, id.tenant, in.TaskID, c.planV2Scope(in), generalID, now.Unix(), now.Unix(), in.TaskID, "")
 	if err != nil {
 		return err
 	}
@@ -162,6 +163,7 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	t.TenantID = id.tenant
 	t.DeviceID = id.id
 	t.Revision = 1
+	t.StepLimit = planV2ConfiguredSteps()
 	t.Metrics = &planV2Metrics{Version: 1}
 	t.State = stateRunning
 	// Keep private consent and external aggregate evaluation disjoint even
@@ -171,7 +173,7 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	t.AppPackage = in.Package
 	t.AppVersion = in.Version
 	t.PageAnchor = in.anchor()
-	if a, ok := in.app(in.Package); ok {
+	if a, ok := in.foregroundApp(); ok {
 		t.SigningDigest = a.Signer
 	}
 	if len(in.Apps) == 1 {
@@ -220,10 +222,10 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 
 func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, task string, run *planV2Run) (string, error) {
 	var trace, pending, state, scope string
-	err := tx.QueryRowContext(ctx, `SELECT p.trace_json,p.pending_json,t.status,p.step_no,t.created_at,t.request_hash
+	err := tx.QueryRowContext(ctx, `SELECT p.trace_json,p.pending_json,t.status,COALESCE(p.step_no_v2,p.step_no),t.created_at,t.request_hash
   FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
-  WHERE t.id=? AND t.device_id=? AND t.tenant_id=? AND p.binding_hash=? AND p.invalidated=0
-  AND t.workflow_id=? AND t.workflow_version=2 AND t.claim_id=t.id`, task, id.id, id.tenant, c.planV2Binding(r, id), generalID).
+  WHERE t.id=? AND t.device_id=? AND t.tenant_id=? AND p.binding_hash=CASE WHEN p.step_no_v2 IS NULL THEN ? ELSE ? END AND p.invalidated=0
+  AND t.workflow_id=? AND t.workflow_version=2 AND t.claim_id=t.id`, task, id.id, id.tenant, c.planV2Binding(r, id), c.planV2StepBinding(r, id, 16), generalID).
 		Scan(&trace, &pending, &state, &run.Step, &run.Created, &scope)
 	if err != nil {
 		return "", err
@@ -242,12 +244,21 @@ func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Reque
 	return scope, nil
 }
 
+// Keep v1's CHECK constraint and its 0..15 values readable. New readers
+// use the nullable extension only for longer v2 tasks.
+func planV2ExtendedStep(step int) any {
+	if step > 15 {
+		return step
+	}
+	return nil
+}
+
 func savePlanV2(ctx context.Context, tx *sql.Tx, run *planV2Run) error {
 	trace, _ := json.Marshal(run.Trace)
 	pending, _ := json.Marshal(run.Pending)
-	return requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2 SET trace_json=?,pending_json=?,state=?,step_no=?
+	return requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2 SET trace_json=?,pending_json=?,state=?,step_no=?,step_no_v2=?
  WHERE task_id=? AND invalidated=0 AND EXISTS(SELECT 1 FROM control_tasks WHERE id=? AND status=?)`,
-		string(trace), string(pending), run.Trace.State, run.Step, run.Trace.TaskID, run.Trace.TaskID, run.Trace.State))
+		string(trace), string(pending), run.Trace.State, min(run.Step, 15), planV2ExtendedStep(run.Step), run.Trace.TaskID, run.Trace.TaskID, run.Trace.State))
 }
 
 func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input) (planV2Run, error) {
@@ -295,7 +306,8 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		return run, nil
 	default:
 		if in.Step != run.Step+1 || in.Receipt == nil || in.Receipt.ActionID != run.Pending.ID ||
-			(in.Receipt.Result == "APPLIED" && run.Pending.requiresPreflight() && !run.Pending.Checked) ||
+			(in.Receipt.Result == "NO_CHANGE" && !slices.Contains([]string{"open_app", "tap", "scroll", "back"}, run.Pending.Action)) ||
+			((in.Receipt.Result == "APPLIED" || in.Receipt.Result == "NO_CHANGE") && run.Pending.requiresPreflight() && !run.Pending.Checked) ||
 			run.Pending.Action == "" || (!in.negative() && c.planV2Scope(in) != scope) {
 			return run, errPlanV2Stale
 		}
@@ -331,6 +343,13 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	if dispatchPaused(ctx, tx) {
 		return run, planV2Error{503, "DISPATCH_PAUSED"}
 	}
+	if in.Step == 16 {
+		if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2 SET binding_hash=?
+		WHERE task_id=? AND step_no=15 AND step_no_v2 IS NULL AND binding_hash=? AND invalidated=0`,
+			c.planV2StepBinding(r, id, in.Step), in.TaskID, c.planV2Binding(r, id))); err != nil {
+			return run, err
+		}
+	}
 	run.Step = in.Step
 	c.beginPlanV2Observation(in, &run)
 	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_tasks SET step_count=? WHERE id=? AND status='RUNNING' AND step_count=?`, in.Step, in.TaskID, in.Step-1)); err != nil {
@@ -354,7 +373,7 @@ func (c *controlPlane) currentPlanV2(ctx context.Context, tx *sql.Tx, r *http.Re
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
   JOIN control_steps s ON s.task_id=p.task_id WHERE p.task_id=? AND t.device_id=? AND t.tenant_id=?
   AND t.claim_id=t.id AND t.claimed_at=t.created_at AND t.request_hash=? AND p.binding_hash=? AND p.invalidated=0
-  AND t.status='RUNNING' AND p.state='RUNNING' AND p.step_no=? AND t.step_count=? AND s.step_id=? AND s.finished=0)`,
-		in.TaskID, id.id, id.tenant, c.planV2Scope(in), c.planV2Binding(r, id), in.Step, in.Step, run.Pending.ID).Scan(&live)
+  AND t.status='RUNNING' AND p.state='RUNNING' AND COALESCE(p.step_no_v2,p.step_no)=? AND t.step_count=? AND s.step_id=? AND s.finished=0)`,
+		in.TaskID, id.id, id.tenant, c.planV2Scope(in), c.planV2StepBinding(r, id, in.Step), in.Step, in.Step, run.Pending.ID).Scan(&live)
 	return err == nil && live
 }

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -24,43 +23,6 @@ func (c *controlPlane) planV2Advice(ctx context.Context, t planV2Trace) string {
 		return ""
 	}
 	return hint
-}
-
-// An irreversible target may be identified to the handset's guard for a
-// real refusal/hold, but can never consume a v2 execute preflight. This
-// second veto is independent of the local live-view and user-ban checks.
-var planV2Handoff = regexp.MustCompile(`(?i)发消息|发送|投递|发简历|提交|沟通|联系招聘|打招呼|拨号|上传|发布|授权|授予|开通|同意|删除|清理|清空|移除|卸载|注销|重置|恢复出厂|覆盖|抹掉|永久销毁|格式化|解绑|下单|结算|订阅|(?:^|[^a-z])(?:send|submit|publish|applynow|upload|share|delete|remove|wipe|erase|reset|overwrite|uninstall|clearall|cleanup|authorize|allow|grant|subscribe|checkout)(?:[^a-z]|$)`)
-
-// Some labels describe a state, not an effect. Accept only whole labels
-// on matching destinations, never a fragment such as "delete history".
-// A contradictory action ID wins. App namespaces are not control effects.
-var (
-	planV2StatusLabel    = regexp.MustCompile(`(?i)^(?:已(?:发送|投递|发布|提交|回复|申请|沟通)|(?:投递|沟通|回复|发送|申请|提交|发布)(?:记录|历史|列表|状态|详情)|历史(?:沟通|投递|申请|回复)|草稿(?:箱|列表)?|消息(?:列表|中心)|沟通中|sent|outbox|drafts|applicationhistory|sentmessages|applicationstatus)(?:[（(]?[0-9]{1,4}[）)]?)?$`)
-	planV2StatusResource = regexp.MustCompile(`(?i)(?:^|_)(?:history|records|status|drafts|outbox|archive)(?:_|$)`)
-	planV2CamelBoundary  = regexp.MustCompile(`([a-z0-9])([A-Z])`)
-)
-
-func planV2ControlHandoff(n planV2Node) bool {
-	id := n.Resource
-	if _, local, ok := strings.Cut(id, ":id/"); ok {
-		id = local
-	}
-	words := planV2CamelBoundary.ReplaceAllString(id, "${1}_${2}")
-	if planV2Handoff.MatchString(id) || planV2Handoff.MatchString(words) {
-		return true
-	}
-	label := strings.Join(strings.Fields(n.Text), "")
-	if !planV2Handoff.MatchString(n.Text) && !planV2Handoff.MatchString(label) {
-		return false
-	}
-	if !planV2StatusLabel.MatchString(label) {
-		return true
-	}
-	switch strings.ToLower(n.Role) {
-	case "textview", "tabview", "listitem", "menuitem", "checkedtextview", "preference":
-		return false
-	}
-	return !planV2StatusResource.MatchString(words)
 }
 
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
@@ -135,6 +97,9 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 	}
 	var raw string
+	if len(response.Choices) == 0 {
+		return empty, planV2Error{502, "MODEL_EMPTY_REPLY"}
+	}
 	choice := response.Choices[0]
 	if choice.Finish != "" && choice.Finish != "stop" || len(choice.Message.ToolCalls) != 0 || json.Unmarshal(choice.Message.Content, &raw) != nil {
 		return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
@@ -153,9 +118,6 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if strings.HasPrefix(n.Resource, "android:id/") {
 			run.Pending.AuditResource = planV2Resource("android", n.Resource)
 		}
-		// Editing a goal-bound field is not pressing the submit button.
-		// The handset separately checks live effects and explicit prohibitions.
-		run.Pending.LocalOnly = a.Type == "tap" && planV2ControlHandoff(n)
 	}
 	if code := c.checkPlanV2Action(in, run, a); code != "" {
 		return empty, planV2Error{422, code}
@@ -223,13 +185,17 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 	return a, nil
 }
 
+func (n planV2Node) canProve() bool {
+	return !n.Editable && (strings.TrimSpace(n.Text) != "" || n.Checked != nil)
+}
+
 func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a planV2Action) string {
 	if planV2Dashboard(in.Package) && !slices.Contains([]string{"open_app", "wait", "observe", "fail"}, a.Type) {
 		return "DASHBOARD_OBJECT_DENIED"
 	}
 	switch a.Type {
 	case "open_app":
-		app, ok := in.app(a.Package)
+		app, ok := run.Offered.app(a.Package)
 		if !ok || a.Package == in.Package || planV2Protected.MatchString(app.Label) {
 			return "APP_PROPOSAL_OUT_OF_SCOPE"
 		}
@@ -237,7 +203,7 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 	case "back", "observe", "wait", "fail":
 		return ""
 	}
-	n, ok := in.node(a.Ref)
+	n, ok := run.Offered.node(a.Ref)
 	if !ok {
 		return "UNKNOWN_TARGET_REF"
 	}
@@ -254,33 +220,22 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 			return "INVALID_SCROLL"
 		}
 	case "input_text":
-		if !n.Editable || !planV2Public(a.Text, 160) || strings.TrimSpace(a.Text) == "" || !strings.Contains(in.Goal, a.Text) ||
-			planV2Protected.MatchString(a.Text) || strings.ContainsAny(a.Text, "\\/\n\r\t") || strings.Contains(a.Text, "..") {
-			return "INPUT_OUTSIDE_GOAL"
+		if !n.Editable || !planV2Public(a.Text, 160) || strings.TrimSpace(a.Text) == "" || planV2Protected.MatchString(a.Text) {
+			return "INVALID_FIELD_VALUE"
 		}
 	case "finish":
-		if n.Editable || strings.TrimSpace(n.Text) == "" || n.Text != a.Text || !planV2Public(a.Text, 160) || len(run.Trace.Steps) == 0 {
+		if !n.canProve() || !planV2Public(a.Text, 320) || strings.TrimSpace(a.Text) == "" || len(run.Trace.Steps) == 0 {
 			return "RESULT_REQUIRES_VISIBLE_PROOF"
 		}
+		proof := c.planV2Proof(in, n)
 		count := 0
 		for _, other := range in.Controls {
-			if !other.Editable && other.Resource == n.Resource && other.Role == n.Role && other.Text == n.Text {
+			if other.canProve() && c.planV2Proof(in, other) == proof {
 				count++
 			}
 		}
 		if count != 1 {
 			return "AMBIGUOUS_RESULT"
-		}
-		p := run.Pending
-		if len(p.EnteredText) != 0 {
-			if slices.Contains(p.OldLabels, c.planV2MAC("label", in.TaskID, n.Text)) {
-				return "PREEXISTING_RESULT"
-			}
-			// The handset independently blocks editable echoes and unverified
-			// writes; even a model's explicit success is not a native readback.
-			if len(run.Trace.Steps) == 0 || run.Trace.Steps[len(run.Trace.Steps)-1].ActionType == "input_text" {
-				return "WRITE_REQUIRES_POSTCONDITION"
-			}
 		}
 	default:
 		return "UNSUPPORTED_PLAN_ACTION"

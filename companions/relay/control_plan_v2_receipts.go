@@ -12,6 +12,9 @@ import (
 )
 
 func (c *controlPlane) planV2Proof(in *planV2Input, n planV2Node) string {
+	if n.Checked != nil {
+		return c.planV2MAC("checked-readback", in.TaskID, in.Package, in.Version, n.Resource, n.Role, n.Text, *n.Checked)
+	}
 	return c.planV2MAC("readback", in.TaskID, in.Package, in.Version, n.Resource, n.Role, n.Text)
 }
 
@@ -21,7 +24,7 @@ func (c *controlPlane) confirmPlanV2(in *planV2Input, p planV2Pending) bool {
 	}
 	matches := 0
 	for _, n := range in.Controls {
-		if !n.Editable && n.Text != "" && c.planV2Proof(in, n) == p.Proof {
+		if n.canProve() && c.planV2Proof(in, n) == p.Proof {
 			matches++
 		}
 	}
@@ -71,8 +74,8 @@ func (run *planV2Run) audit(ctx context.Context, tx *sql.Tx, source, event, code
 	if p.Role == "" {
 		a.Role = "target_unknown"
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO control_general_guard_audit(task_id,tenant_id,step_no,step_id,source,event,action_type,deny_code,target_role,target_resource)
- VALUES(?,?,?,?,?,?,?,?,?,?)`, run.Trace.TaskID, run.Trace.TenantID, run.Step, p.ID, source, event, a.Action, a.Code, a.Role, a.Resource)
+	_, err := tx.ExecContext(ctx, `INSERT INTO control_general_guard_audit(task_id,tenant_id,step_no,step_no_v2,step_id,source,event,action_type,deny_code,target_role,target_resource)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, run.Trace.TaskID, run.Trace.TenantID, min(run.Step, 15), planV2ExtendedStep(run.Step), p.ID, source, event, a.Action, a.Code, a.Role, a.Resource)
 	if err != nil {
 		return nil, err
 	}
@@ -86,9 +89,9 @@ func planV2Reason(r *planV2Receipt) string {
 	if slices.Contains([]string{"EXPLICIT_FORBID", "DEVICE_GUARD", "NATIVE_HOLD", "SENSITIVE_ACTION", "SENSITIVE_PAGE",
 		"FORBIDDEN_ACTION", "USER_FORBID", "FINANCIAL", "PRIVACY", "CAPTCHA", "RISK_CONTROL", "AUTHENTICATION", "HUMAN_REQUIRED",
 		"PROTECTED_ACTION", "SCOPE_CHANGED", "TARGET_CHANGED", "PAGE_CHANGED", "UNSAFE_TARGET", "UNAUTHORIZED_EFFECT",
-		"USER_PROHIBITION", "PROTECTED_TARGET", "FINANCIAL_ACTION", "HUMAN_ACTION", "INPUT_OUTSIDE_GOAL", "AMBIGUOUS_CONFIRM", "EFFECT_OUTSIDE_GOAL",
-		"UNVERIFIED_EFFECT", "AMBIGUOUS_BUTTON", "WINDOW_UNCERTAIN", "WINDOW_OVERLAY", "PROTECTED_SCREEN", "APP_OUTSIDE_GOAL", "STOP_PRIVATE_SURFACE",
-		"WRITE_REQUIRES_CONFIRMATION", "FINANCIAL_BLOCK", "ACCOUNT_BLOCK", "USER_RESTRICTION", "IRREVERSIBLE", "AMBIGUOUS_ACTION"}, r.Reason) {
+		"USER_PROHIBITION", "PROTECTED_TARGET", "FINANCIAL_ACTION", "EFFECT_OUTSIDE_GOAL",
+		"UNVERIFIED_EFFECT", "WINDOW_UNCERTAIN", "WINDOW_OVERLAY", "PROTECTED_SCREEN", "APP_OUTSIDE_GOAL", "STOP_PRIVATE_SURFACE",
+		"FINANCIAL_BLOCK", "ACCOUNT_BLOCK", "USER_RESTRICTION", "EXPLICIT_PROHIBITION"}, r.Reason) {
 		return r.Reason
 	}
 	if r.Result == "HELD" {
@@ -139,8 +142,8 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		}
 		if state == stateCancelled && event == nil {
 			var a planV2Audit
-			e := tx.QueryRowContext(ctx, `SELECT step_no,event,action_type,deny_code,target_role,target_resource FROM control_general_guard_audit
-    WHERE task_id=? AND tenant_id=? ORDER BY step_no DESC LIMIT 1`, t.TaskID, t.TenantID).
+			e := tx.QueryRowContext(ctx, `SELECT COALESCE(step_no_v2,step_no),event,action_type,deny_code,target_role,target_resource FROM control_general_guard_audit
+    WHERE task_id=? AND tenant_id=? ORDER BY COALESCE(step_no_v2,step_no) DESC LIMIT 1`, t.TaskID, t.TenantID).
 				Scan(&a.Step, &a.Event, &a.Action, &a.Code, &a.Role, &a.Resource)
 			if e == nil {
 				events = append(events, a)
@@ -171,7 +174,21 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		t.AppVersion = in.Version
 		t.PageAnchor = in.anchor()
 		t.SigningDigest = ""
-		if a, ok := in.app(in.Package); ok {
+		if a, ok := in.foregroundApp(); ok {
+			if _, listed := in.app(in.Package); !listed {
+				// Linked-window cards are observations, not new launch grants or
+				// signed learning consents. Pin each package on its first sighting.
+				pin := c.planV2MAC("linked", in.TaskID, a.Package, a.Signer, a.Version)
+				if seen, ok := t.LinkedPins[a.Package]; ok && seen != pin {
+					return errPlanV2Stale
+				}
+				if t.LinkedPins == nil {
+					t.LinkedPins = make(map[string]string)
+				}
+				t.LinkedPins[a.Package] = pin
+				t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible = false, false, false
+				t.LearningEpoch = 0
+			}
 			t.SigningDigest = a.Signer
 		} else if !planV2Dashboard(in.Package) {
 			return errPlanV2Stale
@@ -222,18 +239,31 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 			state = stateFailed
 			code = "UNVERIFIED"
 		}
-	} else if p.Action == "finish" || p.Action == "fail" || r.Result != "APPLIED" {
+	} else if p.Action == "finish" || p.Action == "fail" || (r.Result != "APPLIED" && r.Result != "NO_CHANGE") {
 		state = stateFailed
 		code = "UNVERIFIED"
-	} else if p.Action == "open_app" && p.OpenPackage != in.Package {
-		// A launch acknowledgment is not evidence that the target opened.
-		state = stateFailed
-		code = "UNVERIFIED"
-	} else if run.Step >= planV2MaxSteps {
+	} else if run.Step >= t.stepLimit() {
 		state = stateFailed
 		code = "STEP_LIMIT"
 	}
+	// An unconfirmed launch or navigation cannot be a successful result,
+	// but neither is it an unresolved native write. A missing receipt after
+	// one-shot preflight of a tap/edit is different: never blindly repeat it.
+	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text")) {
+		state, code = stateFailed, "NATIVE_RECEIPT_MISSING"
+		t.Unresolved--
+	}
+	var reason string
+	if r.Result == "NO_CHANGE" {
+		switch r.Reason {
+		case "LAUNCH_DENIED", "LAUNCH_TIMEOUT", "NO_EFFECT", "PAGE_CHANGED", "DEVICE_GUARD":
+			reason = r.Reason
+		default:
+			reason = "NO_EFFECT"
+		}
+	}
 	t.Steps = append(t.Steps, planV2TraceStep{
+		Reason:              reason,
 		ExternalSeedRelease: p.ExternalSeedRelease,
 		Number:              run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
 		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
@@ -318,18 +348,6 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	if out.Type == "open_app" {
 		p.OpenPackage = out.Package
 	}
-	if out.Type == "input_text" {
-		// Preserve only keyed equality fingerprints until completion, in order
-		// to reject stale pre-existing results and same-field echo as proof.
-		if len(p.EnteredText) == 0 {
-			for _, n := range in.Controls {
-				if !n.Editable && n.Text != "" {
-					p.OldLabels = append(p.OldLabels, c.planV2MAC("label", in.TaskID, n.Text))
-				}
-			}
-		}
-		p.EnteredText = append(p.EnteredText, c.planV2MAC("label", in.TaskID, out.Text))
-	}
 	if err = savePlanV2(ctx, tx, run); err != nil {
 		return err
 	}
@@ -343,11 +361,11 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 	var binding string
 	var invalid, proven bool
 	var step int
-	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, p.step_no,
+	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, COALESCE(p.step_no_v2,p.step_no),
 		EXISTS(SELECT 1 FROM control_feedback f WHERE f.task_id=p.task_id AND f.status=p.state
 		AND p.state='VERIFIED_DONE' AND f.worker_status='v2_recorded' AND json_extract(f.report,'$.confirmed')=1
 		AND json_extract(p.trace_json,'$.Confirmed')=1 AND json_extract(p.trace_json,'$.Guarded')=0
-		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')=p.step_no
+		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')=COALESCE(p.step_no_v2,p.step_no)
 		AND json_extract(p.trace_json,'$.Steps[#-1].Result')='VERIFIED')
 		FROM control_plan_v2 p WHERE p.task_id=?`, task.ID).Scan(&binding, &invalid, &step, &proven)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -357,7 +375,7 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 		controlStorageError(w)
 		return true
 	}
-	if !id.owner && (invalid || binding != c.planV2Binding(r, id)) {
+	if !id.owner && (invalid || binding != c.planV2StepBinding(r, id, step)) {
 		controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
 		return true
 	}
@@ -446,14 +464,8 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			return
 		}
 		if p.LocalOnly {
-			// The handset normally files HELD / REJECTED without calling this
-			// endpoint. Fail closed and retain the target if the checks disagree.
-			event, auditErr := run.audit(ctx, tx, "relay", "REJECTED", "NATIVE_CONFIRMATION_REQUIRED")
-			if auditErr != nil || c.finishPlanV2(ctx, tx, &run, stateFailed, "REJECTED", "", event) != nil || tx.Commit() != nil {
-				controlStorageError(w)
-				return
-			}
-			controlError(w, 422, "NATIVE_CONFIRMATION_REQUIRED")
+			// A pre-upgrade, device-only proposal is not an executable ticket.
+			planV2WriteError(w, errPlanV2Stale)
 			return
 		}
 		if p.AdviceMAC != "" && c.planV2AdviceMAC(&run, c.planV2LiveAdvice(ctx, tx, &run)) != p.AdviceMAC {

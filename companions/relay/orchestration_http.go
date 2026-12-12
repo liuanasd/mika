@@ -13,7 +13,6 @@ import (
 var (
 	errParentPaused    = errors.New("parent dispatch unavailable")
 	errParentBusy      = errors.New("parent device busy")
-	errParentQuota     = errors.New("parent quota exhausted")
 	errParentDuplicate = errors.New("parent request conflict")
 )
 
@@ -54,12 +53,11 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	// Scope is established by the current device/user binding, never the
 	// tenant supplied by the owner in isolation. No expiry of another task
 	// here: a timed-out lease is not evidence about the prior native action.
-	var quota, used int
-	err = tx.QueryRowContext(ctx, `SELECT u.daily_quota,
-		(SELECT COUNT(*) FROM control_tasks WHERE device_id=d.id AND quota_day=?)
+	var bound int
+	err = tx.QueryRowContext(ctx, `SELECT 1
 		FROM control_devices d JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id
-		WHERE d.id=? AND d.tenant_id=? AND d.revoked=0`, store.quotaDay(now), deviceID, tenantID).
-		Scan(&quota, &used)
+		WHERE d.id=? AND d.tenant_id=? AND d.revoked=0`, deviceID, tenantID).
+		Scan(&bound)
 	if err != nil {
 		return result, err
 	}
@@ -101,9 +99,6 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	if busy {
 		return result, errParentBusy
 	}
-	if used >= quota {
-		return result, errParentQuota
-	}
 	var version int
 	var encrypted []byte
 	err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1 AND candidate_id IS NULL", workflowID).Scan(&version, &encrypted)
@@ -127,7 +122,7 @@ func createParentWithFirstChild(ctx context.Context, store *controlStore, tenant
 	if _, err = tx.ExecContext(ctx, `INSERT INTO control_tasks
 		(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,quota_day,tenant_id)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		result.ChildID, deviceID, requestID, reqHash, workflowID, version, input, stateQueued, now.Unix(), store.quotaDay(now), tenantID); err != nil {
+		result.ChildID, deviceID, requestID, reqHash, workflowID, version, input, stateQueued, now.Unix(), "", tenantID); err != nil {
 		return result, err
 	}
 	for i, kind := range slots {
@@ -185,8 +180,6 @@ func (c *controlPlane) createParentTaskHTTP(w http.ResponseWriter, r *http.Reque
 		controlError(w, http.StatusServiceUnavailable, "DISPATCH_PAUSED")
 	case errors.Is(err, errParentBusy):
 		controlError(w, http.StatusConflict, "DEVICE_BUSY")
-	case errors.Is(err, errParentQuota):
-		controlError(w, http.StatusTooManyRequests, "DAILY_QUOTA_EXHAUSTED")
 	case errors.Is(err, errParentDuplicate):
 		controlError(w, http.StatusConflict, "REQUEST_ID_CONFLICT")
 	case errors.Is(err, sql.ErrNoRows):

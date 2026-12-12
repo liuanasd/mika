@@ -64,15 +64,32 @@ func (run *planV2Run) planV2Live(now time.Time) bool {
 // Scoped device binding and goal/app pins are verified separately. A new
 // frame ID is mandatory, but not evidence of equivalent controls by itself.
 func (c *controlPlane) planV2Observation(in *planV2Input) string {
+	if in.Foreground != nil {
+		return c.planV2MAC("linked-checkpoint", in.TaskID, in.Step, in.Package, in.Version, in.Controls, in.Capabilities, in.Receipt, in.Foreground)
+	}
 	return c.planV2MAC("checkpoint", in.TaskID, in.Step, in.Package, in.Version, in.Controls, in.Capabilities, in.Receipt)
+}
+
+// Ephemeral resource references and frame IDs change on every read; neither
+// is evidence that the native UI changed. Keep only a task-keyed fingerprint.
+func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
+	nodes := slices.Clone(in.Controls)
+	for i := range nodes {
+		nodes[i].Ref = ""
+	}
+	current := c.planV2MAC("page", in.TaskID, in.Package, in.Version, nodes)
+	t.Unchanged = in.Receipt != nil && (current == t.PageMAC || in.Receipt.Result == "NO_CHANGE")
+	t.PageMAC = current
 }
 
 func (c *controlPlane) beginPlanV2Observation(in *planV2Input, run *planV2Run) {
 	now := c.now()
+	if in.ResumeOf == "" {
+		c.markPlanV2Progress(in, &run.Trace)
+	}
 	p := &run.Pending
 	*p = planV2Pending{
-		ID: "act_" + digest(secret())[:32], Before: run.Trace.PageAnchor, EnteredText: p.EnteredText,
-		OldLabels: p.OldLabels, RetiredFrames: p.RetiredFrames,
+		ID: "act_" + digest(secret())[:32], Before: run.Trace.PageAnchor, RetiredFrames: p.RetiredFrames,
 		// If the process dies without an outcome, wait beyond the existing
 		// inference + finalize budgets before retiring the orphaned attempt.
 		Checkpoint: &planV2Checkpoint{Observation: c.planV2Observation(in), StartedAt: now.UnixMilli(),
@@ -146,7 +163,7 @@ func (c *controlPlane) resumePlanV2(ctx context.Context, tx *sql.Tx, r *http.Req
 	}
 	if in.Step > 1 {
 		last := run.Trace.Steps[in.Step-2]
-		if in.Receipt == nil || last.EvidenceID != in.Receipt.ActionID || last.Result != "APPLIED" || in.Receipt.Result != "APPLIED" {
+		if in.Receipt == nil || last.EvidenceID != in.Receipt.ActionID || (last.Result != "APPLIED" && last.Result != "NO_CHANGE") || in.Receipt.Result != last.Result {
 			return errPlanV2Stale
 		}
 	}

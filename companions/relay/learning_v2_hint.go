@@ -41,7 +41,7 @@ func planV2HintTx(ctx context.Context, tx *sql.Tx, t planV2Trace) string {
 	     l.candidate_hash,p.page_anchor,p.kind,p.id
 	    FROM control_plan_learning_live u
 	    JOIN control_tasks t ON t.id=u.task_id AND t.status='RUNNING'
-	    JOIN control_plan_v2 cv ON cv.task_id=t.id AND cv.step_no=t.step_count
+	    JOIN control_plan_v2 cv ON cv.task_id=t.id AND COALESCE(cv.step_no_v2,cv.step_no)=t.step_count
 	    JOIN control_candidates p ON p.workflow_id=u.workflow_id AND p.task_key=u.task_key
 	       AND p.tenant_id=u.tenant_id AND p.app_package=u.app_package AND p.base_version=u.workflow_version
 	    JOIN control_knowledge_lineage l ON l.candidate_id=p.id

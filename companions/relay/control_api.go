@@ -1,11 +1,7 @@
 package main
 
 import (
-	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,7 +38,6 @@ type controlIdentity struct {
 	scoped      bool
 	id          string
 	version     int
-	quota       int
 	owner       bool
 	tenant      string
 }
@@ -107,8 +102,8 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	switch path {
 	case "/api/v1/auth/device", "/api/v1/workflows", "/api/v1/tasks/status", "/api/v1/app/latest", "/api/v1/admin/candidates":
 		method = http.MethodGet
-	case "/api/v1/auth/redeem", "/api/v1/auth/register", "/api/v1/auth/topup", "/api/v1/telemetry/runs", "/api/v1/tasks/dispatch", "/api/v1/tasks/claim", "/api/v1/tasks/state", "/api/v1/agent/step",
-		"/api/v1/telemetry/feedback", "/api/v1/admin/invites", "/api/v1/admin/workflows", "/api/v1/admin/devices", "/api/v1/admin/promote",
+	case "/api/v1/auth/register", "/api/v1/telemetry/runs", "/api/v1/tasks/dispatch", "/api/v1/tasks/claim", "/api/v1/tasks/state", "/api/v1/agent/step",
+		"/api/v1/telemetry/feedback", "/api/v1/admin/devices", "/api/v1/admin/workflows", "/api/v1/admin/promote",
 		"/api/v1/admin/parents", "/api/v1/admin/dispatch-pause":
 	case "/api/v1/memory/l3":
 		// Dual method: GET read / POST write. Auth still required below.
@@ -141,13 +136,6 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		return
 	case "/api/v1/auth/register":
 		controlError(w, http.StatusForbidden, "REGISTRATION_CLOSED")
-		return
-	case "/api/v1/auth/redeem":
-		if !c.limit("redeem:"+client, 8, time.Minute) {
-			c.redeem(w, r)
-		} else {
-			controlError(w, http.StatusTooManyRequests, "RATE_LIMITED")
-		}
 		return
 	}
 	identity, status := c.authenticate(r)
@@ -226,16 +214,12 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		}
 	case "/api/v1/telemetry/feedback":
 		c.feedbackIngress.serve(w, r, feedbackBodyMax, func() { c.feedback(w, r, identity) })
-	case "/api/v1/auth/topup":
-		c.topup(w, r, identity)
 	case "/api/v1/telemetry/runs":
 		c.runIngress.serve(w, r, runUploadBodyMax, func() { c.uploadRun(w, r, identity) })
-	case "/api/v1/admin/invites":
-		c.createInvite(w, r)
+	case "/api/v1/admin/devices":
+		c.revokeDevice(w, r)
 	case "/api/v1/admin/workflows":
 		c.publishWorkflow(w, r)
-	case "/api/v1/admin/devices":
-		c.manageDevice(w, r)
 	case "/api/v1/admin/candidates":
 		c.listCandidates(w, r)
 	case "/api/v1/admin/promote":
@@ -324,9 +308,9 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 	}
 	identity := controlIdentity{version: version, scoped: declaredCapability(r.Header.Values("X-Mika-Capabilities"), version, scopedGeneralMin, scopedGeneralCap), general: hasGeneralCapability(r.Header.Values("X-Mika-Capabilities"), version)}
 	err := c.store.db.QueryRowContext(r.Context(), `
-		SELECT d.id,u.daily_quota,d.tenant_id FROM control_devices d JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id
+		SELECT d.id,d.tenant_id FROM control_devices d JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id
 		WHERE d.token_hash=? AND d.fingerprint_hash=? AND d.revoked=0`, digest(token), digest(fingerprint)).
-		Scan(&identity.id, &identity.quota, &identity.tenant)
+		Scan(&identity.id, &identity.tenant)
 	if errors.Is(err, sql.ErrNoRows) {
 		return controlIdentity{}, http.StatusUnauthorized
 	}
@@ -350,145 +334,8 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 	return identity, http.StatusOK
 }
 
-func (c *controlPlane) createInvite(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		DailyQuota int    `json:"daily_quota"`
-		ValidHours int    `json:"valid_hours"`
-		TenantID   string `json:"tenant_id"`
-	}
-	if !decodeControl(w, r, 1024, &input) {
-		return
-	}
-	if input.DailyQuota == 0 {
-		input.DailyQuota = defaultDailyQuota
-	}
-	if input.ValidHours == 0 {
-		input.ValidHours = 24
-	}
-	if input.TenantID == "" {
-		input.TenantID = "default"
-	}
-	if input.DailyQuota < 1 || input.DailyQuota > 300 || input.ValidHours < 1 || input.ValidHours > 720 || (!validTenantID(input.TenantID) && input.TenantID != "default") {
-		controlError(w, http.StatusBadRequest, "INVALID_INVITE_OPTIONS")
-		return
-	}
-	if _, err := c.store.db.ExecContext(r.Context(), `INSERT OR IGNORE INTO control_tenants(id,display_name) VALUES(?,?)`, input.TenantID, input.TenantID); err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-		return
-	}
-	code := secret()[:24]
-	expires := c.now().Add(time.Duration(input.ValidHours) * time.Hour)
-	if _, err := c.store.db.ExecContext(r.Context(), "INSERT INTO control_invites(code_hash,expires_at,daily_quota,tenant_id) VALUES(?,?,?,?)",
-		digest(code), expires.Unix(), input.DailyQuota, input.TenantID); err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"invite_code": code, "expires_at": expires.UTC(), "daily_quota": input.DailyQuota, "tenant_id": input.TenantID})
-}
-
-func (c *controlPlane) redeem(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Code        string `json:"invite_code"`
-		Fingerprint string `json:"device_fingerprint"`
-		Version     int    `json:"client_version_code"`
-	}
-	if !decodeControl(w, r, 2048, &input) {
-		return
-	}
-	if len(input.Code) != 24 || !workflowIDPattern.MatchString(input.Code) || !fingerprintPattern.MatchString(input.Fingerprint) || r.Header.Get("Origin") != "" {
-		controlError(w, http.StatusBadRequest, "INVALID_ACTIVATION")
-		return
-	}
-	if input.Version < c.minVersion() {
-		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
-		return
-	}
-	codeHash := digest(input.Code)
-	fingerprint := digest(input.Fingerprint)
-	mac := hmac.New(sha256.New, c.redeemKey)
-	_, _ = io.WriteString(mac, "mika-device-v1:"+codeHash+":"+fingerprint)
-	token := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	ctx := r.Context()
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-		return
-	}
-	defer tx.Rollback()
-	var redeemed sql.NullString
-	var quota int
-	err = tx.QueryRowContext(ctx, "SELECT redeemed_device,daily_quota FROM control_invites WHERE code_hash=? AND expires_at>?", codeHash, c.now().Unix()).Scan(&redeemed, &quota)
-	if errors.Is(err, sql.ErrNoRows) {
-		controlError(w, http.StatusForbidden, "INVITE_UNAVAILABLE")
-		return
-	}
-	if err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-		return
-	}
-	deviceID := redeemed.String
-	if redeemed.Valid {
-		var expected string
-		err = tx.QueryRowContext(ctx, `SELECT d.fingerprint_hash,u.daily_quota FROM control_devices d
-			JOIN control_users u ON u.id=d.user_id WHERE d.id=? AND d.token_hash=? AND d.revoked=0`,
-			deviceID, digest(token)).Scan(&expected, &quota)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && !hmac.Equal([]byte(expected), []byte(fingerprint)) {
-			controlError(w, http.StatusForbidden, "INVITE_UNAVAILABLE")
-			return
-		}
-	} else {
-		var existing string
-		err = tx.QueryRowContext(ctx, "SELECT id FROM control_devices WHERE fingerprint_hash=?", fingerprint).Scan(&existing)
-		if err == nil {
-			controlError(w, http.StatusConflict, "DEVICE_ALREADY_REGISTERED")
-			return
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			deviceID = "dev_" + secret()[:22]
-			userID := "usr_" + secret()[:22]
-			var inviteTenant string
-			_ = tx.QueryRowContext(ctx, "SELECT COALESCE(tenant_id,'default') FROM control_invites WHERE code_hash=?", codeHash).Scan(&inviteTenant)
-			if inviteTenant == "" {
-				inviteTenant = "default"
-			}
-			_, err = tx.ExecContext(ctx, "INSERT INTO control_users(id,daily_quota,tenant_id) VALUES(?,?,?)", userID, quota, inviteTenant)
-			if err == nil {
-				_, err = tx.ExecContext(ctx, "INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash,tenant_id) VALUES(?,?,?,?,?)", deviceID, userID, fingerprint, digest(token), inviteTenant)
-			}
-			if err == nil {
-				_, err = tx.ExecContext(ctx, "UPDATE control_invites SET redeemed_device=? WHERE code_hash=?", deviceID, codeHash)
-			}
-		}
-	}
-	if err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-		return
-	}
-	remaining, err := c.remaining(ctx, tx, deviceID, quota)
-	if err != nil || tx.Commit() != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"device_id": deviceID, "device_token": token, "daily_quota": quota, "remaining_tasks": remaining})
-}
-
-type rowQuery interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func (c *controlPlane) remaining(ctx context.Context, q rowQuery, device string, quota int) (int, error) {
-	var used int
-	err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM control_tasks WHERE device_id=? AND quota_day=?", device, c.store.quotaDay(c.now())).Scan(&used)
-	return max(0, quota-used), err
-}
-
 func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
-	remaining, err := c.remaining(r.Context(), c.store.db, identity.id, identity.quota)
-	if err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-		return
-	}
-	projection := map[string]any{"device_id": identity.id, "daily_quota": identity.quota, "remaining_tasks": remaining}
+	projection := map[string]any{"device_id": identity.id, "unlimited": true}
 	if c.knowledgeCapable(r, identity) {
 		projection["knowledge_capability"] = true
 	}
@@ -499,29 +346,50 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 	writeJSON(w, http.StatusOK, projection)
 }
 
-func (c *controlPlane) manageDevice(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		DeviceID string `json:"device_id"`
-		Quota    int    `json:"daily_quota"`
-	}
-	if !decodeControl(w, r, 2048, &input) {
+// Device management is strictly owner-only (see serve). Old daily_quota
+// payloads cannot alter authentication and revocation cannot be undone here.
+// The existing device-rotation triggers invalidate outstanding action tickets.
+func (c *controlPlane) revokeDevice(w http.ResponseWriter, r *http.Request) {
+	if content, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";"); content != "application/json" {
+		controlError(w, http.StatusUnsupportedMediaType, "JSON_REQUIRED")
 		return
 	}
-	if !workflowIDPattern.MatchString(input.DeviceID) || input.Quota < 1 || input.Quota > 300 {
-		controlError(w, http.StatusBadRequest, "INVALID_DEVICE_OPTIONS")
+	var device, tenant, action string
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	err := readRunObject(d, func(key string) error {
+		switch key {
+		case "device_id":
+			return d.Decode(&device)
+		case "tenant_id":
+			return d.Decode(&tenant)
+		case "action":
+			return d.Decode(&action)
+		default:
+			return errInvalidRunJSON
+		}
+	})
+	_, end := d.Token()
+	if err != nil || end != io.EOF || action != "revoke" || !workflowIDPattern.MatchString(device) ||
+		!validTenantID(tenant) || strings.TrimSpace(tenant) != tenant {
+		controlError(w, http.StatusBadRequest, "INVALID_DEVICE_REVOCATION")
 		return
 	}
-	result, err := c.store.db.ExecContext(r.Context(), "UPDATE control_users SET daily_quota=? WHERE id=(SELECT user_id FROM control_devices WHERE id=?)",
-		input.Quota, input.DeviceID)
+	res, err := c.store.db.ExecContext(r.Context(), "UPDATE control_devices SET revoked=1 WHERE id=? AND tenant_id=?", device, tenant)
 	if err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
+		controlStorageError(w)
 		return
 	}
-	if count, _ := result.RowsAffected(); count != 1 {
+	count, err := res.RowsAffected()
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if count != 1 {
 		controlError(w, http.StatusNotFound, "DEVICE_NOT_FOUND")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"device_id": input.DeviceID, "daily_quota": input.Quota})
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"device_id": device, "revoked": true})
 }
 
 func boundedText(value string, maxLength int) bool {
