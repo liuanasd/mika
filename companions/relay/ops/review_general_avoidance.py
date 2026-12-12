@@ -10,9 +10,9 @@ import sqlite3
 import time
 from pathlib import Path
 if __package__:
-    from .knowledge_review import authorize
+    from .knowledge_review import authorize, bind_witness, require_witness
 else:
-    from knowledge_review import authorize
+    from knowledge_review import authorize, bind_witness, require_witness
 
 
 def main():
@@ -33,6 +33,7 @@ def main():
     db = sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, isolation_level=None)
     db.row_factory = sqlite3.Row
     try:
+        bind_witness(db, writer=True)
         db.execute('PRAGMA busy_timeout=5000')
         if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
             p.error('database must already use WAL')
@@ -51,6 +52,7 @@ def main():
           AND status='candidate' AND approved_at IS NULL""", (now,a.id,a.tenant,a.task_key,a.page_anchor))
         if row.rowcount != 1:
             raise ValueError('candidate not found in exact scope or already reviewed')
+        require_witness(db)
         db.commit()
         print(json.dumps({'id':a.id,'status':'active','review':'manual'}, sort_keys=True))
     except (ValueError, sqlite3.Error):

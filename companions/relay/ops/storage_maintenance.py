@@ -10,6 +10,10 @@ import argparse
 import sqlite3
 import time
 from pathlib import Path
+if __package__:
+    from .knowledge_witness import bind_witness
+else:
+    from knowledge_witness import bind_witness
 
 LIVE_DB = Path("/mika-relay/data/control.db")
 DEFAULT_DAYS = 14
@@ -34,6 +38,8 @@ def open_db(db_path: Path, readonly: bool) -> sqlite3.Connection:
         raise ValueError("not a database file")
     mode = "ro" if readonly else "rw"
     conn = sqlite3.connect(db_path.as_uri() + f"?mode={mode}", uri=True, timeout=5)
+    # A real source purge invalidates its derived knowledge in the same DB.
+    bind_witness(conn, writer=not readonly)
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
 

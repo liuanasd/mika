@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 import sqlite3
 if __package__:
-    from .knowledge_review import authorize
+    from .knowledge_review import authorize, bind_witness, require_witness
 else:
-    from knowledge_review import authorize
+    from knowledge_review import authorize, bind_witness, require_witness
 
 LIVE_DB = Path('/mika-relay/data/control.db')
 SCOPE = ('workflow_id', 'app_package', 'page_anchor')
@@ -55,6 +55,7 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
     db = sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=5, isolation_level=None)
     db.row_factory = sqlite3.Row
     try:
+        bind_witness(db, writer=True)
         db.execute('PRAGMA busy_timeout=5000')
         if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
             raise ValueError('database must already use WAL')
@@ -109,7 +110,6 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
             raise ValueError('review does not bind the exact tenant and task key')
         validate_general_review(db, kind, rec)
         now = int(time.time())
-        authorize(db, kind, rec, target, review_ref, now)
         # Canary coexists with active. Only an active promotion (or rollback to
         # active) retires the previous active/canary pair in the same scope.
         if target == 'canary':
@@ -120,7 +120,10 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
                            ','.join('?' for _ in retired) + ')', (*scope, rec['id'], *retired)).rowcount
         if no_retire and count:
             raise ValueError('another approved/canary would be retired; transaction rolled back')
-        db.execute(f'UPDATE {kind} SET status=?, approved_at=? WHERE id=?', (target, now, rec['id']))
+        authorize(db, kind, rec, target, review_ref, now)
+        if db.execute(f'UPDATE {kind} SET status=?, approved_at=? WHERE id=?', (target, now, rec['id'])).rowcount != 1:
+            raise ValueError('exactly one reviewed publication required')
+        require_witness(db)
         db.execute('COMMIT')
         return {'table':kind, 'id':rec['id'], 'version':rec['version'], 'status':target, 'retired':count}
     finally:

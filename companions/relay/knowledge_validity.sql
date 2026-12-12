@@ -1,4 +1,4 @@
--- Append-only evidence, not a grant issuer. Empty by default: neither an
+-- Append-only evidence. Empty by default: neither an
 -- authenticated upload, a rating, an administrator review, nor legacy status
 -- establishes consent. No prompt, report body or consent document is copied.
 CREATE TABLE IF NOT EXISTS control_knowledge_consents (
@@ -46,31 +46,58 @@ CREATE TABLE IF NOT EXISTS control_knowledge_revocations (
 
 -- The authority for each purpose is the latest generation, not the latest
 -- *usable* generation. Expiry/revocation can never fall back to an older one.
-CREATE VIEW IF NOT EXISTS control_knowledge_current_consent AS
+DROP VIEW IF EXISTS control_knowledge_live_reviews;
+DROP VIEW IF EXISTS control_knowledge_eligible_reviews;
+DROP VIEW IF EXISTS control_knowledge_reviewable;
+DROP VIEW IF EXISTS control_knowledge_current_consent;
+DROP VIEW IF EXISTS control_knowledge_issued_consent;
+-- Only for a duplicate signed ACK and version binding. This view alone is
+-- deliberately insufficient for learning, export, approval or retrieval.
+CREATE VIEW control_knowledge_issued_consent AS
  SELECT k.* FROM control_knowledge_consents k
  JOIN control_tasks t ON t.id=k.task_id AND t.tenant_id=k.tenant_id AND t.device_id=k.device_id
   AND t.workflow_id=k.workflow_id AND t.workflow_version=k.workflow_version
+ JOIN control_knowledge_decisions proof ON proof.receipt_id=k.receipt_id AND proof.choice='grant'
+  AND proof.task_id=k.task_id AND proof.purpose=k.purpose AND proof.epoch=k.epoch
+  AND proof.request_hash=t.request_hash AND proof.decided_at=k.issued_at
+ JOIN control_knowledge_device_keys auth ON auth.key_id=proof.key_id AND auth.tenant_id=k.tenant_id
+  AND auth.user_id=k.user_id AND auth.device_id=k.device_id AND auth.revoked_at IS NULL
+  AND auth.attested_at<=k.issued_at AND auth.expires_at>=k.expires_at AND auth.expires_at>unixepoch()
+ JOIN control_knowledge_decision_acks ack ON ack.decision_id=proof.decision_id AND ack.task_id=k.task_id
+  AND ack.key_id=proof.key_id AND ack.purpose=k.purpose AND ack.epoch=k.epoch AND ack.expires_at=k.expires_at
  JOIN control_devices d ON d.id=k.device_id AND d.tenant_id=k.tenant_id AND d.user_id=k.user_id AND d.revoked=0
  JOIN control_users u ON u.id=d.user_id AND u.tenant_id=k.tenant_id
  WHERE k.issued_at>=t.created_at AND k.issued_at<=unixepoch() AND k.expires_at>unixepoch()
+ AND EXISTS(SELECT 1 FROM control_knowledge_head WHERE singleton=1 AND frozen=0 AND mika_knowledge_match(generation,marker)=1)
+ AND NOT EXISTS(SELECT 1 FROM control_knowledge_decisions w WHERE w.receipt_id=k.receipt_id AND w.choice='revoke')
+ AND k.app_package='com.android.settings' AND k.workflow_id IN ('general_explore','system_device_info')
+ AND k.terms_version=1 AND k.expires_at<=k.issued_at+604800
+ AND auth.key_policy='p256_hw_strong_biometric_per_use_v1'
  AND k.epoch=(SELECT MAX(n.epoch) FROM control_knowledge_consents n WHERE n.task_id=k.task_id AND n.purpose=k.purpose)
  AND NOT EXISTS (SELECT 1 FROM control_knowledge_revocations b WHERE b.subject_type='consent' AND b.subject_id=k.receipt_id)
  AND ((t.workflow_id<>'general_explore' AND k.task_key='') OR EXISTS (
   SELECT 1 FROM control_general_routes r WHERE t.workflow_id='general_explore' AND r.task_id=t.id
    AND r.task_key=k.task_key AND r.app_package=k.app_package AND length(k.task_key)>0
-   AND ((r.action='' AND r.app_package='com.android.settings') OR
-    (r.action='read_only_scoped_v3' AND EXISTS (
-     SELECT 1 FROM control_general_scope_pins p JOIN control_general_app_grants g ON g.signer_sha256=p.signer_sha256
-      AND g.app_package=r.app_package AND g.tenant_id=k.tenant_id AND g.device_id=k.device_id
-     WHERE p.task_id=k.task_id AND EXISTS (SELECT 1 FROM control_general_app_registry a WHERE a.app_package=g.app_package)
-    )))));
+   AND r.action='' AND r.anchor=''));
+
+CREATE VIEW control_knowledge_current_consent AS
+ SELECT k.* FROM control_knowledge_issued_consent k
+ JOIN control_tasks t ON t.id=k.task_id
+ JOIN control_knowledge_native_versions nv ON nv.task_id=t.id AND nv.app_version=k.app_version
+ JOIN control_v1_claim_receipts b ON b.task_id=t.id AND b.invalidated=0 AND b.binding_hash=nv.claim_binding
+ JOIN control_steps s ON s.task_id=t.id AND s.step_id=nv.first_step_id
+ WHERE (t.status='RUNNING' OR (s.finished=1 AND length(s.response)>0))
+ AND (t.status<>'RUNNING' OR b.state_epoch=1)
+ AND s.rowid=(SELECT MIN(i.rowid) FROM control_steps i WHERE i.task_id=t.id)
+ AND s.started_at>=k.issued_at;
 
 -- Use the same view for human publication and live advice. A source needs
 -- both a valid processing grant (pinned at inference) and a *separate* reuse
 -- grant. The consuming task has its own independent live check in Go.
 CREATE VIEW IF NOT EXISTS control_knowledge_reviewable AS
  SELECT p.id AS candidate_id,p.kind,p.source_task,p.page_anchor,p.base_version,p.workflow_id,p.tenant_id,
-        p.app_package,p.task_key,d.user_id,d.app_version,k.receipt_id,l.candidate_hash,l.report_hash,
+        p.app_package,p.task_key,d.user_id,d.device_id,d.app_version,k.receipt_id,l.candidate_hash,l.report_hash,
+        shape.shape_hash,
         l.created_at,MIN(l.expires_at,d.expires_at,k.expires_at) AS expires_at
  FROM control_candidates p
  JOIN control_knowledge_lineage l ON l.candidate_id=p.id AND l.created_at=p.created_at
@@ -82,6 +109,14 @@ CREATE VIEW IF NOT EXISTS control_knowledge_reviewable AS
  JOIN control_tasks t ON t.id=p.source_task
  JOIN control_feedback f ON f.task_id=p.source_task AND f.stored_at=l.feedback_at
   AND f.package_name=p.app_package AND f.target_app_version=d.app_version AND f.worker_status='distilled'
+ -- Latest verified observation containing this *specific* anchor, not simply
+ -- any prior observation or the last screen label. A positive observed_v2
+ -- path must additionally tie back to the confirmed proposal step below.
+ JOIN control_knowledge_page_shapes shape ON shape.task_id=p.source_task AND shape.step_id=(
+  SELECT x.step_id FROM control_knowledge_page_shapes x JOIN control_steps s
+  ON s.task_id=x.task_id AND s.step_id=x.step_id AND s.finished=1 AND length(s.response)>0
+  WHERE x.task_id=p.source_task AND EXISTS(SELECT 1 FROM json_each(x.resource_ids) j WHERE j.value=p.page_anchor)
+  ORDER BY s.rowid DESC LIMIT 1)
  WHERE p.status IN ('candidate','active') AND l.created_at<=unixepoch() AND l.expires_at>unixepoch()
  AND substr(p.page_anchor,1,length(p.app_package)+4)=p.app_package||':id/'
  AND NOT EXISTS(SELECT 1 FROM control_knowledge_revocations b WHERE b.subject_type='candidate' AND b.subject_id=p.id)
@@ -90,19 +125,22 @@ CREATE VIEW IF NOT EXISTS control_knowledge_reviewable AS
        AND (p.workflow_id<>'general_explore' OR EXISTS(
         SELECT 1 FROM control_general_routes r JOIN control_general_result_proposals a ON a.task_id=r.task_id
         WHERE r.task_id=t.id AND r.human_holds=0 AND r.guard_violations=0 AND a.app_package=p.app_package
-         AND a.resource_id=p.page_anchor AND a.confirmed=1 AND a.stable_reads=3)))
+         AND a.resource_id=p.page_anchor AND a.step_id=shape.step_id AND a.confirmed=1 AND a.stable_reads=3)))
    OR (p.kind IN ('general_avoidance','l2_rule') AND (t.status IN
        ('FAILED','PARTIAL_DONE','FALSE_DONE','OUT_OF_SCOPE','CANCELLED') OR
        (t.status='VERIFIED_DONE' AND EXISTS(SELECT 1 FROM control_task_user_ratings u
         WHERE u.task_id=p.source_task AND u.rating='not_as_expected')))));
 
-CREATE VIEW IF NOT EXISTS control_knowledge_live_reviews AS
- SELECT v.*,a.asset_type,a.asset_id,a.asset_version,a.stage,a.reviewed_at
+CREATE VIEW control_knowledge_eligible_reviews AS
+ SELECT v.*,a.asset_type,a.asset_id,a.asset_version,a.stage,a.reviewed_at,a.review_ref
  FROM control_knowledge_reviews a JOIN control_knowledge_reviewable v
  ON v.candidate_id=a.candidate_id AND v.receipt_id=a.receipt_id
  WHERE a.reviewed_at>=v.created_at AND a.reviewed_at<=unixepoch() AND a.expires_at>unixepoch()
  AND a.expires_at<=v.expires_at
  AND a.seq=(SELECT MAX(n.seq) FROM control_knowledge_reviews n WHERE n.asset_type=a.asset_type AND n.asset_id=a.asset_id);
+
+CREATE VIEW control_knowledge_live_reviews AS
+ SELECT v.* FROM control_knowledge_eligible_reviews v JOIN control_knowledge_publications p ON p.review_ref=v.review_ref;
 
 -- Replacing a consent (even INSERT OR REPLACE) is not a new permission.
 CREATE TRIGGER IF NOT EXISTS knowledge_no_consent_replace BEFORE INSERT ON control_knowledge_consents

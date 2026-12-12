@@ -9,6 +9,10 @@ import pathlib
 import re
 import sqlite3
 import sys
+if __package__:
+    from .knowledge_witness import bind_witness, require_witness
+else:
+    from knowledge_witness import bind_witness, require_witness
 
 DEFAULT_DB = "/mika-relay/data/control.db"
 TASK_STATUS = set("QUEUED CLAIMED RUNNING PAUSED_FOR_HUMAN AWAITING_HUMAN VERIFIED_DONE PARTIAL_DONE FALSE_DONE OUT_OF_SCOPE FAILED EXPIRED CANCELLED CANCELED".split())
@@ -51,6 +55,7 @@ def open_ro(db):
     # SQLite URI mode=ro rejects writes even before query_only.
     con = sqlite3.connect(pathlib.Path(db).resolve(strict=True).as_uri()+"?mode=ro",uri=True, timeout=5)
     con.row_factory = sqlite3.Row
+    bind_witness(con)
     con.execute("PRAGMA busy_timeout=5000")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA temp_store=MEMORY")
@@ -92,6 +97,7 @@ def effective_rules(con, workflow, tenant):
 def export(con, workflow, limit, tenant):
     if not tenant or tenant == "global" or not con.in_transaction:
         raise ValueError("explicit tenant and read transaction required")
+    require_witness(con)
     if not SLUG.fullmatch(workflow) or re.search(r"\d{6,}",workflow) or not (1 <= limit <= 200):
         raise ValueError("invalid workflow or sample limit")
     if not con.execute("SELECT 1 FROM control_workflows WHERE id=? LIMIT 1",(workflow,)).fetchone():
@@ -146,6 +152,7 @@ def export(con, workflow, limit, tenant):
             pending_assets.append({"table":tab,"id":safe_id(r["id"], re.compile(r"(?:gt|cs|et|ep)_[A-Za-z0-9_-]{24}")),
                                    "status":"candidate","version":checked_int(r["version"]),
                                    "source_cand_id":safe_id(r["source_cand_id"],CAND_ID) if r["source_cand_id"] else None})
+    require_witness(con)
     return {"workflow_id":workflow,"exported_at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "window_stats":stats,"current_active_rules":effective_rules(con,workflow,tenant),
             "pending_candidates":qualified,"pending_typed_assets":pending_assets,"sanitized_traces":traces}

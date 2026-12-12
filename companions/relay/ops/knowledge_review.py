@@ -6,12 +6,17 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+if __package__:
+    from .knowledge_witness import bind_witness, require_witness
+else:
+    from knowledge_witness import bind_witness, require_witness
 
 
 def authorize(db, kind, row, target, review_ref, now):
     """Inside the caller's BEGIN IMMEDIATE; rollback undoes a refused review."""
     if not db.in_transaction or not re.fullmatch(r'[0-9a-f]{64}', review_ref or ''):
         raise ValueError('a distinct, opaque manual review receipt is required')
+    require_witness(db)
     required = {
         'control_candidates': {'general_avoidance'},
         'golden_trajectories': {'workflow_proposal', 'trajectory_fragment'},
@@ -58,9 +63,11 @@ def revoke(path, tenant, subject_type, subject_id):
         raise ValueError('a private tenant is required')
     db = sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=5, isolation_level=None)
     try:
+        bind_witness(db, writer=True)
         if db.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
             raise ValueError('database must already use WAL')
         db.execute('BEGIN IMMEDIATE')
+        require_witness(db)
         if subject_type == 'candidate':
             q = 'SELECT 1 FROM control_candidates WHERE id=? AND tenant_id=?'
         elif subject_type == 'consent':
@@ -74,6 +81,7 @@ def revoke(path, tenant, subject_type, subject_id):
             (subject_type, subject_id))
         epoch = db.execute("""SELECT revocation_epoch FROM control_knowledge_revocations
             WHERE subject_type=? AND subject_id=?""", (subject_type, subject_id)).fetchone()[0]
+        require_witness(db)
         db.commit()
         return {'subject_type': subject_type, 'revocation_epoch': epoch, 'effective': 'revoked'}
     finally:

@@ -12,6 +12,9 @@ import (
 //go:embed knowledge_validity.sql
 var knowledgeValiditySchema string
 
+//go:embed knowledge_issuer.sql
+var knowledgeIssuerSchema string
+
 // Install after the tenant and scoped-app migrations. All identifiers below
 // are source constants, never client-selected names. No grandfathering, no
 // mutation of an existing approval and no changes to the operating workflow.
@@ -21,10 +24,12 @@ func ensureKnowledgeSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, knowledgeValiditySchema); err != nil {
+	// M2's authenticated challenge and registered key schema first. Views
+	// must be replaced, not silently retained from a pre-proof migration.
+	if _, err = tx.ExecContext(ctx, knowledgeDecisionSchema+"\n"+knowledgeValiditySchema+"\n"+knowledgeIssuerSchema); err != nil {
 		return err
 	}
-	for _, table := range []string{"consents", "lineage", "reviews", "revocations"} {
+	for _, table := range []string{"consents", "lineage", "reviews", "revocations", "decisions", "native_versions", "publications"} {
 		for _, verb := range []string{"UPDATE", "DELETE"} {
 			if _, err = tx.ExecContext(ctx, fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS knowledge_immutable_%[1]s_%[2]s
    BEFORE %[2]s ON control_knowledge_%[1]s BEGIN SELECT RAISE(ABORT,'immutable knowledge record'); END;`, table, verb)); err != nil {
@@ -46,12 +51,22 @@ func ensureKnowledgeSchema(ctx context.Context, db *sql.DB) error {
  WHEN NEW.status IN ('canary','active')
  OR EXISTS(SELECT 1 FROM control_knowledge_lineage l WHERE l.candidate_id=NEW.%[2]s)
  BEGIN SELECT RAISE(ABORT,'knowledge must originate as a fresh candidate'); END;
- CREATE TRIGGER IF NOT EXISTS knowledge_%[1]s_approve BEFORE UPDATE OF status,approved_at ON %[1]s
+ DROP TRIGGER IF EXISTS knowledge_%[1]s_approve;
+ CREATE TRIGGER knowledge_%[1]s_approve BEFORE UPDATE OF status,approved_at ON %[1]s
  WHEN NEW.status IN ('canary','active') AND NOT EXISTS(
-  SELECT 1 FROM control_knowledge_live_reviews a WHERE a.asset_type='%[1]s' AND a.asset_id=NEW.id
+  SELECT 1 FROM control_knowledge_eligible_reviews a WHERE a.asset_type='%[1]s' AND a.asset_id=NEW.id
    AND a.candidate_id=NEW.%[2]s AND a.asset_version=NEW.%[3]s AND a.stage=NEW.status
    AND a.tenant_id=NEW.tenant_id AND a.reviewed_at=NEW.approved_at)
  BEGIN SELECT RAISE(ABORT,'current scoped review required'); END;
+ CREATE TRIGGER IF NOT EXISTS knowledge_%[1]s_publish_once AFTER UPDATE OF status,approved_at ON %[1]s
+ WHEN NEW.status IN ('canary','active')
+ BEGIN
+ INSERT INTO control_knowledge_publications(review_ref)
+ VALUES((SELECT r.review_ref FROM control_knowledge_reviews r
+ WHERE r.asset_type='%[1]s' AND r.asset_id=NEW.id AND r.stage=NEW.status
+ AND r.reviewed_at=NEW.approved_at AND r.candidate_id=NEW.%[2]s AND r.asset_version=NEW.%[3]s
+ ORDER BY r.seq DESC LIMIT 1));
+ END;
  CREATE TRIGGER IF NOT EXISTS knowledge_%[1]s_update BEFORE UPDATE OF id,tenant_id,workflow_id,app_package,page_anchor,created_at,%[4]s ON %[1]s
  WHEN EXISTS(SELECT 1 FROM control_knowledge_lineage l WHERE l.candidate_id IN (OLD.%[2]s,NEW.%[2]s))
  BEGIN SELECT RAISE(ABORT,'sealed knowledge is immutable; revoke and recollect'); END;
@@ -103,14 +118,19 @@ func knowledgeRead(table string) string {
 	return fmt.Sprintf(`EXISTS(
  SELECT 1 FROM control_knowledge_live_reviews a JOIN control_knowledge_current_consent live
  ON live.task_id=? AND live.purpose='private_reuse' AND live.app_version=? AND live.app_version=a.app_version
- AND live.user_id=a.user_id AND live.tenant_id=a.tenant_id AND live.app_package=a.app_package
+ AND live.user_id=a.user_id AND live.device_id=a.device_id AND live.tenant_id=a.tenant_id AND live.app_package=a.app_package
  AND live.task_key=a.task_key AND live.workflow_id=a.workflow_id AND live.workflow_version=a.base_version
  JOIN control_tasks run ON run.id=live.task_id AND run.status='RUNNING'
  WHERE a.asset_type='%[1]s' AND a.asset_id=%[2]s.id AND a.candidate_id=%[2]s.%[3]s
  AND a.stage=%[2]s.status AND a.asset_version=%[2]s.%[4]s AND a.reviewed_at=%[2]s.approved_at
  AND a.tenant_id=%[2]s.tenant_id AND a.workflow_id=%[2]s.workflow_id AND a.app_package=%[2]s.app_package
- AND (a.page_anchor=%[2]s.page_anchor OR (a.workflow_id='general_explore' AND a.asset_type='golden_trajectories'
- AND %[2]s.page_anchor='entry:com.wangzan101.mika/dashboard_v1')))`, table, alias, source, version)
+ AND ((a.page_anchor=%[2]s.page_anchor AND EXISTS (
+       SELECT 1 FROM control_knowledge_page_shapes curr JOIN control_steps s ON s.task_id=curr.task_id AND s.step_id=curr.step_id
+       WHERE curr.task_id=live.task_id AND s.finished=0 AND curr.shape_hash=a.shape_hash
+        AND s.rowid=(SELECT MAX(last.rowid) FROM control_steps last WHERE last.task_id=live.task_id)
+        AND EXISTS(SELECT 1 FROM json_each(curr.resource_ids) j WHERE j.value=a.page_anchor)))
+  OR (a.workflow_id='general_explore' AND a.asset_type='golden_trajectories' AND run.step_count=1
+      AND %[2]s.page_anchor='entry:com.wangzan101.mika/dashboard_v1')))`, table, alias, source, version)
 }
 
 type knowledgeOrigin struct {
