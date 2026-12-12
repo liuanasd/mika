@@ -19,6 +19,7 @@ fun personalSystemText(context: Context, type: String?, fallback: String): Strin
         "message_long" -> R.string.personal_system_message_long
         "task_start_failed" -> R.string.personal_system_task_start_failed
         "task_cancelled" -> R.string.personal_system_task_cancelled
+        com.wangzan101.mika.task.PLUGIN_STOP_REVIEW_TYPE -> R.string.recovery_stopped_plugin
         "stop_not_ready" -> R.string.personal_system_stop_not_ready
         "task_done_detail" -> R.string.personal_system_task_done_detail
         "task_stopped_detail" -> R.string.personal_system_task_stopped_detail

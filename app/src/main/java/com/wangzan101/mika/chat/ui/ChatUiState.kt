@@ -90,7 +90,11 @@ sealed interface ExchangeStatus {
      * 用户停止了。[summary] 是停止后补上的交代(做过什么、哪些没做完),当作这一轮的回答;还没写好、没什么可交代时为 null。
      * [summarizing] 时交代还在写(「正在整理已做的事…」)。
      */
-    data class Cancelled(val summary: String? = null, val summarizing: Boolean = false) : ExchangeStatus
+    data class Cancelled(
+        val summary: String? = null,
+        val summarizing: Boolean = false,
+        val pluginEffectsUnknown: Boolean = false,
+    ) : ExchangeStatus
 }
 
 /**

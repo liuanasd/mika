@@ -34,6 +34,8 @@ import com.wangzan101.mika.task.TaskService.Companion.cancel
 import com.wangzan101.mika.task.TaskService.Companion.answer
 
 // 任务服务:运行结束收尾、留着的页面与对话记录
+internal const val PLUGIN_STOP_REVIEW_TYPE = "task_cancelled_plugin_effects_unknown"
+
 /**
  * 停止之后写交代,记成这一轮的回答(结局照旧是取消)。用进程级作用域在后台写:不挡着收尾、下一件事和再点停止,服务退出也写完。
  * 写好或写不成都从「正在整理」里拿掉。
@@ -43,7 +45,10 @@ internal fun TaskService.summarizeStop(run: TaskRun, runId: String, draft: Strin
         try {
             val text = runCatching { run.stopSummary(draft) }.onFailure { Log.w(TAG, "stop summary failed", it) }.getOrNull()
             if (text != null) withContext(Dispatchers.IO) {
-                runCatching { store.updateTurn(run.conversationId, runId) { it.copy(outcome = text, outcomeSystemType = null) } }
+                runCatching { store.updateTurn(run.conversationId, runId) {
+                    if (it.outcomeSystemType == PLUGIN_STOP_REVIEW_TYPE) it
+                    else it.copy(outcome = text, outcomeSystemType = null)
+                } }
                     .onFailure { Log.w(TAG, "could not save stop summary", it) }
             }
         } finally {
@@ -196,7 +201,9 @@ internal fun TaskService.recordTurn(store: ConversationStore, run: TaskRun, end:
         is TaskState.Succeeded -> if (end.doubtful) Turn(goal, end.answer, "unverified", end.note, unconfirmed = end.unconfirmed, verified = false)
             else Turn(goal, end.answer, "succeeded", verified = end.verified.takeIf { end.reviewed })
         is TaskState.Failed -> Turn(goal, end.reason, "failed")
-        TaskState.Cancelled -> Turn(goal, Conversation.CANCELLED_OUTCOME, "cancelled", outcomeSystemType = "task_cancelled")
+        TaskState.Cancelled -> if (run.stoppedWithUnknownPluginEffects)
+            Turn(goal, tr(R.string.recovery_stopped_plugin), "cancelled", verified = false, outcomeSystemType = PLUGIN_STOP_REVIEW_TYPE)
+        else Turn(goal, Conversation.CANCELLED_OUTCOME, "cancelled", outcomeSystemType = "task_cancelled")
         else -> return
     }.copy(runId = runId, remoteTaskId = run.mcpExternalId, steers = steers, groups = groups, interruptedReplies = interrupted, finishedReplies = finished,
         audios = audios, photos = photos, videos = videos,

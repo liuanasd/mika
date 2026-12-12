@@ -7,4 +7,5 @@
     <string name="recovery_paused">任务在等待你处理时中断，没有自动确认。请先核对当前状态。</string>
     <string name="recovery_delivery">结果是否送达还不确定，请先核对。Mika 不会自动补发。</string>
     <string name="recovery_unverified">任务中断，结果还不能确认。再次操作前，请先核对实际情况。</string>
+    <string name="recovery_stopped_plugin">任务已停止，插件进程已回收，但操作结果未知。再次执行前，请先核对实际结果。</string>
 </resources>

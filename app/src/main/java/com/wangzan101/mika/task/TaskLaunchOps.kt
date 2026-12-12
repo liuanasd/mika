@@ -368,21 +368,29 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
         // Reaping and the script's side effects are separate verdicts. STOP
         // is reportable only with cleanup evidence; it never certifies success.
         val plugins = run.taskPluginRunner
+        val cleanupUnknown = plugins?.terminationUnverified == true
+        val effectsUnknown = plugins?.outcomeUnverified == true
+        val pluginStop = !cleanupUnknown && effectsUnknown && run.stopPressed && result == TaskState.Cancelled
         val end = when {
-            plugins?.terminationUnverified == true ->
+            cleanupUnknown ->
                 TaskState.Failed("插件进程是否已全部退出尚未确认。请先核实，勿重复执行。", FailKind.Environment)
-            plugins?.outcomeUnverified == true && !(run.stopPressed && result == TaskState.Cancelled) ->
+            pluginStop -> TaskState.Cancelled
+            effectsUnknown ->
                 TaskState.Failed("插件进程已回收，但操作结果未知。请先核实，勿重复执行。", FailKind.Guard)
             run.shellDied && result !is TaskState.Succeeded -> TaskState.Failed(SHELL_DIED, FailKind.Environment)
             else -> result
         }
         // 停下了:界面当场显示已停止,交代随后补上(先登记「正在整理」,界面收到终态时就知道还有话要来)
-        val draft = if (end == TaskState.Cancelled) run.draftText() else null
-        val stopRunId = run.runId.value?.takeIf { end == TaskState.Cancelled && !run.conditionCheck && run.hasStopMaterial(draft) }
+        // A generated summary cannot reconcile script effects. Keep the fixed warning
+        // even when there was no draft, run record or opportunity to summarize.
+        val summarize = end == TaskState.Cancelled && !pluginStop && !run.conditionCheck
+        val draft = if (summarize) run.draftText() else null
+        val stopRunId = run.runId.value?.takeIf { summarize && run.hasStopMaterial(draft) }
         stopRunId?.let { id -> taskState._summarizing.update { it + id } }
         run.mcpExternalId?.let { (application as com.wangzan101.mika.MikaApp).remoteTasks.ended(it, end, run.steers.value, run.runId.value, run.sharedFiles.value) }
-        run.end(end)
-        if (!run.conditionCheck) recordTurn(store, run, end, run.runId.value, run.sharedFiles.value, run.audios.value, run.photos.value, run.videos.value, run.joinedSteers(), run.usedGroups, run.joinedInterrupted(), run.joinedFinished())
+        run.end(end, stoppedWithUnknownPluginEffects = pluginStop)
+        if (!run.conditionCheck || pluginStop) recordTurn(store, run, end, run.runId.value, run.sharedFiles.value, run.audios.value, run.photos.value, run.videos.value, run.joinedSteers(), run.usedGroups, run.joinedInterrupted(), run.joinedFinished())
+        if (pluginStop) notifyPluginStopReview(run)
         // Sequential workflows must know whether the step actually completed before dispatching the next one.
         // Reuse the existing outcome judge once; unknown/partial results remain for the user to resolve.
         val workflowJudged = if (run.workflowAttemptId != null) runCatching { run.settleOutcome(end, store) }.getOrNull() else null
@@ -390,14 +398,15 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
         if (end is TaskState.Failed && !run.conditionCheck) run.runId.value?.let { summarizeFailure(run, it, end.reason, store) }
         if (run.conditionCheck) {
             val outcome = if (end is TaskState.Succeeded) ConditionOutcome.parse(end.answer)
-                else ConditionOutcome.Error((end as? TaskState.Failed)?.reason ?: tr(R.string.task_condition_interrupted))
-            if (outcome is ConditionOutcome.Error) {
+                else ConditionOutcome.Error(if (pluginStop) tr(R.string.recovery_stopped_plugin)
+                    else (end as? TaskState.Failed)?.reason ?: tr(R.string.task_condition_interrupted))
+            if (outcome is ConditionOutcome.Error && !pluginStop) {
                 val failure = TaskState.Failed(tr(R.string.task_check_unfinished, outcome.reason), FailKind.Environment)
                 recordTurn(store, run, failure, run.runId.value, audios = run.audios.value, videos = run.videos.value)
                 runCatching { notifyResult(run, prepareResult(run, failure, "condition:${run.key}")) }
                     .onFailure { Log.w(TAG, "condition failure notification failed", it) }
             }
-            center.markDelivered(run)
+            if (!pluginStop) center.markDelivered(run)
             if (outcome is ConditionOutcome.Error) withContext(NonCancellable) {
                 pocketGuard.lockAfterStopIfCovered {
                     center.running().none { it !== run } && center.queued().isEmpty()
@@ -415,7 +424,9 @@ internal fun TaskService.launch(run: TaskRun, store: ConversationStore) {
         // 先发结果通知,再在后台学(提取记忆、记技能结果、起草技能);用进程级作用域,服务退出也做完
         var delivered = false
         val app = applicationContext
-        runCatching {
+        // A local safety warning is not a delivery receipt. No outbox, replay,
+        // learning or success transition for the stopped plugin.
+        if (!pluginStop) runCatching {
             // Persist the whole delivery before marking the result ready; recovery must know about its images too.
             // A storage failure skips sending but must still release this task's slot below.
             val delivery = prepareResult(run, end, deliveryId)

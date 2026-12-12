@@ -858,7 +858,8 @@ class TaskService : Service() {
         }
 
         /** 通知的标题和正文;[appLabel] 把包名换成 App 名。 */
-        internal fun describe(state: TaskState, appLabel: (String) -> String = { it }): Pair<String, String> = when (state) {
+        internal fun describe(state: TaskState, stoppedWithUnknownPluginEffects: Boolean = false,
+            appLabel: (String) -> String = { it }): Pair<String, String> = when (state) {
             TaskState.Idle -> "Mika" to ""
             is TaskState.Running -> tr(R.string.task_running) to (state.progress?.let(StatusCopy::progress) ?: when {
                 state.step == 0 -> state.note
@@ -878,7 +879,8 @@ class TaskService : Service() {
                 if (!state.doubtful) tr(R.string.task_done) to state.answer
                 else tr(R.string.chat_unverified) to (state.note?.let { tr(R.string.task_reason, it) + "\n" }.orEmpty() + state.answer)
             is TaskState.Failed -> tr(R.string.task_not_done) to state.reason
-            TaskState.Cancelled -> tr(R.string.task_stopped) to tr(R.string.task_stopped_body)
+            TaskState.Cancelled -> tr(R.string.task_stopped) to
+                tr(if (stoppedWithUnknownPluginEffects) R.string.recovery_stopped_plugin else R.string.task_stopped_body)
         }
     }
 }

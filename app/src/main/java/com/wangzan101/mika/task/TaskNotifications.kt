@@ -76,7 +76,7 @@ internal fun TaskService.progressNotification(run: TaskRun, state: TaskState): N
     val stage = run.chipStages.current
     val chip = if (Build.VERSION.SDK_INT >= 36) taskChip(run.provenance.origin, state, stage) else null
     val text = if (chip != null && state is TaskState.Running) chipDetail(state, stage)
-        else describe(state) { ConfirmationNotifier.appLabel(this, it) }.second
+        else describe(state, run.stoppedWithUnknownPluginEffects) { ConfirmationNotifier.appLabel(this, it) }.second
     val warning = run.muteFailedFor?.let { "\n" + tr(R.string.task_may_make_sound) }.orEmpty() +
         (if (state is TaskState.WaitingTakeover && !takeoverFirst(run)) "\n$TAKEOVER_QUEUED" else "")
     val b = Notification.Builder(this, CHANNEL_PROGRESS)
@@ -237,6 +237,16 @@ internal fun TaskService.answerAction(run: TaskRun, option: String, index: Int):
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
     return Notification.Action.Builder(null, option, pi).build()
+}
+
+// STOP forbids ordinary result delivery. Show only a constant, local safety
+// warning: no owner data, script output, deep link, delivery ACK or retry.
+internal fun TaskService.notifyPluginStopReview(run: TaskRun) {
+    if (!run.stoppedWithUnknownPluginEffects || run.state.value != TaskState.Cancelled ||
+        !run.stopPressed || run.channelPeer != null || !scope.isActive || run.job?.isActive != true ||
+        center.byKey(run.key) !== run) return
+    runCatching { RecoveryNotice.StoppedPlugin.post(this, scheduled = run.triggerWindowKey != null) }
+        .onFailure { Log.w(TAG, "local plugin stop warning unavailable") }
 }
 
 // A task's original channel and an old ACK do not authorize a new external

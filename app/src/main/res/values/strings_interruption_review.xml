@@ -7,4 +7,5 @@
     <string name="recovery_paused">A task was interrupted while waiting for you. No approval was inferred. Check its status first.</string>
     <string name="recovery_delivery">Delivery was interrupted. Check whether the result arrived. Mika will not resend it automatically.</string>
     <string name="recovery_unverified">A task was interrupted. Its outcome is unconfirmed. Check the original result before doing anything again.</string>
+    <string name="recovery_stopped_plugin">Task stopped. The plugin process ended, but its effects are unknown. Check what happened before repeating the action.</string>
 </resources>

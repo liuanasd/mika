@@ -243,7 +243,8 @@ internal fun StatusCard(
                     }
                 }
             }
-            RecoveryActions(runId, recover)
+            // A new run cannot reconcile the effects of a stopped script.
+            if (!status.pluginEffectsUnknown) RecoveryActions(runId, recover)
         }
     }
 }

@@ -197,7 +197,9 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
             }
             is TaskState.Succeeded -> Text(CloudDisplay.text(task.answer, "任务已完成，结果见任务回执。"))
             is TaskState.Failed -> Text(CloudDisplay.text(task.reason, "本次任务未完成，请查看任务回执。"))
-            TaskState.Cancelled -> Text("本次执行已取消，已交给系统的操作结果仍需核对。")
+            TaskState.Cancelled -> Text(if (shown?.stoppedWithUnknownPluginEffects == true && shown.state.value == task)
+                context.getString(com.wangzan101.mika.R.string.recovery_stopped_plugin)
+                else "本次执行已取消，已交给系统的操作结果仍需核对。")
         }
         if (active && runKey != null && task !is TaskState.Terminal) {
             TextButton(onClick = {

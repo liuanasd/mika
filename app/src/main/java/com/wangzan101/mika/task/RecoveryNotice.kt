@@ -17,6 +17,7 @@ internal enum class RecoveryNotice(val message: Int) {
     Preparing(R.string.recovery_preparing),
     Paused(R.string.recovery_paused),
     Delivery(R.string.recovery_delivery),
+    StoppedPlugin(R.string.recovery_stopped_plugin),
     Unverified(R.string.recovery_unverified);
 
     fun post(context: Context, scheduled: Boolean): SendOutcome {
@@ -39,14 +40,17 @@ internal enum class RecoveryNotice(val message: Int) {
             .setAutoCancel(true)
             .apply { if (scheduled) applyScheduledQuietHours(context) }
             .build()
-        manager.notify("mika-interruption-review", 1, notification)
+        // A generic interruption review may follow immediately. It must not
+        // replace the independent warning that a stopped plugin had unknown effects.
+        manager.notify(if (this == StoppedPlugin) "mika-plugin-stop-review" else "mika-interruption-review", 1, notification)
         return SendOutcome.Delivered // Submitted to Android, not proof anyone saw it.
     }
 
     companion object {
         fun channel(context: Context, scheduled: Boolean) = LocalChannel { _, delivery ->
             // Never let a persisted Delivery.text or its thread reach the notice.
-            val issue = entries.firstOrNull { delivery is Delivery.Notice && it.name == delivery.id }
+            // Only the current run can attest plugin cleanup, never an old notice ID.
+            val issue = entries.firstOrNull { it != StoppedPlugin && delivery is Delivery.Notice && it.name == delivery.id }
             issue?.post(context, scheduled) ?: SendOutcome.Failed
         }
     }

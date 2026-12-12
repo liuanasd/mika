@@ -179,11 +179,14 @@ internal object ChatReduce {
             "succeeded" -> answerParts(t.outcome).let { (a, e) -> ExchangeStatus.Done(a, e) }
             "unverified" -> answerParts(t.outcome).let { (a, e) -> ExchangeStatus.Done(a, e, verified = false, note = t.note, unconfirmed = t.unconfirmed) }
             "cancelled" -> {
-                val rawSummary = Conversation.stopSummary(t)
-                val summary = rawSummary?.let {
-                    StopSummary.localizeCancelledHeader(it, uiLocale().toLanguageTag())
+                if (t.outcomeSystemType == com.wangzan101.mika.task.PLUGIN_STOP_REVIEW_TYPE) {
+                    ExchangeStatus.Cancelled(tr(R.string.recovery_stopped_plugin), pluginEffectsUnknown = true)
+                } else {
+                    val summary = Conversation.stopSummary(t)?.let {
+                        StopSummary.localizeCancelledHeader(it, uiLocale().toLanguageTag())
+                    }
+                    ExchangeStatus.Cancelled(summary)
                 }
-                ExchangeStatus.Cancelled(summary)
             }
             else -> ExchangeStatus.Failed(t.outcome)
         }

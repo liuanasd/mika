@@ -352,6 +352,9 @@ class TaskRun(
             field = value
             if (stopPressed || cancelRequested) value?.close()
         }
+    /** Separate, per-run terminal fact; never change the shared Cancelled singleton. */
+    @Volatile internal var stoppedWithUnknownPluginEffects = false
+        private set
     @Volatile internal var loop: AgentLoop? = null
     val activeAsk: Delivery.Ask? get() = runControl.activeAsk
     @Volatile internal var gate: TaskGate? = null
@@ -511,7 +514,8 @@ class TaskRun(
      * 任务的终态:[execute] 收尾之后才写,不经 [publish]。不论显示的是不是自己,都先把本次的运行编号记到
      * 自己对话名下([TaskService.endedRunIds]),界面收到结束状态时按对话取;显示中时也写 [TaskService.endedRunId]。
      */
-    fun end(end: TaskState) {
+    fun end(end: TaskState, stoppedWithUnknownPluginEffects: Boolean = false) {
+        this.stoppedWithUnknownPluginEffects = end == TaskState.Cancelled && stoppedWithUnknownPluginEffects
         runControl.end(end)
         runCatching {
             val store = (service.application as MikaApp).supervisionStore
