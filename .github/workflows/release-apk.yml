@@ -64,6 +64,37 @@ jobs:
         with:
           cache-provider: basic
 
+      - name: Pin the approved release identity before signing
+        id: identity
+        shell: bash
+        env:
+          APPROVED_CODE: ${{ vars.MIKA_RELEASE_VERSION_CODE }}
+        run: |
+          set -euo pipefail
+          APP_ID=$(sed -nE 's/^[[:space:]]*applicationId = "([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)
+          VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)
+          CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+)[[:space:]]*$/\1/p' app/build.gradle.kts)
+          [[ "$APP_ID" == com.wangzan101.mika && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ ! "$APPROVED_CODE" =~ ^[1-9][0-9]{0,9}$ || "$CODE" != "$APPROVED_CODE" ]] || (( CODE > 2100000000 )); then
+            echo "::error::MIKA_RELEASE_VERSION_CODE must approve the exact Android versionCode."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
+            echo "::error::The selected tag does not name this release version."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/release/v0.5.0-ota-candidate ]]; then
+            [[ "$VERSION" == 0.5.0 ]]
+          fi
+          if [[ "$VERSION" == 0.5.0 ]]; then
+            [[ "$CODE" == 68 && ( "$GITHUB_REF" == refs/heads/release/v0.5.0-ota-candidate || "$GITHUB_REF" == refs/tags/v0.5.0 ) ]]
+          elif (( CODE <= 83 )); then
+            echo "::error::New releases require an approved versionCode above the frozen 83 baseline."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
+
       - name: Configure Release Signing
         id: signing
         shell: bash
@@ -95,69 +126,68 @@ jobs:
           set -euo pipefail
           ./gradlew :app:assembleRelease --stacktrace
 
-      - name: Verify both release APK signers
+      - name: Prepare only the two requested APKs
+        id: pkg
+        shell: bash
+        env:
+          VERSION: ${{ steps.identity.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          LABEL="v$VERSION"
+          IS_TAG="false"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then IS_TAG="true"; fi
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/Mika-${LABEL}-arm64.apk"
+          cp app/build/outputs/apk/release/app-universal-release.apk "dist/Mika-${LABEL}.apk"
+
+      - name: Verify both release APK signers, package, version and approved versionCode
         shell: bash
         env:
           EXPECTED_CERT_SHA256: ${{ vars.MIKA_RELEASE_CERT_SHA256 }}
+          VERSION: ${{ steps.identity.outputs.version }}
+          CODE: ${{ steps.identity.outputs.version_code }}
         run: |
           set -euo pipefail
           EXPECTED=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
           if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::Set the repository variable MIKA_RELEASE_CERT_SHA256 to the trusted release certificate SHA-256."
+            echo "::error::Set MIKA_RELEASE_CERT_SHA256 to the trusted release certificate SHA-256."
             exit 1
           fi
-          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
-          for APK in app/build/outputs/apk/release/{app-arm64-v8a-release,app-universal-release}.apk; do
-            CERTS=$("$APKSIGNER" verify --print-certs "$APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' | tr '[:upper:]' '[:lower:]')
-            if [[ "$CERTS" != "$EXPECTED" ]]; then
-              echo "::error::Unexpected release signer for $(basename "$APK")."
-              exit 1
-            fi
-          done
-
-      - name: Prepare APK and SHA256
-        id: pkg
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            LABEL="${GITHUB_REF_NAME}"
-            IS_TAG="true"
-          else
-            VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' app/build.gradle.kts)
-            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-            LABEL="v$VERSION"
-            IS_TAG="false"
+          if [[ "$VERSION" == 0.5.0 ]]; then
+            [[ "$EXPECTED" == 4f285a285f6a5e048ed4a5b39e36ed5b8ed17b1206c981aaeb8188ece10ac0ad ]]
           fi
-          echo "label=${LABEL}" >> "$GITHUB_OUTPUT"
-          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
-
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/Mika-${LABEL}-arm64.apk"
-          cp app/build/outputs/apk/release/app-universal-release.apk "dist/Mika-${LABEL}.apk"
-          (cd dist && sha256sum "Mika-${LABEL}-arm64.apk" "Mika-${LABEL}.apk" > SHA256SUMS.txt)
-
-      - name: Verify APK eligibility for the official OTA
-        if: steps.pkg.outputs.label == 'v0.5.0'
-        shell: bash
-        run: |
-          set -euo pipefail
           TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
-          for APK in dist/*.apk; do
+          cd dist
+          APKS=("Mika-v${VERSION}-arm64.apk" "Mika-v${VERSION}.apk")
+          for APK in "${APKS[@]}"; do
+            [[ -f "$APK" && ! -L "$APK" ]]
             BADGING=$("$TOOLS/aapt" dump badging "$APK")
             identity=$(head -n 1 <<< "$BADGING")
-            [[ "$identity" == "package: name='com.wangzan101.mika' versionCode='68' versionName='0.5.0'"* ]]
-            signer=$("$TOOLS/apksigner" verify --print-certs "$APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p')
-            [[ "$signer" == 4f285a285f6a5e048ed4a5b39e36ed5b8ed17b1206c981aaeb8188ece10ac0ad ]]
-            printf '%s\n' "$identity" "Release certificate SHA-256: $signer"
+            if [[ "$identity" != "package: name='com.wangzan101.mika' versionCode='$CODE' versionName='$VERSION'"* ]]; then
+              echo "::error::APK package/version mismatch for $APK."
+              exit 1
+            fi
+            signer=$("$TOOLS/apksigner" verify --print-certs "$APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' | tr '[:upper:]' '[:lower:]')
+            if [[ "$signer" != "$EXPECTED" ]]; then
+              echo "::error::Unexpected release signer for $APK."
+              exit 1
+            fi
+            printf '%s: com.wangzan101.mika %s (%s), signer %s\n' "$APK" "$VERSION" "$CODE" "$signer"
           done
-          (cd dist && sha256sum -c SHA256SUMS.txt)
+          sha256sum "${APKS[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Mika-APK-${{ steps.pkg.outputs.label }}-${{ github.sha }}
-          path: dist/
+          path: |
+            dist/Mika-${{ steps.pkg.outputs.label }}-arm64.apk
+            dist/Mika-${{ steps.pkg.outputs.label }}.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 30
           compression-level: 0
 
@@ -196,7 +226,8 @@ jobs:
           EOF
           )
 
-          ASSETS=(dist/*.apk dist/SHA256SUMS.txt)
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ASSETS=("dist/Mika-${TAG}-arm64.apk" "dist/Mika-${TAG}.apk" dist/SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; leaving its verified files and notes unchanged."
           else
@@ -223,7 +254,7 @@ jobs:
             (cd dist && sha256sum -c SHA256SUMS.txt)
             gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG" --latest \
               --notes "Signed APKs verified against the trusted release certificate; source commit: $GITHUB_SHA." \
-              dist/*.apk dist/SHA256SUMS.txt
+              "dist/Mika-${TAG}-arm64.apk" "dist/Mika-${TAG}.apk" dist/SHA256SUMS.txt
           else
             echo "::error::Tag $TAG already exists; release must use a fresh version tag."
             exit 1

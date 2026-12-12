@@ -1,0 +1,22 @@
+# This Dockerfile's context is the repository root, not the deployment
+# directory. Use BuildKit; exclude device evidence, secrets, Git and data.
+**
+!companions/relay/go.mod
+!companions/relay/go.sum
+!companions/relay/*.go
+!companions/relay/*.sql
+!companions/relay/internal/**/*.go
+!companions/relay/internal/seedcatalog/sources.v1.json
+!companions/relay/cmd/**/*.go
+!companions/relay/web/*.html
+!companions/relay/web/*.css
+!companions/relay/web/*.js
+!companions/relay/web/*.json
+!companions/relay/Caddyfile
+!companions/relay/LICENSE
+!companions/relay/LICENSE.coder-websocket.txt
+!companions/relay/NOTICE
+!docs/mika-v1.2/fixtures/control-contract-v2.tsv
+!docs/mika-v1.2/fixtures/control-refs-v2.tsv
+!docs/mika-v1.2/fixtures/control-wire-v2.tsv
+!docs/mika-v1.2/fixtures/safety-policy-v1.tsv

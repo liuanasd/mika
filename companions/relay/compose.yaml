@@ -1,6 +1,8 @@
 services:
   relay:
-    build: .
+    build:
+      context: ../..
+      dockerfile: companions/relay/Dockerfile
     restart: unless-stopped
     command:
       - -listen

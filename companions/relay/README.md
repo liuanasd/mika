@@ -4,13 +4,13 @@ Optional, single-owner and single-phone. Mika opens an outbound WebSocket connec
 
 ## Deploy
 
-Requirements: Docker Compose, a domain pointing to the server, and inbound TCP 80/443. Use one gateway instance without load balancing. From this directory:
+Requirements: Docker Compose with BuildKit, a domain pointing to the server, and inbound TCP 80/443. Use one gateway instance without load balancing. Start in this directory **in a full checkout**: the repository-root build context is filtered by `Dockerfile.dockerignore`. Both Compose files use the same Go sources, embedded assets and shared contract fixtures under `docs/mika-v1.2/fixtures`. Do not build against a copied relay directory or use a legacy builder that ignores this filter.
 
 ```sh
 cp .env.example .env
 # Edit .env: set MIKA_DOMAIN to your domain, without a scheme or path.
 docker compose build
-docker build --target caddy-check .
+docker build --target caddy-check -f Dockerfile ../..
 docker compose run --rm relay -init-owner-key -owner-key-file /data/owner-key
 docker compose up -d
 docker compose cp relay:/data/owner-key ./owner-key

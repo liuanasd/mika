@@ -35,14 +35,13 @@
 
 2. **交付前必跑闭环**
    - ① 使用 `--tests` 跑通本次改动相关的定向单测与核心门禁（严禁无过滤运行全量 4000+ 测试）；
-   - ② 编译 `:app:assembleDebug` 并通过 `adb install -r` 安装至在线真机（如 iQOO 11S `10AD9L003E002BA`）；
-   - ③ 运行真机自动验收脚本：
+   - ② 编译 `:app:assembleDebug` 并仅在获准的真机窗口使用 `adb install -r` 覆盖安装，手动打开受测包。选用授权的专用测试设备和低敏任务。
+   - ③ 用只读观察器绑定本轮审计，不选择“最近一次”代替目标任务：
      ```powershell
-     python tools/e2e_device_smoke.py
-     # 若本机 `python` 指向微软商店空别名，使用 `E:\work\.venv\Scripts\python.exe tools/e2e_device_smoke.py`
+     python tools/e2e_device_smoke.py --serial "$env:MIKA_TEST_SERIAL" --package com.wangzan101.mika.dev --run-id-stdin --json
      ```
-   - ④ **必须亲自查看抓取的真机截屏（`build/e2e-smoke/screen.png`）**，确认无顶栏遮挡文字、无胶囊刷屏、无白屏、无崩溃/ANR 且审计红线无告警（`PASS` / 无误报），方允许向用户汇报交付完成。
+     预先将获准测试设备序列号设为本机环境变量 `MIKA_TEST_SERIAL`，使用实际安装包名。出现 READY 后由测试者在 Mika 中发起一次真实操作，等待写盘完成，从本轮独立任务记录取得本地 runId（不是云端 task_id）后输入。观察器不唤醒、不启动应用、不清日志、不驱动界面、不截图、不导出原始审计，仅在标准输出报告脱敏摘要。若无 run-as 授权、没有独立 runId、日志轮转、缺少同一运行的 run.json 与正向判定、证据冲突或不完整，不能判通过，不绕过系统权限。
+   - ④ 本地审计的 PASS 不证明业务成功、云端通过或界面正确。必须直接在真机核对无遮挡、无刷屏、无白屏与真实任务结果；另核验崩溃/ANR 和线上回执。缺失的独立证据按未验证记录。
 
 3. **真实故障沉淀规则**
-   - 每次修复用户反馈的真机 Bug 时，优先通过 `python tools/e2e_device_smoke.py --capture-fixture <name>` 将真实报错报文与真机截屏脱敏沉淀到 `core/src/test/resources/fixtures/real-bugs/<name>/`，并基于真实样本补一条永不退化的回归测试，严禁只用理想化 Mock 糊弄测试。
-
+   - 已取消从真机直接导出图片或审计片段为素材。不得把原始截图、控件树、目标文本及日志存进仓库。确需沉淀时仅允许单独授权、不可逆脱敏并经独立复核的最小副本，经人工审批另行管理；不得将历史素材当作本次证据。

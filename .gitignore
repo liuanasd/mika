@@ -27,3 +27,7 @@ __pycache__/
 
 # plugin build output
 plugins/dist/
+
+# Never add raw phone captures, audit excerpts or generated fixture exports.
+# Ignore rules do not de-track historical material; separate review is required.
+/core/src/test/resources/fixtures/real-bugs/

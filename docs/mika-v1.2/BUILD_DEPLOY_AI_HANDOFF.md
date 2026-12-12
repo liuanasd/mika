@@ -18,6 +18,8 @@ Android：JDK 17、Gradle Wrapper 8.11.1、SDK compile 36/target 35/min 29、按
 ./gradlew :app:assembleRelease
 ```
 源码中当前 identity 是 `com.wangzan101.mika` / `0.6.3 (83)`；不凭此发布新 OTA，发布前须有经批准的更高 versionCode。检查 APK 文件名、版本、ABI、SHA-256 和签名证书；目前 Gradle 的目标为 `app/build/outputs/apk/release/app-arm64-v8a-release.apk` 与 `app/build/outputs/apk/release/app-universal-release.apk`，按最终产物实查；用 `aapt dump badging` 核对元数据。`apksigner verify --print-certs` 仅输出公钥证书摘要。缺私有签名配置时 `assembleRelease` 可能成功但无可交付签名；拒绝把 debug/perf/log 包当正式升级。签名材料由所有者通过既有受信凭据路径提供，绝不写 Git、日志或报告。
+
+发布前由发布负责人独立核准该次的 `MIKA_RELEASE_VERSION_CODE` 仓库变量与签名证书摘要 `MIKA_RELEASE_CERT_SHA256`，不得自动从产物反填。缺失、不是正整数、与源码或任一 APK 不符均阻断。标签必须与 `v<versionName>` 完全一致。新版本的 code 必须高于冻结基线 83，并另核对后续渠道已发版本单调递增；旧 0.5.0 仅保留历史专用分支或精确标签的 68 和固定证书双重约束。两种 APK 的身份与签名无条件校验后方可上传。以上是发布条件，不构成发布授权。
  
 Relay：仓库根以下 `companions/relay`，用匹配生产目标的 Go OS/arch 及模块依赖。先在最终干净 checkout 内测试，二进制输出到工作树外的构建产物目录。
 ```sh

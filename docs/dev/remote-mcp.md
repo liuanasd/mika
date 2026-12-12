@@ -4,14 +4,14 @@
 
 ## 部署与配对
 
-准备指向服务器的域名、Docker Compose、TCP 80/443 入站。不要把网关 HTTP 8787 端口直接发布到公网。
+准备指向服务器的域名、启用 BuildKit 的 Docker Compose、TCP 80/443 入站。不要把网关 HTTP 8787 端口直接发布到公网。两份 Compose 都以完整仓库根目录为构建上下文，用 `Dockerfile.dockerignore` 限定源文件、嵌入资源与共享契约输入；只复制 relay 目录、使用忽略此过滤器的老构建器均不受支持。
 
 ```sh
 cd companions/relay
 cp .env.example .env
 # 编辑 .env，设置 MIKA_DOMAIN，仅填写自己的域名，不带协议或路径
 docker compose build
-docker build --target caddy-check .
+docker build --target caddy-check -f Dockerfile ../..
 docker compose run --rm relay -init-owner-key -owner-key-file /data/owner-key
 docker compose up -d
 docker compose cp relay:/data/owner-key ./owner-key

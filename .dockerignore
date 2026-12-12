@@ -1,0 +1,5 @@
+# Deny repository-root transfers to a builder that does not understand
+# Dockerfile-specific context filters. BuildKit uses the Relay allowlist in
+# companions/relay/Dockerfile.dockerignore instead. Subdirectory contexts
+# (including sandbox-server) are independent.
+**

@@ -126,6 +126,8 @@ tasks.withType<Test>().configureEach {
 }
 
 tasks.test {
+    // The JVM and Go contract suites read the same checkout, not copies in test resources.
+    inputs.dir(rootProject.file("docs/mika-v1.2/fixtures")).withPropertyName("sharedControlContracts")
     // 跨语言 CLI 契约由 cliTest 显式运行;纯 JVM 测试不要求电脑安装 Python。
     exclude("**/RemoteCliContractTest*")
     // 真网关跨语言测试显式运行,普通 JVM 测试不要求安装 Go。
@@ -154,7 +156,11 @@ val relayGatewayBinary = tasks.register<Exec>("relayGatewayBinary") {
     description = "构建自托管远程 MCP 网关,供跨语言集成测试使用"
     val output = layout.buildDirectory.file("relay-check/mika-relay")
     workingDir(rootProject.file("companions/relay"))
-    inputs.files(fileTree(rootProject.file("companions/relay")) { include("*.go", "go.mod", "go.sum", "web/**") })
+    // Include recursive packages and all //go:embed inputs (SQL, web and the
+    // pinned seed manifest), without making runtime state or .env an input.
+    inputs.files(fileTree(rootProject.file("companions/relay")) {
+        include("go.mod", "go.sum", "*.go", "*.sql", "web/**", "internal/**", "cmd/**")
+    }).withPropertyName("relaySourcesAndEmbeds").withPathSensitivity(PathSensitivity.RELATIVE)
     outputs.file(output)
     environment("GOCACHE", rootProject.layout.buildDirectory.dir("go-cache").get().asFile.absolutePath)
     doFirst { output.get().asFile.parentFile.mkdirs() }
