@@ -129,6 +129,10 @@ interface SandboxProvider : Closeable {
         content: String,
     ): SandboxFileWriteResult
 
+    /** Never implement append by treating a failed or partial read as empty. */
+    suspend fun appendFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
+        SandboxFileWriteResult(ok = false, path = path, error = "append_source_unverified")
+
     suspend fun readFile(
         sessionId: String,
         path: String,

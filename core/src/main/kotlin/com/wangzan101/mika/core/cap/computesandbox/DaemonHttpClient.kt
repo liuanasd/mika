@@ -10,7 +10,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -50,6 +52,7 @@ class DaemonHttpClient(
     // No automatic request-body replay or credential-bearing redirects. In
     // particular, a Retry-After response is not an authorization to rerun exec.
     private val control = http.newBuilder()
+        .cache(null)
         .retryOnConnectionFailure(false)
         .followRedirects(false)
         .followSslRedirects(false)
@@ -132,47 +135,72 @@ class DaemonHttpClient(
         val firstBase = resolveBaseUrl().trimEnd('/')
         var currentBase = firstBase
         var observedId = ""
+        var pendingTimeout: Boolean? = null
         fun unknown() = SandboxExecResult(
             ok = false, taskId = observedId, status = "UNKNOWN",
             error = "远端命令结果未确认。请核对原任务和工作区，不要重复提交。",
         )
-        fun poll(base: String, id: String): Pair<Int, String> =
-            executeCall(Request.Builder().url("$base/tasks/$id").header("Authorization", "Bearer $token").get().build())
+        fun observe(code: Int, raw: String, expected: String?): SandboxExecResult? {
+            val snap = verifiedSnapshot(code, raw, safeSid, expected) ?: return null
+            val stopping = pendingTimeout
+            // Once this exact task is stopping, stale running/completed snapshots
+            // or a changed timeout reason cannot establish a terminal outcome.
+            if (stopping != null && (stopping != snap.timedOut ||
+                    snap.status !in setOf("kill_requested", "timed_out", "killed"))) return null
+            // Capture before the cancellable handoff back from IO.
+            observedId = snap.taskId
+            if (snap.status == "kill_requested") pendingTimeout = snap.timedOut
+            return snap
+        }
+        fun SandboxExecResult.pending() = status == "running" || status == "kill_requested"
 
         try {
             // No client-assigned idempotency identifier in this protocol. Once the POST may
             // have crossed the wire, even an IOException or an empty response is ambiguous.
             val initial = withContext(Dispatchers.IO) {
                 val (code, raw) = postJson(firstBase, "/exec", token, payload)
-                val snap = verifiedSnapshot(code, raw, safeSid, null) ?: return@withContext null
-                // Capture identity before the cancellable handoff back from IO.
-                observedId = snap.taskId
-                snap
+                observe(code, raw, null)
             } ?: return unknown()
-            if (initial.status != "running") return initial
+            if (!initial.pending()) return initial
             val taskId = observedId
             val started = System.nanoTime()
             val budgetNanos = TimeUnit.SECONDS.toNanos(clampedTimeout + 15L)
-            while (System.nanoTime() - started < budgetNanos) {
+            fun remaining() = budgetNanos - (System.nanoTime() - started)
+            fun poll(): SandboxExecResult? {
+                if (remaining() <= 0L) return null
+                val req = Request.Builder().url("$currentBase/tasks/$taskId")
+                    .header("Authorization", "Bearer $token").get().build()
+                val call = control.newCall(req)
+                call.timeout().deadlineNanoTime(started + budgetNanos)
+                return call.execute().use { response ->
+                    observe(response.code, response.body?.string().orEmpty(), taskId)
+                }
+            }
+            while (remaining() > 0L) {
                 delay(800)
-                val (code, raw) = withContext(Dispatchers.IO) {
+                if (remaining() <= 0L) break
+                val snap = withContext(Dispatchers.IO) {
                     try {
-                        poll(currentBase, taskId)
+                        poll()
                     } catch (e: IOException) {
                         val reconnect = recoverBaseUrl ?: throw e
-                        currentBase = reconnect().trimEnd('/')
-                        poll(currentBase, taskId)
+                        currentBase = withTimeoutOrNull(TimeUnit.NANOSECONDS.toMillis(remaining())) {
+                            reconnect().trimEnd('/')
+                        } ?: return@withContext null
+                        poll()
                     }
-                }
-                val snap = verifiedSnapshot(code, raw, safeSid, taskId) ?: return unknown()
-                if (snap.status != "running") return snap
+                } ?: return unknown()
+                if (remaining() <= 0L) return unknown()
+                if (!snap.pending()) return snap
             }
             // This timeout bounds our observation, not the remote execution. A cancel
             // request is not an exit status. Never manufacture exit code 124 or 137.
-            withContext(NonCancellable + Dispatchers.IO) { killQuietly(currentBase, token, taskId) }
+            if (pendingTimeout == null) withContext(NonCancellable + Dispatchers.IO) {
+                killQuietly(currentBase, token, taskId)
+            }
             return unknown()
         } catch (ce: CancellationException) {
-            if (observedId.isNotEmpty()) withContext(NonCancellable + Dispatchers.IO) {
+            if (observedId.isNotEmpty() && pendingTimeout == null) withContext(NonCancellable + Dispatchers.IO) {
                 killQuietly(currentBase, token, observedId)
             }
             throw ce
@@ -188,14 +216,19 @@ class DaemonHttpClient(
         if (!TASK_ID.matches(id) || expectedId != null && id != expectedId || obj.str("session_id") != session) return null
         val reply = obj.toExecResult()
         if (obj["ok"] != JsonPrimitive(reply.ok) || obj["exit_code"] != JsonPrimitive(reply.exitCode) ||
-            obj["timed_out"] != JsonPrimitive(reply.timedOut)) return null
+            obj["timed_out"] != JsonPrimitive(reply.timedOut) || reply.durationMs < 0 ||
+            obj["duration_ms"] != JsonPrimitive(reply.durationMs)) return null
         val termination = obj.str("termination")
         if ("termination" in obj && termination == null) return null
-        val stopping = reply.status in setOf("timed_out", "killed", "cancelled_before_start")
+        val stopping = reply.status in setOf("kill_requested", "timed_out", "killed", "cancelled_before_start")
         if (!stopping && termination != null && termination != "not_requested") return null
-        if (code == 202 && reply.status != "running") return null
+        if (code == 202 && reply.status !in setOf("running", "kill_requested")) return null
+        val pendingCode = if (expectedId == null) 202 else 200
         val valid = when (reply.status) {
-            "running" -> !reply.ok && !reply.timedOut && reply.exitCode == -1 && code == (if (expectedId == null) 202 else 200)
+            "running" -> !reply.ok && !reply.timedOut && reply.exitCode == -1 && code == pendingCode
+            "kill_requested" -> !reply.ok && reply.exitCode == -1 && termination == "requested" &&
+                code == pendingCode && "error" !in obj && obj.str("stdout") == "" && obj.str("stderr") == "" &&
+                raw.trim() == obj.toString()
             "completed" -> reply.ok && !reply.timedOut && reply.exitCode == 0 && reply.error == null
             "failed" -> !reply.ok && !reply.timedOut && reply.exitCode > 0
             "timed_out" -> !reply.ok && reply.timedOut && reply.exitCode == -1 && termination == "confirmed"
@@ -253,6 +286,77 @@ class DaemonHttpClient(
             size = obj.int("size") ?: bytes.size,
             error = obj.str("error"),
         )
+    }
+
+    /** Same endpoint/session for both halves, no POST retry and no optimistic
+     * legacy fallback. Only an explicit missing leaf permits a no-replace create. */
+    suspend fun appendFile(
+        resolveBaseUrl: suspend () -> String,
+        token: String,
+        sessionId: String,
+        path: String,
+        content: String,
+    ): SandboxFileWriteResult = withContext(Dispatchers.IO) {
+        fun refused() = SandboxFileWriteResult(ok = false, path = path, error = "append_source_unverified")
+        fun unknown() = SandboxFileWriteResult(ok = false, path = path, error = "append_result_unverified")
+        if (SandboxSessionIds.sanitize(sessionId) != sessionId || path.isBlank() ||
+            path.trim() != path || '\\' in path) return@withContext refused()
+        val base = resolveBaseUrl().trimEnd('/')
+        val query = URLEncoder.encode(path, "UTF-8")
+        val req = Request.Builder().url("$base/files/download?session_id=$sessionId&path=$query")
+            .header("Authorization", "Bearer $token").get().build()
+        val (code, raw) = try {
+            control.newCall(req).execute().use { response ->
+                val body = response.body ?: return@withContext refused()
+                // 2 MiB source plus base64 overhead and the small JSON envelope.
+                if (body.source().request(3L * 1024 * 1024 + 1)) return@withContext refused()
+                response.code to body.string()
+            }
+        } catch (_: IOException) {
+            return@withContext refused()
+        }
+        val obj = parseObj(raw) ?: return@withContext refused()
+        // The daemon emits compact JSON. Reject ambiguous duplicate keys as well
+        // as refusals, generic 404s, missing/foreign identity or partial bodies.
+        if (raw.trim() != obj.toString() || obj.str("session_id") != sessionId ||
+            obj.str("path") != path) return@withContext refused()
+        val missing = code == 404 && obj.size == 5 && obj["ok"] == JsonPrimitive(false) &&
+            obj.str("code") == "LEAF_MISSING" && obj.str("error") == "file not found"
+        val suffix = content.toByteArray(Charsets.UTF_8)
+        val bytes = if (missing) {
+            suffix
+        } else {
+            if (code != 200 || obj.size != 5 || obj["ok"] != JsonPrimitive(true)) return@withContext refused()
+            val b64 = obj.str("content_base64") ?: return@withContext refused()
+            val previous = try {
+                Base64.getDecoder().decode(b64)
+            } catch (_: IllegalArgumentException) {
+                return@withContext refused()
+            }
+            if (previous.size > 2 * 1024 * 1024 || obj["size"] != JsonPrimitive(previous.size) ||
+                Base64.getEncoder().encodeToString(previous) != b64) return@withContext refused()
+            previous + suffix
+        }
+        // Omit "path" entirely for creation, so an older daemon that ignores
+        // unknown fields cannot misinterpret this as an unconditional overwrite.
+        val payload = buildJsonObject {
+            put("session_id", sessionId)
+            put(if (missing) "create_only_path" else "path", path)
+            put("content_base64", Base64.getEncoder().encodeToString(bytes))
+        }
+        ensureActive()
+        val (status, result) = try {
+            postJson(base, "/files/upload", token, payload.toString())
+        } catch (_: IOException) {
+            return@withContext unknown()
+        }
+        val receipt = parseObj(result) ?: return@withContext unknown()
+        val expected = "/workspace/" + path.removePrefix("/workspace/").removePrefix("./")
+        if (status != 200 || result.trim() != receipt.toString() || receipt["ok"] != JsonPrimitive(true) ||
+            receipt.str("path") != expected || receipt["size"] != JsonPrimitive(bytes.size) ||
+            receipt.size != (if (missing) 4 else 3) ||
+            (missing && receipt["created"] != JsonPrimitive(true))) return@withContext unknown()
+        SandboxFileWriteResult(ok = true, path = expected, size = bytes.size)
     }
 
     suspend fun readFile(
@@ -427,6 +531,9 @@ class HttpCloudSandboxProvider(
 
     override suspend fun writeFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
         http.writeFile({ baseUrlProvider() }, tokenProvider(), sessionId, path, content)
+
+    override suspend fun appendFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
+        http.appendFile({ baseUrlProvider() }, tokenProvider(), sessionId, path, content)
 
     override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult =
         http.readFile({ baseUrlProvider() }, tokenProvider(), sessionId, path, maxBytes)

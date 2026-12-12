@@ -17,10 +17,11 @@ import (
 const maxJSONBodyBytes = 28 * 1024 * 1024 // accommodates 20 MiB base64 file payloads
 
 type uploadRequest struct {
-	SessionID     string `json:"session_id"`
-	Path          string `json:"path"`
-	ContentBase64 string `json:"content_base64"`
-	ContentText   string `json:"content_text"`
+	SessionID     string          `json:"session_id"`
+	Path          string          `json:"path"`
+	CreateOnly    json.RawMessage `json:"create_only_path"`
+	ContentBase64 string          `json:"content_base64"`
+	ContentText   string          `json:"content_text"`
 }
 
 // A destructive reset has no implicit default. Read one object with one exact
@@ -145,6 +146,36 @@ func NewHandler(token string, rt runtime.SandboxRuntime) http.Handler {
 		} else {
 			data = []byte(req.ContentText)
 		}
+		// Use a distinct field, never a modifier on "path": an older daemon
+		// must reject the missing path rather than overwrite a concurrently
+		// created file. An unavailable no-replace operation is a hard failure.
+		if req.CreateOnly != nil {
+			var path string
+			if err := json.Unmarshal(req.CreateOnly, &path); err != nil || path == "" {
+				writeErr(w, http.StatusBadRequest, "invalid conditional path")
+				return
+			}
+			creator, supported := rt.(interface {
+				CreateFile(string, string, []byte) (string, error)
+			})
+			if _, err := sbfs.ResetSessionID(req.SessionID); err != nil || req.Path != "" || !supported {
+				writeErr(w, http.StatusBadRequest, "invalid conditional create")
+				return
+			}
+			rel, err := creator.CreateFile(req.SessionID, path, data)
+			if errors.Is(err, os.ErrExist) {
+				writeErr(w, http.StatusConflict, "file already exists")
+				return
+			}
+			if err != nil {
+				writeFSErr(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "created": true, "path": "/workspace/" + rel, "size": len(data),
+			})
+			return
+		}
 		rel, err := rt.WriteFile(req.SessionID, req.Path, data)
 		if err != nil {
 			writeFSErr(w, err)
@@ -162,6 +193,13 @@ func NewHandler(token string, rt runtime.SandboxRuntime) http.Handler {
 		sessionID := q.Get("session_id")
 		relPath := q.Get("path")
 		data, err := rt.ReadFile(sessionID, relPath)
+		if errors.Is(err, sbfs.ErrLeafMissing) {
+			writeJSON(w, http.StatusNotFound, map[string]any{
+				"ok": false, "error": "file not found", "code": "LEAF_MISSING",
+				"session_id": sessionID, "path": relPath,
+			})
+			return
+		}
 		if err != nil {
 			writeFSErr(w, err)
 			return
@@ -169,6 +207,7 @@ func NewHandler(token string, rt runtime.SandboxRuntime) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":             true,
 			"path":           relPath,
+			"session_id":     sessionID,
 			"content_base64": base64.StdEncoding.EncodeToString(data),
 			"size":           len(data),
 		})

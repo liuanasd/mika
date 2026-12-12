@@ -54,6 +54,9 @@ class SshTunnelVpsProvider(
     override suspend fun writeFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
         http.writeFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, content, recoverBaseUrl = { baseUrl(true) })
 
+    override suspend fun appendFile(sessionId: String, path: String, content: String): SandboxFileWriteResult =
+        http.appendFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, content)
+
     override suspend fun readFile(sessionId: String, path: String, maxBytes: Int): SandboxFileReadResult =
         http.readFile({ baseUrl(false) }, store.current.bearerToken, sessionId, path, maxBytes, recoverBaseUrl = { baseUrl(true) })
 

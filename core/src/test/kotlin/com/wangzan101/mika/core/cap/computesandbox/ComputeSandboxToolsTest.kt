@@ -95,12 +95,12 @@ class ComputeSandboxToolsTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(202)
-                .setBody("""{"ok":false,"task_id":"t-99","status":"running"}"""),
+                .setBody("""{"ok":false,"task_id":"t-99","session_id":"default","status":"running","stdout":"","stderr":"","exit_code":-1,"timed_out":false,"duration_ms":10}"""),
         )
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"ok":true,"task_id":"t-99","status":"completed","stdout":"hello-vps\n","stderr":"","exit_code":0,"timed_out":false,"duration_ms":25}"""),
+                .setBody("""{"ok":true,"task_id":"t-99","session_id":"default","status":"completed","stdout":"hello-vps\n","stderr":"","exit_code":0,"timed_out":false,"duration_ms":25}"""),
         )
         server.start()
         try {
@@ -219,7 +219,7 @@ class ComputeSandboxToolsTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"ok":true,"task_id":"t-big","status":"completed","stdout":"$hugeStdout","stderr":"","exit_code":0,"timed_out":false,"duration_ms":12}"""),
+                .setBody("""{"ok":true,"task_id":"t-big","session_id":"default","status":"completed","stdout":"$hugeStdout","stderr":"","exit_code":0,"timed_out":false,"duration_ms":12}"""),
         )
         server.enqueue(
             MockResponse()
@@ -362,7 +362,7 @@ class ComputeSandboxToolsTest {
                         val out = "sum=5050\\n$marker/workspace/out/plot.png\\n"
                         MockResponse()
                             .setResponseCode(200)
-                            .setBody("""{"ok":true,"task_id":"t-py","status":"completed","stdout":"$out","stderr":"","exit_code":0,"timed_out":false,"duration_ms":30}""")
+                            .setBody("""{"ok":true,"task_id":"t-py","session_id":"$seenExecSessionId","status":"completed","stdout":"$out","stderr":"","exit_code":0,"timed_out":false,"duration_ms":30}""")
                     }
                     request.path?.startsWith("/files/download") == true -> {
                         seenDownloadSessionId = request.requestUrl?.queryParameter("session_id")
@@ -427,8 +427,9 @@ class ComputeSandboxToolsTest {
                         .setResponseCode(200)
                         .setBody("""{"ok":true,"status":"ready","isolation_mode":"docker","free_mem_mb":1500,"total_mem_mb":2048,"preinstalled_tools":["python3.11"]}""")
                     request.path?.startsWith("/files/download") == true -> {
-                        val b64 = Base64.getEncoder().encodeToString(remoteFiles.getValue("script.py").toByteArray())
-                        MockResponse().setResponseCode(200).setBody("""{"ok":true,"path":"script.py","content_base64":"$b64","size":${b64.length}}""")
+                        val bytes = remoteFiles.getValue("script.py").toByteArray()
+                        val b64 = Base64.getEncoder().encodeToString(bytes)
+                        MockResponse().setResponseCode(200).setBody("""{"ok":true,"path":"script.py","session_id":"default","content_base64":"$b64","size":${bytes.size}}""")
                     }
                     request.path == "/files/upload" -> {
                         val obj = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
@@ -522,6 +523,7 @@ class ComputeSandboxToolsTest {
         kotlinx.serialization.json.buildJsonObject {
             put("ok", JsonPrimitive(true))
             put("task_id", JsonPrimitive("t-1"))
+            put("session_id", JsonPrimitive("default"))
             put("status", JsonPrimitive("completed"))
             put("stdout", JsonPrimitive(stdout))
             put("stderr", JsonPrimitive(""))

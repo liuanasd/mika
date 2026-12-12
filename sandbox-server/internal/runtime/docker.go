@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -619,6 +620,16 @@ func (r *DockerRuntime) WriteFile(sessionID, relPath string, data []byte) (strin
 		return "", err
 	}
 	return sbfs.WriteFile(wsDir, relPath, data)
+}
+
+// CreateFile is intentionally optional on SandboxRuntime. Runtimes without
+// atomic no-replace support must never fall back to WriteFile.
+func (r *DockerRuntime) CreateFile(sessionID, relPath string, data []byte) (string, error) {
+	sid, err := sbfs.ResetSessionID(sessionID)
+	if err != nil {
+		return "", err
+	}
+	return sbfs.CreateFile(filepath.Join(r.workspaceRoot, sid), relPath, data)
 }
 
 func (r *DockerRuntime) ReadFile(sessionID, relPath string) ([]byte, error) {

@@ -207,6 +207,15 @@ func kind(dir *os.File, name string) (os.FileInfo, error) {
 	if !info.IsDir() && !info.Mode().IsRegular() {
 		return nil, ErrInvalidPath
 	}
+	if info.Mode().IsRegular() {
+		var st unix.Stat_t
+		if err = unix.Fstat(int(f.Fd()), &st); err != nil {
+			return nil, err
+		}
+		if st.Nlink != 1 {
+			return nil, ErrPathTraversal
+		}
+	}
 	return info, nil
 }
 
@@ -228,6 +237,16 @@ func ResolveSafePath(root, rel string) (string, error) {
 }
 
 func WriteFile(root, rel string, data []byte) (string, error) {
+	return writeFile(root, rel, data, false)
+}
+
+// CreateFile publishes only to an absent leaf under an existing verified parent.
+// A concurrent owner of the name always wins, even after our last lookup.
+func CreateFile(root, rel string, data []byte) (string, error) {
+	return writeFile(root, rel, data, true)
+}
+
+func writeFile(root, rel string, data []byte, createOnly bool) (string, error) {
 	if int64(len(data)) > MaxFileBytes {
 		return "", ErrFileTooLarge
 	}
@@ -235,7 +254,7 @@ func WriteFile(root, rel string, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	w, err := enter(root, parts[:len(parts)-1], true)
+	w, err := enter(root, parts[:len(parts)-1], !createOnly)
 	if err != nil {
 		return "", err
 	}
@@ -244,6 +263,9 @@ func WriteFile(root, rel string, data []byte) (string, error) {
 	existing, err := kind(w.dir, name)
 	if err != nil && !errors.Is(err, unix.ENOENT) {
 		return "", err
+	}
+	if createOnly && existing != nil {
+		return "", os.ErrExist
 	}
 	if existing != nil && existing.IsDir() {
 		return "", ErrInvalidPath
@@ -274,7 +296,12 @@ func WriteFile(root, rel string, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := unix.Renameat(basefd, tmp, int(w.dir.Fd()), name); err != nil {
+	if createOnly {
+		err = unix.Renameat2(basefd, tmp, int(w.dir.Fd()), name, unix.RENAME_NOREPLACE)
+	} else {
+		err = unix.Renameat(basefd, tmp, int(w.dir.Fd()), name)
+	}
+	if err != nil {
 		return "", err
 	}
 	return strings.Join(parts, "/"), nil
@@ -292,6 +319,11 @@ func ReadFile(root, rel string) ([]byte, error) {
 	defer w.close()
 	name := parts[len(parts)-1]
 	info, err := kind(w.dir, name)
+	// A missing ancestor, refused read, or disappearance after observing
+	// the leaf is NOT a typed absence receipt.
+	if errors.Is(err, unix.ENOENT) {
+		return nil, ErrLeafMissing
+	}
 	if err != nil {
 		return nil, err
 	}

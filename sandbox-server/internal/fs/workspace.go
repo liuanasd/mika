@@ -16,6 +16,7 @@ const MaxFileBytes int64 = 20 * 1024 * 1024 // 20 MiB
 
 var (
 	ErrInvalidPath    = errors.New("invalid workspace path")
+	ErrLeafMissing    = errors.New("file not found") // only after a verified parent-directory lookup
 	ErrPathTraversal  = errors.New("path escapes workspace")
 	ErrFileTooLarge   = errors.New("file exceeds max allowed size")
 	ErrInvalidSession = errors.New("invalid session id")

@@ -134,19 +134,17 @@ internal object SandboxWriteFileTool : ComputeSandboxTool {
         val content = a.str("content", min = 0) ?: ""
         val append = a.bool("append", false)
         val sid = cap.safeSessionId()
-        val finalContent = if (append) {
-            val prev = provider.readFile(sid, path, 2 * 1024 * 1024)
-            if (prev.ok) prev.content + content else content
+        val r = if (append) {
+            provider.appendFile(sid, path, content)
         } else {
-            content
+            provider.writeFile(sid, path, content)
         }
-        val r = provider.writeFile(sid, path, finalContent)
         return ToolExecution(
             buildJsonObject {
                 put("ok", r.ok)
                 put("path", r.path)
                 put("size", r.size)
-                if (append) put("appended", true)
+                if (append && r.ok) put("appended", true)
                 r.error?.let { put("error", it) }
             },
         )

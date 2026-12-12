@@ -11,6 +11,7 @@ var errUnsupported = errors.New("sandbox workspaces require Linux openat2")
 func PrepareBase(string) (string, error)                 { return "", errUnsupported }
 func PrepareSession(string, string) (string, error)      { return "", errUnsupported }
 func ReadFile(string, string) ([]byte, error)            { return nil, errUnsupported }
+func CreateFile(string, string, []byte) (string, error)  { return "", errUnsupported }
 func WriteFile(string, string, []byte) (string, error)   { return "", errUnsupported }
 func ListFiles(string, string, int) ([]FileEntry, error) { return nil, errUnsupported }
 func RemoveSession(string, string) error                 { return errUnsupported }
