@@ -1,0 +1,181 @@
+package com.wangzan101.mika.cloud
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
+import android.security.keystore.KeyInfo
+import android.security.keystore.KeyProperties
+import androidx.annotation.RequiresApi
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
+import com.wangzan101.mika.core.cloud.KnowledgeChallenge
+import com.wangzan101.mika.core.cloud.KnowledgeChoice
+import com.wangzan101.mika.core.cloud.KnowledgePurpose
+import java.security.AlgorithmParameters
+import java.security.KeyFactory
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.text.DateFormat
+import java.util.Date
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+
+internal val KnowledgePurpose.explanation: String get() = when (this) {
+    KnowledgePurpose.DISTILL -> "将本次脱敏步骤交给云端模型归纳"
+    KnowledgePurpose.PRIVATE_REUSE -> "允许本人的已审核经验辅助本次任务，并允许今后经审核复用本次经验"
+    KnowledgePurpose.AUDIT_EXPORT -> "允许导出本次脱敏记录供内部审核"
+}
+
+internal fun knowledgeDate(seconds: Long): String =
+    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM).format(Date(seconds * 1000L))
+
+/** Sign exactly one server challenge. No alias supplied by UI/server, no raw sign API,
+ * no generation, export, enrollment, password fallback or time-window authentication.
+ * Local KeyInfo is a rejection filter; it cannot substitute for trusted server enrollment.
+ */
+@RequiresApi(31)
+internal class KnowledgePresence private constructor(
+    val keyId: String, private val authority: PrivateKey, private val publicKey: ECPublicKey,
+) {
+    private val spent = AtomicBoolean()
+
+    suspend fun sign(
+        activity: Activity,
+        challenge: KnowledgeChallenge,
+        valid: () -> Boolean,
+    ): ByteArray? {
+        if (challenge.keyId != keyId || !spent.compareAndSet(false, true) || !valid()) return null
+        val op = withContext(Dispatchers.IO) {
+            Signature.getInstance("SHA256withECDSA").apply { initSign(authority) }
+        }
+        val grant = challenge.choice == KnowledgeChoice.GRANT
+        val exp = if (grant) "至 " + knowledgeDate(challenge.expiresAt) else "仅撤销本项，不撤回已外发内容"
+        val accepted = withContext(Dispatchers.Main.immediate) {
+            if (!valid() || !ready(activity)) return@withContext false
+            suspendCancellableCoroutine<Boolean> { continuation ->
+                val signal = CancellationSignal()
+                val completed = AtomicBoolean()
+                fun finish(result: Boolean) {
+                    if (completed.compareAndSet(false, true) && continuation.isActive) continuation.resume(result)
+                }
+                continuation.invokeOnCancellation {
+                    completed.set(true)
+                    signal.cancel()
+                }
+                try {
+                    val prompt = BiometricPrompt.Builder(activity)
+                        .setTitle(if (grant) "仅授权本项用途" else "撤销本项用途")
+                        .setSubtitle("系统设置 · 任务尾号 " + challenge.taskId.takeLast(8))
+                        .setDescription(challenge.purpose.explanation + "\n条款 v1 · " + exp)
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                        .setConfirmationRequired(true)
+                        .setNegativeButton("取消", activity.mainExecutor) { _, _ -> finish(false) }
+                        .build()
+                    if (!valid() || !continuation.isActive) finish(false)
+                    else prompt.authenticate(BiometricPrompt.CryptoObject(op), signal, activity.mainExecutor,
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = finish(false)
+                            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                finish(valid() && ready(activity) && result.authenticationType ==
+                                    BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC &&
+                                    result.cryptoObject?.signature === op)
+                            }
+                        })
+                } catch (_: Exception) { signal.cancel(); finish(false) }
+            }
+        }
+        if (!accepted || !valid()) return null
+        currentCoroutineContext().ensureActive()
+        return withContext(Dispatchers.IO) {
+            if (!valid() || !ready(activity) || grant && settingsVersion(activity) != challenge.appVersion)
+                return@withContext null
+            val message = challenge.signingBytes()
+            try {
+                currentCoroutineContext().ensureActive()
+                if (!valid()) return@withContext null
+                op.update(message)
+                val signed = op.sign()
+                val checked = runCatching {
+                    Signature.getInstance("SHA256withECDSA").run {
+                        initVerify(publicKey)
+                        update(message)
+                        verify(signed)
+                    }
+                }.getOrDefault(false)
+                if (checked && valid()) signed else { signed.fill(0); null }
+            } finally { message.fill(0) }
+        }
+    }
+
+    companion object {
+        private const val STORE = "AndroidKeyStore"
+        private const val ALIAS_PREFIX = "mika.knowledge.presence.v1."
+        private val packageNamePattern = Regex("[a-zA-Z0-9][a-zA-Z0-9._+\\-]{0,39}")
+
+        private fun ready(activity: Activity): Boolean {
+            if (activity.isFinishing || activity.isDestroyed || activity.isInMultiWindowMode ||
+                activity.isInPictureInPictureMode) return false
+            if ((activity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != true)
+                return false
+            val lock = activity.getSystemService(KeyguardManager::class.java) ?: return false
+            val biometrics = activity.getSystemService(BiometricManager::class.java) ?: return false
+            return lock.isDeviceSecure && !lock.isDeviceLocked && !lock.isKeyguardLocked &&
+                biometrics.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
+        }
+
+        /** Exactly the same target/version convention as TaskRunCloud. Never ask for a device inventory. */
+        fun settingsVersion(context: Context): String? = runCatching {
+            val pm = context.packageManager
+            val name = GeneralExploreBoundary.SETTINGS
+            val app = pm.getApplicationInfo(name, 0)
+            check(app.enabled && app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
+            check(pm.checkSignatures(name, "android") == PackageManager.SIGNATURE_MATCH)
+            val pkg = pm.getPackageInfo(name, 0)
+            val version = pkg.versionName?.takeIf(packageNamePattern::matches)
+                ?: pkg.longVersionCode.takeIf { it > 0 }?.toString()
+            version?.takeIf { it.any { c -> c in '1'..'9' } }
+        }.getOrNull()
+
+        fun open(activity: Activity, scope: String): KnowledgePresence? = runCatching {
+            check(Build.VERSION.SDK_INT >= 31 && ready(activity) && Regex("[0-9a-f]{64}").matches(scope))
+            val alias = ALIAS_PREFIX + scope
+            val store = KeyStore.getInstance(STORE).apply { load(null) }
+            val privateKey = store.getKey(alias, null) as? PrivateKey ?: return null
+            val publicKey = store.getCertificate(alias)?.publicKey as? ECPublicKey ?: return null
+            check(privateKey.algorithm == KeyProperties.KEY_ALGORITHM_EC)
+            val info = KeyFactory.getInstance(privateKey.algorithm, STORE).getKeySpec(privateKey, KeyInfo::class.java)
+            check(info.keystoreAlias == alias && info.origin == KeyProperties.ORIGIN_GENERATED &&
+                info.keySize == 256 && info.purposes == KeyProperties.PURPOSE_SIGN &&
+                info.digests.singleOrNull() == KeyProperties.DIGEST_SHA256 &&
+                info.securityLevel in setOf(KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT, KeyProperties.SECURITY_LEVEL_STRONGBOX) &&
+                info.isUserAuthenticationRequired && info.isUserAuthenticationRequirementEnforcedBySecureHardware &&
+                info.isInvalidatedByBiometricEnrollment && info.userAuthenticationValidityDurationSeconds == -1 &&
+                info.userAuthenticationType == KeyProperties.AUTH_BIOMETRIC_STRONG)
+            val expected = AlgorithmParameters.getInstance("EC").apply { init(ECGenParameterSpec("secp256r1")) }
+                .getParameterSpec(ECParameterSpec::class.java)
+            val actual = publicKey.params
+            check(actual.curve == expected.curve && actual.generator == expected.generator &&
+                actual.order == expected.order && actual.cofactor == expected.cofactor)
+            val id = MessageDigest.getInstance("SHA-256").digest(publicKey.encoded)
+                .joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 255) }
+            KnowledgePresence(id, privateKey, publicKey)
+        }.getOrNull()
+    }
+}

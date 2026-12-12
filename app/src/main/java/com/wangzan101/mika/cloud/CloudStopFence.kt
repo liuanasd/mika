@@ -4,6 +4,9 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.MessageDigest
@@ -30,6 +33,8 @@ internal class CloudStopFence(
     private var lastClaim: Pair<String, Any>? = null // only to recognize a racing submit response
 
     val ready: Boolean get() = restored && !broken
+    private val changed = MutableStateFlow(0L)
+    val revision = changed.asStateFlow()
 
     /** Consulted at admission, retry and action boundaries; never acquires a disk lock. */
     fun blocks(taskId: String): Boolean = !ready || taskId in stopping
@@ -48,6 +53,7 @@ internal class CloudStopFence(
             }
             true
         }
+        changed.update { it + 1 }
     }
 
     /** Only v1 navigation, not v2 action tickets. A task seal is never recycled for retry. */
@@ -80,7 +86,7 @@ internal class CloudStopFence(
             check(it.executeUpdateDelete() == 1)
         }
         valid
-    }
+    }.also { changed.update { it + 1 } }
 
     /** Bind only a newly observed queued submission to its original in-memory session. */
     fun witness(taskId: String, epoch: Any, awaitingClaim: Boolean): Boolean = !blocks(taskId) && write {
@@ -136,6 +142,36 @@ internal class CloudStopFence(
                 true
             }
             stopping.remove(taskId)
+            changed.update { it + 1 }
+        }
+    }
+
+    /**
+     * Local readback of a committed admission block only. STOP_REQUESTED can also
+     * come from restored cancellation history, so it is not a device action ACK,
+     * proof of cancellation origin, proof of OS quiescence or proof of no effect.
+     */
+    internal data class Readback(val uncertainMovements: Int)
+
+    @Synchronized
+    fun readback(taskId: String): Readback? {
+        val db = database ?: return null
+        if (!ready || taskId in stopping) return null
+        return try {
+            check(db.isOpen && !db.inTransaction())
+            db.rawQuery("""
+                SELECT (SELECT count(*) FROM legacy_navigation AS n
+                         WHERE n.task_hash=f.id_hash AND n.outcome IN ('IN_FLIGHT','UNKNOWN'))
+                  FROM stop_fences AS f WHERE f.id_hash=? AND f.phase='STOP_REQUESTED'
+            """.trimIndent(), arrayOf(digest(taskId))).use {
+                if (it.moveToFirst()) Readback(it.getInt(0)) else null
+            }
+        } catch (_: Exception) {
+            broken = true
+            queued.clear()
+            lastClaim = null
+            storageUnavailable()
+            null
         }
     }
 

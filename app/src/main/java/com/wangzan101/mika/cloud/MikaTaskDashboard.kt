@@ -102,6 +102,18 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     val receipts by app.cloud.receipts.collectAsState()
     val scope = rememberCoroutineScope()
     val device = state.device
+    val review by app.cloud.knowledgeReview.collectAsState()
+    review?.let { key(it) { KnowledgeConsentPanel(app, it) } }
+    // Requesting a review is not consent. Never remember this choice across tasks,
+    // edits, screen recreation or account changes. A plain submit stays a single tap.
+    var askPurposes by remember(device?.id, device?.knowledgeCapability, draft) { mutableStateOf(false) }
+    val consentScope = app.cloud.consentScope
+    val consentChange by app.cloud.consentBook.revision.collectAsState()
+    var consentNotice by remember(consentScope, section) { mutableStateOf<String?>(null) }
+    val consents by produceState<List<KnowledgeConsentBook.Row>?>(emptyList(), section, consentScope, consentChange) {
+        value = if (section == Section.Me && consentScope != null) app.cloud.consentBook.readFor(consentScope)
+            else emptyList()
+    }
     val suggestions by app.recommendedTasks.tasks.collectAsState()
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) { app.recommendedTasks.ensureLoaded(
@@ -135,10 +147,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
         if (device == null) { access = true; return }
         if (!canSend) return
         val sent = draft
+        val showReview = askPurposes
+        askPurposes = false
         pending = true
         scope.launch {
             try {
-                val result = app.cloud.submitIntent(sent, dashboardEntry = true)
+                val result = if (showReview) app.cloud.submitWithDataReview(sent)
+                    else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
                     if (draft == sent) draft = ""
                     notice = "云端已受理。执行进度与最终结果见任务回执。"
@@ -153,6 +168,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     }
     detail?.let { id ->
         val item = receipts.find { it.taskId == id }
+        val revisionOfFence by app.cloud.localStopRevision.collectAsState()
+        val fence by key(consentScope, id) {
+            produceState<CloudStopFence.Readback?>(null, item?.status, revisionOfFence, state.stopStorageUnavailable) {
+                value = if (consentScope == null || item == null || state.stopStorageUnavailable) null
+                    else app.cloud.localStopReadback(id, consentScope)
+            }
+        }
         LaunchedEffect(id) { app.cloud.refreshKnownReceipt(id) }
         var acting by remember(id) { mutableStateOf(false) }
         var info by remember(id) { mutableStateOf<String?>(null) }
@@ -171,6 +193,11 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                         if (item.refreshUnavailable) "（暂时无法刷新）" else "") }
                     receiptSummary(item.publicSummary)?.let { Text(it) }
                     if (item.status == "CANCELLED" && info != CLOUD_CANCEL_RECEIPT) Text(CLOUD_CANCEL_RECEIPT)
+                    if (!state.stopStorageUnavailable) fence?.let {
+                        Text("本机已持久记录禁止重新领用此任务，不代表系统操作已结束。")
+                        if (it.uncertainMovements > 0)
+                            Text("仍有 ${it.uncertainMovements} 项导航结果未确定，请核对实际页面，勿重复执行。")
+                    }
                     if (item.guardEvents.isNotEmpty()) {
                         Text(if (item.guardCount > item.guardEvents.size) "设备安全记录（最近 ${item.guardEvents.size} 条，共 ${item.guardCount} 条）"
                             else "设备安全记录（${item.guardEvents.size} 条）")
@@ -275,6 +302,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                                 }
                             }
                         }
+                        if (Build.VERSION.SDK_INT >= 31 && device?.knowledgeCapability == true &&
+                            state.accountReachable == true && !busy && liveId == null && draft.isNotBlank()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(askPurposes, { askPurposes = it }, enabled = canSend)
+                                Text("执行前查看本次数据用途（可选，默认不授权）", color = Muted, fontSize = 12.sp)
+                            }
+                        }
                         if (draft.codePointCount(0, draft.length) > CloudApi.MAX_INTENT) Text("要求超过 ${CloudApi.MAX_INTENT} 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
                         val message = if (state.stopStorageUnavailable) cloudError("E_STORAGE_UNAVAILABLE") else notice ?: when {
                             liveId != null && liveId == state.fencedTaskId -> cloudError("TASK_FENCED")
@@ -343,6 +377,41 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
             } else {
                 item { Heading("设备与账户") }
                 item { ActionRow(MikaIcons.Phone, "云端接入", "授权、任务额度、权限、进度与更新") { access = true } }
+                if (consentScope != null) {
+                    val decisions = consents.orEmpty().filter {
+                        it.scope == consentScope && it.state != KnowledgeConsentBook.State.REVOKED
+                    }.groupBy { it.task }
+                    if (consents == null) item { Text("无法读取本机数据用途回执。请勿据此认定已撤销。") }
+                    if (decisions.isNotEmpty()) item { Heading("任务数据用途") }
+                    consentNotice?.let { item { Text(it) } }
+                    items(decisions.keys.toList(), key = { "consent:" + it }) { id ->
+                        val status = when {
+                            decisions[id].orEmpty().any { it.state == KnowledgeConsentBook.State.REVOKE_PENDING } -> "撤销待确认"
+                            decisions[id].orEmpty().any { it.state == KnowledgeConsentBook.State.UNCONFIRMED } -> "授权待核对"
+                            else -> "回执与撤销"
+                        }
+                        ActionRow(MikaIcons.Doc, "系统设置 · 任务尾号 " + id.takeLast(8), status) {
+                            // A cached, offline "running" receipt is not proof that the
+                            // phone is still busy and must not mask local withdrawal.
+                            if (pending || busy) {
+                                consentNotice = "请先停止正在执行的任务。"
+                            } else {
+                                consentNotice = null
+                                pending = true
+                                scope.launch {
+                                    try {
+                                        if (!app.cloud.manageKnowledge(id, consentScope))
+                                            consentNotice = "账户、任务或权限状态有变化，请重新核对。"
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        consentNotice = "权限状态无法核对，请勿视为已撤销。"
+                                    } finally { pending = false }
+                                }
+                            }
+                        }
+                    }
+                }
                 item { ActionRow(MikaIcons.Gear, "Mika 设置", "现有设置与偏好") { onSettings() } }
                 item { ActionRow(MikaIcons.Apps, "更多功能", "会话、计划、记忆与工具") { onMore() } }
             }
