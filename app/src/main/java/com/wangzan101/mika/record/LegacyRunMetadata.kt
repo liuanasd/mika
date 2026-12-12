@@ -74,7 +74,7 @@ internal class LegacyRunMetadata private constructor(
             val usage = metrics?.let { source ->
                 metricsEntry(source)?.takeIf { it.first == id }?.second ?: return null
             }
-            // Relay summarizeRun only needs place.kind/name. Do not copy the original
+            // Relay accepts only this exact Settings marker or "". Do not copy the original
             // event or infer its package from arbitrary model text or nested tool JSON.
             val marker = if (events.any(::isSettingsObservation)) settingsMarker else ""
             return LegacyRunMetadata(summary, marker, usage)

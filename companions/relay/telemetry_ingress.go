@@ -15,10 +15,12 @@ const (
 	runWaitingSlots      = 1
 	feedbackActiveSlots  = 2
 	feedbackWaitingSlots = 2
-	runUploadBodyMax     = 4 << 20
-	feedbackBodyMax      = 64 << 10
-	telemetryWait        = 350 * time.Millisecond
-	telemetryReadBudget  = 60 * time.Second
+	// The complete LegacyRunMetadata projection is under 2 KiB. This limit
+	// includes the JSON envelope and escaped marker, not Android's local files.
+	runUploadBodyMax    = 8 << 10
+	feedbackBodyMax     = 64 << 10
+	telemetryWait       = 350 * time.Millisecond
+	telemetryReadBudget = 60 * time.Second
 )
 
 type telemetryLane struct {
@@ -85,12 +87,14 @@ func telemetryJSONError(w http.ResponseWriter, err error) {
 
 var errInvalidRunJSON = errors.New("invalid run upload JSON")
 
-// Stream the envelope by top-level field. No decoder-wide copy of the complete
-// object in addition to run/events/metrics. A single field still costs up to
-// the existing per-request limit; arbitrary field order remains supported.
+// Mirror Android LegacyRunMetadata. No raw JSON, arbitrary text, package name,
+// or substring-matched event may reach the diagnostic archive. Task-bound
+// feedback is a separate contract and cannot be submitted through this shape.
 type storedRunFields struct {
-	id, run, events, metrics string
+	id, run, events, metrics, pkg, outcome string
 }
+
+const runSettingsMarker = `{"type":"observed_metadata","place":{"kind":"app","name":"` + settingsPkg + `"}}`
 
 func decodeRunFields(w http.ResponseWriter, r *http.Request) (storedRunFields, bool) {
 	var out storedRunFields
@@ -99,6 +103,7 @@ func decodeRunFields(w http.ResponseWriter, r *http.Request) (storedRunFields, b
 		return out, false
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, runUploadBodyMax))
+	dec.UseNumber()
 	if err := readRunFields(dec, &out); err != nil {
 		telemetryJSONError(w, err)
 		return storedRunFields{}, false
@@ -106,7 +111,9 @@ func decodeRunFields(w http.ResponseWriter, r *http.Request) (storedRunFields, b
 	return out, true
 }
 
-func readRunFields(dec *json.Decoder, out *storedRunFields) error {
+// Read exactly one object. Struct decoding alone would also accept case
+// aliases and overwritten duplicate members (including escaped spellings).
+func readRunObject(dec *json.Decoder, field func(string) error) error {
 	token, err := dec.Token()
 	if err != nil {
 		return err
@@ -114,39 +121,19 @@ func readRunFields(dec *json.Decoder, out *storedRunFields) error {
 	if token != json.Delim('{') {
 		return errInvalidRunJSON
 	}
+	seen := map[string]bool{}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
 			return err
 		}
 		name, ok := key.(string)
-		if !ok {
+		if !ok || seen[name] {
 			return errInvalidRunJSON
 		}
-		switch {
-		case strings.EqualFold(name, "run_id"):
-			if err := dec.Decode(&out.id); err != nil {
-				return err
-			}
-		case strings.EqualFold(name, "events"):
-			if err := dec.Decode(&out.events); err != nil {
-				return err
-			}
-			out.events = scrubUpload(out.events)
-		case strings.EqualFold(name, "run"), strings.EqualFold(name, "metrics"):
-			var raw json.RawMessage
-			if err := dec.Decode(&raw); err != nil {
-				return err
-			}
-			if strings.EqualFold(name, "run") {
-				out.run = scrubUpload(string(raw))
-			} else if string(raw) == "null" {
-				out.metrics = ""
-			} else {
-				out.metrics = scrubUpload(string(raw))
-			}
-		default:
-			return errInvalidRunJSON
+		seen[name] = true
+		if err := field(name); err != nil {
+			return err
 		}
 	}
 	token, err = dec.Token()
@@ -156,12 +143,141 @@ func readRunFields(dec *json.Decoder, out *storedRunFields) error {
 	if token != json.Delim('}') {
 		return errInvalidRunJSON
 	}
-	_, err = dec.Token()
-	if err == io.EOF {
+	return nil
+}
+
+func readRunFields(dec *json.Decoder, out *storedRunFields) error {
+	var summary, metrics map[string]any
+	gotEvents := false
+	err := readRunObject(dec, func(name string) error {
+		switch name {
+		case "run", "metrics":
+			fields, err := readRunMetadata(dec, name == "metrics")
+			if err != nil {
+				return err
+			}
+			if name == "run" {
+				summary = fields
+			} else {
+				metrics = fields
+			}
+		case "run_id", "events":
+			v, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			s, ok := v.(string)
+			if !ok {
+				return errInvalidRunJSON
+			}
+			if name == "run_id" {
+				if !runIDPattern.MatchString(s) {
+					return errInvalidRunJSON
+				}
+				out.id = s
+			} else {
+				gotEvents = true
+				if s == runSettingsMarker {
+					out.pkg, out.events = settingsPkg, runSettingsMarker
+				} else if s != "" {
+					return errInvalidRunJSON
+				}
+			}
+		default:
+			return errInvalidRunJSON
+		}
 		return nil
-	}
+	})
 	if err != nil {
 		return err
 	}
-	return errInvalidRunJSON
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errInvalidRunJSON
+	}
+	start, hasStart := summary["startedAtMs"].(int64)
+	end, hasEnd := summary["endedAtMs"].(int64)
+	if out.id == "" || !gotEvents || summary["id"] != out.id || !hasStart || !hasEnd || end < start ||
+		(metrics != nil && metrics["runId"] != out.id) {
+		return errInvalidRunJSON
+	}
+	// Persist a new encoding of checked scalars only. Never persist input bytes.
+	b, err := json.Marshal(summary)
+	if err != nil {
+		return err
+	}
+	out.run = string(b)
+	out.outcome, _ = summary["outcome"].(string)
+	if metrics != nil {
+		b, err = json.Marshal(metrics)
+		if err != nil {
+			return err
+		}
+		out.metrics = string(b)
+	}
+	return nil
+}
+
+func readRunMetadata(dec *json.Decoder, metrics bool) (map[string]any, error) {
+	fields := map[string]any{}
+	err := readRunObject(dec, func(key string) error {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch v := t.(type) {
+		case string:
+			if !allowedRunString(key, v, metrics) {
+				return errInvalidRunJSON
+			}
+			fields[key] = v
+		case json.Number:
+			n, err := v.Int64()
+			if err != nil || n < 0 || n > runNumberLimit(key, metrics) {
+				return errInvalidRunJSON
+			}
+			fields[key] = n
+		default:
+			return errInvalidRunJSON
+		}
+		return nil
+	})
+	return fields, err
+}
+
+func allowedRunString(key, v string, metrics bool) bool {
+	if metrics {
+		return key == "runId" && runIDPattern.MatchString(v)
+	}
+	switch key {
+	case "id":
+		return runIDPattern.MatchString(v)
+	case "outcome":
+		return v == "succeeded" || v == "unverified" || v == "failed" || v == "cancelled" || v == "error"
+	case "judged":
+		return v == "done" || v == "partial" || v == "not_possible" || v == "unknown"
+	}
+	return false
+}
+
+func runNumberLimit(key string, metrics bool) int64 {
+	const countMax = 1<<31 - 1
+	switch key {
+	case "startedAtMs", "endedAtMs":
+		if !metrics {
+			return 9_999_999_999_999
+		}
+	case "steps", "inputTokens", "outputTokens", "cachedTokens":
+		return countMax
+	case "totalMs", "firstFeedbackMs", "modelCalls", "lightCalls", "callsWithoutUsage",
+		"allCalls", "allHttpCalls", "allInputTokens", "allOutputTokens", "modelMs",
+		"retryWaitMs", "observeMs", "actMs", "uiWaitMs", "settleMs", "typeMs", "paceMs",
+		"readMs", "shotMs", "ocrMs", "gestureMs", "observeCalls", "actCalls":
+		if metrics {
+			return countMax
+		}
+	}
+	return -1
 }

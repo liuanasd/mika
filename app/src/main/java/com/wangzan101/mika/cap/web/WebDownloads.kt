@@ -14,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,7 +36,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *   至多 80 字、按字节截短(保留扩展名),空名用 download,重名加「 (2)」。名字是网页给的,交给模型时标明是网页数据。
  * - 落盘经 [gate]:在 downloads/ 里新建(从不覆盖已有的名字),按句柄核实后在同一个句柄上写;失败只删这个文件本身。
  *   downloads/ 被换成链接(沙箱里的命令做得到)时拒绝,标 unsafe_path。
- * - 请求带上该网址的 Cookie(每次跳转都按跳转后的地址取)、UA 与来源页;只取 http/https。
+ * - 请求带上该网址的 Cookie(每次跳转都按跳转后的地址取)、UA;只取 http/https。
+ *   Referer 最多为同源 HTTPS 根地址。任一跳跨源或降级后，余下整条链不再携带。
  *   每一跳都过 [addressRefusal](与 web_navigate 同一条规则,另外不许本机与局域网),跳到不许的地址标 blocked_redirect;
  *   域名解析到内网也拒绝([dns])。
  * - 单文件上限 [maxBytes],超出中止、删掉半截文件、标 too_large;blob:/data: 的内容上限 [maxBlobBytes]。
@@ -74,6 +76,21 @@ class WebDownloads(
     private var files = 0
     private var totalBytes = 0L
 
+    // Keep only an HTTPS origin, never a URL with credentials, path, query or fragment.
+    private class DownloadOrigin(private val origin: HttpUrl) {
+        fun accepts(target: HttpUrl): Boolean = target.isHttps &&
+            target.host == origin.host && target.port == origin.port &&
+            target.username.isEmpty() && target.password.isEmpty()
+
+        fun header(): String = origin.toString()
+    }
+
+    private fun sourceOrigin(raw: String?): DownloadOrigin? {
+        val page = raw?.toHttpUrlOrNull() ?: return null
+        if (!page.isHttps || page.username.isNotEmpty() || page.password.isNotEmpty()) return null
+        return DownloadOrigin(HttpUrl.Builder().scheme("https").host(page.host).port(page.port).build())
+    }
+
     private val client = http.newBuilder()
         // 跳转自己一跳一跳走,每一跳都查地址
         .followRedirects(false)
@@ -83,7 +100,12 @@ class WebDownloads(
         .addNetworkInterceptor { chain ->
             val req = chain.request()
             val c = cookies(req.url.toString())
-            chain.proceed(if (c.isNullOrEmpty()) req else req.newBuilder().header("Cookie", c).build())
+            // Recheck the actual transport destination, including network retries.
+            val next = req.newBuilder().removeHeader("Referer").removeHeader("Cookie")
+            if (!c.isNullOrEmpty()) next.header("Cookie", c)
+            val source = req.tag(DownloadOrigin::class.java)
+            if (source != null && source.accepts(req.url)) next.header("Referer", source.header())
+            chain.proceed(next.build())
         }
         .build()
 
@@ -126,11 +148,12 @@ class WebDownloads(
             return failed(name, mime, "not_a_web_address")
         }
         if (addressRefusal(url) != null) return failed(name, mime, BLOCKED_ADDRESS)
+        val origin = sourceOrigin(referer)
         val entry = reserve(name, mime)
         if (entry.status == FAILED) return entry.file
         scope.launch {
             val unreached = try {
-                tree.shared { fetch(url, ua, referer, entry) }
+                tree.shared { fetch(url, ua, origin, entry) }
             } catch (e: CancellationException) {
                 fail(entry, "cancelled")
                 throw e
@@ -245,14 +268,17 @@ class WebDownloads(
      * 一跳一跳地取:每一跳先查地址;整个下载(含跳转与读正文)不超过 [timeoutMs]。
      * 连不上(还没写进任何字节)时不记失败,返回原因交给调用方换路;其余情况自己记完,返回 null。
      */
-    private fun fetch(url: String, ua: String, referer: String?, entry: Entry): String? {
+    private fun fetch(url: String, ua: String, origin: DownloadOrigin?, entry: Entry): String? {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000
         var current = url.toHttpUrlOrNull() ?: return fail(entry, "not_a_web_address").let { null }
+        var source = origin
         var hops = 0
         while (true) {
             val left = (deadline - System.nanoTime()) / 1_000_000
             if (left <= 0) return fail(entry, TIMED_OUT).let { null }
-            val req = Request.Builder().url(current).header("User-Agent", ua).apply { referer?.let { header("Referer", it) } }.build()
+            source = source?.takeIf { it.accepts(current) }
+            val req = Request.Builder().url(current).header("User-Agent", ua)
+                .tag(DownloadOrigin::class.java, source).build()
             val call = client.newCall(req)
             call.timeout().timeout(left, TimeUnit.MILLISECONDS)
             val resp = try {
@@ -268,6 +294,8 @@ class WebDownloads(
                     val next = resp.header("Location")?.let { resp.request.url.resolve(it) } ?: return fail(entry, "http_${resp.code}").let { null }
                     if (++hops > MAX_REDIRECTS) return fail(entry, "too_many_redirects").let { null }
                     if (addressRefusal(next.toString()) != null) return fail(entry, BLOCKED_REDIRECT).let { null }
+                    // A redirect can narrow, never widen, what the next host receives.
+                    if (resp.header("Referrer-Policy") != null || source?.accepts(resp.request.url) != true) source = null
                     current = next
                     continue
                 }

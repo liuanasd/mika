@@ -320,12 +320,19 @@ button{background:var(--accent);color:#0f172a;border:0;border-radius:6px;padding
 const BASE = location.pathname.replace(/\\/$/, '');
 const TOKEN = new URLSearchParams(location.search).get('token') || '';
 const q = TOKEN ? '?token=' + encodeURIComponent(TOKEN) : '';
+// Only fixed element names/classes. Neither API nor stored telemetry is markup.
+function element(tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (value != null) node.textContent = String(value);
+  return node;
+}
 async function refresh(){
   const [runs, sum] = await Promise.all([
     fetch(BASE + '/api/runs' + q).then(r=>r.json()),
     fetch(BASE + '/api/summary' + q).then(r=>r.json())
   ]);
-  document.getElementById('kpis').innerHTML = [
+  const cards = [
     ['进行中任务', sum.activeRuns],
     ['疑似冻结(>60s)', sum.frozenRuns],
     ['均入 Token/步', sum.avgInputTokensPerStep],
@@ -333,22 +340,32 @@ async function refresh(){
     ['24h 成功率', (sum.successRate*100).toFixed(1)+'%'],
     ['自愈 / Shizuku重连', sum.totalSelfHeals + ' / ' + sum.totalShizukuReconnects],
     ['监控进程内存', sum.rssMiB + ' MiB']
-  ].map(([k,v])=>`<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
-  document.getElementById('rows').innerHTML = runs.map(r=>{
-    const frz = r.suspectedFrozen;
-    const badge = frz ? '<span class="badge b-frz">疑似冻结/被杀</span>' :
-      r.status==='running' ? '<span class="badge b-run">运行中</span>' :
-      r.error_kind ? '<span class="badge b-err">异常</span>' : '<span class="badge b-ok">完成</span>';
-    return `<tr class="${frz?'frozen':''}">
-      <td>${badge}</td><td>${r.run_id}</td><td>${(r.goal||'').replace(/</g,'&lt;')}</td>
-      <td>${r.app_package||r.site_domain||'-'}</td><td>${r.step}</td>
-      <td>${r.input_tokens}/${r.output_tokens}/${r.cached_tokens}</td><td>${r.avgInputTokensPerStep}</td>
-      <td>${r.model_ms}/${r.observe_ms}/${r.act_ms}/${r.read_ms+r.shot_ms}ms</td>
-      <td>${r.screen_switch_state||'-'} / ${r.self_heal_count} / ${r.shizuku_reconnects}</td>
-      <td>${r.error_kind||r.outcome||'-'}</td><td>${r.ageSec}s</td></tr>`;
-  }).join('');
+  ].map(([key,value])=>{
+    const card = element('div', 'card');
+    card.append(element('div', 'k', key), element('div', 'v', value));
+    return card;
+  });
+  const rows = runs.map(r=>{
+    const frz = r.suspectedFrozen === true;
+    const [style, label] = frz ? ['b-frz', '疑似冻结/被杀'] :
+      r.status === 'running' ? ['b-run', '运行中'] :
+      r.error_kind ? ['b-err', '异常'] : ['b-ok', '完成'];
+    const row = element('tr', frz ? 'frozen' : '');
+    row.insertCell().append(element('span', 'badge ' + style, label));
+    const values = [
+      r.run_id, r.goal || '', r.app_package || r.site_domain || '-', r.step,
+      `${r.input_tokens}/${r.output_tokens}/${r.cached_tokens}`, r.avgInputTokensPerStep,
+      `${r.model_ms}/${r.observe_ms}/${r.act_ms}/${r.read_ms+r.shot_ms}ms`,
+      `${r.screen_switch_state||'-'} / ${r.self_heal_count} / ${r.shizuku_reconnects}`,
+      r.error_kind || r.outcome || '-', `${r.ageSec}s`
+    ];
+    for (const value of values) row.insertCell().textContent = String(value);
+    return row;
+  });
+  document.getElementById('kpis').replaceChildren(...cards);
+  document.getElementById('rows').replaceChildren(...rows);
 }
-function exportReport(){ window.open(BASE + '/api/export' + q, '_blank'); }
+function exportReport(){ window.open(BASE + '/api/export' + q, '_blank', 'noopener,noreferrer'); }
 const es = new EventSource(BASE + '/api/stream' + q);
 es.onopen = ()=>{ document.getElementById('status').textContent='SSE 实时流已连接'; document.getElementById('sseDot').style.background='#22c55e'; };
 es.onerror = ()=>{ document.getElementById('status').textContent='SSE 重连中...'; document.getElementById('sseDot').style.background='#f59e0b'; };
@@ -505,6 +522,8 @@ class MonitorServer:
             f"HTTP/1.1 {code} {reason}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
+            f"Referrer-Policy: no-referrer\r\n"
+            f"X-Content-Type-Options: nosniff\r\n"
             f"Cache-Control: no-store\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("latin1")

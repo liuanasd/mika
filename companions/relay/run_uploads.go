@@ -2,13 +2,12 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"regexp"
 )
 
-// 手机本地运行记录上传。以 (device_id, run_id) 为幂等键，重复上传只存一次。
-// 本地记录没有云端工作流编号，单独存一类 local_run，并记录出现最多的应用包名。
+// 手机本地运行摘要以 (device_id, run_id) 为幂等键。只存端云双重白名单的
+// 诊断字段；事件只能为空或固定的设置页标记，绝不从任意文本推断包名。
 // 本地记录不含服务端签发的任务归属、学习授权或结单证据，仅作存档，不据此生成工作流候选。
 
 const runUploadSchema = `
@@ -23,29 +22,44 @@ CREATE TABLE IF NOT EXISTS control_run_uploads (
 );
 `
 
-var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+var runIDPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}-[a-z0-9]{6}$`)
 
 func (c *controlPlane) uploadRun(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
+	if !hasControlDeviceBindingHeaders(r, identity) {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
 	input, ok := decodeRunFields(w, r)
 	if !ok {
 		return
 	}
-	if !runIDPattern.MatchString(input.id) || input.run == "" {
-		controlError(w, http.StatusBadRequest, "INVALID_RUN_UPLOAD")
-		return
-	}
-	pkg, outcome := summarizeRun(input.run, input.events)
+	// Recheck the device after waiting for the body, in the same transaction
+	// as the insert. Only an exact duplicate key is allowed to be a no-op.
 	ctx := r.Context()
-	_, err := c.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO control_run_uploads
-		(device_id,run_id,package_name,outcome,run_json,events,metrics,stored_at) VALUES(?,?,?,?,?,?,?,?)`,
-		identity.id, input.id, pkg, outcome, input.run, input.events, input.metrics, c.now().Unix())
+	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
+		controlStorageError(w)
 		return
 	}
-	var stored int
-	_ = c.store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM control_run_uploads WHERE device_id=? AND run_id=?", identity.id, input.id).Scan(&stored)
-	writeJSON(w, http.StatusOK, map[string]any{"run_id": input.id, "stored": stored == 1})
+	defer tx.Rollback()
+	bound, err := liveControlDeviceBinding(ctx, tx, r, identity)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	if !bound {
+		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
+		return
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO control_run_uploads
+		(device_id,run_id,package_name,outcome,run_json,events,metrics,stored_at,worker_status)
+		VALUES(?,?,?,?,?,?,?,?,'ineligible') ON CONFLICT(device_id,run_id) DO NOTHING`,
+		identity.id, input.id, input.pkg, input.outcome, input.run, input.events, input.metrics, c.now().Unix())
+	if err != nil || tx.Commit() != nil {
+		controlStorageError(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"run_id": input.id, "stored": true})
 }
 
 var (
@@ -55,7 +69,8 @@ var (
 	uploadSecret = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]{16,}|Bearer\s+[A-Za-z0-9._~+/=\-]{8,}|AIza[0-9A-Za-z_\-]{30,}|gh[pousr]_[A-Za-z0-9]{20,})`)
 )
 
-// scrubUpload 在云端再做一遍脱敏：密钥、令牌、手机号、邮箱、身份证号。
+// Extra rejection heuristic for other text channels. Never use pattern
+// matching as the admission or persistence policy for a diagnostic upload.
 func scrubUpload(s string) string {
 	if uploadSecret.MatchString(s) {
 		s = uploadSecret.ReplaceAllString(s, "[已脱敏]")
@@ -70,33 +85,6 @@ func scrubUpload(s string) string {
 		s = uploadPhone.ReplaceAllString(s, "${1}[手机号已脱敏]${3}")
 	}
 	return s
-}
-
-var packageInEvents = regexp.MustCompile(`"place"\s*:\s*\{\s*"kind"\s*:\s*"app"\s*,\s*"name"\s*:\s*"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)"`)
-
-func summarizeRun(runText, events string) (string, string) {
-	var summary struct {
-		Outcome string `json:"outcome"`
-	}
-	_ = json.Unmarshal([]byte(runText), &summary)
-	counts := map[string]int{}
-	best, bestN := "", 0
-	for {
-		idx := packageInEvents.FindStringSubmatchIndex(events)
-		if idx == nil {
-			break
-		}
-		name := events[idx[2]:idx[3]]
-		events = events[idx[1]:]
-		if name == "com.wangzan101.mika" {
-			continue
-		}
-		counts[name]++
-		if counts[name] > bestN {
-			best, bestN = name, counts[name]
-		}
-	}
-	return best, summary.Outcome
 }
 
 // distillUpload consumes at most one legacy local_run per worker tick. The

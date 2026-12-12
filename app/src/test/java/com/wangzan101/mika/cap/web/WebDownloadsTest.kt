@@ -19,6 +19,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -66,7 +67,7 @@ class WebDownloadsTest {
     }
 
     @Test
-    fun downloadLandsInWorkspaceWithCookiesUaAndReferer() {
+    fun downloadLandsInWorkspaceWithCookiesUaButNoCrossOriginReferer() {
         server.enqueue(MockResponse().setBody("hello pdf").setHeader("Content-Type", "application/pdf"))
         val d = downloads()
         val url = server.url("/files/report.pdf").toString()
@@ -80,7 +81,7 @@ class WebDownloadsTest {
         val req = server.takeRequest(1, TimeUnit.SECONDS)!!
         assertEquals("sid=abc", req.getHeader("Cookie"))
         assertEquals("TestUA/1", req.getHeader("User-Agent"))
-        assertEquals("https://shop.example.com/page", req.getHeader("Referer"))
+        assertNull(req.getHeader("Referer"))
     }
 
     @Test

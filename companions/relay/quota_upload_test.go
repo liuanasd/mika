@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -73,12 +72,12 @@ func TestClosedRegistrationInviteTopupAndRunUpload(t *testing.T) {
 	call(post, "/api/v1/auth/topup", token, fp, map[string]any{"invite_code": invite}, 409)
 	call(http.MethodGet, "/api/v1/auth/device", token, fp, nil, 200)
 
-	events := strings.Join([]string{
-		`{"type":"observed","place":{"kind":"app","name":"com.hpbr.bosszhipin"},"text":"联系 13812345678 或 a.b@example.com"}`,
-		`{"type":"observed","place":{"kind":"app","name":"com.hpbr.bosszhipin"}}`,
-		`{"type":"task_ended","outcome":"failed"}`,
-	}, "\n")
-	upload := map[string]any{"run_id": "20261211-122034-ptmn5j", "run": map[string]any{"id": "20261211-122034-ptmn5j", "outcome": "failed", "steps": 49}, "events": events}
+	// Only the closed LegacyRunMetadata projection is eligible for archival.
+	const runID = "20261211-122034-ptmn5j"
+	const events = `{"type":"observed_metadata","place":{"kind":"app","name":"com.android.settings"}}`
+	upload := map[string]any{"run_id": runID, "run": map[string]any{
+		"id": runID, "startedAtMs": 1, "endedAtMs": 2, "outcome": "failed", "steps": 49,
+	}, "events": events}
 	call(post, "/api/v1/telemetry/runs", token, fp, upload, 200)
 	call(post, "/api/v1/telemetry/runs", token, fp, upload, 200)
 	var n int
@@ -89,11 +88,8 @@ func TestClosedRegistrationInviteTopupAndRunUpload(t *testing.T) {
 	if err := db.db.QueryRow("SELECT package_name,events FROM control_run_uploads").Scan(&pkg, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if pkg != "com.hpbr.bosszhipin" {
-		t.Fatalf("package %q", pkg)
-	}
-	if strings.Contains(stored, "13812345678") || strings.Contains(stored, "a.b@example.com") {
-		t.Fatalf("personal data not scrubbed: %s", stored)
+	if pkg != "com.android.settings" || stored != events {
+		t.Fatal("only the Settings marker may be archived")
 	}
 	if _, err := g.control.distillUpload(context.Background()); err != nil {
 		t.Fatal(err)

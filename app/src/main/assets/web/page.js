@@ -1069,7 +1069,11 @@
       return true;
     }
     dropBlobLater(token);
-    var request = web ? I.fetch(u, { redirect: 'error', credentials: 'same-origin' }) : I.fetch(u);
+    // TLS fallback must not reintroduce the page URL through browser defaults.
+    var request = web ? I.fetch(u, {
+      redirect: 'error', credentials: 'same-origin', mode: 'same-origin',
+      referrer: '', referrerPolicy: 'no-referrer'
+    }) : I.fetch(u);
     request.then(function (r) {
       if (web && !r.ok) throw r.status;
       return r.blob();

@@ -108,7 +108,7 @@ class RunUploader private constructor(private val filesDir: File) {
 
     companion object {
         private const val TAG = "RunUploader"
-        private const val MAX_FILE_BYTES = 4L * 1024 * 1024 // Relay runUploadBodyMax
+        private const val MAX_FILE_BYTES = 4L * 1024 * 1024 // Local legacy files only. The wire projection is much smaller.
         @Volatile private var instance: RunUploader? = null
         fun shared(context: Context): RunUploader = instance ?: synchronized(this) {
             instance ?: RunUploader(context.applicationContext.filesDir).also { instance = it }
