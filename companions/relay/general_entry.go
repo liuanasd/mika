@@ -159,7 +159,7 @@ func (h *generalEntryUse) record(ctx context.Context, tx *sql.Tx, in stepInput) 
 }
 func withGeneralEntry(ctx context.Context, tx *sql.Tx, c workflowContract, input stepInput, tenant, prior string) (string, *generalEntryUse, error) {
 	pkg := c.Pre.TargetPackage
-	if c.ID != generalID || !validTenantID(tenant) || !generalKeySyntax.MatchString(c.TaskKey) || !scopeAllowed(c, pkg) {
+	if c.ID != generalID || !validTenantID(tenant) || !generalKeySyntax.MatchString(c.TaskKey) || !scopeAllowed(c, pkg) || !knowledgeVersion(input.AppVersion) {
 		return prior, nil, nil
 	}
 	var id, hint, anchor, routes string
@@ -173,8 +173,8 @@ func withGeneralEntry(ctx context.Context, tx *sql.Tx, c workflowContract, input
     WHERE d.task_id=? AND d.entry_anchor=? AND d.tenant_id=? AND d.task_key=? AND d.app_package=?
     AND t.step_count=1 AND t.status='RUNNING' AND (SELECT s.step_id FROM control_steps s WHERE s.task_id=t.id ORDER BY s.rowid LIMIT 1)=?
     AND p.page_anchor=json_extract(g.trajectory_json,'$.verified_result_anchor')
-    AND g.status='active' AND g.approved_at IS NOT NULL AND `+generalHintSourceOK+` ORDER BY g.version DESC,g.id LIMIT 1`,
-		input.TaskID, generalDashboardAnchor, tenant, c.TaskKey, pkg, input.StepID, input.TaskID).Scan(&id, &hint, &anchor, &routes)
+    AND g.status='active' AND g.approved_at IS NOT NULL AND `+generalHintSourceOK+` AND `+knowledgeRead("golden_trajectories")+` ORDER BY g.version DESC,g.id LIMIT 1`,
+		input.TaskID, generalDashboardAnchor, tenant, c.TaskKey, pkg, input.StepID, input.TaskID, input.TaskID, input.AppVersion).Scan(&id, &hint, &anchor, &routes)
 	if errors.Is(e, sql.ErrNoRows) {
 		return prior, nil, nil
 	}

@@ -297,17 +297,17 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 	if scope.app == "" || scope.anchor == "" {
 		return "", nil
 	}
+	if !validTenantID(tenantID) || !knowledgeVersion(input.AppVersion) || !safeResource(scope.anchor, scope.app) {
+		return assembleAdvice(scope, nil), nil
+	}
 	if c.ID == generalID {
-		if !validTenantID(tenantID) || !generalKeySyntax.MatchString(c.TaskKey) || !safeResource(scope.anchor, scope.app) {
+		if !generalKeySyntax.MatchString(c.TaskKey) {
 			return "", nil
 		}
 		return generalScopeAdvice(ctx, q, c, scope, tenantID, input)
 	}
-	if tenantID == "" {
-		tenantID = "default"
-	}
-	args := []any{c.ID, scope.app, scope.anchor, tenantID}
-	tenantClause := `tenant_id IN ('global', ?)`
+	args := []any{c.ID, scope.app, scope.anchor, tenantID, input.TaskID, input.AppVersion}
+	tenantClause := `tenant_id=?`
 	statusFilter := `status='active'`
 	if useCanary {
 		statusFilter = `status IN ('active','canary')`
@@ -316,7 +316,7 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 	// when the task carries an explicit canary mark; otherwise active alone.
 	rows, err := q.QueryContext(ctx, `WITH choices AS (SELECT error_code,action_policy,hint_text,version,
  ROW_NUMBER() OVER (PARTITION BY error_code ORDER BY version DESC) AS rn FROM error_taxonomy
- WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND `+tenantClause+` AND approved_at IS NOT NULL)
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND `+tenantClause+` AND approved_at IS NOT NULL AND `+knowledgeRead("error_taxonomy")+`)
  SELECT error_code,action_policy,hint_text FROM choices WHERE rn=1
  ORDER BY CASE action_policy WHEN 'stop_report' THEN 0 WHEN 'block_negative' THEN 1 WHEN 'fallback_slow' THEN 2 ELSE 3 END,version DESC,error_code LIMIT 3`, args...)
 	if err != nil {
@@ -329,7 +329,7 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 			rows.Close()
 			return "", err
 		}
-		if safeCode(k) && reviewedHint(v) {
+		if safeCode(k) && reviewedHint(v) && scrubUpload(v) == v {
 			// Rank 1 = 避坑. stop_report/block_negative still sort earlier inside
 			// the band via a higher priority so safety policy stays first among 避坑.
 			pri := 0
@@ -346,7 +346,7 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 	}
 	rows, err = q.QueryContext(ctx, `WITH choices AS (SELECT exception_type,recovery_action,recovery_hint,priority,version,
  ROW_NUMBER() OVER (PARTITION BY exception_type ORDER BY version DESC) AS rn FROM exception_playbooks
- WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND `+tenantClause+` AND approved_at IS NOT NULL)
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND `+tenantClause+` AND approved_at IS NOT NULL AND `+knowledgeRead("exception_playbooks")+`)
  SELECT exception_type,recovery_action,recovery_hint,priority FROM choices WHERE rn=1
  ORDER BY CASE WHEN recovery_action IN ('need_human','abort') THEN 0 ELSE 1 END,priority DESC,version DESC,exception_type LIMIT 5`, args...)
 	if err != nil {
@@ -359,7 +359,7 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 		if err = rows.Scan(&k, &a, &v, &pri); err != nil {
 			return "", err
 		}
-		if !reviewedHint(v) {
+		if !reviewedHint(v) || scrubUpload(v) != v {
 			continue
 		}
 		// Rank 0 = 异常. Every exception outranks every 避坑 and golden.
@@ -395,8 +395,8 @@ func scopedAdviceFor(ctx context.Context, q hintQuerier, c workflowContract, inp
 // trajectory_json is never injected wholesale. completion_specs is deliberately
 // not read here: it is a suggestion-only archive and never influences execution.
 func goldenAdvice(ctx context.Context, q hintQuerier, args []any, statusFilter string) ([]hintLine, error) {
-	rows, err := q.QueryContext(ctx, `SELECT trajectory_json FROM golden_trajectories
- WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND tenant_id IN ('global', ?) AND approved_at IS NOT NULL
+	rows, err := q.QueryContext(ctx, `SELECT trajectory_json FROM golden_trajectories g
+ WHERE workflow_id=? AND app_package=? AND page_anchor=? AND `+statusFilter+` AND tenant_id=? AND approved_at IS NOT NULL AND `+knowledgeRead("golden_trajectories")+`
  ORDER BY version DESC,id LIMIT 1`, args...)
 	if err != nil {
 		return nil, err
@@ -412,7 +412,7 @@ func goldenAdvice(ctx context.Context, q hintQuerier, args []any, statusFilter s
 			Hint      string   `json:"hint"`
 			AnchorIDs []string `json:"anchor_ids"`
 		}
-		if json.Unmarshal([]byte(raw), &body) != nil || !reviewedHint(body.Hint) {
+		if json.Unmarshal([]byte(raw), &body) != nil || !reviewedHint(body.Hint) || scrubUpload(body.Hint) != body.Hint {
 			continue
 		}
 		text := "已审核成功路径参考（不改变门禁）：" + body.Hint
@@ -495,12 +495,12 @@ func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, 
 	} else {
 		args = append(args, scope.anchor)
 	}
-	args = append(args, input.TaskID)
+	args = append(args, input.TaskID, input.TaskID, input.AppVersion)
 	var hints []hintLine
 	rows, e := q.QueryContext(ctx, `SELECT p.id,json_extract(p.payload,'$.hint') FROM control_candidates p
          WHERE p.workflow_id=? AND p.tenant_id=? AND p.task_key=? AND p.app_package=? AND p.`+pageClause+`
          AND p.kind='general_avoidance' AND p.status='active' AND p.approved_at IS NOT NULL
-         AND `+generalHintSourceOK+` ORDER BY p.approved_at DESC,p.id LIMIT 3`, args...)
+         AND `+generalHintSourceOK+` AND `+knowledgeRead("control_candidates")+` ORDER BY p.approved_at DESC,p.id LIMIT 3`, args...)
 	if e != nil {
 		return "", e
 	}
@@ -522,7 +522,7 @@ func generalScopeAdvice(ctx context.Context, q hintQuerier, c workflowContract, 
 	rows, e = q.QueryContext(ctx, `SELECT g.id,json_extract(g.trajectory_json,'$.hint') FROM golden_trajectories g`+generalGoldenSourceJoin+`
          WHERE g.workflow_id=? AND g.tenant_id=? AND g.task_key=? AND g.app_package=? AND g.`+pageClause+`
          AND p.page_anchor=g.page_anchor AND g.status='active' AND g.approved_at IS NOT NULL
-         AND `+generalHintSourceOK+` ORDER BY g.version DESC,g.id LIMIT 1`, args...)
+         AND `+generalHintSourceOK+` AND `+knowledgeRead("golden_trajectories")+` ORDER BY g.version DESC,g.id LIMIT 1`, args...)
 	if e != nil {
 		return "", e
 	}

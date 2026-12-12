@@ -54,6 +54,9 @@ func bridgeCandidateAssets(ctx context.Context, tx *sql.Tx, candidate optimizati
 }
 
 func pageAnchorFor(candidate optimizationCandidate) string {
+	if safeResource(candidate.PageAnchor, candidate.Package) {
+		return candidate.PageAnchor
+	}
 	for _, a := range candidate.Anchors {
 		if a != "" {
 			return a
@@ -110,9 +113,9 @@ func insertGoldenCandidate(ctx context.Context, tx *sql.Tx, candidate optimizati
 	}
 	id := "gt_" + secret()[:24]
 	tenant := candidate.Tenant
-	if tenant == "" {
-		tenant = "global"
-	} // legacy asset scope
+	if !validTenantID(tenant) {
+		return fmt.Errorf("missing tenant on private trajectory")
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO golden_trajectories
 		(id,workflow_id,app_package,page_anchor,version,status,trajectory_json,source_cand_id,tenant_id,task_key)
 		VALUES(?,?,?,?,?,'candidate',?,?,?,?)`,
@@ -150,9 +153,9 @@ func insertCompletionSuggestion(ctx context.Context, tx *sql.Tx, candidate optim
 	}
 	id := "cs_" + secret()[:24]
 	_, err = tx.ExecContext(ctx, `INSERT INTO completion_specs
-		(id,workflow_id,app_package,page_anchor,version,status,spec_json,source_cand_id)
-		VALUES(?,?,?,?,?,'candidate',?,?)`,
-		id, candidate.Workflow, candidate.Package, anchor, version, string(body), sourceID)
+		(id,workflow_id,app_package,page_anchor,version,status,spec_json,source_cand_id,tenant_id)
+		VALUES(?,?,?,?,?,'candidate',?,?,?)`,
+		id, candidate.Workflow, candidate.Package, anchor, version, string(body), sourceID, candidate.Tenant)
 	return err
 }
 
@@ -181,9 +184,9 @@ func insertErrorCandidate(ctx context.Context, tx *sql.Tx, candidate optimizatio
 	fp, _ := json.Marshal(map[string]string{"error_code": code})
 	id := "et_" + secret()[:24]
 	_, err = tx.ExecContext(ctx, `INSERT INTO error_taxonomy
-		(id,workflow_id,app_package,page_anchor,error_code,category,fingerprint_json,action_policy,hint_text,version,status,source_cand_id)
-		VALUES(?,?,?,?,?,'execution',?,'retry_local',?,?, 'candidate',?)`,
-		id, candidate.Workflow, candidate.Package, anchor, code, string(fp), hint, version, sourceID)
+		(id,workflow_id,app_package,page_anchor,error_code,category,fingerprint_json,action_policy,hint_text,version,status,source_cand_id,tenant_id)
+		VALUES(?,?,?,?,?,'execution',?,'retry_local',?,?, 'candidate',?,?)`,
+		id, candidate.Workflow, candidate.Package, anchor, code, string(fp), hint, version, sourceID, candidate.Tenant)
 	return err
 }
 
@@ -216,9 +219,9 @@ func insertExceptionCandidate(ctx context.Context, tx *sql.Tx, candidate optimiz
 	fp, _ := json.Marshal(map[string]string{"error_code": candidate.Code, "exception_type": excType})
 	id := "ep_" + secret()[:24]
 	_, err = tx.ExecContext(ctx, `INSERT INTO exception_playbooks
-		(id,workflow_id,app_package,page_anchor,exception_type,fingerprint_json,recovery_action,recovery_hint,priority,version,status,source_cand_id)
-		VALUES(?,?,?,?,?,?,?,?,0,?,'candidate',?)`,
-		id, candidate.Workflow, candidate.Package, anchor, excType, string(fp), action, hint, version, sourceID)
+		(id,workflow_id,app_package,page_anchor,exception_type,fingerprint_json,recovery_action,recovery_hint,priority,version,status,source_cand_id,tenant_id)
+		VALUES(?,?,?,?,?,?,?,?,0,?,'candidate',?,?)`,
+		id, candidate.Workflow, candidate.Package, anchor, excType, string(fp), action, hint, version, sourceID, candidate.Tenant)
 	return err
 }
 

@@ -12,11 +12,11 @@ import sys
 
 DEFAULT_DB = "/mika-relay/data/control.db"
 TASK_STATUS = set("QUEUED CLAIMED RUNNING PAUSED_FOR_HUMAN AWAITING_HUMAN VERIFIED_DONE PARTIAL_DONE FALSE_DONE OUT_OF_SCOPE FAILED EXPIRED CANCELLED CANCELED".split())
-CANDIDATE_KIND = {"trajectory_fragment", "l2_rule"}
+CANDIDATE_KIND = {"trajectory_fragment", "l2_rule", "general_avoidance", "workflow_proposal"}
 TOOLS = set("phone_launch_app phone_open_link phone_observe phone_list_elements phone_scroll phone_swipe phone_tap phone_back phone_type_text phone_press_key phone_screenshot wait end_not_done".split())
 RESULTS = set("OK FAILED BLOCKED UNCHANGED NOT_FOUND UNSUPPORTED OUT_OF_SCOPE STALE CANCELLED NO_OP".split())
 ERRORS = set("FALSE_DONE OUT_OF_SCOPE MODEL MODEL_WAIT_INACTIVITY_LAST_NET_IO_TIMEOUT MODEL_WAIT_INACTIVITY_LAST_NET_SOCKET_TIMEOUT MAX_STEPS LIMIT_REACHED STEP_LIMIT HTTP_429 HTTP_502 NET_IO_TIMEOUT ACTIVITY_SWITCH_NOT_CONFIRMED".split())
-WORKER = {"distilled", "failed", "pending", "skipped", "processing", "ignored"}
+WORKER = {"distilled", "failed", "pending", "skipped", "processing", "ignored", "ineligible"}
 TAXONOMY = {"business", "execution", "contract"}
 EXCEPTIONS = {"popup", "ad", "captcha", "login_expired", "risk_control", "network"}
 POLICIES = {"stop_report":"停止并报告。", "retry_local":"仅在本地条件允许时重试。", "fallback_slow":"按已批准的慢路径重新观察。", "block_negative":"拒绝负向条件。"}
@@ -56,7 +56,7 @@ def open_ro(db):
     con.execute("PRAGMA temp_store=MEMORY")
     con.execute("PRAGMA query_only=ON")
     return con
-def effective_rules(con, workflow):
+def effective_rules(con, workflow, tenant):
     # Only trusted column names in these queries. Do not select spec_json, fingerprints or workflow bodies.
     common = "app_package,page_anchor,version,status"
     output = {"workflow_contract_versions":[n(r[0]) for r in con.execute("SELECT version FROM control_workflows WHERE id=? AND active=1 ORDER BY version",(workflow,))]}
@@ -65,7 +65,15 @@ def effective_rules(con, workflow):
         ref = scopes.setdefault((row["app_package"],row["page_anchor"]),len(scopes)+1)
         return {"scope_ref":"scope_"+str(ref),"version":checked_int(row["version"]),"status":listed(row["status"],{"active","canary"})}
     for tab,cols in [("completion_specs",""),("golden_trajectories",""),("error_taxonomy",",error_code,category,action_policy,hint_text"),("exception_playbooks",",exception_type,recovery_action,recovery_hint,priority")]:
-        rows=con.execute("SELECT "+common+cols+" FROM "+tab+" WHERE workflow_id=? AND status IN ('active','canary') ORDER BY app_package,page_anchor,version,id",(workflow,))
+        rows=con.execute("SELECT "+common+cols+" FROM "+tab+""" item
+            WHERE item.workflow_id=? AND item.tenant_id=? AND item.status IN ('active','canary')
+            AND EXISTS (SELECT 1 FROM control_knowledge_live_reviews a
+            JOIN control_knowledge_current_consent audit ON audit.task_id=a.source_task AND audit.purpose='audit_export'
+            AND audit.app_package=a.app_package AND audit.app_version=a.app_version
+            WHERE a.asset_type=? AND a.asset_id=item.id AND a.asset_version=item.version
+            AND a.stage=item.status AND a.reviewed_at=item.approved_at AND a.candidate_id=item.source_cand_id
+            AND a.tenant_id=item.tenant_id)
+            ORDER BY app_package,page_anchor,version,id LIMIT 100""",(workflow,tenant,tab))
         result=[]
         for row in rows:
             i=base(row)
@@ -81,7 +89,9 @@ def effective_rules(con, workflow):
             result.append(i)
         output[tab]=result
     return output
-def export(con, workflow, limit):
+def export(con, workflow, limit, tenant):
+    if not tenant or tenant == "global" or not con.in_transaction:
+        raise ValueError("explicit tenant and read transaction required")
     if not SLUG.fullmatch(workflow) or re.search(r"\d{6,}",workflow) or not (1 <= limit <= 200):
         raise ValueError("invalid workflow or sample limit")
     if not con.execute("SELECT 1 FROM control_workflows WHERE id=? LIMIT 1",(workflow,)).fetchone():
@@ -93,9 +103,11 @@ def export(con, workflow, limit):
              json_extract(CASE WHEN json_valid(f.report) THEN f.report END,'$.diagnostics.image_steps_ratio') AS ratio,
              json_extract(CASE WHEN json_valid(f.report) THEN f.report END,'$.diagnostics.total_prompt_tokens') AS tokens,
              json_array_length(CASE WHEN json_valid(f.report) THEN f.report END,'$.checkpoints') AS ck
-        FROM control_tasks t LEFT JOIN control_feedback f ON f.task_id=t.id
-       WHERE t.workflow_id=? ORDER BY t.created_at DESC,t.id ASC LIMIT ?
-    """,(workflow, limit))
+        FROM control_tasks t JOIN control_feedback f ON f.task_id=t.id
+        JOIN control_knowledge_current_consent k ON k.task_id=t.id AND k.purpose='audit_export'
+         AND k.app_package=f.package_name AND k.app_version=f.target_app_version
+       WHERE t.workflow_id=? AND t.tenant_id=? ORDER BY t.created_at DESC,t.id ASC LIMIT ?
+    """,(workflow, tenant, limit))
     traces=[]
     for row in rows:
         start, end = row["claimed_at"], row["stored_at"]
@@ -121,26 +133,31 @@ def export(con, workflow, limit):
            "image_step_ratio":round(num/den,6) if den else None,
            "latency_samples":sum(t["latency_sec"] is not None for t in traces),"prompt_samples":sum(t["prompt_tokens"] is not None for t in traces),"image_ratio_llm_steps":den}
     qualified=[]
-    for r in con.execute("SELECT id,kind,status,base_version,source_task FROM control_candidates WHERE workflow_id=? AND status='candidate' ORDER BY created_at DESC,id",(workflow,)):
+    reviewable="""SELECT a.candidate_id FROM control_knowledge_reviewable a
+       JOIN control_knowledge_current_consent k ON k.task_id=a.source_task AND k.purpose='audit_export'
+       AND k.app_package=a.app_package AND k.app_version=a.app_version
+       WHERE a.workflow_id=? AND a.tenant_id=?"""
+    for r in con.execute("SELECT id,kind,status,base_version,source_task FROM control_candidates WHERE status='candidate' AND id IN ("+reviewable+") ORDER BY created_at DESC,id LIMIT 100",(workflow,tenant)):
         qualified.append({"id":safe_id(r["id"],CAND_ID),"kind":listed(r["kind"],CANDIDATE_KIND),"status":"candidate",
                           "base_version":checked_int(r["base_version"]),"source_task":safe_id(r["source_task"],TASK_ID)})
     pending_assets=[]
     for tab in ("golden_trajectories","completion_specs","error_taxonomy","exception_playbooks"):
-        for r in con.execute("SELECT id,status,version,source_cand_id FROM "+tab+" WHERE workflow_id=? AND status='candidate' ORDER BY created_at DESC,id LIMIT 50",(workflow,)):
-            pending_assets.append({"table":tab,"id":r["id"] if isinstance(r["id"],str) else None,
+        for r in con.execute("SELECT id,status,version,source_cand_id FROM "+tab+" WHERE tenant_id=? AND status='candidate' AND source_cand_id IN ("+reviewable+") ORDER BY created_at DESC,id LIMIT 50",(tenant,workflow,tenant)):
+            pending_assets.append({"table":tab,"id":safe_id(r["id"], re.compile(r"(?:gt|cs|et|ep)_[A-Za-z0-9_-]{24}")),
                                    "status":"candidate","version":checked_int(r["version"]),
                                    "source_cand_id":safe_id(r["source_cand_id"],CAND_ID) if r["source_cand_id"] else None})
     return {"workflow_id":workflow,"exported_at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "window_stats":stats,"current_active_rules":effective_rules(con,workflow),
+            "window_stats":stats,"current_active_rules":effective_rules(con,workflow,tenant),
             "pending_candidates":qualified,"pending_typed_assets":pending_assets,"sanitized_traces":traces}
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db",default=DEFAULT_DB);p.add_argument("--workflow",required=True);p.add_argument("--limit",type=int,default=20);p.add_argument("--compact",action="store_true")
+    p.add_argument("--tenant",required=True)
     a=p.parse_args()
     try:
         with contextlib.closing(open_ro(a.db)) as con:
             con.execute("BEGIN")
-            output=export(con,a.workflow,a.limit)
+            output=export(con,a.workflow,a.limit,a.tenant)
             con.rollback()
         print(json.dumps(output,ensure_ascii=False,indent=None if a.compact else 2,separators=(",",":") if a.compact else None,allow_nan=False))
     except (ValueError,LookupError,OSError,sqlite3.Error) as e:

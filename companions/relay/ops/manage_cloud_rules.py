@@ -6,6 +6,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+if __package__:
+    from .knowledge_review import authorize
+else:
+    from knowledge_review import authorize
 
 LIVE_DB = Path('/mika-relay/data/control.db')
 SCOPE = ('workflow_id', 'app_package', 'page_anchor')
@@ -39,12 +43,14 @@ def validate_general_review(db, kind, rec):
     elif not rec['page_anchor'].startswith(rec['app_package']+':id/'):
         raise ValueError('general approval requires a real scoped page anchor')
 
-def change(path, kind, command, rule_id=None, target=None, scope=None, version=None, force=False, tenant=None, task_key=None, no_retire=False):
+def change(path, kind, command, rule_id=None, target=None, scope=None, version=None, force=False, tenant=None, task_key=None, no_retire=False, review_ref=None):
     path = path.resolve(strict=True)
     if not path.is_file():
         raise ValueError('not a database file')
-    if path == LIVE_DB and os.geteuid() != path.stat().st_uid:
-        raise ValueError('run production writes as the database service account')
+    if hasattr(os, 'geteuid') and os.geteuid() != path.stat().st_uid:
+        raise ValueError('run writes as the database service account')
+    if not tenant or tenant == 'global':
+        raise ValueError('private review requires an explicit tenant')
     keys = KEYS[kind]
     db = sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=5, isolation_level=None)
     db.row_factory = sqlite3.Row
@@ -57,9 +63,9 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
         db.execute('BEGIN IMMEDIATE')
         cols = {row['name'] for row in db.execute('PRAGMA table_info('+kind+')')}
         scope_keys = tuple(keys)
-        # Never retire active rules from another tenant/intent as a side
-        # effect of reviewing one sourced row. Older pre-tenant schemas keep
-        # their previous scope. A rollback of a generic MUST name the scope.
+        # Old, unsealed snapshots have no authority to publish.
+        if 'tenant_id' not in cols:
+            raise ValueError('current private knowledge schema required')
         if 'tenant_id' in cols:
             scope_keys += ('tenant_id',)
         if 'task_key' in cols:
@@ -99,7 +105,11 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
             if rec is None or rec['status'] not in {'active', 'deprecated'}:
                 raise ValueError('only an active or deprecated version within the same scope may be restored')
             target = 'active'
+        if rec['tenant_id'] != tenant or ('task_key' in cols and rec['task_key'] != (task_key or '')):
+            raise ValueError('review does not bind the exact tenant and task key')
         validate_general_review(db, kind, rec)
+        now = int(time.time())
+        authorize(db, kind, rec, target, review_ref, now)
         # Canary coexists with active. Only an active promotion (or rollback to
         # active) retires the previous active/canary pair in the same scope.
         if target == 'canary':
@@ -110,7 +120,6 @@ def change(path, kind, command, rule_id=None, target=None, scope=None, version=N
                            ','.join('?' for _ in retired) + ')', (*scope, rec['id'], *retired)).rowcount
         if no_retire and count:
             raise ValueError('another approved/canary would be retired; transaction rolled back')
-        now = int(time.time())
         db.execute(f'UPDATE {kind} SET status=?, approved_at=? WHERE id=?', (target, now, rec['id']))
         db.execute('COMMIT')
         return {'table':kind, 'id':rec['id'], 'version':rec['version'], 'status':target, 'retired':count}
@@ -124,13 +133,17 @@ def main():
     subs = parser.add_subparsers(dest='command', required=True)
     promote = subs.add_parser('promote')
     promote.add_argument('--id', required=True)
+    promote.add_argument('--tenant', required=True)
+    promote.add_argument('--task-key', help='exact generic intent key')
+    promote.add_argument('--review-ref', required=True, help='opaque 64-hex manual review receipt ID')
     promote.add_argument('--to', dest='target', choices=('canary','active'),required=True)
     promote.add_argument('--no-retire', action='store_true', help='refuse the entire transaction if any existing rule would be changed')
     promote.add_argument('--force', action='store_true',
                          help='allow candidate->active skip of canary (manual only)')
     rewind = subs.add_parser('rollback')
     rewind.add_argument('--workflow', required=True)
-    rewind.add_argument('--tenant', help='required for generic workflows; default global for legacy assets')
+    rewind.add_argument('--tenant', required=True)
+    rewind.add_argument('--review-ref', required=True, help='new opaque 64-hex manual review receipt ID')
     rewind.add_argument('--task-key', help='exact generic intent key')
     rewind.add_argument('--app-package', required=True)
     rewind.add_argument('--page-anchor', required=True)
@@ -139,12 +152,14 @@ def main():
     a = parser.parse_args()
     try:
         if a.command == 'promote':
-            result = change(a.db, a.table, a.command, a.id, a.target, force=a.force, no_retire=a.no_retire)
+            result = change(a.db, a.table, a.command, a.id, a.target, force=a.force, no_retire=a.no_retire,
+                            tenant=a.tenant, task_key=a.task_key, review_ref=a.review_ref)
         else:
             if bool(a.rule_key) != (len(KEYS[a.table]) == 4) or a.version < 1:
                 raise ValueError('invalid scope key or version')
             scope = (a.workflow,a.app_package,a.page_anchor) + ((a.rule_key,) if a.rule_key else ())
-            result = change(a.db, a.table, a.command, scope=scope, version=a.version, tenant=a.tenant, task_key=a.task_key)
+            result = change(a.db, a.table, a.command, scope=scope, version=a.version, tenant=a.tenant,
+                            task_key=a.task_key, review_ref=a.review_ref)
         print(json.dumps(result, sort_keys=True))
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.exit(1, 'operation refused: '+str(exc)+'\n')

@@ -56,28 +56,68 @@ func (c *controlPlane) runWorker(ctx context.Context) {
 func (c *controlPlane) optimizeNext(ctx context.Context) error {
 	var raw, taskID, workflowID string
 	var version, attempts int
-	err := c.store.db.QueryRowContext(ctx, `SELECT f.report,f.task_id,t.workflow_id,t.workflow_version,f.attempts
+	var origin knowledgeOrigin
+	// Upload/claim permission is not training consent. Rows without an
+	// authoritative per-task receipt remain archived and never reach Planner.
+	err := c.store.db.QueryRowContext(ctx, `SELECT CASE WHEN k.receipt_id IS NOT NULL THEN f.report ELSE '' END,
+		f.task_id,t.workflow_id,t.workflow_version,f.attempts,COALESCE(k.receipt_id,''),COALESCE(k.tenant_id,''),f.stored_at
 		FROM control_feedback f JOIN control_tasks t ON t.id=f.task_id
-		WHERE f.worker_status='pending' AND f.retry_at<=? ORDER BY f.stored_at LIMIT 1`, c.now().Unix()).
-		Scan(&raw, &taskID, &workflowID, &version, &attempts)
+		LEFT JOIN control_knowledge_current_consent k ON k.task_id=t.id AND k.purpose='distill'
+		 AND k.app_package=f.package_name AND k.app_version=f.target_app_version AND k.issued_at<=f.stored_at
+		WHERE f.worker_status='pending' AND f.retry_at<=?
+		 AND t.status IN ('VERIFIED_DONE','FAILED','CANCELLED','PARTIAL_DONE','FALSE_DONE','OUT_OF_SCOPE')
+		ORDER BY f.stored_at LIMIT 1`, c.now().Unix()).
+		Scan(&raw, &taskID, &workflowID, &version, &attempts, &origin.receipt, &origin.tenant, &origin.feedbackAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	if origin.receipt == "" {
+		// Do not retain an unbounded pending queue or grant retroactive use.
+		_, err = c.store.db.ExecContext(ctx, `UPDATE control_feedback SET worker_status='ineligible'
+		WHERE task_id=? AND stored_at=? AND worker_status='pending' AND NOT EXISTS(
+		SELECT 1 FROM control_knowledge_current_consent k WHERE k.task_id=control_feedback.task_id AND k.purpose='distill'
+		AND k.app_package=control_feedback.package_name AND k.app_version=control_feedback.target_app_version
+		AND k.issued_at<=control_feedback.stored_at)`, taskID, origin.feedbackAt)
+		return err
+	}
 	var report feedbackReport
 	if err = json.Unmarshal([]byte(raw), &report); err != nil {
 		return err
 	}
+	origin.reportHash = digest(raw)
+	if !validTenantID(origin.tenant) || report.TaskID != taskID || !knowledgeVersion(report.Version) {
+		_, err = c.store.db.ExecContext(ctx, "UPDATE control_feedback SET worker_status='ineligible' WHERE task_id=? AND worker_status='pending'", taskID)
+		return err
+	}
 	if workflowID == "general_explore" {
-		return c.optimizeGeneralFeedback(ctx, taskID, version, attempts, report)
+		return c.optimizeGeneralFeedback(ctx, taskID, version, attempts, report, origin)
 	}
 	contract, err := c.store.workflow(ctx, workflowID, version)
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(contract.Scope.AllowedPackages, report.Package) {
+	// Neither a checkpoint name nor "*" establishes a page. Only preserve
+	// stable structural resources actually observed and named by the contract.
+	anchor := ""
+	observedIDs := evidenceNodes(report, report.Package)
+	for _, a := range contract.Completion.Post.Resources {
+		if safeResource(a, report.Package) && slices.Contains(observedIDs, a) {
+			anchor = a
+			break
+		}
+	}
+	cleanActions := len(report.Actions) > 0
+	for _, a := range report.Actions {
+		if a.Code != "OK" {
+			cleanActions = false
+			break
+		}
+	}
+	if !slices.Contains(contract.Scope.AllowedPackages, report.Package) || anchor == "" || environmentNoise(report.Code) ||
+		report.Status == stateVerified && (report.Code != "" || report.GuardViolations == nil || *report.GuardViolations != 0 || len(report.GuardEvents) > 0 || !cleanActions) {
 		_, err := c.store.db.ExecContext(ctx, "UPDATE control_feedback SET worker_status='ineligible' WHERE task_id=?", taskID)
 		return err
 	}
@@ -90,6 +130,11 @@ func (c *controlPlane) optimizeNext(ctx context.Context) error {
 	// Keep the planner payload shape, but expose only this report's cardinality
 	// until an independently authorized cohort projection exists.
 	const sourceReportCount = 1
+	report.TaskID = ""
+	report.Nodes = nil
+	if ok, e := origin.current(ctx, c.store.db, taskID); e != nil || !ok {
+		return e
+	}
 	candidate, err := c.distill(ctx, report, workflowID, version, kind, sourceReportCount)
 	if err != nil {
 		newStatus := "pending"
@@ -101,7 +146,9 @@ func (c *controlPlane) optimizeNext(ctx context.Context) error {
 			newStatus, next, taskID)
 		return err
 	}
-	return c.recordCandidate(ctx, taskID, candidate)
+	candidate.Tenant = origin.tenant
+	candidate.PageAnchor = anchor
+	return c.recordCandidate(ctx, taskID, candidate, origin)
 }
 
 func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workflowID string, version int, kind string, count int) (optimizationCandidate, error) {
@@ -128,6 +175,9 @@ func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workf
 	if err != nil {
 		return candidate, err
 	}
+	if len(response.Choices) == 0 {
+		return candidate, errors.New("empty planner response")
+	}
 	var answer string
 	var proposal struct {
 		Hint    string   `json:"hint"`
@@ -138,7 +188,7 @@ func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workf
 	}
 	answer = strings.TrimSpace(answer)
 	answer = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(answer, "```json"), "```"), "```")
-	if json.Unmarshal([]byte(answer), &proposal) != nil || !validCandidateHint(proposal.Hint) || len(proposal.Anchors) > len(report.Checkpoints) {
+	if json.Unmarshal([]byte(answer), &proposal) != nil || !reviewedHint(proposal.Hint) || scrubUpload(proposal.Hint) != proposal.Hint || len(proposal.Anchors) > len(report.Checkpoints) {
 		return candidate, errors.New("invalid optimization candidate")
 	}
 	if kind == "trajectory_fragment" || kind == "workflow_proposal" {
@@ -163,7 +213,7 @@ func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workf
 	return candidate, nil
 }
 
-func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candidate optimizationCandidate) error {
+func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candidate optimizationCandidate, origin knowledgeOrigin) error {
 	if candidate.Workflow == "general_explore" {
 		if !validTenantID(candidate.Tenant) || !validGeneralKey(candidate.TaskKey) || strings.HasPrefix(taskID, "run:") {
 			return errors.New("general candidate has no verified task scope")
@@ -180,6 +230,9 @@ func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candi
 		return err
 	}
 	defer tx.Rollback()
+	if ok, e := origin.current(ctx, tx, taskID); e != nil || !ok {
+		return e
+	}
 	if candidate.Workflow == "general_explore" {
 		validNow, e := c.generalCandidateCurrent(ctx, tx, taskID, candidate)
 		if e != nil {
@@ -189,18 +242,24 @@ func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candi
 			return nil
 		} // rating changed during planner call: reclassify next iteration
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_candidates
-		(id,workflow_id,base_version,kind,payload,signature,status,created_at,source_task,tenant_id,task_key,app_package,page_anchor) VALUES(?,?,?,?,?,?,'candidate',?,?,?,?,?,?)`,
-		candidate.ID, candidate.Workflow, candidate.Version, candidate.Kind, string(payload), signature, c.now().Unix(), taskID, candidate.Tenant, candidate.TaskKey, candidate.Package, candidate.PageAnchor); err != nil {
+	result, err := tx.ExecContext(ctx, `INSERT INTO control_candidates
+		(id,workflow_id,base_version,kind,payload,signature,status,created_at,source_task,tenant_id,task_key,app_package,page_anchor) VALUES(?,?,?,?,?,?,'candidate',?,?,?,?,?,?)
+		ON CONFLICT(source_task,kind) DO NOTHING`,
+		candidate.ID, candidate.Workflow, candidate.Version, candidate.Kind, string(payload), signature, c.now().Unix(), taskID, candidate.Tenant, candidate.TaskKey, candidate.Package, candidate.PageAnchor)
+	if err != nil {
 		return err
 	}
-	var storedID string
-	if err = tx.QueryRowContext(ctx, `SELECT id FROM control_candidates WHERE source_task=? AND kind=?`, taskID, candidate.Kind).Scan(&storedID); err != nil {
-		return err
-	}
-	// Typed flywheel assets stay candidate-only. Idempotent on source_cand_id.
-	if err = bridgeCandidateAssets(ctx, tx, candidate, storedID); err != nil {
-		return err
+	// A retry may acknowledge the old receipt, but it must never bind a
+	// newly generated payload or permission to an existing candidate ID.
+	if n, e := result.RowsAffected(); e != nil {
+		return e
+	} else if n == 1 {
+		if err = bridgeCandidateAssets(ctx, tx, candidate, candidate.ID); err != nil {
+			return err
+		}
+		if err = origin.seal(ctx, tx, candidate.ID, payload); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE control_feedback SET worker_status='distilled' WHERE task_id=?", taskID); err != nil {
 		return err
@@ -208,73 +267,8 @@ func (c *controlPlane) recordCandidate(ctx context.Context, taskID string, candi
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	// Training outputs stay candidate. Human review promotes via promoteCandidate.
+	// All products stay candidate. Only a separate scoped review can release advice.
 	return nil
-}
-
-var errStaleCandidate = errors.New("candidate is unavailable or based on an inactive workflow")
-
-func (c *controlPlane) startCanary(ctx context.Context, id string) error {
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var raw string
-	err = tx.QueryRowContext(ctx, "SELECT payload FROM control_candidates WHERE id=? AND status='candidate'", id).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return errStaleCandidate
-	}
-	if err != nil {
-		return err
-	}
-	var candidate optimizationCandidate
-	if err := json.Unmarshal([]byte(raw), &candidate); err != nil {
-		return err
-	}
-	// The legacy endpoint republishes a contract for every tenant. Per-intent
-	// proposal/avoidance candidates must never be published through that path.
-	if candidate.Workflow == "general_explore" {
-		return errStaleCandidate
-	}
-	var version int
-	var encrypted []byte
-	err = tx.QueryRowContext(ctx, "SELECT version,contract FROM control_workflows WHERE id=? AND active=1", candidate.Workflow).Scan(&version, &encrypted)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && version != candidate.Version {
-		return errStaleCandidate
-	}
-	if err != nil {
-		return err
-	}
-	contract, err := c.store.unprotect(candidate.Workflow, version, encrypted)
-	if err != nil {
-		return err
-	}
-	var another bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM control_candidates WHERE workflow_id=? AND status='canary')", candidate.Workflow).Scan(&another); err != nil {
-		return err
-	}
-	if another {
-		return errStaleCandidate
-	}
-	code := candidate.Code
-	if code == "" {
-		code = stateVerified
-	}
-	contract.L2Rules = append(contract.L2Rules, l2Rule{candidate.Package, candidate.AppVersion, code, candidate.Hint})
-	if err := tx.QueryRowContext(ctx, "SELECT MAX(version)+1 FROM control_workflows WHERE id=?", candidate.Workflow).Scan(&contract.Version); err != nil {
-		return err
-	}
-	if !validWorkflow(&contract) {
-		return errStaleCandidate
-	}
-	if err := c.publishWorkflowTx(ctx, tx, contract, candidate.ID); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, "UPDATE control_candidates SET status='canary' WHERE id=?", candidate.ID); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 func (c *controlPlane) rollbackCanaries(ctx context.Context) error {
@@ -333,47 +327,41 @@ func (c *controlPlane) rollbackCanaries(ctx context.Context) error {
 	return tx.Commit()
 }
 
+// This old endpoint publishes an L2 contract across all tenants. A private
+// source and an owner key are not a publication license. Keep the route, but
+// require scoped local review and never disclose private payloads here.
 func (c *controlPlane) promoteCandidate(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		ID string `json:"candidate_id"`
-	}
-	if !decodeControl(w, r, 2048, &input) {
-		return
-	}
-	if !workflowIDPattern.MatchString(input.ID) {
-		controlError(w, http.StatusBadRequest, "INVALID_CANDIDATE_ID")
-		return
-	}
-	if err := c.startCanary(r.Context(), input.ID); errors.Is(err, errStaleCandidate) {
-		controlError(w, http.StatusConflict, "CANDIDATE_STALE")
-	} else if err != nil {
-		controlStorageError(w)
-	} else {
-		writeJSON(w, http.StatusOK, map[string]string{"candidate_id": input.ID, "status": "canary"})
-	}
+	controlError(w, http.StatusConflict, "SCOPED_MANUAL_REVIEW_REQUIRED")
 }
 
 func (c *controlPlane) listCandidates(w http.ResponseWriter, r *http.Request) {
-	rows, err := c.store.db.QueryContext(r.Context(), "SELECT payload,status FROM control_candidates ORDER BY created_at DESC LIMIT 100")
+	tenant := r.URL.Query().Get("tenant")
+	if !validTenantID(tenant) {
+		controlError(w, http.StatusBadRequest, "EXACT_PRIVATE_TENANT_REQUIRED")
+		return
+	}
+	rows, err := c.store.db.QueryContext(r.Context(), `SELECT p.id,p.kind,p.status FROM control_candidates p
+ JOIN control_knowledge_reviewable a ON a.candidate_id=p.id
+ JOIN control_knowledge_current_consent k ON k.task_id=p.source_task AND k.purpose='audit_export'
+  AND k.app_version=a.app_version AND k.app_package=a.app_package
+ WHERE p.tenant_id=? ORDER BY p.created_at DESC LIMIT 100`, tenant)
 	if err != nil {
 		controlStorageError(w)
 		return
 	}
 	defer rows.Close()
-	list := make([]optimizationCandidate, 0)
+	list := make([]map[string]string, 0)
 	for rows.Next() {
-		var item optimizationCandidate
-		var raw, state string
-		if err := rows.Scan(&raw, &state); err != nil || json.Unmarshal([]byte(raw), &item) != nil {
+		var id, kind, state string
+		if err := rows.Scan(&id, &kind, &state); err != nil {
 			controlStorageError(w)
 			return
 		}
-		item.Status = state
-		list = append(list, item)
+		list = append(list, map[string]string{"candidate_id": id, "kind": kind, "status": state})
 	}
 	if rows.Err() != nil {
 		controlStorageError(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string][]optimizationCandidate{"candidates": list})
+	writeJSON(w, http.StatusOK, map[string]any{"candidates": list})
 }

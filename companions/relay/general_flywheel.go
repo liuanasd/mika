@@ -277,10 +277,13 @@ func (c *controlPlane) generalCandidateCurrent(ctx context.Context, tx *sql.Tx, 
 	if cand.Kind == "workflow_proposal" {
 		return v.sawTargetInFinishedStep && v.state == stateVerified && v.rating != "not_as_expected" && v.relayGuard == 0 && v.relayHolds == 0 && cand.PageAnchor == v.anchor, nil
 	}
-	return cand.Kind == "general_avoidance", nil
+	if cand.Kind != "general_avoidance" || !safeResource(cand.PageAnchor, cand.Package) {
+		return false, nil
+	}
+	return v.rating == "not_as_expected" || slices.Contains([]string{statePartial, stateScope, stateFailed, stateFalse, stateCancelled}, v.state), nil
 }
 
-func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, version, attempts int, r feedbackReport) error {
+func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, version, attempts int, r feedbackReport, origin knowledgeOrigin) error {
 	v, e := readGeneralEvidence(ctx, c.store.db, id)
 	if e != nil {
 		return e
@@ -312,7 +315,7 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 			kind, anchor, reason, tools = "general_avoidance", a, why, nil
 		}
 	}
-	if kind == "" {
+	if kind == "" || !safeResource(anchor, v.pkg) || kind == "general_avoidance" && v.state == stateVerified && v.rating != "not_as_expected" {
 		_, e = c.store.db.ExecContext(ctx, `UPDATE control_feedback SET worker_status='ineligible' WHERE task_id=? AND worker_status='pending'`, id)
 		return e
 	}
@@ -325,6 +328,9 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 	r.Code = reason
 	if kind == "workflow_proposal" {
 		r.Checkpoints = []string{v.anchor}
+	}
+	if ok, err := origin.current(ctx, c.store.db, id); err != nil || !ok {
+		return err
 	}
 	cand, e := c.distill(ctx, r, "general_explore", version, kind, 1)
 	if e != nil {
@@ -345,5 +351,5 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 	cand.Tenant = v.tenant
 	cand.PageAnchor = anchor
 	cand.ObservedTools = tools
-	return c.recordCandidate(ctx, id, cand)
+	return c.recordCandidate(ctx, id, cand, origin)
 }
