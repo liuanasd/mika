@@ -336,7 +336,8 @@ internal class V2PlanEngine(
                 val item = requireNotNull(target)
                 planRequire(if (a.type == "tap") item.clickable else item.editable, "NO_ACTION_SUPPORT",
                     "目标控件不支持所需操作。")
-                PlanPrivacy.guard(goal, item, if (a.type == "input_text") a.text else null)
+                val effect = PlanPrivacy.guard(goal, item, if (a.type == "input_text") a.text else null)
+                effect && !(a.type == "tap" && PlanPrivacy.navigationTap(item))
             }
             "scroll" -> {
                 planRequire(target?.scrollable == true, "NO_ACTION_SUPPORT", "此区域不能滚动。")

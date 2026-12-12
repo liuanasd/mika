@@ -161,6 +161,22 @@ internal object PlanPrivacy {
         }
     }
 
+    private val navigationId = Regex("""(?:^|[_.-])(?:search|filter|breadcrumb|navigation|nav|tab|back)(?:$|[_.-])""")
+    private val navigationRole = setOf("TabView", "Tab", "NavigationBarItemView", "SearchView")
+
+    /** Ledger classification only. Talk-back labels from a whole search row can
+     * mention settings changes while the native action merely opens the result. */
+    fun navigationTap(item: PlanControl): Boolean {
+        if (item.checked != null || item.editable || item.protectedParent) return false
+        val own = PlanApplications.folded(item.text)
+        val actual = listOf(own, leaf(item.resource), leaf(item.actionLabel.substringBefore(' ')))
+            .joinToString(" ")
+        if (commit.matches(own) || outbound.containsMatchIn(actual) || destructive.containsMatchIn(actual) ||
+            mutate.containsMatchIn(own) || IrreversibleDetector.matchName(item.text) != null) return false
+        return item.search || item.role in navigationRole || navigationId.containsMatchIn(leaf(item.resource)) ||
+            navigationId.containsMatchIn(leaf(item.actionLabel.substringBefore(' ')))
+    }
+
     fun discoveryText(goal: String) = denied.replace(PlanApplications.folded(quotes.replace(goal, "")), "")
     /** Classify effects for reconciliation only. There is no allow-dictionary of user goals,
      * no one-field rule and no comparison of button or model-generated text with the goal. */

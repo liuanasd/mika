@@ -34,7 +34,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	}
 	allowedAttempts := 0
 	guard := &stepKnowledgeFence{db: c.store.db, current: func(bounded context.Context, tx *sql.Tx) bool {
-		if allowedAttempts >= 2 || !c.currentPlanV2(bounded, tx, r, id, in, run) ||
+		if allowedAttempts >= planV2MaxCalls || !c.currentPlanV2(bounded, tx, r, id, in, run) ||
 			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) {
 			return false
 		}
@@ -66,11 +66,36 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		response.Usage.Completion += previous.Completion
 		response.Usage.Total += previous.Total
 	}
-	// A rejected reference is never translated into a click. Ask the same
-	// planner to choose again, at most once and only if the gateway did not
-	// already spend the retry. The exact projected controls, STOP fence,
-	// release pins, clock and token budget remain in force on both calls.
+	// Output corrections, gateway fallback, cold replan and ref correction
+	// all share the same pre-network fence, frame, action ID and deadline.
+	// A valid action is checked below; policy failures never enter this loop.
 	for correction := false; ; {
+		var a planV2Action
+		if err == nil {
+			a, err = decodePlanV2Reply(response)
+		}
+		if (errors.Is(err, errEmptyOutput) || errors.Is(err, errPlanReply)) &&
+			allowedAttempts > 0 && allowedAttempts < planV2MaxCalls && ctx.Err() == nil &&
+			time.Until(cutoff) >= minRetryWindow && !c.upstream.inCooldown() {
+			meter := run.Trace.Metrics
+			calls := 0
+			if meter != nil {
+				calls = len(meter.Calls)
+			}
+			retry := planV2ReplyCorrection(spec, run, allowedAttempts > 1 || errors.Is(err, errEmptyLength))
+			if allowedAttempts == 1 && retry.Model == spec.Model {
+				// At most two slots left. Reserve time for the configured
+				// alternate on a timeout or a second malformed reply.
+				response, err = c.upstream.planV2Chat(ctx, retry, cutoff)
+			} else {
+				// No nested failover on the final slot.
+				response, err = c.upstream.chat(ctx, retry)
+			}
+			if meter != nil {
+				meter.ReplyCorrections += len(meter.Calls) - calls
+			}
+			continue
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, errKnowledgeDecisionDenied):
@@ -95,23 +120,13 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				return empty, planV2Error{502, "MODEL_QUOTA_EXHAUSTED"}
 			case errors.Is(err, errPlanAccess):
 				return empty, planV2Error{502, "MODEL_ACCESS_DENIED"}
+			case errors.Is(err, errPlanReply):
+				return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
 			case errors.Is(err, errGeneralAction), errors.Is(err, errPreEvidenceRefused):
 				return empty, planV2Error{422, "MODEL_PROPOSAL_REJECTED"}
 			default:
 				return empty, planV2Error{502, stepFailureCode(err)}
 			}
-		}
-		var raw string
-		if len(response.Choices) == 0 {
-			return empty, planV2Error{502, "MODEL_EMPTY_REPLY"}
-		}
-		choice := response.Choices[0]
-		if choice.Finish != "" && choice.Finish != "stop" || len(choice.Message.ToolCalls) != 0 || json.Unmarshal(choice.Message.Content, &raw) != nil {
-			return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
-		}
-		a, err := parsePlanV2Action(raw)
-		if err != nil {
-			return empty, planV2Error{422, "INVALID_PLAN_REPLY"}
 		}
 		if !slices.Contains(in.Capabilities, a.Type) {
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
@@ -146,6 +161,44 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		return a, nil
 	}
+}
+
+func decodePlanV2Reply(response modelResponse) (planV2Action, error) {
+	if len(response.Choices) == 0 {
+		return planV2Action{}, errEmptyOutput
+	}
+	choice := response.Choices[0]
+	var raw string
+	if len(response.Choices) != 1 || (choice.Finish != "" && choice.Finish != "stop") ||
+		len(choice.Message.ToolCalls) != 0 || json.Unmarshal(choice.Message.Content, &raw) != nil {
+		return planV2Action{}, errPlanReply
+	}
+	action, err := parsePlanV2Action(raw)
+	if err != nil {
+		return planV2Action{}, errPlanReply
+	}
+	return action, nil
+}
+
+// Correct the envelope, not the decision. Never include malformed output
+// in another request. The alternate must fit the original observation.
+func planV2ReplyCorrection(spec modelRequest, run *planV2Run, preferFast bool) modelRequest {
+	if preferFast && spec.recoveryModel == defaults3A.Fast && spec.Model != spec.recoveryModel {
+		window, output := planV2GatewayBudget(spec.recoveryModel)
+		if output >= 128 && planV2InputTokens(spec.Messages) <= window-128 {
+			spec.Model = spec.recoveryModel
+		}
+	}
+	const fix = "\nCorrection: no action ran. Return exactly one nonempty JSON action object matching the schema above, without markdown, commentary or extra fields."
+	retry := spec
+	retry.Messages = slices.Clone(spec.Messages)
+	retry.Messages[0] = stringMessage("system", planV2Grammar(run.Offered, run.Trace)+fix)
+	window, output := planV2GatewayBudget(retry.Model)
+	retry.MaxTokens = min(spec.MaxTokens, output, window-planV2InputTokens(retry.Messages))
+	if retry.MaxTokens < 128 {
+		return spec
+	}
+	return retry
 }
 
 // Correct the ref protocol only. No model output or untrusted UI data is

@@ -25,8 +25,12 @@ import (
 const (
 	planV2MaxSteps = 30
 	planV2Deadline = 10 * time.Minute
-	planV2TTL      = 60 * time.Second
-	planV2Unknown  = "UNKNOWN"
+	// One reservation, including any model-only corrections. The gateway
+	// still limits its initial route pair to 20s; native TTL starts at issue.
+	planV2InferenceBudget = 35 * time.Second
+	planV2MaxCalls        = 3
+	planV2TTL             = 60 * time.Second
+	planV2Unknown         = "UNKNOWN"
 )
 
 // Snapshot the optional process override at task creation; a restart cannot
@@ -350,7 +354,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	if in.Step == 1 && (out.Learning || out.Reuse) {
 		out.Receipts = planV2Receipts(ctx, c.store.db, run.Trace)
 	}
-	inference, cancel := context.WithTimeout(ctx, stepRecoveryBudget)
+	inference, cancel := context.WithTimeout(ctx, planV2InferenceBudget)
 	defer cancel()
 	if c.upstream == nil {
 		err = planV2Error{503, "MODEL_UNAVAILABLE"}

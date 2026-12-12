@@ -359,13 +359,29 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	if len(wire) > maxModelBytes {
 		return normalized, errors.New("inference reply too large")
 	}
+	if spec.planV2 && len(bytes.TrimSpace(wire)) == 0 {
+		return normalized, errEmptyOutput
+	}
 	if err := json.Unmarshal(wire, &normalized); err != nil {
+		if spec.planV2 && !json.Valid(wire) {
+			return normalized, errPlanReply
+		}
 		return normalized, err
 	}
 	if n := normalized.Usage.Total; n > 0 && n <= 1<<24 {
 		usage = n
 	}
 	if len(normalized.Choices) != 1 {
+		// An explicit empty choices array is distinct from a provider error
+		// envelope returned as HTTP 200. Do not rotate on an error object.
+		if spec.planV2 && normalized.Choices != nil && len(normalized.Choices) == 0 {
+			var envelope struct {
+				Error json.RawMessage `json:"error"`
+			}
+			if json.Unmarshal(wire, &envelope) == nil && len(envelope.Error) == 0 {
+				return normalized, errEmptyOutput
+			}
+		}
 		return normalized, errors.New("inference must return one choice")
 	}
 	u.cooldownMu.Lock()
@@ -407,6 +423,9 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		return normalized, errGeneralAction
 	}
 	if !validMessageContent(message.Content, false) || len(message.ToolCalls) > 4 {
+		if spec.planV2 && len(message.ToolCalls) == 0 && len(message.Content) <= 80<<10 {
+			return normalized, errPlanReply
+		}
 		return normalized, errors.New("invalid action response")
 	}
 	if len(message.ToolCalls) == 0 && !visibleResponseText(message.Content) {

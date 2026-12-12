@@ -31,6 +31,7 @@ type planV2Call struct {
 
 type planV2Metrics struct {
 	RefCorrections              int `json:",omitempty"` // actual outbound correction calls, not model text
+	ReplyCorrections            int `json:",omitempty"` // format / empty-output recovery calls
 	Version, Attempts, Settled  int
 	Outages, Resumes, Replanned int
 	Incomplete                  bool         `json:",omitempty"`
@@ -47,7 +48,7 @@ func recordPlanV2Call(ctx context.Context, elapsed time.Duration, status int, us
 	if m == nil {
 		return
 	}
-	if len(m.Calls) >= 2*(planV2MaxSteps+planV2ResumeLimit) {
+	if len(m.Calls) >= planV2MaxCalls*(planV2MaxSteps+planV2ResumeLimit) {
 		m.Incomplete = true
 		return
 	}
@@ -94,7 +95,7 @@ func (c *controlPlane) beginPlanV2Observation(in *planV2Input, run *planV2Run) {
 		// If the process dies without an outcome, wait beyond the existing
 		// inference + finalize budgets before retiring the orphaned attempt.
 		Checkpoint: &planV2Checkpoint{Observation: c.planV2Observation(in), StartedAt: now.UnixMilli(),
-			ReadyAt: now.Add(stepRecoveryBudget + 5*time.Second).UnixMilli()},
+			ReadyAt: now.Add(planV2InferenceBudget + 5*time.Second).UnixMilli()},
 	}
 	if run.Trace.Metrics == nil {
 		// An in-flight task predating the meter has no baseline call counts.

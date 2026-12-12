@@ -13,6 +13,7 @@ import (
 )
 
 var (
+	errPlanReply       = errors.New("invalid plan reply format")
 	errPlanBudget      = errors.New("local plan token budget exhausted")
 	errPlanCapability  = errors.New("incompatible plan model capabilities")
 	errPlanContext     = errors.New("upstream context limit")
@@ -146,11 +147,12 @@ func (u *stepUpstream) planV2Chat(ctx context.Context, spec modelRequest, cutoff
 	first, err := u.chat(firstCtx, spec)
 	cancel()
 	if !canRetry || ctx.Err() != nil || u.inCooldown() || time.Until(cutoff) < minRetryWindow ||
-		(!errors.Is(err, errUpstreamTimeout) && !errors.Is(err, errPlanUnavailable) && !errors.Is(err, errEmptyLength)) {
+		(!errors.Is(err, errUpstreamTimeout) && !errors.Is(err, errPlanUnavailable)) {
 		return first, err
 	}
 	// No rotation on 429, policy, authentication, exhausted quota, invalid
-	// observations, overflow or bad output. Recheck the live fence in chat.
+	// observations or overflow. Empty/malformed content is handled alongside
+	// the action decoder, within the same reservation and physical call cap.
 	lastCtx, stop := context.WithDeadline(ctx, cutoff)
 	defer stop()
 	return u.chat(lastCtx, retry)
