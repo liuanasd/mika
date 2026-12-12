@@ -426,33 +426,6 @@ func requireHoldUpdate(res sql.Result, err error) error {
 	return nil
 }
 
-// consumeForcedObserve returns true once if the next phone action must be phone_observe.
-func consumeForcedObserve(ctx context.Context, db *sql.DB, taskID string) (bool, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	var pending int
-	err = tx.QueryRowContext(ctx, `SELECT resume_observe_pending FROM control_human_holds WHERE task_id=?`, taskID).Scan(&pending)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if pending != 1 {
-		return false, nil
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE control_human_holds SET resume_observe_pending=0 WHERE task_id=?`, taskID); err != nil {
-		return false, err
-	}
-	if err = tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 func forcedPhoneObserveResponse() modelResponse {
 	call := modelToolCall{ID: "forced_observe_" + newOrchestrationID(""), Type: "function"}
 	call.Function.Name = "phone_observe"
