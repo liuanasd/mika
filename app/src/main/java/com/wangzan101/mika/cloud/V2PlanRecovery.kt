@@ -48,7 +48,7 @@ internal class V2PlanRecovery {
             if (planState(state, taskId, index) != "RUNNING") return@withTimeoutOrNull null
             val wait = state["next_observation_in_ms"] as? JsonPrimitive ?: return@withTimeoutOrNull null
             if (wait.isString) return@withTimeoutOrNull null
-            return@withTimeoutOrNull wait.longOrNull?.takeIf { it in 0L..295_000L }
+            return@withTimeoutOrNull wait.longOrNull?.takeIf { it in 0L..595_000L }
         }
         null
     }
@@ -65,7 +65,7 @@ internal class V2PlanRecovery {
             try {
                 return Round(frame, started, submit(frame, resumeOf))
             } catch (e: Exception) {
-                if (!recoverable(e) || refreshed >= 2 || index !in 1..15 || !mayRefresh()) throw e
+                if (!recoverable(e) || refreshed >= 2 || index !in 1..30 || !mayRefresh()) throw e
                 val wait = checkpoint(api, taskId, index) ?: throw e
                 if (!mayRefresh() || SystemClock.elapsedRealtime() + wait >= expires) throw e
                 delay(wait)

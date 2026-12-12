@@ -27,22 +27,9 @@ import java.util.concurrent.TimeUnit
 @Serializable
 data class CloudDevice(
     @SerialName("device_id") val id: String,
-    @SerialName("remaining_tasks") val remaining: Int,
-    @SerialName("daily_quota") val quota: Int,
     @SerialName("knowledge_capability") val knowledgeCapability: Boolean = false,
     @SerialName("stop_capability") val stopCapability: Boolean = false,
 )
-
-@Serializable
-data class CloudActivation(
-    @SerialName("device_token") val token: String,
-    @SerialName("device_id") val id: String,
-    @SerialName("remaining_tasks") val remaining: Int,
-    @SerialName("daily_quota") val quota: Int,
-) {
-    fun device() = CloudDevice(id, remaining, quota)
-    override fun toString() = "CloudActivation(id=$id)"
-}
 
 @Serializable
 data class CloudAssignment(
@@ -164,6 +151,8 @@ class CloudApi private constructor(
             .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
         // Only inference uses this private, zero-idle pool. Scoped views reuse the same clients.
         val stepTransport = transport.forCloudStep()
+        val planTransport = stepTransport.newBuilder().readTimeout(65, TimeUnit.SECONDS)
+            .callTimeout(70, TimeUnit.SECONDS).build()
         // Do not allow an optional privacy operation to occupy an unbounded
         // exchange. Check even decompressed/chunked responses before string().
         private fun bounded(max: Long) = transport.newBuilder()
@@ -193,26 +182,6 @@ class CloudApi private constructor(
     private fun requireCurrentSession() {
         if (!sessionCurrent()) throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
     }
-
-    suspend fun redeem(invite: String): CloudActivation = read("auth/redeem", buildJsonObject {
-        put("invite_code", invite.trim())
-        put("device_fingerprint", fingerprint)
-        put("client_version_code", clientVersion)
-    }, auth = false)
-
-    /** 不用邀请码登记设备，拿到免费额度；同一设备重复登记返回原设备。 */
-    suspend fun register(): CloudActivation = read("auth/register", buildJsonObject {
-        put("device_fingerprint", fingerprint)
-        put("client_version_code", clientVersion)
-    }, auth = false)
-
-    /** 已登记设备提交邀请码增加额度。 */
-    suspend fun topUp(invite: String): CloudDevice = topUp(invite, null)
-
-    suspend fun topUp(invite: String, expectedDeviceToken: String?): CloudDevice =
-        read("auth/topup", buildJsonObject {
-            put("invite_code", invite.trim())
-        }, expectedDeviceToken = expectedDeviceToken)
 
     /** 上传一条手机运行记录；云端按运行编号去重。 */
     suspend fun uploadRun(runId: String, run: JsonObject, events: String, metrics: JsonObject?) {
@@ -587,6 +556,7 @@ class CloudApi private constructor(
         // A request already handed to the OS cannot be recalled by these checks. Never consume a stale reply.
         requireCurrentSession()
         val transport = when {
+            isStep && planV2 -> network.planTransport
             isStep -> network.stepTransport
             path == "tasks/status" -> network.statusTransport
             knowledge || negotiate || path == "tasks/state" -> network.decisionTransport
@@ -625,7 +595,7 @@ class CloudApi private constructor(
         const val SCOPED_CAPABILITY = "general_explore_v3"
         const val OBSERVED_MIN_VERSION = 82
         const val OBSERVED_CAPABILITY = "general_explore_v2"
-        const val MAX_INTENT = 320
+        const val MAX_INTENT = 1024
         fun validIntent(input: String): Boolean = input.isNotBlank() && input.codePointCount(0, input.length) <= MAX_INTENT &&
             !input.contains('\u0000')
         const val DEFAULT_BASE = "https://mika.152.32.201.122.sslip.io:8091"

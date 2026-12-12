@@ -17,7 +17,6 @@ import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.task.TaskService
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -39,21 +38,12 @@ class V2StopReceiver : BroadcastReceiver() {
     companion object { const val ACTION = "com.wangzan101.mika.STOP_PLAN_V2" }
 }
 
-internal class PlanChoice(val id: String, val options: List<Pair<String, String>>) {
-    val selected = CompletableDeferred<Pair<String, String>?>()
-    fun choose(value: Pair<String, String>?) {
-        if (value == null || value in options) selected.complete(value)
-    }
-}
-
 internal class V2PlanController(private val app: MikaApp, private val book: KnowledgeConsentBook) {
     private val journal = PlanJournal(app)
     private val mutable = MutableStateFlow<PlanStatus?>(null)
     val progress = mutable.asStateFlow()
     private val recent = MutableStateFlow<List<PlanStatus>>(emptyList())
     val history = recent.asStateFlow()
-    private val selector = MutableStateFlow<PlanChoice?>(null)
-    val choice = selector.asStateFlow()
     private val consent = MutableStateFlow<V2KnowledgeReview?>(null)
     val review = consent.asStateFlow()
     private class Session(val scope: String, val api: CloudApi, val id: String = "task_" + newPlanId()) {
@@ -88,13 +78,6 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
     /** Called only by the dashboard's trusted submission path while holding device admission. */
     suspend fun start(goal: String, scope: String, source: ScreenAccessibility, api: CloudApi,
               reviewRequested: Boolean, ticket: String, bindingCurrent: () -> Boolean): String? {
-        val pending = runCatching { journal.pending(scope) }.getOrElse { return "E_STORAGE_UNAVAILABLE" }
-        if (pending != null && !journal.reconcileLaunch(scope, pending, api) {
-                !busy && app.cloud.consentScope == scope && bindingCurrent()
-            }) {
-            mutable.value = PlanStatus(pending, scope, 0, "UNKNOWN", "上次操作没有完整回执，请先核对手机实际结果。", true)
-            return "TASK_FENCED"
-        }
         val run = Session(scope, api)
         if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
         fun valid() = active.get() === run && !run.stopped.get() && bindingCurrent()
@@ -109,17 +92,8 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
                 lease = GuardedMainDisplay.acquire()
                 kotlin.run {
                     planRequire(valid(), "TASK_CHANGED", "设备或任务已变化。")
-                    val (bound, options) = PlanApplications.resolve(app, goal)
-                    val apps = bound.ifEmpty {
-                        planRequire(options.isNotEmpty(), "APP_UNAVAILABLE", "没有可用的目标应用。")
-                        val prompt = PlanChoice(run.id, options)
-                        selector.value = prompt
-                        val selected = try { withTimeoutOrNull(90_000L) { prompt.selected.await() } }
-                            finally { selector.compareAndSet(prompt, null) }
-                        if (selected == null) throw CancellationException("APP_NOT_SELECTED")
-                        planRequire(!PlanPrivacy.prohibits(goal, selected.second), "USER_PROHIBITION", "该应用已被明确禁止。")
-                        listOf(PlanApplications.bind(app, selected.first, selected.second))
-                    }
+                    val apps = PlanApplications.resolve(app, goal)
+                    planRequire(apps.isNotEmpty(), "APP_UNAVAILABLE", "没有找到可核验的应用入口。")
                     planRequire(valid(), "TASK_CHANGED", "设备或任务已变化。")
                     val decision = if (reviewRequested && apps.size == 1 && Build.VERSION.SDK_INT >= 31) {
                         val item = apps.single()
@@ -163,20 +137,17 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
                             }
                             run.stopped.set(true)
                         }
-                        val cancel = run.stopped.get() || current == null || current.state == "UNKNOWN"
+                        val cancel = run.stopped.get() || current == null || current.state in setOf("UNKNOWN", "FAILED")
                         val remote = if (cancel && run.attempted) withTimeoutOrNull(6_000) {
                             runCatching { planState(api.cancelPlanV2(run.id), run.id) }.getOrNull()
                         } else null
-                        if (remote == "UNKNOWN" && current?.step == 1 && valid()) {
-                            runCatching { journal.reconcileLaunch(scope, run.id, api, ::valid) }
-                        }
-                        val uncertain = runCatching { journal.pending(scope) == run.id }.getOrDefault(true)
+                        val uncertain = runCatching { journal.unresolved(scope, run.id) }.getOrDefault(true)
                         val result = if (run.stopped.get() || current == null) {
                             val stopped = if (!run.attempted) "已停止，未向云端提交。"
                                 else if (remote == "CANCELLED") "本机已停止后续操作，云端已确认取消。"
                                 else "已停止后续操作，尚未确认云端取消。"
                             PlanStatus(run.id, scope, mutable.value?.step ?: 0,
-                                if (!run.attempted || remote == "CANCELLED") "CANCELLED" else "UNKNOWN", stopped, uncertain)
+                                if (uncertain && remote != "CANCELLED") "UNKNOWN" else "CANCELLED", stopped, uncertain)
                         } else PlanStatus(run.id, scope, current.step, current.state, current.message, uncertain)
                         if (scope == app.cloud.consentScope) {
                             mutable.value = result
@@ -199,7 +170,6 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
         val run = active.get()?.takeIf { it.id == id } ?: return
         run.stopped.set(true)
         consent.value?.takeIf { it.taskId == id }?.stop()
-        selector.value?.takeIf { it.id == id }?.choose(null)
         mutable.value = PlanStatus(id, run.scope, mutable.value?.step ?: 0, "RUNNING", "本机已停止后续操作，正在核对回执。")
         run.job?.cancel()
     }
@@ -208,16 +178,6 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
         active.get()?.let { stop(it.id) }
         mutable.value = null
         recent.value = emptyList()
-    }
-
-    /** Only after the user has independently checked a prior unknown outcome. Never re-run it. */
-    suspend fun acknowledge(id: String, scope: String) = withContext(Dispatchers.IO) {
-        val old = mutable.value?.takeIf { it.unresolved && it.taskId == id && it.scope == scope } ?: return@withContext
-        if (busy || app.cloud.consentScope != scope) return@withContext
-        runCatching {
-            journal.settle(scope, id)
-            mutable.compareAndSet(old, PlanStatus(id, scope, old.step, old.state, "已记录人工核对，不会重放上次操作。"))
-        }
     }
 
     private companion object { const val NOTICE_ID = 7042 }

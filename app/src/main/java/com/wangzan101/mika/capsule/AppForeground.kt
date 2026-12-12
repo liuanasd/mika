@@ -3,6 +3,8 @@ package com.wangzan101.mika.capsule
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import android.content.Intent
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,8 +31,19 @@ class AppForeground : Application.ActivityLifecycleCallbacks {
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-    override fun onActivityResumed(activity: Activity) = Unit
-    override fun onActivityPaused(activity: Activity) = Unit
+    private var resumed: WeakReference<Activity>? = null
+    override fun onActivityResumed(activity: Activity) { resumed = WeakReference(activity) }
+    override fun onActivityPaused(activity: Activity) {
+        if (resumed?.get() === activity) resumed = null
+    }
+
+    /** A real visible launcher, not a background trampoline. Main thread only. */
+    internal fun launchFromVisibleActivity(intent: Intent): Boolean {
+        val owner = resumed?.get()?.takeIf { !it.isFinishing && !it.isDestroyed && it.hasWindowFocus() }
+            ?: return false
+        owner.startActivity(intent)
+        return true
+    }
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
     override fun onActivityDestroyed(activity: Activity) = Unit
 }

@@ -20,12 +20,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,8 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -80,7 +76,6 @@ internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
     val activeTask by app.taskState.busy.collectAsState()
     val accessibility by ScreenAccessibility.instance.collectAsState()
     val forced = state.ota.requiresUpgrade()
-    var invite by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun submit(action: suspend () -> Unit) {
@@ -103,24 +98,14 @@ internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
             }
             if (!forced) {
                 val device = state.device
-                BetaCard(if (device == null) "激活设备" else "设备与额度") {
-                    Text(if (device == null) "使用授权邀请码连接此设备。"
-                        else "今日任务余额：${device.remaining} / ${device.quota}")
-                    if (device != null && device.remaining <= 0)
-                        Text("今日额度已用完，可等待次日恢复或使用邀请码增加额度。")
-                    OutlinedTextField(invite, { invite = it.take(96) }, Modifier.fillMaxWidth(),
-                        label = { Text(if (device == null) "授权邀请码" else "邀请码（增加额度）") }, singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                        visualTransformation = PasswordVisualTransformation())
-                    Button(onClick = {
-                        val code = invite.trim()
-                        submit {
-                            cloud.activate(code)
-                            if (cloud.state.value.error == null) invite = ""
-                        }
-                    }, enabled = !pending && invite.isNotBlank()) { Text(if (device == null) "激活设备" else "增加额度") }
+                BetaCard("设备连接") {
+                    Text(when {
+                        device == null -> "尚未识别本机凭据，请检查设备绑定。"
+                        state.accountReachable == true -> "已连接云端"
+                        else -> "设备已绑定，等待连接。"
+                    })
                     TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) {
-                        Text(if (device == null) "重新连接" else "刷新额度")
+                        Text("重新连接")
                     }
                 }
                 BetaPermissions(accessibility != null)
@@ -239,6 +224,13 @@ private fun BetaPermissions(accessibility: Boolean) {
     }
     BetaCard("设备权限") {
         PermissionRow("无障碍服务", accessibility) { OriginOsKeepAliveGuide.openAccessibilitySettings(context) }
+        if (OriginOsKeepAliveGuide.inspect(context).isOriginOsDevice) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("后台弹出界面（需在系统核对）")
+                TextButton(onClick = { OriginOsKeepAliveGuide.openAppDetails(context) }) { Text("去设置") }
+            }
+        }
         PermissionRow("任务通知", notifications) {
             if (Build.VERSION.SDK_INT >= 33 && !notificationsRequested &&
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -339,12 +331,7 @@ internal fun cloudError(code: String): String = when (code) {
     "TASK_NOT_TERMINAL" -> "任务结束后才能评价结果。"
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
     "DEVICE_NOT_READY" -> "请解锁设备并检查无障碍服务是否在线。"
-    "QUOTA_EXCEEDED", "DAILY_QUOTA_EXHAUSTED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"
-    "INVITE_EXPIRED" -> "邀请码已过期。"
-    "INVITE_INVALID", "INVALID_INVITE" -> "邀请码不可用，请核对后重试。"
     "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，请稍后重试。"
-    "INVITE_ALREADY_USED" -> "这个邀请码已经用过了。"
-    "INVITE_UNAVAILABLE" -> "邀请码不可用或已过期。"
     else -> "请求未完成，请重试或检查连接状态。"
 }
 

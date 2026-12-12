@@ -21,7 +21,7 @@ internal fun newPlanId() = UUID.randomUUID().toString().replace("-", "")
 internal fun planHash(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data)
     .joinToString("") { "%02x".format(it.toInt() and 255) }
 
-internal class PlanHalt(val reason: String, val userMessage: String, val verdict: String = "HELD") : Exception(reason)
+internal class PlanHalt(val reason: String, val userMessage: String, val verdict: String = if (reason in setOf("PROTECTED_SCREEN", "STOP_PRIVATE_SURFACE", "PROTECTED_TARGET", "FINANCIAL_ACTION")) "HELD" else "FAILED") : Exception(reason)
 internal fun planRequire(ok: Boolean, reason: String, message: String) {
     if (!ok) throw PlanHalt(reason, message)
 }
@@ -42,7 +42,7 @@ internal data class PlanApp(
 }
 
 /** Only actual launchable labels and packages on this phone are eligible. The inventory is never sent.
- * A local choice only disambiguates the target, and cannot enable any otherwise prohibited action. */
+ * Each candidate is re-bound against Android before launching. */
 internal object PlanApplications {
     private val packagePattern = Regex("""[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+""")
     private val excluded = Regex("(^|[._])(bank|wallet|alipay|pay|credential|authenticator|keychain|password|crypto|permissioncontroller|packageinstaller|securitycenter|keyguard)", RegexOption.IGNORE_CASE)
@@ -50,12 +50,12 @@ internal object PlanApplications {
         val policy = app.appAccess.current()
         return pkg.length in 3..128 && packagePattern.matches(pkg) && pkg != app.packageName &&
             !pkg.startsWith("com.wangzan101.mika") && !excluded.containsMatchIn(pkg) &&
-            label.length in 1..48 && PlanPrivacy.safeLabel(label) && !PlanPrivacy.protected(label) &&
+            label.length in 1..96 && PlanPrivacy.safeLabel(label) && !PlanPrivacy.protected(label) &&
             policy.denial(pkg) == null && policy.classifications[pkg]?.category != AppCategory.Finance
     }
 
     /** Never choose based on a workflow, exact supported task, or a backend-provided app list. */
-    fun resolve(app: MikaApp, goal: String): Pair<List<PlanApp>, List<Pair<String, String>>> {
+    fun resolve(app: MikaApp, goal: String): List<PlanApp> {
         val pm = app.packageManager
         val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val available = pm.queryIntentActivities(launch, 0).mapNotNull { result ->
@@ -72,15 +72,23 @@ internal object PlanApplications {
         val strongest = named.filterNot { (_, label) ->
             named.any { (_, larger) -> folded(larger) != folded(label) && folded(larger).contains(folded(label)) }
         }
-        if (strongest.isEmpty()) {
-            V2EntryDiscovery.find(pm, goal, available)?.let { (pkg, label) ->
-                val entry = runCatching { bind(app, pkg, label) }.getOrNull()
-                if (entry != null) return listOf(entry) to emptyList()
-            }
-        }
-        if (strongest.isEmpty() || strongest.size > 8 || strongest.groupBy { folded(it.second) }.any { it.value.size > 1 })
-            return emptyList<PlanApp>() to available
-        return strongest.map { (pkg, name) -> bind(app, pkg, name) } to emptyList()
+        val proposals = strongest.ifEmpty { V2EntryDiscovery.shortlist(pm, goal, available) }
+        return proposals.asSequence().filterNot { PlanPrivacy.prohibits(goal, it.first) }
+            .mapNotNull { (pkg, label) -> runCatching { bind(app, pkg, label) }.getOrNull() }.take(8).toList()
+    }
+
+    /** An observed child can be described on its own page, but never become a launch target. */
+    fun child(app: MikaApp, parent: PlanApp, pkg: String, goal: String): PlanApp? {
+        val pm = app.packageManager
+        if (!pkg.startsWith(parent.pkg + ".") || pm.checkSignatures(parent.pkg, pkg) != PackageManager.SIGNATURE_MATCH)
+            return null
+        val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+        val signing = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return null
+        val signer = planHash(signing.toByteArray())
+        val label = info.applicationInfo?.loadLabel(pm)?.toString()?.trim() ?: return null
+        if (signer != parent.signer || !eligible(app, pkg, label) || PlanPrivacy.prohibits(goal, label) ||
+            PlanPrivacy.prohibits(goal, pkg)) return null
+        return PlanApp(pkg, label, info.longVersionCode.toString(), signer, ComponentName(pkg, ""))
     }
 
     fun bind(app: MikaApp, pkg: String, label: String): PlanApp {
@@ -112,14 +120,8 @@ internal object PlanPrivacy {
     private val destructive = Regex("""删除|清理|清空|移除|卸载|注销|重置|还原|覆盖|替换|格式化|粉碎|抹掉|永久|恢复出厂|剪切|强行停止|恢复默认|remove|erase|delete|overwrite|replace|uninstall|reset|clearall|wipe|cleanup|destroy|discard|factoryreset""", RegexOption.IGNORE_CASE)
     private val commit = Regex("""^(确认|确定|保存|完成|好|好的|是|提交更改|应用|应用更改|继续|ok|yes|confirm|apply|save|done|continue|finish)$""", RegexOption.IGNORE_CASE)
     private val mutate = Regex("""新建|新增|保存|创建|编辑|添加|写入|粘贴|复制到|移动到|重命名|修改|更改|置顶|收藏|标记|设为|切换|启用|关闭功能|开启|下载到|保存到|create|newfolder|addnote|rename|edit|favorite|movehere|paste|copyto|additem|savetodisk|enable|disable""", RegexOption.IGNORE_CASE)
-    private val navigation = Regex("""^(更多|更多选项|菜单|打开|返回|下一页|上一页|浏览|全部|展开|收起|搜索|查找|取消|跳过|稍后再说|切换视图|其他选项|导航|查看|查看详情|详情|文件|列表|选项|menu|options|more|moreoptions|search|back|open|nextpage|previouspage|cancel|skip|later|view|details|browse)$""", RegexOption.IGNORE_CASE)
-    // These patterns only tighten the evidence required for a proposed finish. They must never
-    // decide whether a task is admitted, whether an app may be opened, or whether an edit is allowed.
-    private val needsWriteProof = Regex("""新建|新增|建立|建(?:一|个|立|文件|目录|名)|创建|编辑|添加|写入|记下|记录(?:一下|到|下|一条)|复制|拷贝|移动到|保存到|另存|命名|改(?:成|名|为)|标记为|create|rename|writeto|copyto|moveto|saveas""")
-    private val prohibitEffect = Regex("""不修改|不改动|不写入|不保存|不创建|不新建|不要写|不能修改|只查看|仅查看|只看|只查询|只查|只读|readonly|donotchange|donotmodify""")
+    private val prohibitEffect = Regex("""不(?:要|得|允许|准|能)?(?:修改|更改|改动|写入|保存|创建|新建|点击开关)|不改动|不写入|不保存|不创建|不新建|不要写|不能修改|只查看|仅查看|只看|只查询|只查|只读|readonly|donotchange|donotmodify""")
     private val negativeContact = Regex("""外发|发送|发出|投递|沟通|联系|回复|简历|消息|应聘|提交|send|submit|message|apply|contact|resume|^(?:发|投)$""")
-    private val delivery = Regex("""发(?:送|给|到|消息|邮件|简历|一条)|投递|投简历|提交申请|立即沟通|打招呼|应聘|转发|发布到|send(?:to|a|the)|submitapplication|applynow""")
-    private val preparation = Regex("""只(?:准备|拟|写|草拟|起草|编辑)|先(?:准备|拟|写|草拟|起草|编辑)|准备(?:沟通|发送|投递)|仅拟|草稿|拟稿|草拟|起草|draft""")
     private val record = Regex("""(?:已(?:发送|投递|发布|提交|回复|申请|沟通)|(?:投递|沟通|回复|发送|申请|提交|发布)(?:记录|历史|列表|状态|详情)|历史(?:沟通|投递|申请|回复)|草稿(?:箱|列表)?|消息(?:列表|中心)|沟通中)(?:\(?[0-9]{1,4}\)?)?|sent|outbox|drafts|applicationhistory|sentmessages|applicationstatus""")
     private val recordRole = setOf("TextView", "TabView", "ListItem", "MenuItem", "CheckedTextView", "Preference")
     private val recordId = Regex("""(?:^|[_.-])(?:history|record|records|status|drafts|outbox|sent|inbox)(?:$|[_.-])""")
@@ -142,10 +144,10 @@ internal object PlanPrivacy {
         return privateData.containsMatchIn(x) || privateContext.containsMatchIn(x) || GeneralExploreBoundary.isChallenge(x)
     }
     fun hiddenId(value: String) = privateContext.containsMatchIn(value) || privateData.containsMatchIn(value)
-    fun safeLabel(text: String): Boolean = text.length <= 320 && !secrets.containsMatchIn(text) &&
+    fun safeLabel(text: String, limit: Int = 320): Boolean = text.codePointCount(0, text.length) <= limit && !secrets.containsMatchIn(text) &&
         !secrets.containsMatchIn(Normalizer.normalize(text, Normalizer.Form.NFKC)) &&
         SensitiveFilter.hitPortrait(text) == null && text.none { it.isISOControl() }
-    fun validGoal(text: String) = CloudApi.validIntent(text) && safeLabel(text) && !protected(text)
+    fun validGoal(text: String) = CloudApi.validIntent(text) && safeLabel(text, CloudApi.MAX_INTENT) && !protected(text)
 
     fun prohibits(goal: String, target: String, recordOnly: Boolean = false): Boolean {
         val name = PlanApplications.folded(target)
@@ -160,76 +162,25 @@ internal object PlanPrivacy {
     }
 
     fun discoveryText(goal: String) = denied.replace(PlanApplications.folded(quotes.replace(goal, "")), "")
-    private fun affirmative(goal: String) = record.replace(discoveryText(goal), "")
-
-    fun requiresWriteEvidence(goal: String): Boolean {
-        val text = affirmative(goal)
-        return !prohibitEffect.containsMatchIn(PlanApplications.folded(goal)) && needsWriteProof.containsMatchIn(text)
-    }
-
-    fun requiresDeliveryEvidence(goal: String): Boolean {
-        val text = affirmative(goal)
-        return delivery.containsMatchIn(text) && !preparation.containsMatchIn(text)
-    }
-
-    private fun denyChange(goal: String) = prohibitEffect.containsMatchIn(PlanApplications.folded(goal))
-
-    /** The device, not a model or a remote flag, determines what the current control would do.
-     * A user-originated request grants in-scope local work. No positive verb list is consulted. */
-    fun guard(goal: String, item: PlanControl, frame: PlanFrame, input: String?, enteredHere: String?): Boolean {
-        val name = PlanApplications.folded(item.text)
-        val id = leaf(item.resource)
-        val target = "$name $id"
-        val recordOnly = recordSurface(item.text, item.role, item.resource)
-        if (protected(target)) throw PlanHalt("PROTECTED_TARGET", "账号、凭据及财产相关操作不由 AI 执行。", "REJECTED")
-        if (prohibits(goal, item.text, recordOnly) || prohibits(goal, id, recordOnly))
-            throw PlanHalt("USER_PROHIBITION", "已阻止与本次明确禁令冲突的操作。", "REJECTED")
-
-        // ACTION_SET_TEXT is a distinct primitive; it never clicks a button or sends an IME action.
-        // Do not mistake an editable hint for a request to send. No existing value is replaced.
-        if (input != null) {
-            val literals = quotes.findAll(goal).map { it.groupValues[1] }.toList()
-            planRequire(input.isNotBlank() && input.length <= 160 && goal.contains(input) && safeLabel(input) &&
-                !protected(input) && !prohibits(goal, input) && !input.contains('/') && !input.contains('\\') &&
-                !input.contains("..") && !input.contains('\n') && item.editable && !item.filled &&
-                !item.riskyParent && (item.search || literals.isEmpty() || input in literals),
-                "INPUT_OUTSIDE_GOAL", "只能在可核对的空白输入框填入你本次给出的内容。")
-            if (!item.search && denyChange(goal))
-                throw PlanHalt("USER_PROHIBITION", "本次要求明确限制了修改，未填写内容。", "REJECTED")
-            return !item.search
-        }
-
+    /** Classify effects for reconciliation only. There is no allow-dictionary of user goals,
+     * no one-field rule and no comparison of button or model-generated text with the goal. */
+    fun guard(goal: String, item: PlanControl, input: String?): Boolean {
+        val labels = listOf(item.text, item.hint, leaf(item.resource), item.actionLabel)
+        val target = labels.joinToString(" ") { PlanApplications.folded(it) }
+        val history = recordSurface(item.text, item.role, item.resource)
         val danger = IrreversibleDetector.matchName(item.text)
         if (danger == IrrevAction.pay || danger == IrrevAction.order)
-            throw PlanHalt("FINANCIAL_ACTION", "已阻止可能涉及财产的操作。", "REJECTED")
-        if (!recordOnly && (outbound.containsMatchIn(target) || danger == IrrevAction.send || danger == IrrevAction.submit))
-            throw PlanHalt("UNBOUND_DESTINATION", "无法独立核对收件方、内容和发送范围，未执行此操作。")
-        if (item.riskyParent || destructive.containsMatchIn(target) || (!recordOnly && danger != null))
-            throw PlanHalt("HUMAN_ACTION", "无法安全核实这个控件的实际后果，已在点击前暂停。")
-        if (recordOnly && !item.toggle) return false
-
-        val confirm = commit.matches(name)
-        val change = confirm || mutate.containsMatchIn(target) || item.toggle
-        if (change && denyChange(goal))
-            throw PlanHalt("USER_PROHIBITION", "本次要求明确限制了修改，未点击。", "REJECTED")
-        if (item.toggle)
-            throw PlanHalt("UNVERIFIED_EFFECT", "无法核对这个开关对应的实际变化，未点击。")
-        if (confirm || change && enteredHere != null) {
-            // A label such as 确定 is not proof of what will be submitted. Require an exact fresh
-            // readback of the only filled field in this app and no other high-risk action context.
-            val value = enteredHere?.let { planHash(it.toByteArray()) }
-            val field = frame.items.singleOrNull { it.editable && it.filled }
-            planRequire(value != null && field != null && field.valueHash == value && !field.search &&
-                !frame.uncertainCommit && frame.filledFields == 1 && (item.routineContext || confirm),
-                "AMBIGUOUS_CONFIRM", "不能确认当前提交的对象和填写内容与这次要求一致，未点击。")
-        }
-        if (!change && !item.navigation && !navigation.matches(name) && !goal.contains(item.text, true))
-            throw PlanHalt("AMBIGUOUS_BUTTON", "无法核对该按钮的实际作用，未点击。")
-        return change
+            throw PlanHalt("FINANCIAL_ACTION", "涉及财产操作，请亲自处理。")
+        if (item.protectedParent || protected(target) || input != null && (!safeLabel(input, 160) || protected(input)))
+            throw PlanHalt("PROTECTED_TARGET", "涉及账号、凭据或隐私，请亲自处理。")
+        val changes = if (input != null) !item.search else
+            item.checked != null || commit.matches(PlanApplications.folded(item.text)) ||
+                !history && (mutate.containsMatchIn(target) || outbound.containsMatchIn(target) ||
+                    destructive.containsMatchIn(target) || danger != null)
+        if (labels.any { prohibits(goal, it, history) } ||
+            input != null && prohibits(goal, input) ||
+            changes && prohibitEffect.containsMatchIn(PlanApplications.folded(goal)))
+            throw PlanHalt("USER_PROHIBITION", "已阻止与本次明确禁令冲突的操作。", "REJECTED")
+        return changes
     }
-
-    fun highRisk(value: String) = protected(value) || destructive.containsMatchIn(value) ||
-        outbound.containsMatchIn(value) || IrreversibleDetector.matchName(value) != null
-    fun routine(value: String) = mutate.containsMatchIn(value)
-    fun genericCommit(value: String) = commit.matches(PlanApplications.folded(value))
 }

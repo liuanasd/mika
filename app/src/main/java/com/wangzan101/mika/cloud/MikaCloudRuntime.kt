@@ -187,47 +187,6 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
-    suspend fun activate(invite: String) = withContext(Dispatchers.IO) {
-        try {
-            val (startingEpoch, credential) = synchronized(this@MikaCloudRuntime) { identityEpoch to deviceToken }
-            if (credential != null) {
-                val topped = api.topUp(invite, credential)
-                synchronized(this@MikaCloudRuntime) {
-                    if (startingEpoch !== identityEpoch) return@withContext
-                    setClaimOwner(topped.id)
-                    // Top-up is not capability negotiation. Retain the current
-                    // verified device's capabilities until the next auth/device.
-                    val previous = state.value.device?.takeIf { it.id == topped.id }
-                    mutable.update { it.copy(device = topped.copy(
-                        stopCapability = previous?.stopCapability == true,
-                        knowledgeCapability = previous?.knowledgeCapability == true,
-                    ), error = null) }
-                }
-                refresh()
-                wake.trySend(Unit)
-                return@withContext
-            }
-            val result = api.redeem(invite)
-            val encrypted = cipher.encrypt(result.token.toByteArray())
-            synchronized(this@MikaCloudRuntime) {
-                if (startingEpoch !== identityEpoch) return@withContext
-                check(prefs.edit().putString("device", Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                    .putString("receipt_scope", CloudReceiptHistory.scopeKey(result.id)).commit())
-                setClaimCredential(result.token)
-                setClaimOwner(result.id)
-                history.bind(result.id)
-                mutable.update { it.copy(device = result.device(), error = null) }
-            }
-            refresh()
-            wake.trySend(Unit)
-            Unit
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            mutable.update { it.copy(error = code(e)) }
-        }
-    }
-
     suspend fun refresh() {
         val ota = attempt { api.latest() }
         if (ota != null) mutable.update { it.copy(ota = ota) }

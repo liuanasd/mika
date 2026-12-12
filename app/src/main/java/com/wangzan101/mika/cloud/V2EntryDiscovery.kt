@@ -1,13 +1,10 @@
 package com.wangzan101.mika.cloud
 
 import android.content.pm.PackageManager
+import android.content.Intent
+import android.provider.Settings
 
-/**
- * Resolve an omitted app using only this device's current public entry metadata. This is
- * discovery, not a task router: no fixed app, intent URI, vendor-specific path, remote
- * permission or history. Only the winning launcher's public identity leaves this process;
- * descriptions, activity labels, query terms and the remaining installed list do not.
- */
+/** Local ranking only. A missing or weak match never forces a picker or dictates the first action. */
 internal object V2EntryDiscovery {
     private val words = Regex("""[一-鿿㐀-䶿]{2,}|[a-z][a-z0-9]{2,}""")
 
@@ -42,13 +39,8 @@ internal object V2EntryDiscovery {
         }
     }
 
-    /**
-     * Ignore generic, non-distinguishing terms shared by launchers. No term can be selected
-     * by a model. A tied name/signature remains a local ambiguity, not a grant to both apps.
-     */
-    fun find(pm: PackageManager, goal: String, apps: List<Pair<String, String>>): Pair<String, String>? {
+    fun shortlist(pm: PackageManager, goal: String, apps: List<Pair<String, String>>): List<Pair<String, String>> {
         val terms = fragments(PlanPrivacy.discoveryText(goal))
-        if (terms.isEmpty()) return null
         val candidates = apps.filterNot { PlanPrivacy.prohibits(goal, it.second) }.map(::Candidate)
         for (candidate in candidates) {
             val (pkg, label) = candidate.launch
@@ -70,19 +62,23 @@ internal object V2EntryDiscovery {
                 }
             }
         }
-        val frequency = candidates.flatMap { it.hits.keys }.groupingBy { it }.eachCount()
-        val ranked = candidates.mapNotNull { candidate ->
-            val evidence = candidate.hits.filterKeys { frequency[it] == 1 }
-            val best = evidence.maxByOrNull { it.value } ?: return@mapNotNull null
-            // Two unrelated signals are stronger than overlapping n-grams from one phrase.
-            val other = evidence.any { (name, _) -> !name.contains(best.key) && !best.key.contains(name) }
-            val score = best.value + if (other) 2 else 0
-            if (score >= 12) candidate.launch to score else null
-        }.sortedByDescending { it.second }
-        val winner = ranked.firstOrNull() ?: return null
-        if (ranked.size > 1 && ranked[1].second + 2 >= winner.second) return null
-        if (apps.count { PlanApplications.folded(it.second) == PlanApplications.folded(winner.first.second) } != 1)
-            return null
-        return winner.first
+        // OS-resolved, launcher-backed capabilities keep a short list useful when no
+        // app name is present. These intents are never started or accepted from the model.
+        val handlers = listOf(
+            Intent(Settings.ACTION_SETTINGS), Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"),
+            Intent(Intent.ACTION_VIEW).setType("vnd.android.document/directory"),
+            Intent(android.provider.AlarmClock.ACTION_SET_ALARM), Intent(Intent.ACTION_VIEW).setType("image/*"),
+            Intent(Intent.ACTION_WEB_SEARCH)
+        ).flatMap { intent ->
+            runCatching { pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                .mapNotNull { it.activityInfo?.packageName } }.getOrDefault(emptyList())
+        }.distinct()
+        val freq = candidates.flatMap { it.hits.keys }.groupingBy { it }.eachCount()
+        val byName = candidates.sortedByDescending { c ->
+            c.hits.maxOfOrNull { (word, score) -> score * 100 / (freq[word] ?: 1) } ?: 0
+        }
+        val suggested = byName.filter { it.hits.isNotEmpty() }.take(4)
+        val system = handlers.mapNotNull { pkg -> candidates.find { it.launch.first == pkg } }
+        return (suggested + system + byName).map { it.launch }.distinctBy { it.first }
     }
 }

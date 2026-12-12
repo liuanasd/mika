@@ -119,7 +119,6 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
  * 这里只处理原始发起或已鉴权领单。排队项单独走一次性、绑定身份的交接。
  */
 internal fun cloudHandoffReason(code: String): String = when (code) {
-    "DAILY_QUOTA_EXHAUSTED", "QUOTA_EXCEEDED" -> "今日免费额度已用完，明天会恢复。输入邀请码可以增加额度。"
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
     "NO_CLOUD_WORKFLOW", "GOAL_SCOPE_UNSUPPORTED" -> "当前不能安全执行这项需求。请具体说明想查询的应用和内容。"
     "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，这次任务没有开始。"
