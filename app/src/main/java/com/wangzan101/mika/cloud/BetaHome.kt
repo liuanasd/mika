@@ -323,6 +323,8 @@ private fun BetaCard(title: String, content: @Composable () -> Unit) {
 }
 
 internal fun cloudError(code: String): String = when (code) {
+    "PLAN_LOCAL_PRIVACY" -> "请移除账号、凭据或财产等敏感内容。本次要求未上传。"
+    "PLAN_USE_HOME" -> "请在 Mika 首页直接提交本次要求。"
     "FOLLOW_UP_FENCED" -> "任务或设备状态已变，未继续处理之前的排队要求。请核对最新回执。"
     "E_STOP_IDENTITY_UNAVAILABLE" -> "本机无法验证已登记的停止凭据，不会降级领用任务。请核对设备绑定。"
     "E_STORAGE_UNAVAILABLE" -> "本机停止记录不可用，已阻止继续执行。请先核对云端回执和实际操作，不要重复提交。"

@@ -80,6 +80,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     // inferred from the dashboard submit button, device registration or historical data.
     private val reviewLane = Mutex()
     internal val consentBook = KnowledgeConsentBook(app)
+    internal val plans = V2PlanController(app, consentBook)
+    internal val devicePlanner = app.packageName == "com.wangzan101.mika.dev"
     private val review = MutableStateFlow<KnowledgeTaskReview?>(null)
     val knowledgeReview = review.asStateFlow()
     private val checkingHistory = AtomicBoolean()
@@ -175,7 +177,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     accountRetryMs = 10_000L
                     nextAccountRead = now + accountRetryMs
                 }
-                if (canClaim() && reviewLane.tryLock()) {
+                if (!devicePlanner && canClaim() && reviewLane.tryLock()) {
                     try { if (canClaim() && !app.appAccess.sensitiveUi) takeNext() }
                     finally { reviewLane.unlock() }
                 }
@@ -370,10 +372,57 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
+    /** Only a live tap on the trusted dashboard creates this device grant. A background poll,
+     * a plugin, history recovery, or Relay cannot manufacture a replacement submission. */
+    internal suspend fun submitDevicePlan(input: String, offerReview: Boolean): String? = withContext(Dispatchers.IO) {
+        if (!devicePlanner) return@withContext "DEVICE_NOT_READY"
+        val goal = input.trim()
+        if (!CloudApi.validIntent(goal)) return@withContext "INVALID_GOAL"
+        if (!PlanPrivacy.validGoal(goal)) return@withContext "PLAN_LOCAL_PRIVACY"
+        if (!submitting.compareAndSet(false, true)) return@withContext "SUBMIT_IN_PROGRESS"
+        try {
+            reviewLane.withLock {
+                val origin = synchronized(this@MikaCloudRuntime) {
+                    ClaimIdentity(state.value.device?.id ?: return@withLock "DEVICE_NOT_ACTIVATED", identityEpoch,
+                        deviceToken ?: return@withLock "DEVICE_NOT_ACTIVATED")
+                }
+                val owner = CloudReceiptHistory.scopeKey(origin.owner) ?: return@withLock "DEVICE_NOT_ACTIVATED"
+                if (plans.busy || active != null || pending.isNotEmpty() || app.taskState.busy.value ||
+                    review.value != null || receipts.value.any { it.inProgress }) return@withLock "DEVICE_BUSY"
+                if (state.value.accountReachable != true || !canClaim() || app.appAccess.sensitiveUi ||
+                    app.phone.smsLogin.privateLoginActive) return@withLock "DEVICE_NOT_READY"
+                if (state.value.stopStorageUnavailable) return@withLock "E_STORAGE_UNAVAILABLE"
+                if (app.teachReady && app.teach.blocksTasks()) return@withLock "TEACHING_IN_PROGRESS"
+                val link = executionLink(origin) ?: return@withLock "E_STOP_IDENTITY_UNAVAILABLE"
+                val revision = app.appAccess.current().revision
+                val ticket = TaskService.reserveStart() ?: return@withLock "DEVICE_BUSY"
+                var transferred = false
+                try {
+                    val error = plans.start(goal, owner, link.service, identityApi(origin),
+                        offerReview && state.value.device?.knowledgeCapability == true, ticket) {
+                        synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) && linkCurrent(link) } &&
+                            canClaim() && !app.phone.smsLogin.privateLoginActive &&
+                            !(app.teachReady && app.teach.blocksTasks()) && !app.taskState.busy.value &&
+                            app.appAccess.current().let { it.available && it.revision == revision }
+                    }
+                    transferred = error == null
+                    error
+                } finally {
+                    if (!transferred) TaskService.releaseStartReservation(ticket)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            "DEVICE_NOT_READY"
+        } finally { submitting.set(false) }
+    }
+
     suspend fun submitIntent(input: String, dashboardEntry: Boolean = false): String? =
-        dispatchIntent(input, dashboardEntry, false)
+        if (devicePlanner) "PLAN_USE_HOME" else dispatchIntent(input, dashboardEntry, false)
 
     suspend fun submitWithDataReview(input: String): String? {
+        if (devicePlanner) return "PLAN_USE_HOME"
         // Wait for any in-flight poll, then re-check admission before dispatch.
         return try { reviewLane.withLock { dispatchIntent(input, true, true) } }
         finally { wake.trySend(Unit) }
@@ -386,7 +435,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             return@withContext false
         try {
             reviewLane.withLock {
-                if (expectedScope != consentScope || submitting.get()) return@withLock false
+                if (expectedScope != consentScope || submitting.get() || plans.busy) return@withLock false
                 val origin = synchronized(this@MikaCloudRuntime) {
                     state.value.device?.id?.let { owner ->
                         deviceToken?.let { ClaimIdentity(owner, identityEpoch, it) }
@@ -405,7 +454,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         val epoch = synchronized(this) { identityEpoch }
         fun current() = synchronized(this@MikaCloudRuntime) {
             identityEpoch === epoch && (origin == null || matchesIdentity(origin)) && ownerScope == consentScope &&
-                active == null && pending.isEmpty() && !app.taskState.busy.value &&
+                !plans.busy && active == null && pending.isEmpty() && !app.taskState.busy.value &&
                 !app.phone.smsLogin.privateLoginActive &&
                 (!newTask || (taskId !in locallyStopped && !stopFence.blocks(taskId) &&
                     receipts.value.any { it.taskId == taskId && it.status == "QUEUED" && !it.refreshUnavailable }))
@@ -437,6 +486,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private suspend fun dispatchIntent(input: String, dashboardEntry: Boolean, offerReview: Boolean,
                                        expectedEpoch: Any? = null): String? =
         withContext(Dispatchers.IO) {
+        if (devicePlanner) return@withContext "PLAN_USE_HOME"
         val origin = synchronized(this@MikaCloudRuntime) {
             if (expectedEpoch != null && expectedEpoch !== queueIdentity()) return@withContext "FOLLOW_UP_FENCED"
             val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
@@ -654,6 +704,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     private fun retireClaimIdentity() {
+        plans.retire()
         identityEpoch = Any()
         app.conversations.pluginStops.retire()
         queueEpoch = Any()

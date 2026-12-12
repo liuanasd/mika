@@ -360,6 +360,7 @@
                 android:value="ongoing" />
         </service>
 
+        <receiver android:name=".cloud.V2StopReceiver" android:exported="false" />
         <service
             android:name=".task.TaskService"
             android:exported="false"

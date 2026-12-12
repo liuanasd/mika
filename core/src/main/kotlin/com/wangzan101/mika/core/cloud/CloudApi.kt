@@ -317,17 +317,21 @@ class CloudApi private constructor(
         keyId: String,
         decisionId: String,
         targetVersion: String? = null,
+        plan: KnowledgePlanBinding? = null,
     ): KnowledgeChallenge {
-        val payload = KnowledgeChallenge.request(taskId, purpose, choice, keyId, decisionId, targetVersion)
+        val payload = KnowledgeChallenge.request(taskId, purpose, choice, keyId, decisionId, targetVersion, plan)
         val bound = knowledgeCredential()
         if (!device(bound).knowledgeCapability) throw CloudHttpError(403, "KNOWLEDGE_DECISION_UNAVAILABLE")
         val response = knowledgePost(payload, bound)
         return KnowledgeChallenge.receive(
-            response, taskId, purpose, choice, keyId, decisionId, targetVersion, bound, fingerprint,
+            response, taskId, purpose, choice, keyId, decisionId, targetVersion, bound, fingerprint, plan,
         )
     }
 
     /** Never queue, sign, auto-retry or infer a user decision in this transport. */
+    fun planKnowledgeHeader(challenge: KnowledgeChallenge, signature: ByteArray): String =
+        challenge.planHeader(signature, knowledgeCredential(), fingerprint)
+
     suspend fun submitKnowledgeDecision(challenge: KnowledgeChallenge, signature: ByteArray): KnowledgeReceipt {
         val bound = knowledgeCredential()
         val payload = challenge.submission(signature, bound, fingerprint)
@@ -342,7 +346,7 @@ class CloudApi private constructor(
 
     private suspend fun knowledgePost(payload: JsonObject, bound: String): JsonObject {
         val raw = checkNotNull(exchange("telemetry/feedback", payload, expectedDeviceToken = bound, knowledge = true))
-        return wire.parseToJsonElement(raw) as JsonObject
+        return (wire.parseToJsonElement(raw) as JsonObject).also { check(raw.trimEnd('\r', '\n') == it.toString()) }
     }
 
     /** Subjective rating, not a report from the device verifier. Never sends the answer, goal or free text. */
@@ -478,6 +482,33 @@ class CloudApi private constructor(
         }
     }
 
+    /** One device-bound, locally projected observation in, at most one proposal out.
+     * No v1 dispatch fallback and no transparent transport retry of an action receipt. */
+    suspend fun planV2(frame: JsonObject, distillHeader: String? = null, reuseHeader: String? = null): JsonObject =
+        planExchange("agent/step", frame, distillHeader, reuseHeader)
+
+    suspend fun cancelPlanV2(taskId: String): JsonObject =
+        planExchange("tasks/state", buildJsonObject {
+            put("task_id", taskId)
+            put("state", "CANCELLED")
+        })
+
+    suspend fun planStatusV2(taskId: String, actionId: String? = null): JsonObject =
+        planExchange("tasks/state", buildJsonObject {
+            put("task_id", taskId)
+            put("state", "STATUS")
+            actionId?.let { put("action_id", it) }
+        })
+
+    private suspend fun planExchange(path: String, frame: JsonObject,
+                                     distillHeader: String? = null, reuseHeader: String? = null): JsonObject {
+        require(network.origin == DEFAULT_BASE.toHttpUrl())
+        val raw = exchange(path, frame, planV2 = true, distillHeader = distillHeader, reuseHeader = reuseHeader)
+            ?: throw CloudHttpError(502, "PLAN_EMPTY_REPLY")
+        require(raw.length <= 8_192)
+        return wire.parseToJsonElement(raw) as JsonObject
+    }
+
     private suspend inline fun <reified T> read(path: String, payload: JsonObject? = null, auth: Boolean = true,
         expectedDeviceToken: String? = null): T =
         wire.decodeFromString(checkNotNull(exchange(path, payload, auth, expectedDeviceToken = expectedDeviceToken)))
@@ -485,7 +516,8 @@ class CloudApi private constructor(
     private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null,
                                  dashboardEntry: Boolean = false, expectedDeviceToken: String? = null,
                                  knowledge: Boolean = false, fence: CloudFenceSession? = null,
-                                 stillQueued: (() -> Boolean)? = null): String? {
+                                 stillQueued: (() -> Boolean)? = null, planV2: Boolean = false,
+                                 distillHeader: String? = null, reuseHeader: String? = null): String? {
         requireCurrentSession()
         val url = network.origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
@@ -510,6 +542,18 @@ class CloudApi private constructor(
         if (dashboardEntry && auth && path == "tasks/dispatch" && clientVersion >= 83) {
             request.header("X-Mika-Entry", "dashboard_v1")
         }
+        if (planV2) {
+            require(auth && (path == "agent/step" || path == "tasks/state") && payload != null)
+            request.header("X-Mika-Plan", "v2").header("Cache-Control", "no-store")
+            if (distillHeader != null || reuseHeader != null) {
+                require(path == "agent/step" && payload["step"] == JsonPrimitive(1))
+                val format = Regex("""[a-f0-9]{32}\.[a-f0-9]{64}\.[A-Za-z0-9_-]{11,96}""")
+                require(listOfNotNull(distillHeader, reuseHeader).all(format::matches))
+                request.header("X-Mika-Knowledge", "decision_v1")
+                distillHeader?.let { request.header("X-Mika-V2-Distill", it) }
+                reuseHeader?.let { request.header("X-Mika-V2-Reuse", it) }
+            }
+        }
         if (auth && clientVersion >= SCOPED_MIN_VERSION && (path == "tasks/claim" || path == "tasks/status")) {
             request.header("X-Mika-Pause", "receipt_v1")
             if (path == "tasks/status") request.header("Cache-Control", "no-cache")
@@ -533,6 +577,7 @@ class CloudApi private constructor(
         }
         if (payload != null) {
             val encoded = wire.encodeToString(payload)
+            if (planV2) require(encoded.toByteArray(Charsets.UTF_8).size <= 49_152)
             if (knowledge || fence != null) require(encoded.toByteArray(Charsets.UTF_8).size <= 2_048)
             request.post(encoded.toRequestBody(JSON))
         }

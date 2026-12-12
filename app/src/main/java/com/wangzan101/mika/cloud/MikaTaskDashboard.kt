@@ -88,7 +88,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
         }
     }
     var section by rememberSaveable { mutableStateOf(Section.Home) }
-    var draft by rememberSaveable { mutableStateOf("") }
+    // Never parcel or persist a draft containing private text.
+    var draft by remember { mutableStateOf("") }
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var access by rememberSaveable { mutableStateOf(false) }
     var detail by rememberSaveable { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf(false) }
@@ -108,6 +110,39 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     // edits, screen recreation or account changes. A plain submit stays a single tap.
     var askPurposes by remember(device?.id, device?.knowledgeCapability, draft) { mutableStateOf(false) }
     val consentScope = app.cloud.consentScope
+    val devicePlanner = app.cloud.devicePlanner
+    val controller = app.cloud.plans
+    val phase by controller.progress.collectAsState()
+    val plan = phase?.takeIf { devicePlanner && it.scope == consentScope }
+    val planBusy = plan?.let { it.running || it.held } == true
+    val recentPlans by controller.history.collectAsState()
+    val planChoices by controller.choice.collectAsState()
+    val planReview by controller.review.collectAsState()
+    planReview?.let { key(it) { V2ConsentPanel(it) } }
+    planChoices?.let { choice ->
+        key(choice.id) {
+            var find by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { controller.stop(choice.id) },
+                title = { Text("这次要用哪个应用？") },
+                text = {
+                    Column {
+                        Text("仅本次使用你选的应用，不会上传其他应用的列表。", fontSize = 13.sp)
+                        OutlinedTextField(find, { find = it }, singleLine = true, label = { Text("按应用名筛选") })
+                        LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                            items(choice.options.filter { it.second.contains(find, true) }, key = { it.first }) { target ->
+                                Column(Modifier.fillMaxWidth().clickable { choice.choose(target) }.padding(10.dp)) {
+                                    Text(target.second, color = Ink)
+                                    Text(target.first, fontSize = 11.sp, color = Muted)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { controller.stop(choice.id) }) { Text("取消任务") } },
+            )
+        }
+    }
     val consentChange by app.cloud.consentBook.revision.collectAsState()
     var consentNotice by remember(consentScope, section) { mutableStateOf<String?>(null) }
     val consents by produceState<List<KnowledgeConsentBook.Row>?>(emptyList(), section, consentScope, consentChange) {
@@ -141,23 +176,25 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     }
     val canSend = !state.stopStorageUnavailable && !state.stopIdentityUnavailable &&
         state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(draft,
-        device?.remaining ?: 0, accessible != null, busy || liveId != null, state.ota.requiresUpgrade())
+        device?.remaining ?: 0, accessible != null, busy || liveId != null || planBusy || plan?.unresolved == true, state.ota.requiresUpgrade())
     fun start() {
         if (pending) return
         notice = null
         if (device == null) { access = true; return }
         if (!canSend) return
         val sent = draft
+        keyboard?.hide()
         val showReview = askPurposes
         askPurposes = false
         pending = true
         scope.launch {
             try {
-                val result = if (showReview) app.cloud.submitWithDataReview(sent)
+                val result = if (devicePlanner) app.cloud.submitDevicePlan(sent, showReview)
+                    else if (showReview) app.cloud.submitWithDataReview(sent)
                     else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
                     if (draft == sent) draft = ""
-                    notice = "云端已受理。执行进度与最终结果见任务回执。"
+                    notice = if (devicePlanner) null else "云端已受理。执行进度与最终结果见任务回执。"
                 } else notice = cloudError(result)
             } finally { pending = false }
         }
@@ -289,7 +326,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                                     .padding(14.dp).heightIn(min = 74.dp).semantics { contentDescription = "任务要求" },
                                     textStyle = TextStyle(color = Ink, fontSize = 16.sp), cursorBrush = SolidColor(Primary),
                                     maxLines = 5, enabled = !pending, decorationBox = { inner ->
-                                        Box { if (draft.isEmpty()) Text("输入任务要求，例如你想查询的事项…", color = Muted, fontSize = 15.sp); inner() }
+                                        Box { if (draft.isEmpty()) Text("说明要用的应用、要做的事和预期结果…", color = Muted, fontSize = 15.sp); inner() }
                                     })
                                 HorizontalDivider(color = Line)
                                 Row(Modifier.fillMaxWidth().background(Color(0xfff5f9fd)).padding(horizontal = 8.dp, vertical = 4.dp),
@@ -306,7 +343,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                             }
                         }
                         if (Build.VERSION.SDK_INT >= 31 && device?.knowledgeCapability == true &&
-                            state.accountReachable == true && !busy && liveId == null && draft.isNotBlank()) {
+                            state.accountReachable == true && !busy && !planBusy && liveId == null && draft.isNotBlank()) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(askPurposes, { askPurposes = it }, enabled = canSend)
                                 Text("执行前查看本次数据用途（可选，默认不授权）", color = Muted, fontSize = 12.sp)
@@ -324,6 +361,34 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                             else -> null
                         }
                         message?.let { Text(it, color = Muted, fontSize = 13.sp) }
+                    }
+                }
+                if (plan != null) item {
+                    Panel {
+                        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(when {
+                                plan.running -> if (plan.step > 0) "执行中 · 第 " + plan.step + " 步" else "准备执行"
+                                plan.held -> "已暂停 · 请接管"
+                                plan.state == "VERIFIED_DONE" -> "已完成"
+                                plan.state == "CANCELLED" -> "已停止"
+                                else -> "未确认完成"
+                            }, color = Ink, fontWeight = FontWeight.SemiBold)
+                            SelectionContainer { Text(plan.message, color = Ink) }
+                            if (planBusy) {
+                                Row {
+                                    Button(onClick = { controller.stop(plan.taskId) }) { Text("停止") }
+                                    TextButton(onClick = {
+                                        controller.stop(plan.taskId)
+                                        notice = "已停止旧要求。请填写新目标后重新开始，旧步骤不会重放。"
+                                    }) { Text("停止并修改要求") }
+                                }
+                            } else if (plan.unresolved) {
+                                Text("上次操作结果不明。请先查看目标应用的实际结果，不要重复提交。", color = Muted)
+                                TextButton(onClick = { scope.launch { controller.acknowledge(plan.taskId, plan.scope) } }) {
+                                    Text("已人工核对，不重放")
+                                }
+                            }
+                        }
                     }
                 }
                 if (busy || task !is TaskState.Idle) item { CloudTaskStatus(task, busy) }
@@ -363,7 +428,17 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                 item { Heading(if (section == Section.Home) "最近任务" else "云端回执",
                     if (section == Section.Home) "全部历史" else "刷新") { if (section == Section.Home) section = Section.History else revision++ } }
                 val entries = if (section == Section.Home) receipts.take(3) else receipts
-                if (entries.isEmpty()) item { Panel { Text("暂无本机收到的云端回执。", Modifier.padding(16.dp), color = Muted, fontSize = 14.sp) } }
+                val native = recentPlans.filter { it.scope == consentScope }.take(if (section == Section.Home) 3 else 20)
+                if (entries.isEmpty() && native.isEmpty()) item { Panel { Text("暂无本机收到的云端回执。", Modifier.padding(16.dp), color = Muted, fontSize = 14.sp) } }
+                items(native, key = { "native:" + it.taskId }) { r ->
+                    Panel {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(userStatus(r.state) + " · " + r.step + " 步", color = Ink)
+                            Text(r.message, fontSize = 13.sp, color = Muted)
+                            SelectionContainer { Text("任务 ID：" + r.taskId, fontSize = 11.sp, color = Muted) }
+                        }
+                    }
+                }
                 items(entries, key = { "receipt:" + it.taskId }) { r ->
                     ActionRow(MikaIcons.Clock, "任务 · ${userStatus(r.status)}", whenText(r.receivedAtMs) + if (r.refreshUnavailable) " · 状态待刷新" else "") { detail = r.taskId }
                 }
@@ -381,6 +456,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                 }
             } else {
                 item { Heading("设备与账户") }
+                if (devicePlanner && (device?.knowledgeCapability != true || Build.VERSION.SDK_INT < 31)) {
+                    item { Text("本机暂未开通经验归纳，不影响直接执行。", color = Muted, fontSize = 13.sp) }
+                }
                 item { ActionRow(MikaIcons.Phone, "云端接入", "授权、任务额度、权限、进度与更新") { access = true } }
                 if (consentScope != null) {
                     val decisions = consents.orEmpty().filter {
@@ -395,10 +473,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                             decisions[id].orEmpty().any { it.state == KnowledgeConsentBook.State.UNCONFIRMED } -> "授权待核对"
                             else -> "回执与撤销"
                         }
-                        ActionRow(MikaIcons.Doc, "系统设置 · 任务尾号 " + id.takeLast(8), status) {
+                        ActionRow(MikaIcons.Doc, "任务尾号 " + id.takeLast(8), status) {
                             // A cached, offline "running" receipt is not proof that the
                             // phone is still busy and must not mask local withdrawal.
-                            if (pending || busy) {
+                            if (pending || busy || planBusy) {
                                 consentNotice = "请先停止正在执行的任务。"
                             } else {
                                 consentNotice = null
