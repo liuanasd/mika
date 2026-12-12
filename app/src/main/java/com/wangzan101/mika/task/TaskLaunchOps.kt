@@ -102,6 +102,7 @@ internal fun TaskService.begin(newGoal: String, requestedConversation: String?,
                 return
             }
             if (provenance.origin == RunOrigin.Channel) {
+                if (existing.startReservationId != null) return // no authority to amend a cloud claim
                 // 清理该会话下尚未开跑的过期渠道排队任务，保证最新一条消息为最高优先级基准。
                 center.queued()
                     .filter { it.conversationId == existing.conversationId && it !== existing && it.provenance.origin == RunOrigin.Channel }

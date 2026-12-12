@@ -83,18 +83,14 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
     ).also { watcher = it }
 
     val cloudPort = a.cloud?.let { run ->
-        val completion = run.workflow.completion
         com.wangzan101.mika.cap.phone.a11y.CloudPhoneScreen(
-            service, run.workflow.scope.allowedPackages, appAccess,
-            claimCurrent = run::isOpen,
-            // Null is legacy; an empty set means general execution with no approved intents.
-            generalSettingsIntents = if (com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(run.workflow))
-                com.wangzan101.mika.core.cloud.GeneralExploreBoundary.actions(run.workflow) else null,
-            observedSettings = run.workflow.observedV2,
-            scopedThirdParty = run.workflow.scopedV3,
-            completionPackage = completion.postconditions.packageName,
-            completionResourceIds = completion.postconditions.requiredResources +
-                completion.checkpoints.map { it.resourceId },
+            service, run.workflow, appAccess,
+            claimCurrent = run::nativeCurrent,
+            movementCurrent = {
+                !stopPressed && manualControl.state.value == com.wangzan101.mika.core.run.ManualControl.State.Automatic &&
+                    run.canMove()
+            },
+            movement = run::movement,
         )
     }
     val initialVp = VirtualDisplayProfile.forDevice(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
@@ -108,9 +104,9 @@ internal suspend fun TaskRun.assemblePhone(a: RunAssembly): RunPhone {
             }.orEmpty()
         },
         // 音频、图片、视频的分享文件总会交给 AndroidScreen(见 connectPhone),这里直接报能分享,不为查能力去接手机
-        canShareAudio = true,
-        canShareImage = true,
-        canShareVideo = true,
+        canShareAudio = cloudPort == null,
+        canShareImage = cloudPort == null,
+        canShareVideo = cloudPort == null,
         calendarBulkWriter = { events ->
             if (cloudPort != null) com.wangzan101.mika.core.screen.uistate.SystemActionResult(ActionResult.Failed("CLOUD_ACTION_UNAVAILABLE"))
             else withContext(Dispatchers.IO) { CalendarBulkWriter.insert(service, events) }

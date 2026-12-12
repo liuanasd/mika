@@ -17,19 +17,31 @@ internal object NativeToolArguments {
         canonical != null && actual === canonical && valid(kind, raw)
 
     /** Deliberately rejects escaped strings, duplicate keys, null, nested values and legacy coercions. */
-    fun valid(kind: Kind, raw: String): Boolean {
-        if (raw.length !in 2..512) return false
+    private fun fields(raw: String): Map<String, String>? {
+        if (raw.length !in 2..512) return null
         val json = raw.trim { it in whitespace }
-        if (!json.startsWith('{') || !json.endsWith('}')) return false
+        if (!json.startsWith('{') || !json.endsWith('}')) return null
         val body = json.substring(1, json.length - 1)
         val args = linkedMapOf<String, String>()
         if (body.any { it !in whitespace }) {
             for (part in body.split(',')) {
-                val match = field.matchEntire(part) ?: return false
+                val match = field.matchEntire(part) ?: return null
                 val (key, value) = match.destructured
-                if (args.put(key, value) != null) return false
+                if (args.put(key, value) != null) return null
             }
         }
+        return args
+    }
+
+    // v1-only. Do not add arbitrary links to the reviewed native candidate vocabulary.
+    fun pinnedSettingsLink(raw: String): Boolean {
+        val args = fields(raw) ?: return false
+        return args.keys == setOf("package", "action") && args["package"] == "\"com.android.settings\"" &&
+            args.getValue("action").removeSurrounding("\"") in com.wangzan101.mika.core.cloud.GeneralExploreBoundary.readActions
+    }
+
+    fun valid(kind: Kind, raw: String): Boolean {
+        val args = fields(raw) ?: return false
         fun string(key: String): String? = args[key]?.takeIf { it.startsWith('"') }?.let { it.substring(1, it.length - 1) }
         return when (kind) {
             Kind.OBSERVE, Kind.LIST_ELEMENTS, Kind.BACK -> args.isEmpty()

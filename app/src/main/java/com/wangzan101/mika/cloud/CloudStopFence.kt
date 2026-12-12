@@ -37,6 +37,9 @@ internal class CloudStopFence(
     /** Called on IO before polling. Seal legacy cached live IDs too; expiry is not a new grant. */
     fun restore(entries: List<CloudReceiptEntry>) {
         restored = write {
+            // A crash can leave a dispatch between the pre-OS commit and post-read. Never
+            // reinterpret this as rejection, a completed task, or an instruction to retry.
+            execSQL("UPDATE legacy_navigation SET outcome='UNKNOWN' WHERE outcome='IN_FLIGHT'")
             entries.forEach { row ->
                 if (row.inProgress || row.status == "CANCELLED") {
                     val key = digest(row.taskId)
@@ -45,6 +48,38 @@ internal class CloudStopFence(
             }
             true
         }
+    }
+
+    /** Only v1 navigation, not v2 action tickets. A task seal is never recycled for retry. */
+    enum class Movement { OPEN_SETTINGS, SETTINGS_LINK, SCROLL_UP, SCROLL_DOWN }
+
+    fun reserveMovement(taskId: String, epoch: Any, movement: Movement, nonce: String): Boolean =
+        !blocks(taskId) && write {
+            val key = digest(taskId)
+            if (lastClaim?.let { it.first == key && it.second === epoch } != true ||
+                blocks(taskId) || phase(key) != SEALED) return@write false
+            // A new, independently claimed read task is not a replay of an older stopped
+            // task. Never mutate its old unknown row or let this same task dispatch again.
+            val pending = rawQuery(
+                "SELECT 1 FROM legacy_navigation WHERE task_hash=? AND outcome!='OBSERVED' LIMIT 1", arrayOf(key)
+            ).use { it.moveToFirst() }
+            if (pending) return@write false
+            check(compileStatement("SELECT count(*) FROM legacy_navigation").use { it.simpleQueryForLong() } < MAX_MOVEMENTS)
+            execSQL("INSERT INTO legacy_navigation(task_hash,nonce_hash,movement,outcome) VALUES(?,?,?,'IN_FLIGHT')",
+                arrayOf(key, digest(nonce), movement.name))
+            true
+        }
+
+    fun settleMovement(taskId: String, nonce: String, observed: Boolean): Boolean = write {
+        val key = digest(taskId)
+        val valid = observed && !blocks(taskId) && phase(key) == SEALED
+        compileStatement("UPDATE legacy_navigation SET outcome=? WHERE task_hash=? AND nonce_hash=? AND outcome='IN_FLIGHT'").use {
+            it.bindString(1, if (valid) "OBSERVED" else "UNKNOWN")
+            it.bindString(2, key)
+            it.bindString(3, digest(nonce))
+            check(it.executeUpdateDelete() == 1)
+        }
+        valid
     }
 
     /** Bind only a newly observed queued submission to its original in-memory session. */
@@ -186,7 +221,24 @@ internal class CloudStopFence(
                     db.endTransaction()
                 }
             }
-            check(db.version == 1 && db.isDatabaseIntegrityOk())
+            if (db.version == 1) {
+                db.beginTransaction()
+                try {
+                    db.execSQL("""CREATE TABLE legacy_navigation(
+                        task_hash TEXT NOT NULL CHECK(length(task_hash)=64 AND task_hash NOT GLOB '*[^a-f0-9]*'),
+                        nonce_hash TEXT NOT NULL CHECK(length(nonce_hash)=64 AND nonce_hash NOT GLOB '*[^a-f0-9]*'),
+                        movement TEXT NOT NULL CHECK(movement IN ('OPEN_SETTINGS','SETTINGS_LINK','SCROLL_UP','SCROLL_DOWN')),
+                        outcome TEXT NOT NULL CHECK(outcome IN ('IN_FLIGHT','OBSERVED','UNKNOWN')),
+                        PRIMARY KEY (task_hash,nonce_hash)
+                    ) WITHOUT ROWID""")
+                    db.version = 2
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+            check(db.version == 2 && db.isDatabaseIntegrityOk())
+            db.rawQuery("SELECT task_hash,nonce_hash,movement,outcome FROM legacy_navigation LIMIT 1", null).use { it.moveToFirst() }
             db.rawQuery("SELECT id_hash,phase FROM stop_fences LIMIT 1", null).use { it.moveToFirst() }
             if (fresh) check(marker.edit().putBoolean("created", true).commit())
             return db
@@ -201,5 +253,6 @@ internal class CloudStopFence(
         private const val SEALED = "SEALED"
         private const val STOP_REQUESTED = "STOP_REQUESTED"
         private const val MAX_FENCES = 65_536L
+        private const val MAX_MOVEMENTS = 65_536L
     }
 }

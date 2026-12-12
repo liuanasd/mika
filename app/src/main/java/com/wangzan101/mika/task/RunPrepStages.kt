@@ -97,9 +97,16 @@ internal suspend fun TaskRun.assembleMemory(m: RunModels, ph: RunPhone, cloud: B
     val phoneScreen = ph.phoneScreen
     // 装了哪些 App:每个任务读一次,读不到就当没有;参考资料用
     val apps = try { phoneScreen.listApps() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
-    val speed = if (cloud) com.wangzan101.mika.core.agent.SpeedFlags(inlineScreen = true, replay = true,
+    val speed = if (cloud) com.wangzan101.mika.core.agent.SpeedFlags(inlineScreen = true, replay = false,
         deepLinks = true, leanContext = true, tablesAtBirth = true, epochCompaction = true)
     else FeatureFlags.get(service).speedFlags().copy(epochCompaction = !conditionCheck)
+    if (cloud) {
+        // A task ticket never delegates access to the user's private memory, plugins
+        // or historical skill store. Do not even load those records for cloud runs.
+        val off = com.wangzan101.mika.settings.MemorySwitches(useMemory = false, autoRemember = false,
+            learnSkills = false, rememberTasks = false, portraitEnabled = false, portraitAutoLearn = false)
+        return RunMemory(emptyList(), speed, off, null, null, emptyList(), UserUtterances(), skills)
+    }
     // 记忆与个人技能:进程内同一份;总开关关着就不给记忆(不检索、不注入、不提取、没有记忆工具)
     val switches = memoryRuntime.settings().switches.value.let { sw ->
         sw.copy(learnSkills = env.evalHooks.learnSkills ?: sw.learnSkills, autoRemember = env.evalHooks.rememberMemory ?: sw.autoRemember)
@@ -237,7 +244,7 @@ internal suspend fun TaskRun.assemblePrompt(
     // 人格是设置里选的在用的那一套,对所有对话一样;条件检查是内部只读 JSON 检查,不继承人格。
     // 评测换掉模型来源时也不带(和备援链一样):这台设备上选了什么人格不该改变评测结果。
     // 对话旁文件里以前存的绑定不再读。
-    val persona = if (conditionCheck || !FeatureFlags.get(service).persona() ||
+    val persona = if (a.cloud != null || conditionCheck || !FeatureFlags.get(service).persona() ||
         env.modelFactory !== TaskEnvironment.defaultModelFactory) null
     else (service.application as MikaApp).personas.active()
     // 称呼是助理的自称(默认 Mika):身份句和人格层的固定头都用它。
@@ -291,8 +298,8 @@ internal suspend fun TaskRun.assemblePrompt(
     } else null
     val stepLimit = if (conditionCheck) null else FeatureFlags.get(service).taskStepLimit()
     val runSpec = RunSpec(RunId(key), goal, conversationId,
-        priorTurns,
+        if (a.cloud == null) priorTurns else emptyList(),
         provenance, if (conditionCheck) setOf("web", "sandbox") else null, readOnly = conditionCheck,
-        stepBudget = stepLimit, tokenBudget = tokenBudget, preauthorizedCallNumber = preauthorizedCallNumber)
+        stepBudget = stepLimit, tokenBudget = tokenBudget, preauthorizedCallNumber = preauthorizedCallNumber.takeIf { a.cloud == null })
     return RunPrompt(userScreens, basePrompt, personaLabel, runSpec)
 }

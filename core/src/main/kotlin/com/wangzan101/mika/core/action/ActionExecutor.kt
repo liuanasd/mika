@@ -166,6 +166,12 @@ class ActionExecutor(
 
     /** [reads]:页面脚本一次调用里的读单独计数的范围(来源要求隔离时);那里的动作仍按任务计。 */
     private suspend fun run(call: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?): ActionOutcome {
+        if (tools.restrictedSettings && (origin !is Origin.Model || !tools.admissibleLegacyCall(call))) {
+            val content = buildJsonObject {
+                put("ok", false); put("error", "CLOUD_ACTION_UNAVAILABLE"); put("executed", false)
+            }
+            return ActionOutcome.Refused("CLOUD_ACTION_UNAVAILABLE", content, emptyList())
+        }
         val control = tools.manualControl ?: return runAutomatic(call, origin, followUp, reads)
         return try { control.plan(tools) { runAutomatic(call, origin, followUp, reads) } }
         catch (e: com.wangzan101.mika.core.run.ManualControl.Interrupted) {

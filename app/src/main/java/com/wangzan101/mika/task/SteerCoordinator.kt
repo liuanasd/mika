@@ -23,6 +23,11 @@ internal class SteerCoordinator(
     /** 插话撤掉的那段回复,等这一批插话里第一句交给模型时挂到它上面。 */
     private val steerJoin = SteerJoin()
 
+    fun rejectAmendment(messageId: String) = synchronized(service.taskState.shownLock) {
+        state._steers.value = state._steers.value.filterNot { it.id == messageId } +
+            SteerNote(messageId, "原任务已请求停止，请重新提交完整要求", SteerState.Cancelled)
+    }
+
     /**
      * 同一对话在任务进行中的新原话，交给下一次模型步；准备阶段也会先排在 Inbox。
      * [messageId] 是界面给这句话的编号,界面据此标出它的去向(见 [SteerNote])。

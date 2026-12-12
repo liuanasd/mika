@@ -40,6 +40,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     @Volatile private var lastSelfHealAtMs = 0L
     private val mainFrameLock = Any()
     private var cachedMainBitmap: android.graphics.Bitmap? = null
+    private var cachedMainEpoch: Long? = null
     private var cachedMainCapturedAtMs = 0L
     private var mainFrameGeneration = 0L
     private val mainCacheHandler = Handler(Looper.getMainLooper())
@@ -60,10 +61,17 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         mainCacheHandler.removeCallbacks(expireMainFrame)
         cachedMainBitmap?.recycle()
         cachedMainBitmap = null
+        cachedMainEpoch = null
         cachedMainCapturedAtMs = 0L
     }
 
-    internal fun windows() = screen.a11y.windowsOn(screen.displayId)
+    private fun standAlone(): Long? {
+        val app = screen.a11y.application as? com.wangzan101.mika.MikaApp ?: return null
+        if (app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive) return null
+        return GuardedMainDisplay.standaloneEpoch()
+    }
+
+    internal fun windows() = if (standAlone() == null) emptyList() else screen.a11y.windowsOn(screen.displayId)
     /**
      * 应用访问的窗口探针:屏上各 App 窗口的归属,只读根节点的包名、不读内容。读不到根节点的那一项为 null(归属未知);
      * 没有 App 窗口时是最上面任务的 App,也没有就是空屏(空列表)。规则和读屏结果里的窗口归属一致。
@@ -98,6 +106,11 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         capture(register, fullResourceIds = true)
 
     internal suspend fun capture(register: Boolean, fullResourceIds: Boolean = false): ScreenSnapshot = withContext(Dispatchers.IO) {
+        if (standAlone() == null) {
+            invalidateMainFrameCache()
+            return@withContext ScreenSnapshot(snapshotId(), null, emptyList(), screen.screenWidth, screen.screenHeight,
+                hasWindow = false, protected = true, captureError = "CAPTURE_PROTECTED")
+        }
         if (!screen.hasDisplay) return@withContext ScreenSnapshot(snapshotId(), null, emptyList(), screen.screenWidth, screen.screenHeight, hasWindow = false)
         // 上一个动作过了一会儿才开到用户主屏上的:先挪回来再读(只在模型要读的这一屏上做,不在判效果的那一眼里做)
         val late = if (register) screen.spill.lateSpill() else null
@@ -207,12 +220,14 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     }.distinctUntilChanged { a, b -> a.packageName == b.packageName && a.userId == b.userId }
 
     suspend fun screenshotPng(): ByteArray? = withContext(Dispatchers.IO) {
-        captureLegacyFrame()
+        val epoch = standAlone() ?: return@withContext null
+        captureLegacyFrame()?.takeIf { standAlone() == epoch }
     }
 
     private data class BoundCaptureTarget(val id: Int, val bounds: android.graphics.Rect, val source: GuardedCaptureSource)
 
     internal suspend fun externalSafeFrame(expected: ScreenSnapshot): ByteArray? = withContext(Dispatchers.IO) {
+        val epoch = standAlone() ?: return@withContext null
         val policy = com.wangzan101.mika.core.safety.gate.SensitiveActionRules
         if (!screen.hasDisplay || !policy.cloudCaptureAllowed(expected)) return@withContext null
         val signature = policy.signature(expected) ?: return@withContext null
@@ -224,6 +239,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         if (displayBounds.isEmpty || expected.width.toLong() * expected.height > 9_000_000L) return@withContext null
 
         fun target(): BoundCaptureTarget? {
+            if (standAlone() != epoch) return null
             if (!screen.hasDisplay || screen.displayId != displayId ||
                 screen.screenWidth != expected.width || screen.screenHeight != expected.height) return null
             val visible = screen.a11y.windowsOn(displayId)
@@ -277,10 +293,11 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     }
 
     private suspend fun captureMainBitmap(): android.graphics.Bitmap? {
+        val epoch = standAlone() ?: run { invalidateMainFrameCache(); return null }
         val now = SystemClock.uptimeMillis()
         val generation = synchronized(mainFrameLock) {
             val cached = cachedMainBitmap
-            if (cached != null && now - cachedMainCapturedAtMs < MAIN_FRAME_CACHE_MS) {
+            if (cached != null && cachedMainEpoch == epoch && now - cachedMainCapturedAtMs < MAIN_FRAME_CACHE_MS) {
                 val cfg = cached.config ?: android.graphics.Bitmap.Config.ARGB_8888
                 return cached.copy(cfg, false)
             }
@@ -291,7 +308,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
             is ScreenAccessibility.MainShot.Ok -> {
                 val bmp = shot.bitmap
                 if (com.wangzan101.mika.cap.phone.display.FrameMath.isBlankFrame(bmp.width, bmp.height, bmp::getPixel)) {
-                    android.util.Log.w(AndroidScreen.TAG, "takeMainScreenshot returned blank ${bmp.width}x${bmp.height}, falling back to shell screencap")
+                    android.util.Log.w(AndroidScreen.TAG, "takeMainScreenshot returned a blank frame")
                     bmp.recycle()
                     null
                 } else {
@@ -301,16 +318,14 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
             }
             ScreenAccessibility.MainShot.Secure -> return null
             is ScreenAccessibility.MainShot.Failed -> {
-                android.util.Log.w(AndroidScreen.TAG, "takeMainScreenshot failed ($shot), falling back to shell screencap")
+                android.util.Log.w(AndroidScreen.TAG, "takeMainScreenshot refused or unavailable")
                 null
             }
         }
-        val rawFresh = a11yBmp ?: run {
-            val bytes = runCatching { screen.shell.captureMainScreen() }.getOrNull() ?: return null
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also { bmp ->
-                android.util.Log.i(AndroidScreen.TAG, "captureMainBitmap via shell screencap: ${bmp.width}x${bmp.height}")
-            }
-        } ?: return null
+        // Secure, blank, unknown and unsupported are all fail-closed. A shell image is
+        // not an equivalent window-bound source and must not be a fallback.
+        val rawFresh = a11yBmp ?: return null
+        if (standAlone() != epoch) { rawFresh.recycle(); return null }
         val fresh = downscaleMainBitmapIfNeeded(rawFresh)
         synchronized(mainFrameLock) {
             if (mainFrameGeneration == generation) {
@@ -319,6 +334,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
                 if (cachedCopy != null) {
                     clearMainFrame()
                     cachedMainBitmap = cachedCopy
+                    cachedMainEpoch = epoch
                     cachedMainCapturedAtMs = SystemClock.uptimeMillis()
                     mainCacheHandler.postAtTime(expireMainFrame, cachedMainCapturedAtMs + MAIN_FRAME_CACHE_MS)
                 }
@@ -373,6 +389,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
      * (规则见 [StillFrameRead])。局部在动(动图头像、光标)不影响字的位置,照用,不再整个丢掉。
      */
     suspend fun readVisibleText(): List<VisibleTextLine>? = withContext(Dispatchers.IO) {
+        val epoch = standAlone() ?: return@withContext null
         if (!screen.hasDisplay) return@withContext null
         if (screen.mainScreenMode) {
             val bmp = captureMainBitmap() ?: return@withContext null
@@ -387,8 +404,10 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
                     val rotDeg = DisplayRotationMath.ocrRotationDegrees(
                         bmpW, bmpH, dispW, dispH, OverlayExclusion.mainDisplayRotation(screen.a11y),
                     )
+                    if (standAlone() != epoch) return@withContext null
                     ocrOwnsBitmap = true
                     val raw = PhoneOcr.read(bmp, rotDeg)
+                    if (standAlone() != epoch) return@withContext null
                     val (logicalW, logicalH) = DisplayRotationMath.logicalSizeForRotation(bmpW, bmpH, rotDeg)
                     val (physW, physH) = if ((dispW > dispH) == (logicalW > logicalH)) dispW to dispH else dispH to dispW
                     val r = OverlayExclusion.currentRect()
@@ -401,11 +420,14 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         }
         if (!frameServable() || screen.frameBlack() == true || screen.isBlankFrame() == true) return@withContext null
         StillFrameRead.read(SystemClock::uptimeMillis, { delay(it) }, screen::frameSignature) {
-            screen.display.current?.latestFrameBitmap()?.let { PhoneOcr.read(it) }
-        }
+            if (standAlone() != epoch) null else screen.display.current?.latestFrameBitmap()?.let { bitmap ->
+                if (standAlone() == epoch) PhoneOcr.read(bitmap) else { bitmap.recycle(); null }
+            }
+        }?.takeIf { standAlone() == epoch }
     }
 
     suspend fun frameGrid(): FrameGrid? = withContext(Dispatchers.IO) {
+        if (standAlone() == null) return@withContext null
         if (!frameServable()) return@withContext null
         val bmp = screen.display.current?.frames?.value ?: return@withContext null
         runCatching { FrameGrid.sample(bmp.width, bmp.height, bmp::getPixel) }.getOrNull()

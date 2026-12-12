@@ -86,6 +86,43 @@ class ToolDispatcher internal constructor(
 
     private val registry = ToolRegistry(ctx, tools, ::groupOf, dynamicCapabilities)
 
+    // This is a restriction on the legacy Android runner, never a v2 permission or a
+    // substitute for re-reading the focused, trusted window at the actual OS boundary.
+    @Volatile private var legacyOwner: (() -> Boolean)? = null
+
+    @Synchronized fun bindLegacySettings(ownerCurrent: () -> Boolean) {
+        check(ctx.config.allowPinnedSettings && legacyOwner == null)
+        legacyOwner = ownerCurrent
+    }
+
+    internal val restrictedSettings get() = ctx.config.allowPinnedSettings
+
+    // Per-task, one-shot model call IDs for physical movements. An ambiguous return is
+    // never a reason to reissue the same action, even if the page appears unchanged.
+    private val usedMovements = hashSetOf<String>()
+    @Synchronized private fun consumeLegacyMovement(call: Part.ToolCall): Boolean {
+        if (call.name !in setOf("phone_launch_app", "phone_open_link", "phone_scroll", "phone_tap")) return true
+        return call.id.isNotBlank() && call.id.length <= 256 && usedMovements.size < 120 && usedMovements.add(call.id)
+    }
+
+    internal fun admissibleLegacyCall(call: Part.ToolCall): Boolean {
+        if (!restrictedSettings) return true
+        if (legacyOwner?.invoke() != true) return false
+        return when (call.name) {
+            "end_not_done" -> registry[call.name] === com.wangzan101.mika.core.general.EndNotDone &&
+                call.argsJson.length in 2..4096
+            "phone_open_link" -> registry[call.name] === com.wangzan101.mika.core.cap.phone.OpenLink &&
+                NativeToolArguments.pinnedSettingsLink(call.argsJson)
+            else -> when (registry.nativeCandidate(call.name, call.argsJson)) {
+                NativeToolArguments.Kind.OBSERVE, NativeToolArguments.Kind.LIST_ELEMENTS,
+                NativeToolArguments.Kind.LAUNCH_APP, NativeToolArguments.Kind.SCROLL, NativeToolArguments.Kind.TAP -> true
+                else -> false
+            }
+        }
+    }
+
+    private fun unavailableLegacyCall() = fail("CLOUD_ACTION_UNAVAILABLE", "当前任务不允许此操作", recoverable = false)
+
     /** 本任务已展开的能力组(按展开的先后)。 */
     private val opened = linkedSetOf<String>()
     /** 本任务真的用过的能力组(调过组里的工具;单用就够的入口不算):下一轮开局据此预先展开。 */
@@ -219,6 +256,7 @@ class ToolDispatcher internal constructor(
 
     /** 只读的调用(读屏、报失败一类):工具声明会改变屏幕、页面或沙箱的一律拒绝,那些只能经执行入口做。 */
     suspend fun executeRead(call: Part.ToolCall, step: Int? = null): ToolExecution {
+        if (!admissibleLegacyCall(call)) return unavailableLegacyCall()
         val tool = registry.declared(call.name)
         if (tool != null && (!tool.readOnly || !tool.readOnly(parseArgs(call.argsJson)))) {
             return fail("not_a_read", Feedback.format("not_a_read", "tool" to call.name), recoverable = false)
@@ -241,6 +279,7 @@ class ToolDispatcher internal constructor(
     private val manualObserver = com.wangzan101.mika.core.run.ManualControl.Observer()
 
     private suspend fun dispatch(call: Part.ToolCall, step: Int?, sub: SubActions?): ToolExecution {
+        if (!admissibleLegacyCall(call)) return unavailableLegacyCall()
         return try { withScreenControl(call.name, successful = { it: ToolExecution -> it.content["ok"] != JsonPrimitive(false) }) {
             dispatchAutomatic(call, step, sub)
         } } catch (e: com.wangzan101.mika.core.run.ManualControl.Interrupted) {
@@ -309,6 +348,7 @@ class ToolDispatcher internal constructor(
     }
 
     private suspend fun run(tool: AgentTool, args: Args, call: Part.ToolCall, step: Int?, sub: SubActions?): ToolExecution {
+        if (!admissibleLegacyCall(call) || restrictedSettings && tool !== registry[call.name]) return unavailableLegacyCall()
         executed++
         ctx.currentStep = step ?: executed
         evidenceLog.step = ctx.currentStep
@@ -328,7 +368,8 @@ class ToolDispatcher internal constructor(
             ctx.reportsEffect = reportsEffect
             try {
                 currentCoroutineContext().ensureActive()
-                if (!tool.yieldsToSteer) tool.execute(args, ctx)
+                if (restrictedSettings && (!admissibleLegacyCall(call) || !consumeLegacyMovement(call))) unavailableLegacyCall()
+                else if (!tool.yieldsToSteer) tool.execute(args, ctx)
                 else waitOrSteer { tool.execute(args, ctx) } ?: failCode(SKIPPED_FOR_NEW_MESSAGE)
             } catch (e: com.wangzan101.mika.core.device.access.AppAccessDenied) {
                 throw e
@@ -337,7 +378,8 @@ class ToolDispatcher internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                fail("operation_failed", Feedback.format("operation_failed", "tool" to tool.name, "error" to (e.message ?: e::class.simpleName)))
+                if (restrictedSettings) unavailableLegacyCall()
+                else fail("operation_failed", Feedback.format("operation_failed", "tool" to tool.name, "error" to (e.message ?: e::class.simpleName)))
             } finally {
                 ctx.reportsEffect = false
                 mcpConnector = ctx.mcpConnector

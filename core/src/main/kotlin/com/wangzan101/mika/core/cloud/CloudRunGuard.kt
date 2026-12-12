@@ -41,8 +41,10 @@ class CloudRunGuard(
     @Volatile var currentHold: CloudGuardEvent? = null
         private set
     private var evidenceStep: String? = null
+    private var evidenceFrame: String? = null
     fun observedEvidence(): CloudObservedEvidence? {
         val stepId = evidenceStep ?: return null
+        if (evidenceFrame == null || lastScreen?.trustedSettingsFrame != evidenceFrame) return null
         val resource = verifier.verifiedObservedResource ?: return null
         val value = verifier.verifiedObservedValue ?: return null
         val kind = verifier.observedValueKind ?: return null
@@ -142,7 +144,9 @@ class CloudRunGuard(
             if (frame != second?.trustedSettingsFrame ||
                 GeneralExploreBoundary.observedScalar(second, evidence.resource) != first ||
                 !verifier.attestObserved(evidence.resource, first)) return halt("GENERAL_EVIDENCE_UNSTABLE")
-            if (evidenceStep == null) evidenceStep = evidence.stepId else return halt("GENERAL_EVIDENCE_REPLAY")
+            if (evidenceStep != null) return halt("GENERAL_EVIDENCE_REPLAY")
+            evidenceStep = evidence.stepId
+            evidenceFrame = frame
             return Step.EvidenceRead
         }
         if (decision == GeneralExploreBoundary.Verdict.ManualOnly) {
@@ -187,8 +191,15 @@ class CloudRunGuard(
         return true
     }
 
+    private suspend fun finalRead(): ScreenSnapshot? {
+        val last = read() ?: return null
+        // A matching scalar alone does not bind the final answer to the same focused page.
+        if (verifier.workflow.observedV2 && (evidenceFrame == null || last.trustedSettingsFrame != evidenceFrame)) return null
+        return last
+    }
+
     suspend fun complete(answer: String = ""): CompletionCheck =
-        verifier.verifyDone(read(), if (verifier.workflow.observedV2 && guardViolations != 0) "" else answer).also { result ->
+        verifier.verifyDone(finalRead(), if (verifier.workflow.observedV2 && guardViolations != 0) "" else answer).also { result ->
         when (result) {
             is CompletionCheck.Retry -> {
                 errorCode = "FALSE_DONE"

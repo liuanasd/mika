@@ -425,6 +425,21 @@ class TaskRun(
 
     /** 同一对话在任务进行中的新原话，交给下一次模型步；准备阶段也会先排在 Inbox。 */
     fun steer(text: String, messageId: String = UUID.randomUUID().toString()) {
+        if (startReservationId != null) {
+            if (text.isBlank()) return
+            // v1 has no authenticated amendment protocol. Invalidate the old revision
+            // before any queue or network work; never silently replay an amendment as
+            // a fresh task or continue with language the user just superseded.
+            stopPressed = true
+            val runtime = (service.application as MikaApp).cloud
+            runtime.taskIdForRun(key)?.let { runtime.stopTask(it, key) }
+            cancel()
+            steerCoordinator.rejectAmendment(messageId)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(service, "已请求停止旧任务。请重新提交完整要求。", android.widget.Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         steerCoordinator.steer(text, messageId)
         val k = kit
         if (!noticeTainted && k != null && !k.agent.carriedObserved) {
@@ -433,10 +448,11 @@ class TaskRun(
     }
 
     /** 远程追加只归当前任务;与状态发布互斥,收件箱再原子核对是否已经结束/取消。 */
-    fun steerRemote(text: String): String? = steerCoordinator.steerRemote(text)
+    fun steerRemote(text: String): String? = if (startReservationId == null) steerCoordinator.steerRemote(text) else null
 
     /** 获授权强模型单任务监督直投（兼容手机本地与远程任务），不会新建任务。 */
-    fun steerSupervised(text: String, messageId: String): Boolean = steerCoordinator.steerSupervised(text, messageId)
+    fun steerSupervised(text: String, messageId: String): Boolean =
+        startReservationId == null && steerCoordinator.steerSupervised(text, messageId)
 
     /** 撤回手机上插的、模型还没取走的那句;已取走、已收尾或是电脑追加的(收件箱拒绝)返回 false,去向不变。 */
     fun withdrawSteer(messageId: String): Boolean = steerCoordinator.withdrawSteer(messageId)
@@ -762,7 +778,7 @@ class TaskRun(
     }
 
     /** Identifies a dispatch admitted before its Android service intent was delivered. */
-    internal var startReservationId: String? = null
+    @Volatile internal var startReservationId: String? = null
 
     suspend fun execute(priorTurns: List<Turn>): TaskState {
         phone = null
@@ -842,7 +858,7 @@ class TaskRun(
                 cloud?.freeze()
                 // 任务结束（正常与异常都算）时汇总本任务的计量并记一行日志+落盘；写线程随之关闭。
                 try {
-                    val summaryLine = metricsSink.recorder.summary(pr.runSpec.goal)
+            val summaryLine = metricsSink.recorder.summary(if (cloud == null) pr.runSpec.goal else "")
                     cloud?.diagnostics(summaryLine)
                     Log.i(TAG, summaryLine)
                     metricsSink.appendLine(summaryLine)

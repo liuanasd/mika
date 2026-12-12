@@ -72,6 +72,9 @@ open class ScreenAccessibility : AccessibilityService() {
     private var splash: MainSplashSkip? = null
 
     private var overlayHost: OverlayHost? = null
+    internal data class SettingsWindow(val generation: Long, val since: Long, val window: Int, val name: String)
+    @Volatile internal var settingsWindow: SettingsWindow? = null
+        private set
 
     /** 在用户屏幕上画浮层用的宿主(只在主线程用);服务断开时它加的窗口一起拆掉。 */
     fun overlays(): OverlayHost = overlayHost ?: OverlayHost(this).also { overlayHost = it }
@@ -94,16 +97,30 @@ open class ScreenAccessibility : AccessibilityService() {
         ) {
             lastEventUptimeByDisplay[eventDisplayId] = android.os.SystemClock.uptimeMillis()
         }
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && splash != null && displayOf(event) == Display.DEFAULT_DISPLAY) splash?.onWindowState()
-        val app = application as? com.wangzan101.mika.MikaApp
+        val app = application as? com.wangzan101.mika.MikaApp ?: return
+        if (event.isPassword || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive) {
+            settingsWindow = null
+            return
+        }
+        // Navigation evidence needs only the focused component, not a copy of the
+        // framework event (which can contain text, notifications and parcelables).
+        if (GuardedMainDisplay.guardedEpoch() != null) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && eventDisplayId == Display.DEFAULT_DISPLAY) {
+                val pkg = com.wangzan101.mika.core.cloud.GeneralExploreBoundary.SETTINGS
+                settingsWindow = if (event.packageName?.toString() == pkg && app.appAccess.current().denial(pkg) == null)
+                    event.className?.toString()?.takeIf { it.length in 1..256 }?.let {
+                        SettingsWindow(windowGeneration.get(), event.eventTime, event.windowId, it)
+                    } else null
+            }
+            return
+        }
+        settingsWindow = null
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && splash != null && eventDisplayId == Display.DEFAULT_DISPLAY) splash?.onWindowState()
         // Do not copy local consent fields or privately filled code events into teaching/observers.
-        if (app != null && (app.appAccess.sensitiveUi && event.packageName?.toString() == app.packageName ||
-                app.phone.smsLogin.isPrivate(event.packageName?.toString()) ||
-                app.phone.smsLogin.privateLoginActive && event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED)) return
-        val access = app?.appAccess?.current()
-        if (access != null && access.denial(event.packageName?.toString()) != null) return
-        app?.runningCalls?.onCallerLabelEvent(this, event)
-        if (app != null && app.teachReady && app.teach.wantsEvents()) {
+        val pkg = event.packageName?.toString()
+        if (app.phone.smsLogin.isPrivate(pkg) || app.appAccess.current().denial(pkg) != null) return
+        app.runningCalls?.onCallerLabelEvent(this, event)
+        if (app.teachReady && app.teach.wantsEvents()) {
             val displayId = displayOf(event)
             if (displayId != Display.INVALID_DISPLAY) {
                 com.wangzan101.mika.teach.TeachEvents.capture(event, displayId)?.let(app.teach::offer)
@@ -154,6 +171,7 @@ open class ScreenAccessibility : AccessibilityService() {
 
     private suspend fun dispatch(displayId: Int, strokes: List<GestureDescription.StrokeDescription>): Boolean {
         val service = instance.value ?: return false
+        val standalone = GuardedMainDisplay.standaloneEpoch() ?: return false
         // 手势指定屏要 Android 11;更早只能在主屏上做
         val builder = GestureDescription.Builder()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) builder.setDisplayId(displayId)
@@ -171,7 +189,8 @@ open class ScreenAccessibility : AccessibilityService() {
 
                     override fun onCancelled(gestureDescription: GestureDescription) { done(false) }
                 }
-                if (!service.dispatchGesture(gesture, callback, null)) done(false)
+                if (instance.value !== service || standalone != GuardedMainDisplay.standaloneEpoch() ||
+                    !service.dispatchGesture(gesture, callback, null)) done(false)
             }
             if (result != null) return result
             Log.w(TAG, "gesture result not reported within $waitMs ms; continuing as delivered")
@@ -226,6 +245,13 @@ open class ScreenAccessibility : AccessibilityService() {
 
     private suspend fun screenshotOnceFor(displayId: Int, windowId: Int?): MainShot {
         val service = instance.value ?: return MainShot.Failed(ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS)
+        val epoch = GuardedMainDisplay.standaloneEpoch() ?: return MainShot.Secure
+        fun allowed(): Boolean {
+            val app = service.application as? com.wangzan101.mika.MikaApp ?: return false
+            return service === this && instance.value === service && epoch == GuardedMainDisplay.standaloneEpoch() &&
+                !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive
+        }
+        if (!allowed()) return MainShot.Secure
         // takeScreenshot 是安卓 11 起才有的;更早的系统当作截不到,不让胶囊的截屏路径崩掉。
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
         // 系统不保证一定回音:过了余量就按截不到处理
@@ -234,6 +260,11 @@ open class ScreenAccessibility : AccessibilityService() {
         ) { done ->
             val callback = object : TakeScreenshotCallback {
                 override fun onSuccess(result: ScreenshotResult) {
+                    if (!allowed()) {
+                        result.hardwareBuffer.close()
+                        done(MainShot.Secure)
+                        return
+                    }
                     val bitmap = runCatching {
                         result.hardwareBuffer.use { buffer ->
                             val hw = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return@runCatching null
@@ -252,13 +283,19 @@ open class ScreenAccessibility : AccessibilityService() {
                     done(if (secure) MainShot.Secure else MainShot.Failed(errorCode))
                 }
             }
-            if (windowId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (!allowed()) {
+                done(MainShot.Secure)
+            } else if (windowId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 service.takeScreenshotOfWindow(windowId, service.mainExecutor, callback)
             } else if (windowId == null) {
                 service.takeScreenshot(displayId, service.mainExecutor, callback)
             } else {
                 done(MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
             }
+        }
+        if (!allowed()) {
+            (shot as? MainShot.Ok)?.bitmap?.recycle()
+            return MainShot.Secure
         }
         if (shot != null) return shot
         Log.w(TAG, "screenshot result not reported within $SYSTEM_CALLBACK_GRACE_MS ms")

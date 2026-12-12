@@ -57,6 +57,8 @@ internal object ScreenReader {
         height: Int,
         excludeRect: Rect? = null,
     ): ScreenRead {
+        if (GuardedMainDisplay.guardedEpoch() != null)
+            return ScreenRead(emptyList(), 0L, emptyList(), passwordField = true, hasAppWindow = false, topPackage = null)
         val content = contentWindows(windows)
         val entries = mutableListOf<NodeEntry>()
         val texts = mutableListOf<String>()
@@ -76,7 +78,7 @@ internal object ScreenReader {
                 n.getBoundsInScreen(rect)
                 hash = mixNode(hash, n, rect)
                 if (n.isPassword) password = true
-                val own = if (n.isPassword) n.hintText?.toString()?.trim()?.ifEmpty { null } else ownLabel(n)
+                val own = ownLabel(n)
                 own?.let(texts::add)
                 clip(rect, width, height)
                 val maskedByOverlay = excludeRect != null && !excludeRect.isEmpty && excludeRect.contains(rect.centerX(), rect.centerY())
@@ -104,7 +106,7 @@ internal object ScreenReader {
                             hint = own != null && showingHint(n),
                             focused = n.isFocused,
                             secret = n.isPassword,
-                            placeholder = if (editable) n.hintText?.toString()?.trim()?.ifEmpty { null } else null,
+                            placeholder = if (editable && !n.isPassword) n.hintText?.toString()?.trim()?.ifEmpty { null } else null,
                             // 安卓的搜索框控件(SearchView 里的输入框)按类名认
                             searchField = editable && n.className?.toString()?.contains("Search", ignoreCase = true) == true,
                             states = uiStates(n),
@@ -122,9 +124,9 @@ internal object ScreenReader {
             if (!visible) return children
             return listOf(UiTreeNode(
                 role = roleOf(n), bounds = clippedBounds, ref = ref,
-                text = n.text?.toString()?.takeUnless { n.isPassword || it.isBlank() },
-                description = n.contentDescription?.toString()?.takeUnless { n.isPassword || it.isBlank() },
-                hintText = n.hintText?.toString()?.takeUnless { it.isBlank() },
+                text = if (n.isPassword) null else n.text?.toString()?.takeUnless { it.isBlank() },
+                description = if (n.isPassword) null else n.contentDescription?.toString()?.takeUnless { it.isBlank() },
+                hintText = if (n.isPassword) null else n.hintText?.toString()?.takeUnless { it.isBlank() },
                 resourceId = n.viewIdResourceName,
                 clickable = n.isClickable, editable = editable, scrollable = n.isScrollable,
                 checkable = n.isCheckable, checked = n.isChecked, selected = n.isSelected,
@@ -208,10 +210,12 @@ internal object ScreenReader {
 
     private fun roleOf(n: AccessibilityNodeInfo) = n.className?.toString()?.substringAfterLast('.')?.ifEmpty { null } ?: "View"
 
-    fun labelOf(n: AccessibilityNodeInfo, own: String? = ownLabel(n)) = own ?: if (n.isClickable) descendantLabel(n) else ""
+    fun labelOf(n: AccessibilityNodeInfo, own: String? = ownLabel(n)) =
+        if (n.isPassword) "" else own ?: if (n.isClickable) descendantLabel(n) else ""
 
     /** 只算界面指纹,不建元素表(动作前后比对用)。 */
     fun hash(windows: List<AccessibilityWindowInfo>): Long {
+        if (GuardedMainDisplay.guardedEpoch() != null) return 0L
         var hash = FNV_OFFSET
         val rect = Rect()
         fun visit(n: AccessibilityNodeInfo, depth: Int) {
@@ -243,6 +247,7 @@ internal object ScreenReader {
     private fun mixNode(h0: Long, n: AccessibilityNodeInfo, rect: Rect): Long {
         val cls = n.className?.toString()
         var h = mix(h0, cls)
+        if (n.isPassword) return mix(h, "<protected>")
         h = mix(h, com.wangzan101.mika.core.screen.uistate.UiTreeNoiseFilter.normalizeForTreeHash(cls, n.text))
         h = mix(h, com.wangzan101.mika.core.screen.uistate.UiTreeNoiseFilter.normalizeForTreeHash(cls, n.contentDescription))
         h = mixInt(h, rect.left)
@@ -259,6 +264,7 @@ internal object ScreenReader {
 
     /** 节点自己的名字:文字(提示语也算,输入框靠它说明用途),没有就用内容描述。 */
     fun ownLabel(n: AccessibilityNodeInfo): String? {
+        if (n.isPassword || GuardedMainDisplay.guardedEpoch() != null) return null
         val text = n.text?.toString()?.trim()
         if (!text.isNullOrEmpty()) return text
         val desc = n.contentDescription?.toString()?.trim()
@@ -271,6 +277,7 @@ internal object ScreenReader {
      * 或报出的文字就是提示语本身(有的输入框不设那个标记)。
      */
     private fun showingHint(n: AccessibilityNodeInfo): Boolean {
+        if (n.isPassword || GuardedMainDisplay.guardedEpoch() != null) return false
         if (n.isShowingHintText) return true
         val hint = n.hintText?.toString()?.trim()
         if (hint.isNullOrEmpty()) return false
@@ -293,7 +300,7 @@ internal object ScreenReader {
      * 读回呈「提示语 + 空白 + 目标文字」时无法分清标签和用户正文,返回 null,不删前缀也不触发重写。
      */
     fun fieldText(n: AccessibilityNodeInfo, placeholder: String? = null, typing: String? = null): String? {
-        if (n.isPassword) return null
+        if (n.isPassword || GuardedMainDisplay.guardedEpoch() != null) return null
         if (n.isShowingHintText) return ""
         val text = n.text?.toString() ?: return ""
         val shown = text.trim()
@@ -310,7 +317,7 @@ internal object ScreenReader {
             if (depth > 6 || parts.joinToString(" ").length > AGGREGATE_MAX) return
             for (i in 0 until c.childCount) {
                 val child = c.getChild(i) ?: continue
-                if (!child.isVisibleToUser) continue
+                if (!child.isVisibleToUser || child.isPassword) continue
                 ownLabel(child)?.let { if (it !in parts) parts += it }
                 walk(child, depth + 1)
             }

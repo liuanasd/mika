@@ -158,7 +158,14 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
             limits = { FeatureFlags.get(service).attachmentLimits() })
     } else null
     val onlyTree = a.cloud?.workflow?.let(com.wangzan101.mika.core.cloud.GeneralExploreBoundary::applies) == true
-    val tools = toolDispatcher(privatePhone, model.capabilities.vision && !onlyTree, catalog, recordFrames = a.cloud == null,
+    // No local powers (shell, scripts, browser, media, SMS, scheduling, plugins or child
+    // execution) are delegated by a legacy claim. Neither the prompt nor tool visibility
+    // is a permission check: the dispatch and native layers also enforce this per call.
+    val tools = a.cloud?.let { cloud ->
+        toolDispatcher(privatePhone, visionEnabled = false, recordFrames = false, allowPinnedSettings = true,
+            stableRefs = speed.inlineScreen, inlineScreen = speed.inlineScreen,
+            deepLinks = speed.deepLinks, runSpec = runSpec).apply { bindLegacySettings(cloud::isOpen) }
+    } ?: toolDispatcher(privatePhone, model.capabilities.vision && !onlyTree, catalog, recordFrames = a.cloud == null,
         vision = vision?.takeUnless { onlyTree }?.let {
             VisionService(it, BitmapImageOps, fallbacks = visionFallbacks, onModelSwitch = { from, to, _ ->
                 sink.event(RunEvent.State(System.currentTimeMillis(), "vision_fallback", "${from.name} -> ${to.name}"))

@@ -136,7 +136,7 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         deskNote = brief,
         confirmTimeoutMs = TaskService.CONFIRM_TIMEOUT_MS,
         selfPackage = service.packageName,
-        flags = if (cloudGuard?.generalReadOnly == true) speed.copy(replay = false) else speed,
+        flags = if (a.cloud != null) speed.copy(replay = false) else speed,
         // 只在 lightSteps 打开、轻量模型能调工具且与主模型不是同一份配置或同一个模型组时生效
         modelFallbacks = chainModels, modelChainProviderIds = chainProviderIds,
         router = routedLight?.let { ModelRouter(model, it, fallbacks = lightFallbacks) },
@@ -152,7 +152,7 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         profileSnapshot = profileSnapshot,
         streamReplies = true,
         stages = chipStages.takeIf { a.cloud == null && Build.VERSION.SDK_INT >= 36 && provenance.origin == RunOrigin.Ui },
-        userScreens = userScreens,
+        userScreens = userScreens.takeIf { a.cloud == null },
         // 防封开启时对同一网站/App 里连续联系别人、提交做拟人随机冷却
         outwardPacing = if (ph.pace.antiBanEnabled) OutwardPacing.human() else OutwardPacing.Off,
         personaLabel = personaLabel,
@@ -160,14 +160,14 @@ internal suspend fun TaskRun.assembleAgent(a: RunAssembly, m: RunModels, ph: Run
         settledWaiter = UiSettledWaiter(pollMs = 50L, stableMs = 150L, timeoutMs = 1200L),
         isSettled = { phone?.screen?.isUiSettled(150L) ?: true },
         appIntentRoutes = a.cloud?.workflow?.routes() ?: com.wangzan101.mika.cap.phone.AndroidAppIntentLoader(service).routes(),
-        directIntentPort = if (cloudGuard?.generalReadOnly == true) null else object : com.wangzan101.mika.core.agent.AppIntentRouter.DirectIntentPort {
+        directIntentPort = if (a.cloud != null) null else object : com.wangzan101.mika.core.agent.AppIntentRouter.DirectIntentPort {
             override suspend fun openIntent(action: String?, uri: String?, packageName: String?): Boolean =
                 cloudGuard?.consumeAction() != false && phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
             override suspend fun launchPackage(packageName: String): Boolean =
                 cloudGuard?.consumeAction() != false && phoneScreen.openApp(packageName, false) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
         },
-        distilledTrajectoryStore = if (cloudGuard?.generalReadOnly == true) null else com.wangzan101.mika.knowledge.TrajectorySqliteStore.shared(service),
-        safeReplayPort = if (cloudGuard?.generalReadOnly == true) null else object : com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.ReplayPort {
+        distilledTrajectoryStore = if (a.cloud != null) null else com.wangzan101.mika.knowledge.TrajectorySqliteStore.shared(service),
+        safeReplayPort = if (a.cloud != null) null else object : com.wangzan101.mika.core.learn.replay.SafeTrajectoryReplayer.ReplayPort {
             override suspend fun openIntent(action: String?, uri: String?, packageName: String?): Boolean =
                 cloudGuard?.consumeAction() != false && phoneScreen.openLink(action, uri, packageName) is com.wangzan101.mika.core.screen.uistate.ActionResult.Ok
             override suspend fun launchPackage(packageName: String): Boolean =

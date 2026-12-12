@@ -704,6 +704,7 @@ class TaskService : Service() {
             val cleaned = text.trim()
             if (cleaned.isNotEmpty()) {
                 run.steer(cleaned)
+                if (run.stopPressed) return false
             }
             run.manualControl.resumeAfterSteer()
             return cleaned.isNotEmpty()

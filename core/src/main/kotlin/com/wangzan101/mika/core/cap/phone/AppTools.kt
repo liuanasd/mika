@@ -117,6 +117,8 @@ internal object LaunchApp : PhoneTool {
         val r = ctx.action(opened)
         if (r.content["ok"] != JsonPrimitive(true)) return r
         ctx.appOpened = true
+        // Launch authority does not include follow-up splash clicks or extra observations.
+        if (ctx.config.allowPinnedSettings) return r
         return unreadable(ctx, p, skipSplashAd(ctx, p, opened, r))
     }
 

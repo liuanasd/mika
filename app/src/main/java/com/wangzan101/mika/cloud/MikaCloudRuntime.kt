@@ -76,7 +76,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private val pending = ConcurrentHashMap<String, PendingClaim>()
     private val takeoverRequested = AtomicBoolean()
     // Identity, not equality of a reused task ID or an equal data-class copy, binds this acceptance.
-    private class Active(val assignment: CloudAssignment, val runKey: String, val owner: String, val epoch: Any) {
+    private class Active(val assignment: CloudAssignment, val runKey: String, val owner: String, val epoch: Any,
+                         val accessRevision: Long, val service: ScreenAccessibility) {
+        val deadline = android.os.SystemClock.elapsedRealtime() + assignment.workflow.scope.maxDurationSec * 1_000L
         val taskId get() = assignment.taskId
         val general get() = assignment.workflow.id == "general_explore"
         // A live stop must not wait for a history/prefs lock or expire with the bounded admission cache.
@@ -475,10 +477,12 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     @Synchronized fun accept(ticket: String?, runKey: String): CloudAssignment? {
         val claim = ticket?.let(pending::remove)?.takeIf(::admissible) ?: return null
-        if (!canClaim()) return null
+        if (active != null || !canClaim()) return null
         val assignment = claim.assignment
+        val service = ScreenAccessibility.instance.value ?: return null
+        val access = app.appAccess.current().takeIf { it.available } ?: return null
         takeoverRequested.set(false)
-        active = Active(assignment, runKey, claim.owner, claim.epoch)
+        active = Active(assignment, runKey, claim.owner, claim.epoch, access.revision, service)
         held = null
         return assignment
     }
@@ -486,12 +490,30 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     @Synchronized fun isActiveClaimCurrent(taskId: String, runKey: String? = null): Boolean {
         val run = active ?: return false
         return run.taskId == taskId && (runKey == null || run.runKey == runKey) &&
-            !run.stopRequested && !stopFence.blocks(taskId) && taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
+            !run.stopRequested && !stopFence.blocks(taskId) && taskId !in locallyStopped && currentClaim(run.owner, run.epoch) &&
+            android.os.SystemClock.elapsedRealtime() < run.deadline && ScreenAccessibility.instance.value === run.service &&
+            app.appAccess.current().let { it.available && it.revision == run.accessRevision } &&
+            !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+            !FeatureFlags.get(app).quitRequested() && !MikaPause.get(app).paused() && !run.stopRequested
     }
 
     /** Local callbacks must belong to this exact acceptance, not merely an equal deserialized task. */
     @Synchronized internal fun isActiveClaimCurrent(assignment: CloudAssignment, runKey: String): Boolean =
         active?.assignment === assignment && isActiveClaimCurrent(assignment.taskId, runKey)
+
+    @Synchronized internal fun pauseRequested(assignment: CloudAssignment, runKey: String): Boolean =
+        takeoverRequested.get() || !isActiveClaimCurrent(assignment, runKey)
+
+    /** IO only. Never hold the runtime or STOP monitor across a disk write. */
+    internal fun reserveMovement(assignment: CloudAssignment, runKey: String,
+                                 movement: CloudStopFence.Movement, nonce: String): Boolean {
+        val owner = active ?: return false
+        if (owner.assignment !== assignment || !isActiveClaimCurrent(assignment, runKey)) return false
+        return stopFence.reserveMovement(assignment.taskId, owner.epoch, movement, nonce)
+    }
+
+    internal fun settleMovement(assignment: CloudAssignment, runKey: String, nonce: String, observed: Boolean): Boolean =
+        stopFence.settleMovement(assignment.taskId, nonce, observed && isActiveClaimCurrent(assignment, runKey))
 
     /** Every inference retry and pause transition belongs to one consumed acceptance, never its successor. */
     fun executionApi(assignment: CloudAssignment): CloudApi {

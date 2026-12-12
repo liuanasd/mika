@@ -2,6 +2,9 @@ package com.wangzan101.mika.task
 
 import android.content.pm.PackageManager
 import com.wangzan101.mika.cloud.MikaCloudRuntime
+import com.wangzan101.mika.cloud.CloudStopFence
+import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
+import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.agent.FailKind
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.cloud.CloudAssignment
@@ -42,11 +45,18 @@ internal class TaskRunCloud(
     val workflow = assignment.workflow
     @Volatile private var frozen = false
     private val finishing = AtomicBoolean()
-    private val sessionApi = runtime.executionApi(assignment).restrictedTo { !frozen && !stopPressed() }
-    val models = CloudStepModels(sessionApi, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2 || workflow.scopedV3)
+    private val sessionApi = runtime.executionApi(assignment).restrictedTo { isOpen() }
+    val models = CloudStepModels(sessionApi, assignment.taskId, treeOnly = true, observedNavigation = workflow.observedV2)
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
-    private var cloudPaused = false
+    private val pauseRevision = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var appliedPauseRevision = 0L
+    @Volatile private var cloudPaused = false
+    @Volatile private var pausePending = false
+    @Volatile private var displayEpoch: Long? = null
+    @Volatile private var uncertainMovement = false
+    private val dispatching = AtomicBoolean()
+    private var movementCount = 0
     private var deliveredHold: com.wangzan101.mika.core.cloud.CloudGuardEvent? = null
     private var scopedDisplayLease: AutoCloseable? = null
     private var reportVersion = "unknown"
@@ -62,7 +72,62 @@ internal class TaskRunCloud(
 
     private fun ownerCurrent() = !stopPressed() && runtime.isActiveClaimCurrent(assignment, runKey)
 
-    fun isOpen(): Boolean = !frozen && ownerCurrent() && !frozen
+    fun isOpen(): Boolean = !frozen && !uncertainMovement && ownerCurrent() && !frozen
+
+    private fun approvedLegacyProfile(): Boolean {
+        val pkg = GeneralExploreBoundary.SETTINGS
+        return assignment.status == "RUNNING" && !workflow.scopedV3 &&
+            workflow.systemPrompt == "CLOUD_MANAGED" && workflow.rules.isEmpty() &&
+            workflow.scope.allowedPackages == setOf(pkg) && workflow.preconditions.targetPackage == pkg &&
+            workflow.completion.postconditions.packageName == pkg &&
+            (workflow.executionPolicy == null && workflow.id == "system_device_info" ||
+                workflow.id == GeneralExploreBoundary.ID && workflow.executionPolicy?.profile == GeneralExploreBoundary.PROFILE)
+    }
+
+    fun nativeCurrent(): Boolean {
+        val epoch = displayEpoch ?: return false
+        return GuardedMainDisplay.guardedEpoch() == epoch && isOpen() && approvedLegacyProfile()
+    }
+
+    private fun transportReady() = !pausePending && !cloudPaused && appliedPauseRevision == pauseRevision.get()
+    fun canMove() = nativeCurrent() && transportReady() && !runtime.pauseRequested(assignment, runKey)
+
+    // One physical dispatch at a time. Reserve on IO before the last main-thread frame
+    // check. A lost Android callback, cancellation, or stale focus never earns OBSERVED.
+    // The observation is about navigation only, never task completion or a v2 receipt.
+    suspend fun movement(kind: CloudStopFence.Movement, dispatch: suspend () -> ActionResult): ActionResult {
+        val unavailable = ActionResult.Failed("CLOUD_ACTION_UNAVAILABLE")
+        if (!canMove() || !dispatching.compareAndSet(false, true)) return unavailable
+        val nonce = java.util.UUID.randomUUID().toString()
+        var reserved = false
+        var observed = false
+        var settled = false
+        val result: ActionResult
+        try {
+            if (!canMove() || ++movementCount > workflow.scope.maxSteps) return unavailable
+            // Keep the token visible to finally even if cancellation races a successful commit.
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                if (canMove()) reserved = runtime.reserveMovement(assignment, runKey, kind, nonce)
+            }
+            if (!reserved) return unavailable
+            currentCoroutineContext().ensureActive()
+            if (!canMove()) return unavailable
+            result = dispatch()
+            currentCoroutineContext().ensureActive()
+            observed = result is ActionResult.Ok && canMove()
+            if (!observed) return ActionResult.Failed("NATIVE_OUTCOME_UNKNOWN")
+        } finally {
+            try {
+                if (reserved) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    settled = runtime.settleMovement(assignment, runKey, nonce, observed && canMove())
+                }
+            } finally {
+                if (reserved && !settled) uncertainMovement = true
+                dispatching.set(false)
+            }
+        }
+        return if (settled && canMove()) result else unavailable
+    }
 
     /** End action admission and result collection together. Not an OS cancellation acknowledgement. */
     fun freeze() = synchronized(actions) { frozen = true }
@@ -74,14 +139,18 @@ internal class TaskRunCloud(
 
     suspend fun prepare(pm: PackageManager, ph: RunPhone, gate: TaskGate): TaskState.Failed? {
         requireOpen()
-        if (workflow.scopedV3) {
-            scopedDisplayLease = com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay.acquire()
-            if (!withContext(Dispatchers.Main.immediate) {
-                    app.globalStatusOverlay.suppressOwnedForScopedRead(assignment.taskId)
-                }) {
-                preflightError = "OWNED_OVERLAY_NOT_DETACHED"
-                return TaskState.Failed(preflightError, FailKind.Guard)
-            }
+        if (!approvedLegacyProfile()) {
+            preflightError = "CLOUD_PROFILE_UNAVAILABLE"
+            return TaskState.Failed(preflightError, FailKind.Guard)
+        }
+        scopedDisplayLease = GuardedMainDisplay.acquire()
+        displayEpoch = GuardedMainDisplay.guardedEpoch()
+        requireOpen()
+        if (!withContext(Dispatchers.Main.immediate) {
+                app.globalStatusOverlay.suppressOwnedForScopedRead(assignment.taskId)
+            }) {
+            preflightError = "OWNED_OVERLAY_NOT_DETACHED"
+            return TaskState.Failed(preflightError, FailKind.Guard)
         }
         val localGuard = CloudRunGuard(verifier,
             observe = {
@@ -107,12 +176,7 @@ internal class TaskRunCloud(
             },
             manualPause = { isOpen() && runtime.takePauseRequest(assignment, runKey) },
             switchModel = models::useFastForNextRequest,
-            nativeTarget = { ref ->
-                requireOpen()
-                val target = ph.cloudPort?.attestScoped(ref)
-                requireOpen()
-                target
-            },
+            // The Settings adapter never attests a scoped or third-party control.
         ).also { guard = it }
         val target = workflow.preconditions.targetPackage
         val info = withContext(Dispatchers.IO) {
@@ -150,13 +214,24 @@ internal class TaskRunCloud(
     }
 
     suspend fun syncState(paused: Boolean) {
+        val change = pauseRevision.incrementAndGet()
+        if (paused) pausePending = true
         sync.withLock {
-            if (!isOpen()) return@withLock
+            if (!isOpen() || change != pauseRevision.get()) return@withLock
             val receipt = if (workflow.scopedV3 && paused) guard?.currentHold else null
-            if (paused == cloudPaused && (receipt == null || receipt == deliveredHold)) return@withLock
+            if (paused == cloudPaused && (paused || !pausePending) && (receipt == null || receipt == deliveredHold)) {
+                appliedPauseRevision = change
+                return@withLock
+            }
             try {
                 val accepted = withTimeoutOrNull(3_500) { sessionApi.setPaused(assignment.taskId, paused, receipt); true }
-                if (accepted == true && isOpen()) { cloudPaused = paused; deliveredHold = receipt }
+                if (accepted == true && isOpen()) {
+                    cloudPaused = paused
+                    deliveredHold = receipt
+                    // A late resume ACK must not erase a newer local hold.
+                    pausePending = paused || change != pauseRevision.get()
+                    appliedPauseRevision = change
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) { }
@@ -243,13 +318,15 @@ internal class TaskRunCloud(
     private fun terminalFeedback(end: TaskState?): CloudFeedback {
         val receipts = synchronized(actions) { actions.values.toList().also { actions.clear() } }
         val evidence = guard?.observedEvidence()
-        val complete = !incompleteReceipts && receipts.none { it.code == "UNKNOWN" } &&
+        val complete = !uncertainMovement && !dispatching.get() && transportReady() && !runtime.pauseRequested(assignment, runKey) &&
+            !incompleteReceipts && receipts.none { it.code == "UNKNOWN" } &&
             completionVersion != null && (!workflow.observedV2 || evidence != null) && ownerCurrent()
         val status = verifier.terminal(end is TaskState.Succeeded && complete)
         val rss = DiagnosticsReader.processRssKb()?.toDouble()
         // A previous, recoverable FALSE_DONE must not mask the actual terminal watchdog boundary.
         // Guard and preflight stops do not carry modelWait and retain their original codes.
-        val code = (end as? TaskState.Failed)?.modelWait?.feedbackCode ?:
+        val code = if (uncertainMovement || dispatching.get()) "NATIVE_OUTCOME_UNKNOWN"
+        else (end as? TaskState.Failed)?.modelWait?.feedbackCode ?:
             guard?.errorCode?.takeIf(String::isNotBlank) ?: preflightError.takeIf(String::isNotBlank) ?: when (end) {
             is TaskState.Succeeded -> if (complete) "" else "COMPLETION_UNCONFIRMED"
             is TaskState.Failed -> end.kind.name.uppercase()
