@@ -221,17 +221,12 @@ func recordObservedAtoms(ctx context.Context, tx *sql.Tx, s *controlStore, wf wo
 	}
 	return nil
 }
-func recordGeneralResultProposal(ctx context.Context, s *controlStore, id, step, pkg, resource, hash string) error {
+func recordGeneralResultProposalTx(ctx context.Context, tx *sql.Tx, s *controlStore, id, step, pkg, resource, hash string) error {
 	if !validDigest(hash) || !workflowIDPattern.MatchString(id) || !workflowIDPattern.MatchString(step) || !safeResource(resource, pkg) {
 		return errObservedMismatch
 	}
-	tx, e := s.db.BeginTx(ctx, nil)
-	if e != nil {
-		return e
-	}
-	defer tx.Rollback()
 	var seal []byte
-	e = tx.QueryRowContext(ctx, `SELECT a.scalar_seal FROM control_general_observation_atoms a
+	e := tx.QueryRowContext(ctx, `SELECT a.scalar_seal FROM control_general_observation_atoms a
  JOIN control_steps s ON s.task_id=a.task_id AND s.step_id=a.step_id
  JOIN control_tasks t ON t.id=s.task_id JOIN control_general_routes r ON r.task_id=t.id
  WHERE a.task_id=? AND a.step_id=? AND a.app_package=? AND a.resource_id=? AND t.workflow_id='general_explore'
@@ -252,7 +247,7 @@ func recordGeneralResultProposal(ctx context.Context, s *controlStore, id, step,
 	if actual != resource {
 		return errObservedMismatch
 	}
-	return tx.Commit()
+	return nil
 }
 func confirmObservedReceipt(ctx context.Context, tx *sql.Tx, s *controlStore, t controlTask, ev *observedTerminalEvidence, report feedbackReport) error {
 	if t.WorkflowID != "general_explore" || !validObservedTerminal(ev, report) || report.GuardViolations == nil || *report.GuardViolations != 0 || len(report.GuardEvents) != 0 {
