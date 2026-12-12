@@ -1,6 +1,6 @@
 package com.wangzan101.mika.plugin
 
-import com.wangzan101.mika.core.tool.ScriptResult
+import kotlinx.coroutines.CancellationException
 import com.wangzan101.mika.core.tool.Risk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,33 +15,30 @@ import java.io.File
 class PluginScriptRunnerTest {
     @get:Rule val tmp = TemporaryFolder()
 
-    private fun scriptFile(body: String): File {
-        val f = File(tmp.root, "s-${System.nanoTime()}.sh")
-        f.writeText("#!/bin/sh\n$body\n")
-        return f
+    // The previous JVM cases depended on a direct host shell fallback.
+    // Never substitute it for the signed APK's actual arm64 supervisor.
+    @Test fun noDirectShellFallback() = runBlocking {
+        val runner = PluginScriptRunner(shell = "sh")
+        val out = runner.run(tmp.newFile(), tmp.newFile(), emptyMap(), 5000)
+        assertEquals(-1, out.exitCode)
+        assertEquals("Plugin supervisor unavailable", out.stderr)
+        assertTrue(out.stdout.isEmpty() && !out.timedOut && !out.outcomeUnknown)
     }
 
-    private fun argsFile(): File = File(tmp.root, "args-${System.nanoTime()}.json").apply { writeText("{}") }
-
-    @Test fun runsShAndCapturesStdout() = runBlocking {
-        val r = PluginScriptRunner(shell = "sh")
-        val out: ScriptResult = r.run(scriptFile("echo '{\"ok\":true}'"), argsFile(), emptyMap(), 5000)
-        assertTrue(out.stdout.contains("\"ok\":true"))
-        assertEquals(0, out.exitCode)
-        assertTrue(!out.timedOut)
+    @Test fun promptHookAlsoRequiresSupervisor() = runBlocking {
+        val out = PluginScriptRunner().runStdin(tmp.newFile(), "", emptyMap(), 5000)
+        assertEquals(-1, out.exitCode)
+        assertEquals("Plugin supervisor unavailable", out.stderr)
+        assertTrue(out.stdout.isEmpty() && !out.timedOut && !out.outcomeUnknown)
     }
 
-    @Test fun realShellTimeoutKills() = runBlocking {
-        val r = PluginScriptRunner(shell = "sh")
-        val out: ScriptResult = r.run(scriptFile("exec sleep 30"), argsFile(), emptyMap(), 300)
-        assertTrue(out.timedOut)
-    }
-
-    @Test fun stderrCaptured() = runBlocking {
-        val r = PluginScriptRunner(shell = "sh")
-        val out: ScriptResult = r.run(scriptFile("echo 'boom' >&2; exit 1"), argsFile(), emptyMap(), 5000)
-        assertEquals(1, out.exitCode)
-        assertTrue(out.stderr.contains("boom"))
+    @Test fun closedOwnerCannotReadmitToolOrHook() = runBlocking {
+        val runner = PluginScriptRunner()
+        runner.close()
+        val tool = runCatching { runner.run(tmp.newFile(), tmp.newFile(), emptyMap(), 5000) }
+        val hook = runCatching { runner.runStdin(tmp.newFile(), "", emptyMap(), 5000) }
+        assertTrue(tool.exceptionOrNull() is CancellationException)
+        assertTrue(hook.exceptionOrNull() is CancellationException)
     }
 
     @Test fun toolSpecsMapEnabledPluginTools() {

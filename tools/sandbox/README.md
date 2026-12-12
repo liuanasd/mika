@@ -1,6 +1,6 @@
 # 沙箱原生程序:来源、许可证与源码发布
 
-Mika 的沙箱带三个可执行文件,都在 `app/src/main/jniLibs/arm64-v8a/`,随 APK 安装到 `nativeLibraryDir`。
+Mika 的沙箱带三个 arm64 可执行文件，随 APK 安装到 `nativeLibraryDir`。只有两个 PRoot 文件取自 `app/src/main/jniLibs/arm64-v8a/`。此目录里历史 `libmikarun.so` **不是** 构建输入，不能据此签收启动器。
 Mika 只以子进程方式运行它们,不链接它们。
 
 | 文件 | 是什么 | 来源 | 版本 | 许可证 |
@@ -55,15 +55,30 @@ python3 tools/sandbox/build-runtime.py --check     # 重新生成并与仓库里
   - `proot-0004-link2symlink-fstat-nonfile.patch`:link2symlink 扩展在 fstat 返回时把描述符的 `/proc` 链接当路径 lstat;管道、套接字等(`pipe:[…]`)lstat 失败后,原代码接着读未初始化的 stat 结构,随栈上残留值不同,时而把成功的 fstat 改成 -1(EPERM)。启动时检查标准描述符的程序(node 会直接 abort)因此随机失败。改为 lstat 失败即不处理;`" (deleted)"` 后缀只在读到链接后检查;链接目标消失时返回 -errno 而不是 -1。
 - `build-native.sh`:从 `sources.lock` 下载源码、核对 SHA-256、打补丁,用 NDK 28.2.13676358(API 30)交叉编译三个程序。
 
+## 仅重建启动器（每个 APK 必经，不下载 PRoot 源码）
+
+先准备 JDK 17、已缓存的 Gradle 8.11.1 和仓库依赖、Android SDK，以及版本 **28.2.13676358 (r28c)** 的 NDK。优先使用 SDK 下 `ndk/28.2.13676358`，也可以显式指定该版 `ANDROID_NDK_HOME`。编译器、strip 或版本不符均为 NO-GO。不会用主机 gcc 或旧库代替。
+
+```bash
+./gradlew --offline :app:buildReleaseMikarun
+cat app/build/reports/mikarun/release.sha256
+# 仅在另获打包授权后：
+./gradlew --offline :app:assembleRelease :app:verifyReleaseMikarun
+```
+
+Gradle 按变体从 `mikarun.c` 重新交叉编译 API 30、16 KiB 页对齐的 arm64 PIE，拒绝缺少生命周期协议的启动器。AGP 原生输入只含指定的两个 PRoot 文件与本次产物，禁止二次 strip。每次 assemble 校验每个成品 APK 中仅有一个指定 ABI/路径的启动器，且内容与源码编译产物逐字节相同。无工具链、摘要缺失、打包校验失败、旧启动器拒绝新参数，均不得发布或回退裸 shell。构建通过不代表真机 STOP 或后代回收已实测。
+
+**验收缺口（NOT_RUN）**：旧 JVM 用例直接启动宿主 shell，无法证明 APK 内启动器行为。JVM 源集只校验没启动器时拒绝与关闭后禁止新入场，不冒充真机证据。经另行授权后，使用真实设备上的已审核无副作用插件分别核对标准输出、非零退出及错误流、超时和主动停止后的进程/后代收尾。启动器记录不明时必须保留 UNKNOWN，禁止宣称已停或自动重试。需要保留同版 APK 签名、两份包中启动器散列、设备与脱敏任务关联记录。
+
 ## 重现编译
 
 ```bash
 export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358
-tools/sandbox/build-native.sh           # 编译并覆盖 app/src/main/jniLibs/arm64-v8a/ 里的产物
-tools/sandbox/build-native.sh --check   # 只重编并与仓库里的产物比较 SHA-256,不一致退出 1
+tools/sandbox/build-native.sh           # 仅覆盖两个 PRoot 文件；独立启动器放在 build/sandbox-native/out/
+tools/sandbox/build-native.sh --check   # 核对两个 PRoot 和 Gradle 重新编译的启动器 SHA-256
 ```
 
-编译时会做路径前缀映射,并且不写 build-id,所以同一个 NDK 编出的产物逐字节相同。用 `--check` 可以确认仓库里的二进制确实来自这些源码。
+编译时会做路径前缀映射,并且不写 build-id,目标是同一工具链下可复现。`--check` 另需 Gradle 离线构建依赖；只有实际摘要吻合才能宣称字节一致。
 
 ## 发布 APK 时一起发布源码包
 

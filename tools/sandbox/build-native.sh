@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 编译沙箱的三个原生程序(安卓 arm64),产物放进 app/src/main/jniLibs/arm64-v8a/:
+# 编译沙箱的三个原生程序(安卓 arm64),仅将 PRoot 两件安装至 app/src/main/jniLibs/arm64-v8a/:
 #   libproot.so         PRoot(GPL-2.0-or-later),静态链接 talloc(LGPL-3.0-or-later)
 #   libproot_loader.so  PRoot 的载入器(静态、-nostdlib)
-#   libmikarun.so       Mika 的启动器(MIT)
+#   libmikarun.so       Mika 的启动器(MIT)，仅用于与 Gradle 本次源码构建比对
 #
 # 用法:tools/sandbox/build-native.sh [--check]
-#   --check  只重编并与仓库里的产物比较 SHA-256,不一致退出 1(不覆盖仓库文件)
+#   --check  与仓库的 PRoot 和 Gradle 本次生成的启动器比较 SHA-256,不一致退出 1(不覆盖仓库文件)
 #
 # 需要 ANDROID_NDK_HOME(或 ANDROID_HOME 下的 ndk/28.2.13676358)、curl、shasum/sha256sum、patch。
 set -euo pipefail
@@ -207,9 +207,21 @@ mkdir -p "$WORK/obj/mikarun"
 "$STRIP" -o "$WORK/out/libmikarun.so" "$WORK/obj/mikarun/mikarun"
 
 # ---- 7. 安装或比较 ----
-ARTIFACTS=(libproot.so libproot_loader.so libmikarun.so)
+ARTIFACTS=(libproot.so libproot_loader.so)
+echo "launcher-only comparison output: $WORK/out/libmikarun.so $(sha256 "$WORK/out/libmikarun.so")"
 if [ "$CHECK" = 1 ]; then
 	status=0
+	# Compare the launcher with a fresh same-source Gradle rebuild, never the
+	# retired legacy binary. --offline must not fetch an NDK or a dependency.
+	(cd "$ROOT" && ./gradlew --offline :app:buildReleaseMikarun)
+	built="$(sha256 "$WORK/out/libmikarun.so")"
+	packaging="$(cat "$ROOT/app/build/reports/mikarun/release.sha256")"
+	if [ "$built" != "$packaging" ]; then
+		echo "MISMATCH libmikarun.so independent=$built gradle=$packaging" >&2
+		status=1
+	else
+		echo "ok        libmikarun.so $built"
+	fi
 	for a in "${ARTIFACTS[@]}"; do
 		built="$(sha256 "$WORK/out/$a")"
 		committed="$( [ -f "$OUT_DIR/$a" ] && sha256 "$OUT_DIR/$a" || echo missing)"

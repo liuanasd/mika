@@ -63,7 +63,7 @@ class RootfsInstaller(
     private val bundle: RuntimeBundle,
     private val abis: () -> List<String> = { Build.SUPPORTED_ABIS.toList() },
     private val freeBytes: () -> Long = { dirs.root.parentFile?.usableSpace ?: 0L },
-    /** 跑 `libmikarun.so --self-test`,返回(退出码, 输出)。 */
+    /** 跑 `libmikarun.so --require-owned-lifetime --self-test`,返回(退出码, 输出)。 */
     private val selfTest: suspend () -> Pair<Int, String> = { runSelfTest(dirs) },
     /** 宿主上这个 /proc 文件能不能读;读不到的生成替身。 */
     private val procReadable: (String) -> Boolean = ::hostCanRead,
@@ -236,7 +236,7 @@ class RootfsInstaller(
         private fun hostCanRead(path: String): Boolean = runCatching { File(path).inputStream().use { it.read() }; true }.getOrDefault(false)
 
         private suspend fun runSelfTest(dirs: SandboxDirs): Pair<Int, String> {
-            val o = AndroidSandbox.launch(listOf(dirs.lib("libmikarun.so").path, "--self-test"), emptyMap(), 15_000)
+            val o = AndroidSandbox.launch(listOf(dirs.lib("libmikarun.so").path, "--require-owned-lifetime", "--self-test"), emptyMap(), 15_000)
             return o.exitCode to String(o.output, Charsets.UTF_8)
         }
 

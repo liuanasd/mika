@@ -59,7 +59,7 @@ jobs:
           java-version: "17"
       - uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-36 build-tools;35.0.0"
+          packages: "platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358"
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-provider: basic
@@ -124,7 +124,7 @@ jobs:
           MIKA_RELEASE_KEY_PASSWORD: ${{ secrets.MIKA_RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleRelease --stacktrace
+          ./gradlew :app:assembleRelease :app:verifyReleaseMikarun --stacktrace
 
       - name: Prepare only the two requested APKs
         id: pkg
@@ -159,10 +159,15 @@ jobs:
             [[ "$EXPECTED" == 4f285a285f6a5e048ed4a5b39e36ed5b8ed17b1206c981aaeb8188ece10ac0ad ]]
           fi
           TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
+          SUPERVISOR=$(cat app/build/reports/mikarun/release.sha256)
+          [[ "$SUPERVISOR" =~ ^[0-9a-f]{64}$ ]]
           cd dist
           APKS=("Mika-v${VERSION}-arm64.apk" "Mika-v${VERSION}.apk")
           for APK in "${APKS[@]}"; do
             [[ -f "$APK" && ! -L "$APK" ]]
+            # Check the final staged files, not only the build directory.
+            launcher=$(unzip -p "$APK" lib/arm64-v8a/libmikarun.so | sha256sum | cut -d' ' -f1)
+            [[ "$launcher" == "$SUPERVISOR" ]] || { echo "::error::stale launcher in $APK"; exit 1; }
             BADGING=$("$TOOLS/aapt" dump badging "$APK")
             identity=$(head -n 1 <<< "$BADGING")
             if [[ "$identity" != "package: name='com.wangzan101.mika' versionCode='$CODE' versionName='$VERSION'"* ]]; then

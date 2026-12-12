@@ -1,3 +1,12 @@
+import com.android.build.api.artifact.SingleArtifact
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.Properties
+import java.util.zip.ZipFile
+import javax.inject.Inject
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.process.ExecOperations
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -6,7 +15,122 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-import java.util.Properties
+// The historical jniLibs tree contains an older launcher. It is NOT an
+// acceptable input. Build only this executable; no downloads or PRoot rebuild.
+// A fresh compiler invocation is mandatory even on a warm Gradle cache.
+@org.gradle.work.DisableCachingByDefault(because = "Rebuild the supervisor from the pinned local NDK for every package")
+abstract class BuildMikarun : DefaultTask() {
+    @get:InputFile @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val launcherSource: RegularFileProperty
+    @get:InputFiles @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val runtimeFiles: ConfigurableFileCollection
+    @get:Input abstract val sdkRoot: Property<String>
+    @get:Input abstract val fallbackNdk: Property<String>
+    @get:OutputDirectory abstract val jniOutput: DirectoryProperty
+    @get:OutputFile abstract val launcherDigest: RegularFileProperty
+    @get:Inject abstract val commands: ExecOperations
+    @get:Inject abstract val filesystem: FileSystemOperations
+
+    @TaskAction fun build() {
+        val report = launcherDigest.get().asFile
+        Files.deleteIfExists(report.toPath()) // no stale proof on an aborted rebuild
+        val revision = "28.2.13676358"
+        val pinned = File(sdkRoot.get(), "ndk/$revision")
+        val ndk = if (pinned.isDirectory || fallbackNdk.get().isBlank()) pinned else File(fallbackNdk.get())
+        val properties = File(ndk, "source.properties")
+        val version = Properties().apply {
+            if (properties.isFile) properties.inputStream().use(::load)
+        }.getProperty("Pkg.Revision")?.trim()
+        check(version == revision) {
+            "NO-GO: libmikarun.so requires preinstalled Android NDK $revision; " +
+                "install ndk;$revision in the Android SDK or point ANDROID_NDK_HOME to that exact NDK. " +
+                "No prebuilt launcher fallback."
+        }
+        val (host, ext) = when {
+            System.getProperty("os.name").startsWith("Windows") -> "windows-x86_64" to ".exe"
+            System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64" to ""
+            System.getProperty("os.name").startsWith("Linux") -> "linux-x86_64" to ""
+            else -> error("NO-GO: unsupported Android NDK host")
+        }
+        val bin = File(ndk, "toolchains/llvm/prebuilt/$host/bin")
+        val stage = Files.createTempDirectory(temporaryDir.toPath(), "owned-").toFile()
+        val source = launcherSource.get().asFile
+        val unstripped = File(stage, "mikarun")
+        val stripped = File(stage, "libmikarun.so")
+        // Never export signing credentials or user-supplied compiler flags to a child.
+        val nativeEnv = System.getenv().filterKeys { key ->
+            key.uppercase() in setOf("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+        } + mapOf("LC_ALL" to "C", "SOURCE_DATE_EPOCH" to "0", "PATH" to bin.absolutePath)
+        fun tool(name: String, vararg flags: String) {
+            val exe = File(bin, name + ext)
+            check(exe.isFile && exe.canExecute()) { "NO-GO: missing NDK tool $name ($revision)" }
+            commands.exec {
+                workingDir(stage)
+                setEnvironment(nativeEnv)
+                commandLine(exe.absolutePath, *flags)
+            }.assertNormalExitValue()
+        }
+        try {
+            tool("clang", "--target=aarch64-linux-android30", "-O2", "-fPIE",
+                "-ffile-prefix-map=${source.parent}=.", "-ffile-prefix-map=${stage.absolutePath}=.",
+                "-Wno-unused-command-line-argument", "-Wall", "-Wextra", "-Werror", "-pie",
+                "-Wl,-z,max-page-size=16384", "-Wl,-z,noexecstack", "-Wl,--build-id=none",
+                "-o", unstripped.absolutePath, source.absolutePath)
+            tool("llvm-strip", "-o", stripped.absolutePath, unstripped.absolutePath)
+            check(stripped.length() in 64L..4_194_304L) { "NO-GO: invalid launcher size" }
+            val bytes = stripped.readBytes()
+            check(bytes.take(6) == listOf<Byte>(127, 69, 76, 70, 2, 1) &&
+                bytes[16] == 3.toByte() && bytes[17] == 0.toByte() &&
+                (bytes[18].toInt() and 255) == 183 && bytes[19] == 0.toByte() &&
+                bytes.toString(Charsets.ISO_8859_1).contains("--require-owned-lifetime")) {
+                "NO-GO: expected arm64 ELF PIE with lifetime checks"
+            }
+            check(runtimeFiles.files.map { it.name }.toSet() == setOf("libproot.so", "libproot_loader.so") &&
+                runtimeFiles.files.all { it.isFile }) { "NO-GO: unexpected PRoot inputs" }
+            filesystem.sync {
+                into(jniOutput)
+                into("arm64-v8a") {
+                    from(runtimeFiles)
+                    from(stripped)
+                }
+            }
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            Files.createDirectories(report.parentFile.toPath())
+            report.writeText(digest + "\n", Charsets.US_ASCII)
+            logger.lifecycle("mikarun NDK=$revision ABI=arm64-v8a API=30 sha256=$digest")
+        } finally {
+            // This invocation owns exactly these two private intermediate files.
+            Files.deleteIfExists(unstripped.toPath())
+            Files.deleteIfExists(stripped.toPath())
+            Files.deleteIfExists(stage.toPath())
+        }
+    }
+}
+
+@org.gradle.work.DisableCachingByDefault(because = "Check the real packaged bytes")
+abstract class VerifyMikarun : DefaultTask() {
+    @get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val apkDirectory: DirectoryProperty
+    @get:InputFile @get:PathSensitive(PathSensitivity.NONE)
+    abstract val launcher: RegularFileProperty
+
+    @TaskAction fun verify() {
+        val expected = launcher.get().asFile.readBytes()
+        val apks = apkDirectory.get().asFile.walkTopDown().filter { it.isFile && it.extension == "apk" }.toList()
+        check(apks.isNotEmpty()) { "NO-GO: no APK available to verify" }
+        for (apk in apks) ZipFile(apk).use { zip ->
+            val entry = zip.entries().asSequence().filter {
+                it.name.substringAfterLast('/').equals("libmikarun.so", ignoreCase = true)
+            }.singleOrNull()
+            check(entry != null && entry.name == "lib/arm64-v8a/libmikarun.so" &&
+                entry.size == expected.size.toLong() &&
+                zip.getInputStream(entry).use { it.readNBytes(expected.size + 1).contentEquals(expected) }) {
+                "NO-GO: missing, duplicate or stale launcher in ${apk.name}"
+            }
+            logger.lifecycle("Verified ${apk.name}: exact arm64 mikarun bytes")
+        }
+    }
+}
 
 // 关于页上的构建编号:当前提交的短哈希;没有 git(如从源码包编译)时写 dev
 val gitHash: String = runCatching {
@@ -53,6 +177,9 @@ android {
         buildConfigField("boolean", "ADB_LOGS", "false")
     }
 
+    // Never feed src/main/jniLibs wholesale into AGP. The generated input
+    // explicitly includes only two PRoot companions and the fresh launcher.
+    sourceSets.getByName("main").jniLibs.setSrcDirs(emptyList<String>())
     // 沙箱程序只有 arm64 版本(jniLibs/arm64-v8a);APK 不限 ABI,别的设备照常安装、显示「此设备不支持沙箱」。
     // 沙箱程序要从 nativeLibraryDir 直接执行,安装时必须解到磁盘
     packaging {
@@ -72,6 +199,7 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
+            keepDebugSymbols += "**/libmikarun.so" // already stripped; require byte-for-byte identity
             // 离线识别(sherpa-onnx AAR)只用 arm64-v8a;AAR 里另外几种架构的库不打进 APK,别的设备显示「此设备不支持离线识别」。
             // 按文件名前缀排除(以后版本多出的 sherpa/onnxruntime 库也排除);不整目录排除,ML Kit 等别的库这些架构照常带
             excludes += listOf("armeabi-v7a", "x86", "x86_64").flatMap { abi -> listOf("lib/$abi/libsherpa-onnx*.so", "lib/$abi/libonnxruntime*.so") }
@@ -218,6 +346,28 @@ dependencies {
 
 // JVM 单测只在 debug 上跑:release/perf/logs 的代码与 debug 相同,各编一遍、跑一遍只是重复(裸 :app:test 还会因此内存不够)
 androidComponents {
+    onVariants { variant ->
+        val suffix = variant.name.replaceFirstChar { it.uppercase() }
+        val sdk = sdkComponents.sdkDirectory.map { it.asFile.absolutePath }
+        val digestFile = layout.buildDirectory.file("reports/mikarun/${variant.name}.sha256")
+        val buildLauncher = tasks.register<BuildMikarun>("build${suffix}Mikarun") {
+            launcherSource.set(layout.projectDirectory.file("src/main/cpp/mikarun/mikarun.c"))
+            runtimeFiles.from("src/main/jniLibs/arm64-v8a/libproot.so", "src/main/jniLibs/arm64-v8a/libproot_loader.so")
+            launcherDigest.set(digestFile)
+            sdkRoot.set(sdk)
+            fallbackNdk.set(providers.environmentVariable("ANDROID_NDK_HOME").orElse(""))
+            outputs.upToDateWhen { false }
+            outputs.doNotCacheIf("Always rebuild owned launcher") { true }
+        }
+        checkNotNull(variant.sources.jniLibs).addGeneratedSourceDirectory(buildLauncher, BuildMikarun::jniOutput)
+        val packaged = variant.artifacts.get(SingleArtifact.APK)
+        val verifyLauncher = tasks.register<VerifyMikarun>("verify${suffix}Mikarun") {
+            apkDirectory.set(packaged)
+            launcher.set(buildLauncher.flatMap { it.jniOutput.file("arm64-v8a/libmikarun.so") })
+            outputs.upToDateWhen { false }
+        }
+        tasks.matching { it.name == "assemble$suffix" }.configureEach { dependsOn(verifyLauncher) }
+    }
     beforeVariants { variant -> if (variant.buildType != "debug") variant.enableUnitTest = false }
 }
 
