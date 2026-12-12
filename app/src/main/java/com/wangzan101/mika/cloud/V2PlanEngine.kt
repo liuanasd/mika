@@ -477,8 +477,12 @@ internal class V2PlanEngine(
                 noChange = if (frameChanged) "" else "NO_EFFECT"
                 if (isEffect && (acknowledged || frameChanged)) {
                     touched = true
-                    lastWriteSurface = witnessed(frame)
-                    changedEffect = frameChanged
+                    // Re-tapping an already selected reversible control is not a new
+                    // effect and must not discard the real change from a previous step.
+                    if (frameChanged || !reversibleToggle) {
+                        lastWriteSurface = witnessed(frame)
+                        changedEffect = frameChanged
+                    }
                 }
                 // The receipt describes the latest screen, not merely the Android return value.
                 // Keep the doubt marker for a possibly issued non-reversible write.
