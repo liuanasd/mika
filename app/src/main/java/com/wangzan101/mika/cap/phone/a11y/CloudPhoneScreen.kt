@@ -1,28 +1,32 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.core.agent.AppIntentRouter
 import com.wangzan101.mika.core.cloud.CloudIntentLanding
 import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.cloud.ScopedNodeRef
 import com.wangzan101.mika.core.cloud.ScopedNodeTarget
 import com.wangzan101.mika.core.cloud.CloudIntentWindow
+import com.wangzan101.mika.core.device.access.AppAccessDenied
 import com.wangzan101.mika.core.device.access.AppAccessPolicy
+import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
@@ -36,7 +40,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 
 /** Main-screen port for cloud workflows. It uses only Android accessibility and public intents. */
 internal class CloudPhoneScreen(
@@ -69,7 +72,9 @@ internal class CloudPhoneScreen(
     private val service get() = ScreenAccessibility.instance.value
     override val screenMode = "main"
     private data class Frame(val id: String, val generation: Long, val windowId: Int, val read: ScreenRead,
-                             val observedAt: Long = SystemClock.elapsedRealtime())
+                             val observedAt: Long = SystemClock.elapsedRealtime(),
+                             val legacyService: java.lang.ref.WeakReference<ScreenAccessibility>? = null,
+                             val legacyAccessRevision: Long? = null)
     @Volatile private var offered: Frame? = null
 
     private fun requireClaim() {
@@ -130,7 +135,100 @@ internal class CloudPhoneScreen(
     override suspend fun snapshot(): ScreenSnapshot = whileClaimCurrent { read(register = true) }
     override suspend fun peek(): ScreenSnapshot = whileClaimCurrent { read(register = false) }
 
+    // A server package list is not a local disclosure permit. The legacy protocol has
+    // no third-party signer or privacy grant; only the platform Settings reader remains.
+    private fun denyLegacyCapture(): Nothing {
+        offered = null
+        throw AppAccessDenied("app_access_protected", null)
+    }
+
+    private fun legacyWindow(source: ScreenAccessibility, generation: Long): AccessibilityWindowInfo {
+        requireClaim()
+        val app = context.applicationContext as? MikaApp ?: denyLegacyCapture()
+        val lock = context.getSystemService(KeyguardManager::class.java) ?: denyLegacyCapture()
+        if (service !== source || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
+            lock.isKeyguardLocked || lock.isDeviceLocked ||
+            context.getSystemService(PowerManager::class.java)?.isInteractive != true) denyLegacyCapture()
+        val windows = source.windowsOn(Display.DEFAULT_DISPLAY)
+        val win = windows.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive && it.isFocused }
+            ?: denyLegacyCapture()
+        if (windows.any { other -> other.id != win.id && (other.isActive || other.isFocused ||
+                other.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                other.layer >= win.layer && (other.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                    other.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)) }) denyLegacyCapture()
+        if (generation != ScreenAccessibility.windowGeneration() || service !== source) denyLegacyCapture()
+        return win
+    }
+
+    // ScreenReader builds labels and hashes before returning its password flag.
+    // Check ownership and field metadata first, without copying text or retaining nodes.
+    private fun requireLegacyReadOnlyTree(win: AccessibilityWindowInfo, pkg: String) {
+        var remaining = 512
+        fun checkNode(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 64 || remaining-- <= 0 || node.windowId != win.id ||
+                node.packageName?.toString() != pkg || node.isPassword || ScreenReader.canSetText(node) ||
+                node.className?.toString()?.contains("WebView", ignoreCase = true) != false) denyLegacyCapture()
+            for (index in 0 until node.childCount) {
+                checkNode(node.getChild(index) ?: denyLegacyCapture(), depth + 1)
+            }
+        }
+        checkNode(win.root ?: denyLegacyCapture(), 0)
+    }
+
+    private fun readLegacy(register: Boolean): ScreenSnapshot {
+        // Revoke even for a failed peek; exceptions and rejected frames must not
+        // leave an old native target available to a subsequent action.
+        val previous = offered
+        offered = null
+        val source = service ?: denyLegacyCapture()
+        val generation = ScreenAccessibility.windowGeneration()
+        val revision = appAccess.current().revision
+        val win = legacyWindow(source, generation)
+        val pkg = win.root?.packageName?.toString() ?: denyLegacyCapture()
+        val area = source.overlays()?.area()
+        val width = area?.width ?: context.resources.displayMetrics.widthPixels
+        val height = area?.height ?: context.resources.displayMetrics.heightPixels
+        val id = snapshotId()
+        // An out-of-scope foreground (e.g. the launcher) needs no tree to report scope.
+        if (!allowedPackage(pkg)) return ScreenSnapshot(id, pkg, emptyList(), width, height)
+        if (pkg != GeneralExploreBoundary.SETTINGS || !trustedSystemSettings ||
+            width <= 0 || height <= 0 || generation != ScreenAccessibility.windowGeneration()) denyLegacyCapture()
+        requireClaim()
+        requireLegacyReadOnlyTree(win, pkg)
+        val verified = legacyWindow(source, generation)
+        if (verified.id != win.id || verified.root?.packageName?.toString() != pkg ||
+            appAccess.current().revision != revision || !allowedPackage(pkg)) denyLegacyCapture()
+        requireClaim()
+        val result = ScreenReader.read(listOf(verified), width, height)
+        requireClaim()
+        if (!result.hasAppWindow || result.topPackage != pkg || result.passwordField ||
+            result.texts.any(GeneralExploreBoundary::isChallenge) || result.entries.any {
+                it.node.windowId != win.id || it.node.packageName?.toString() != pkg ||
+                    !it.node.isVisibleToUser || it.node.isPassword || it.element.secret
+            }) denyLegacyCapture()
+        val elements = result.entries.map { entry ->
+            entry.element.copy(resourceId = entry.node.viewIdResourceName, className = entry.node.className?.toString())
+        }
+        val snapshot = ScreenSnapshot(id, pkg, elements, width, height,
+            modelResourceIds = if (register && pkg == completionPackage) completionResourceIds else emptySet())
+        if (!SensitiveActionRules.cloudCaptureAllowed(snapshot) || elements.any { it.editable }) denyLegacyCapture()
+        val current = legacyWindow(source, generation)
+        if (current.id != win.id || current.root?.packageName?.toString() != pkg || !allowedPackage(pkg) ||
+            appAccess.current().revision != revision || service !== source ||
+            generation != ScreenAccessibility.windowGeneration()) denyLegacyCapture()
+        requireClaim()
+        offered = if (register) {
+            Frame(id, generation, win.id, result, legacyService = java.lang.ref.WeakReference(source),
+                legacyAccessRevision = revision)
+        } else previous?.takeIf {
+            it.legacyService?.get() === source && it.legacyAccessRevision == revision &&
+                it.windowId == win.id && it.generation == generation && it.read.hash == result.hash && it.read.topPackage == pkg
+        }
+        return snapshot
+    }
+
     private suspend fun read(register: Boolean): ScreenSnapshot = withContext(Dispatchers.Main.immediate) {
+        if (!general) return@withContext readLegacy(register)
         if (scopedThirdParty) {
             val recoveryState = recovery.beforeRead()
             if (recoveryState is NativeRecoveryAdapter.Outcome.Stop) {
@@ -158,7 +256,7 @@ internal class CloudPhoneScreen(
         requireClaim()
         val stable = result.topPackage == pkg && generation == ScreenAccessibility.windowGeneration() &&
             (!observedSettings || actualSettingsWindow(win)) && (!scopedThirdParty || scopedWindow(win))
-        if (general && (result.passwordField || result.texts.any(GeneralExploreBoundary::isChallenge))) {
+        if (result.passwordField || result.texts.any(GeneralExploreBoundary::isChallenge)) {
             // Detect challenges locally; neither credential values nor challenge content go in model input.
             offered = null
             return@withContext ScreenSnapshot(id, pkg, emptyList(), width, height, protected = true,
@@ -200,7 +298,7 @@ internal class CloudPhoneScreen(
                     semanticNavigation = nav != null)
             }
         }
-        val visible = if (!general) elements else if (!stable) emptyList() else elements.asSequence()
+        val visible = if (!stable) emptyList() else elements.asSequence()
             .filterNot { it.secret || it.editable }
             .sortedByDescending { it.resourceId in completionResourceIds || (observedSettings && (it.semanticNavigation || it.resourceId in valueIds)) }
             .take(48).map { if (observedSettings || scopedThirdParty) it else it.copy(name = if (it.resourceId in completionResourceIds) it.name.take(96) else "",
@@ -241,47 +339,22 @@ internal class CloudPhoneScreen(
 
     override suspend fun screenshotPng(): ByteArray? = null
 
-    override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? {
-        if (general) return null // Also blocks adaptive, implicit and on-demand image paths.
-        val frame = offered?.takeIf { it.id == expected.snapshotId && it.generation == ScreenAccessibility.windowGeneration() } ?: return null
-        val current = windows().firstOrNull()?.takeIf { it.id == frame.windowId } ?: return null
-        if (!allowedPackage(current.root?.packageName?.toString()) || frame.read.passwordField) return null
-        currentCoroutineContext().ensureActive()
-        requireClaim()
-        val shot = service?.takeBoundWindowScreenshot(current.id) as? ScreenAccessibility.MainShot.Ok ?: return null
-        val bitmap = shot.bitmap
-        try {
-            requireClaim()
-            if (frame.generation != ScreenAccessibility.windowGeneration() ||
-                ScreenReader.read(listOf(current), expected.width, expected.height).hash != frame.read.hash) return null
-            val bytes = withContext(Dispatchers.Default) {
-                requireClaim()
-                val scale = (1080.0 / maxOf(bitmap.width, bitmap.height)).coerceAtMost(1.0)
-                val scaled = Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt().coerceAtLeast(1),
-                    (bitmap.height * scale).toInt().coerceAtLeast(1), true)
-                try {
-                    ByteArrayOutputStream().use { out ->
-                        if (scaled.compress(Bitmap.CompressFormat.JPEG, 78, out) && out.size() <= 2 * 1024 * 1024) out.toByteArray() else null
-                    }
-                } finally {
-                    if (scaled !== bitmap) scaled.recycle()
-                }
-            }
-            if (!claimCurrent()) {
-                bytes?.fill(0)
-                requireClaim()
-                return null
-            }
-            return bytes
-        } finally {
-            bitmap.recycle()
-        }
-    }
+    // Neither cloud protocol grants release of raw pixels. A readable tree,
+    // matching window ID or matching hash does not certify the image content.
+    override suspend fun screenshotForExternalModel(expected: ScreenSnapshot): ByteArray? = null
 
     private fun selected(ref: String?, snapshotId: String?): AccessibilityNodeInfo? {
         val frame = offered ?: return null
         if (snapshotId != null && snapshotId != frame.id || frame.generation != ScreenAccessibility.windowGeneration()) return null
-        val win = windows().firstOrNull()?.takeIf { it.id == frame.windowId } ?: return null
+        val win = if (general) {
+            windows().firstOrNull()?.takeIf { it.id == frame.windowId } ?: return null
+        } else {
+            val source = frame.legacyService?.get() ?: denyLegacyCapture()
+            if (frame.legacyAccessRevision != appAccess.current().revision) denyLegacyCapture()
+            legacyWindow(source, frame.generation).takeIf {
+                it.id == frame.windowId && it.root?.packageName?.toString() == frame.read.topPackage
+            } ?: denyLegacyCapture()
+        }
         if (!allowedPackage(win.root?.packageName?.toString())) return null
         val node = if (ref == null) win.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) else
             frame.read.entries.firstOrNull { it.element.ref == ref }?.node
