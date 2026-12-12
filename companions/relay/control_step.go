@@ -465,7 +465,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	}
 	if dbErr != nil {
 		controlStorageError(w)
-	} else if errors.Is(err, errGeneralAction) || errors.Is(err, errGuardObserve) || errors.Is(err, errFinalReplyExpected) {
+	} else if errors.Is(err, errGeneralAction) && audit != nil && audit.ActionType == "not_done" && audit.DenyCode == "ACTION_SCHEMA_DENIED" {
 		// A received reply rejected by the local protocol is not a gateway outage.
 		// Keep the existing audit and the fail-closed result unchanged.
 		controlError(w, http.StatusUnprocessableEntity, stepFailureCode(err))
