@@ -767,7 +767,7 @@ class TaskRun(
     suspend fun execute(priorTurns: List<Turn>): TaskState {
         phone = null
         val app = service.application as MikaApp
-        val cloud = app.cloud.accept(startReservationId, key)?.let { TaskRunCloud(app, it) }
+        val cloud = app.cloud.accept(startReservationId, key)?.let { TaskRunCloud(app, it, key) { stopPressed } }
         var cloudEnd: TaskState? = null
         val a = RunAssembly(
             traces = app.detailedTraces,
@@ -791,7 +791,7 @@ class TaskRun(
                 wakeHandoff = null
                 return TaskState.Failed("未连接到本次云端任务，已停止，不会改用本地模型。", FailKind.Environment)
             }
-            if (stopPressed || !app.cloud.isActiveClaimCurrent(cloud.assignment.taskId, key)) {
+            if (!cloud.isOpen()) {
                 // A stop can land before this run consumed the service reservation.
                 app.cloud.fenceRun(key)
                 wakeHandoff?.release()
@@ -838,6 +838,8 @@ class TaskRun(
                     } ?: cloud.deadline()
                 }.also { cloudEnd = it }
             } finally {
+                // Seal native callbacks before diagnostics, manual handback or asynchronous teardown.
+                cloud?.freeze()
                 // 任务结束（正常与异常都算）时汇总本任务的计量并记一行日志+落盘；写线程随之关闭。
                 try {
                     val summaryLine = metricsSink.recorder.summary(pr.runSpec.goal)
@@ -853,6 +855,7 @@ class TaskRun(
             cloudEnd = TaskState.Cancelled
             throw e
         } finally {
+            cloud?.freeze() // Also covers failures before agent.run.
             try { cleanup(a) } finally { cloud?.finish(cloudEnd) }
         }
     }

@@ -30,11 +30,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
-internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val assignment: CloudAssignment) {
+internal class TaskRunCloud(
+    private val app: com.wangzan101.mika.MikaApp,
+    val assignment: CloudAssignment,
+    private val runKey: String,
+    private val stopPressed: () -> Boolean,
+) {
     private val runtime: MikaCloudRuntime get() = app.cloud
     val workflow = assignment.workflow
-    private val sessionApi = runtime.executionApi(assignment)
+    @Volatile private var frozen = false
+    private val finishing = AtomicBoolean()
+    private val sessionApi = runtime.executionApi(assignment).restrictedTo { !frozen && !stopPressed() }
     val models = CloudStepModels(sessionApi, assignment.taskId, com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow), workflow.observedV2 || workflow.scopedV3)
     val verifier = WorkflowVerifier(workflow)
     private val sync = Mutex()
@@ -45,12 +53,27 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
     private var completionVersion: String? = null
     private var preflightError = ""
     private var counters = emptyMap<String, Double>()
-    private val actions = mutableListOf<CloudActionReceipt>()
+    // Callback identity is scoped to this single accepted run. Only tool and disposition go on wire.
+    private data class Call(val source: String, val step: Int, val id: String)
+    private val actions = linkedMapOf<Call, CloudActionReceipt>()
+    private var incompleteReceipts = false
     var guard: CloudRunGuard? = null
         private set
 
-    suspend fun prepare(pm: PackageManager, ph: RunPhone, gate: TaskGate): TaskState.Failed? {
+    private fun ownerCurrent() = !stopPressed() && runtime.isActiveClaimCurrent(assignment, runKey)
+
+    fun isOpen(): Boolean = !frozen && ownerCurrent() && !frozen
+
+    /** End action admission and result collection together. Not an OS cancellation acknowledgement. */
+    fun freeze() = synchronized(actions) { frozen = true }
+
+    private suspend fun requireOpen() {
         currentCoroutineContext().ensureActive()
+        if (!isOpen()) throw CancellationException("CLOUD_RUN_CLOSED")
+    }
+
+    suspend fun prepare(pm: PackageManager, ph: RunPhone, gate: TaskGate): TaskState.Failed? {
+        requireOpen()
         if (workflow.scopedV3) {
             scopedDisplayLease = com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay.acquire()
             if (!withContext(Dispatchers.Main.immediate) {
@@ -62,10 +85,10 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
         }
         val localGuard = CloudRunGuard(verifier,
             observe = {
-                currentCoroutineContext().ensureActive()
+                requireOpen()
                 if (!ph.phoneScreen.acquired) null else {
                     val observation = ph.privatePhone.peek()
-                    currentCoroutineContext().ensureActive()
+                    requireOpen()
                     observation.takeIf { ph.phoneScreen.acquired }
                 }
             },
@@ -74,6 +97,7 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
                 // Scoped v83 binds the authenticated PAUSED transition to a real held event.
                 // The watcher sends it after the native guard records the pre-action target.
                 if (general && !workflow.scopedV3) syncState(true)
+                requireOpen()
                 gate.pauseForUser(if (general) "任务已暂停，没有执行写操作。请核对当前页面；如非本意请停止。继续后只会重新读屏。"
                     else "请在当前应用处理需要手动完成的步骤，再点「继续任务」。", wait,
                     onHeld = { if (workflow.scopedV3) syncState(true) })
@@ -81,9 +105,14 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
                 // clears PAUSED_FOR_HUMAN only after the next valid Running state, not on click.
                 if (!general) syncState(false)
             },
-            manualPause = { runtime.takePauseRequest(assignment.taskId) },
+            manualPause = { isOpen() && runtime.takePauseRequest(assignment, runKey) },
             switchModel = models::useFastForNextRequest,
-            nativeTarget = { ref -> ph.cloudPort?.attestScoped(ref) },
+            nativeTarget = { ref ->
+                requireOpen()
+                val target = ph.cloudPort?.attestScoped(ref)
+                requireOpen()
+                target
+            },
         ).also { guard = it }
         val target = workflow.preconditions.targetPackage
         val info = withContext(Dispatchers.IO) {
@@ -99,15 +128,15 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
                 pkg.versionName?.takeIf { VERSION.matches(it) } ?: pkg.longVersionCode.toString()
             } catch (_: PackageManager.NameNotFoundException) { null }
         }
+        requireOpen()
         if (workflow.preconditions.requiredResources.isEmpty() && workflow.preconditions.loginResources.isEmpty()) return null
-        currentCoroutineContext().ensureActive()
         if (ph.privatePhone.openApp(target) !is ActionResult.Ok) return localGuard.halt("TARGET_COULD_NOT_OPEN").state
-        currentCoroutineContext().ensureActive()
+        requireOpen()
         if (!ph.phoneScreen.acquired || !ph.privatePhone.waitStable(1_500))
             return localGuard.halt("PRECONDITION_SCREEN_UNAVAILABLE").state
-        currentCoroutineContext().ensureActive()
+        requireOpen()
         val current = ph.privatePhone.peek()
-        currentCoroutineContext().ensureActive()
+        requireOpen()
         return verifier.preconditions(current)?.let { localGuard.halt(it).state }
     }
 
@@ -122,11 +151,12 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
 
     suspend fun syncState(paused: Boolean) {
         sync.withLock {
+            if (!isOpen()) return@withLock
             val receipt = if (workflow.scopedV3 && paused) guard?.currentHold else null
             if (paused == cloudPaused && (receipt == null || receipt == deliveredHold)) return@withLock
             try {
                 val accepted = withTimeoutOrNull(3_500) { sessionApi.setPaused(assignment.taskId, paused, receipt); true }
-                if (accepted == true) { cloudPaused = paused; deliveredHold = receipt }
+                if (accepted == true && isOpen()) { cloudPaused = paused; deliveredHold = receipt }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) { }
@@ -149,13 +179,51 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
     }
 
     fun recordAction(event: RunEvent) {
-        if (event !is RunEvent.ToolResult || event.tool !in CloudRunGuard.tools || actions.size >= 100) return
-        val ok = runCatching { (CloudWorkflow.wire.parseToJsonElement(event.resultJson) as JsonObject)["ok"] == JsonPrimitive(true) }
-            .getOrDefault(false)
-        actions += CloudActionReceipt(event.tool, if (ok) "OK" else "FAILED")
+        if (event !is RunEvent.ToolResult || event.tool !in CloudRunGuard.tools || !isOpen()) return
+        // Decode outside the lock. A late result cannot reopen a frozen run or replace prior evidence.
+        val receipt = CloudActionReceipt(event.tool, disposition(event))
+        synchronized(actions) {
+            if (!isOpen()) return
+            val id = event.callId
+            if (id.isNullOrBlank() || id.length > 256 || event.source.isBlank() || event.source.length > 32 || event.step < 0) {
+                incompleteReceipts = true
+                return
+            }
+            val key = Call(event.source, event.step, id)
+            val previous = actions[key]
+            when {
+                previous == receipt -> return
+                previous != null -> {
+                    // Conflicting delivery is not a second action and neither result is authoritative.
+                    actions[key] = previous.copy(code = "UNKNOWN")
+                    incompleteReceipts = true
+                }
+                actions.size >= 100 || actions.keys.any { it.source == key.source && it.step > key.step } ->
+                    incompleteReceipts = true
+                else -> actions[key] = receipt
+            }
+        }
+    }
+
+    // These are tool dispositions, not proof of a native effect. An expired dispatch could have
+    // reached Android; malformed or clipped JSON cannot establish either a success or a failure.
+    private fun disposition(event: RunEvent.ToolResult): String {
+        val result = runCatching { CloudWorkflow.wire.parseToJsonElement(event.resultJson) as? JsonObject }
+            .getOrNull() ?: return "UNKNOWN"
+        val error = (result["error"] as? JsonPrimitive)?.content
+        if (error == "action_dispatch_timeout" || error == "action_timeout") return "UNKNOWN"
+        val executed = result["executed"]
+        if (executed != null && executed != JsonPrimitive(true) && executed != JsonPrimitive(false)) return "UNKNOWN"
+        return when (result["ok"]) {
+            JsonPrimitive(true) -> if (executed == JsonPrimitive(false) || "error" in result) "UNKNOWN" else "OK"
+            JsonPrimitive(false) -> if (event.changed == true) "UNKNOWN" else "FAILED"
+            else -> "UNKNOWN"
+        }
     }
 
     suspend fun finish(end: TaskState?) {
+        if (!finishing.compareAndSet(false, true)) return
+        freeze()
         var feedback: CloudFeedback? = null
         try {
             if (scopedDisplayLease != null) {
@@ -173,14 +241,17 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
     }
 
     private fun terminalFeedback(end: TaskState?): CloudFeedback {
-        val result = verifier.terminal(end is TaskState.Succeeded)
-        val status = if (result == CloudOutcome.VERIFIED_DONE && completionVersion == null) CloudOutcome.PARTIAL_DONE else result
+        val receipts = synchronized(actions) { actions.values.toList().also { actions.clear() } }
+        val evidence = guard?.observedEvidence()
+        val complete = !incompleteReceipts && receipts.none { it.code == "UNKNOWN" } &&
+            completionVersion != null && (!workflow.observedV2 || evidence != null) && ownerCurrent()
+        val status = verifier.terminal(end is TaskState.Succeeded && complete)
         val rss = DiagnosticsReader.processRssKb()?.toDouble()
         // A previous, recoverable FALSE_DONE must not mask the actual terminal watchdog boundary.
         // Guard and preflight stops do not carry modelWait and retain their original codes.
         val code = (end as? TaskState.Failed)?.modelWait?.feedbackCode ?:
             guard?.errorCode?.takeIf(String::isNotBlank) ?: preflightError.takeIf(String::isNotBlank) ?: when (end) {
-            is TaskState.Succeeded -> ""
+            is TaskState.Succeeded -> if (complete) "" else "COMPLETION_UNCONFIRMED"
             is TaskState.Failed -> end.kind.name.uppercase()
             TaskState.Cancelled -> "CANCELLED"
             else -> "INTERRUPTED"
@@ -189,10 +260,10 @@ internal class TaskRunCloud(private val app: com.wangzan101.mika.MikaApp, val as
         val version = if (status == CloudOutcome.VERIFIED_DONE) checkNotNull(completionVersion) else reportVersion
         return CloudFeedback(assignment.taskId, status, packageName, version, code,
             guard?.evidenceNodes().orEmpty(), verifier.checkpoints,
-            counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), actions.toList(),
+            counters + (rss?.let { mapOf("rss_kb" to it) } ?: emptyMap()), receipts,
             guardViolations = guard?.takeIf { it.generalReadOnly }?.guardViolations,
             guardEvents = guard?.takeIf { it.generalReadOnly }?.sensitiveReceipts().orEmpty(),
-            observedEvidence = guard?.takeIf { status == CloudOutcome.VERIFIED_DONE }?.observedEvidence())
+            observedEvidence = evidence?.takeIf { status == CloudOutcome.VERIFIED_DONE })
     }
 
     companion object {

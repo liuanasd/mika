@@ -489,6 +489,10 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             !run.stopRequested && !stopFence.blocks(taskId) && taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
     }
 
+    /** Local callbacks must belong to this exact acceptance, not merely an equal deserialized task. */
+    @Synchronized internal fun isActiveClaimCurrent(assignment: CloudAssignment, runKey: String): Boolean =
+        active?.assignment === assignment && isActiveClaimCurrent(assignment.taskId, runKey)
+
     /** Every inference retry and pause transition belongs to one consumed acceptance, never its successor. */
     fun executionApi(assignment: CloudAssignment): CloudApi {
         val binding = synchronized(this) { active?.takeIf { it.assignment === assignment } }
@@ -523,25 +527,32 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         return true
     }
 
-    fun requestTakeover() {
+    @Synchronized fun requestTakeover() {
         if (active != null) takeoverRequested.set(true)
     }
 
-    fun takePauseRequest(taskId: String) = active?.taskId == taskId && takeoverRequested.getAndSet(false)
+    @Synchronized fun takePauseRequest(assignment: CloudAssignment, runKey: String) =
+        isActiveClaimCurrent(assignment, runKey) && takeoverRequested.getAndSet(false)
 
     /** Consume exactly once. STOP blocks actions, not a terminal receipt under the same authenticated identity. */
     fun finishActive(assignment: CloudAssignment, feedback: CloudFeedback?) {
-        val origin = synchronized(this) {
+        val (origin, terminal) = synchronized(this) {
             val run = active?.takeIf { it.assignment === assignment } ?: return
             val identity = deviceToken?.takeIf { currentClaim(run.owner, run.epoch) }
                 ?.let { ClaimIdentity(run.owner, run.epoch, it) }
-            if (run.stopRequested) latchLocalStop(run.taskId)
+            val current = isActiveClaimCurrent(assignment, run.runKey)
             active = null
             held = null
-            identity ?: return
+            if (run.stopRequested) latchLocalStop(run.taskId)
+            if (identity == null || feedback == null || feedback.taskId != run.taskId) return
+            // STOP may arrive between verification and retirement. Do not lose a real guard event
+            // or claim that native work was undone, but never publish a stale task success.
+            val receipt = if (feedback.status == CloudOutcome.VERIFIED_DONE && (!current || run.stopRequested)) {
+                feedback.copy(status = CloudOutcome.PARTIAL_DONE, errorCode = "COMPLETION_UNCONFIRMED", observedEvidence = null)
+            } else feedback
+            identity to receipt
         }
-        if (feedback == null || feedback.taskId != assignment.taskId) return
-        report(feedback, origin)
+        report(terminal, origin)
     }
 
     private fun report(feedback: CloudFeedback, origin: ClaimIdentity) {
