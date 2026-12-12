@@ -135,11 +135,14 @@ internal class V2PlanEngine(
         PlanStatus(taskId, scope, step.coerceAtMost(15), state, msg, issued || touched && state != "VERIFIED_DONE")
     private fun progress(msg: String) = render(status("RUNNING", msg))
 
-    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?) = buildJsonObject {
+    private val recovery = V2PlanRecovery()
+
+    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?, resumeOf: String? = null) = buildJsonObject {
         put("task_id", taskId)
         put("step", index)
         put("goal", if (frame == null) "" else goal)
         put("frame_id", frame?.id ?: newPlanId())
+        resumeOf?.let { put("resume_of", it) }
         put("app_package", frame?.pkg.orEmpty())
         put("app_version", frame?.version.orEmpty())
         put("apps", JsonArray(if (frame == null) emptyList() else apps.map(PlanApp::publicInfo)))
@@ -162,10 +165,17 @@ internal class V2PlanEngine(
                 requireCurrent()
                 step = index
                 progress(if (proof.isBlank()) "云端正在规划第 " + index.coerceAtMost(15) + " 步" else "正在核对最终回执")
-                val started = SystemClock.elapsedRealtime()
                 attempted = true
-                val response = live.planV2(body(frame, index, pendingReceipt),
-                    consent.distillHeader.takeIf { index == 1 }, consent.reuseHeader.takeIf { index == 1 })
+                val round = recovery.plan(live, taskId, index, frame, screen, expires, mayRefresh = {
+                    running() && !issued && !touched && proof.isEmpty() && journal.pending(scope) == null
+                }) { observation, resumeOf ->
+                    val first = index == 1 && resumeOf == null
+                    live.planV2(body(observation, index, pendingReceipt, resumeOf),
+                        consent.distillHeader.takeIf { first }, consent.reuseHeader.takeIf { first })
+                }
+                frame = round.frame
+                val response = round.response
+                val started = round.started
                 val received = SystemClock.elapsedRealtime()
                 requireCurrent()
                 currentCoroutineContext().ensureActive()

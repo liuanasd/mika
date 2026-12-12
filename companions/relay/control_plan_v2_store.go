@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -49,6 +50,8 @@ CREATE TRIGGER IF NOT EXISTS control_plan_v2_task_fence
 // The prior screenshot/tree is not retained. A keyed digest of the app/UI
 // object and value is sufficient to check the next independent device read.
 type planV2Pending struct {
+	Checkpoint                                             *planV2Checkpoint `json:",omitempty"`
+	RetiredFrames                                          []string          `json:",omitempty"`
 	Checked                                                bool
 	AdviceMAC                                              string
 	ExternalSeedRelease                                    string `json:",omitempty"`
@@ -159,6 +162,7 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	t.TenantID = id.tenant
 	t.DeviceID = id.id
 	t.Revision = 1
+	t.Metrics = &planV2Metrics{Version: 1}
 	t.State = stateRunning
 	// Keep private consent and external aggregate evaluation disjoint even
 	// if enrollment fails or a device withdraws part way through the run.
@@ -257,6 +261,20 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		return run, err
 	}
 	scope, err := c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
+	if in.ResumeOf != "" {
+		if errors.Is(err, sql.ErrNoRows) {
+			return run, errPlanV2Stale
+		}
+		if err != nil {
+			return run, err
+		}
+		// A planning retry cannot create another task, re-consume the last
+		// native receipt, repeat consent, or jump a STOP/lease fence.
+		if err = c.resumePlanV2(ctx, tx, r, id, in, &run, scope); err != nil {
+			return run, err
+		}
+		return run, tx.Commit()
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if in.Step != 1 || !planV2Dashboard(in.Package) {
@@ -298,7 +316,7 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_steps WHERE task_id=? AND request_hash=?)`, in.TaskID, c.planV2MAC("frame", in.TaskID, in.FrameID)).Scan(&duplicate); err != nil {
 		return run, err
 	}
-	if duplicate && !in.negative() {
+	if (duplicate || slices.Contains(run.Pending.RetiredFrames, c.planV2MAC("frame", in.TaskID, in.FrameID))) && !in.negative() {
 		return run, planV2Error{409, "FRAME_REPLAYED"}
 	}
 	if in.Receipt != nil {
@@ -314,7 +332,7 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		return run, planV2Error{503, "DISPATCH_PAUSED"}
 	}
 	run.Step = in.Step
-	run.Pending = planV2Pending{ID: "act_" + digest(secret())[:32], Before: run.Trace.PageAnchor, EnteredText: run.Pending.EnteredText, OldLabels: run.Pending.OldLabels}
+	c.beginPlanV2Observation(in, &run)
 	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_tasks SET step_count=? WHERE id=? AND status='RUNNING' AND step_count=?`, in.Step, in.TaskID, in.Step-1)); err != nil {
 		return run, err
 	}
@@ -329,13 +347,13 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 }
 
 func (c *controlPlane) currentPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) bool {
-	if c.planV2Bound(ctx, tx, r, id) != nil || dispatchPaused(ctx, tx) || c.now().Unix()-run.Created >= int64(planV2Deadline/time.Second) {
+	if c.planV2Bound(ctx, tx, r, id) != nil || dispatchPaused(ctx, tx) || !run.planV2Live(c.now()) {
 		return false
 	}
 	var live bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
   JOIN control_steps s ON s.task_id=p.task_id WHERE p.task_id=? AND t.device_id=? AND t.tenant_id=?
-  AND t.claim_id=t.id AND t.request_hash=? AND p.binding_hash=? AND p.invalidated=0
+  AND t.claim_id=t.id AND t.claimed_at=t.created_at AND t.request_hash=? AND p.binding_hash=? AND p.invalidated=0
   AND t.status='RUNNING' AND p.state='RUNNING' AND p.step_no=? AND t.step_count=? AND s.step_id=? AND s.finished=0)`,
 		in.TaskID, id.id, id.tenant, c.planV2Scope(in), c.planV2Binding(r, id), in.Step, in.Step, run.Pending.ID).Scan(&live)
 	return err == nil && live

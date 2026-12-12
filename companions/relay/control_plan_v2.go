@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -56,6 +57,7 @@ type planV2Input struct {
 	Step         int            `json:"step"`
 	Goal         string         `json:"goal"`
 	FrameID      string         `json:"frame_id"`
+	ResumeOf     string         `json:"resume_of,omitempty"`
 	Package      string         `json:"app_package"`
 	Version      string         `json:"app_version"`
 	Apps         []planV2App    `json:"apps"`
@@ -99,7 +101,8 @@ type planV2Trace struct {
 	LearningAllowed, ReuseAllowed, Confirmed, Guarded           bool
 	LearningEpoch                                               int64
 	Steps                                                       []planV2TraceStep
-	ExternalSeedEligible                                        bool `json:",omitempty"`
+	ExternalSeedEligible                                        bool           `json:",omitempty"`
+	Metrics                                                     *planV2Metrics `json:",omitempty"`
 }
 type planV2TraceStep struct {
 	Number                                                                               int
@@ -172,6 +175,9 @@ func (in *planV2Input) anchor() string {
 }
 
 func (in *planV2Input) validate() string {
+	if in.ResumeOf != "" && (!planV2Frame.MatchString(in.ResumeOf) || in.FrameID == in.ResumeOf || in.negative()) {
+		return "INVALID_RESUME_FRAME"
+	}
 	if !planV2TaskID.MatchString(in.TaskID) || !planV2Frame.MatchString(in.FrameID) ||
 		in.Step < 1 || in.Step > planV2MaxSteps+1 || (in.Step == 1) != (in.Receipt == nil) ||
 		len(in.Controls) > 80 || len(in.Apps) > 8 || len(in.Capabilities) > len(planV2ActionTypes) {
@@ -260,7 +266,9 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		controlError(w, http.StatusBadRequest, code)
 		return
 	}
-	if c.upstream == nil && !in.negative() {
+	// A cold, unconfigured service must not charge a new quota slot. Once
+	// a task exists, settle receipts even if the provider is unavailable.
+	if c.upstream == nil && in.Step == 1 && in.ResumeOf == "" {
 		controlError(w, http.StatusServiceUnavailable, "MODEL_UNAVAILABLE")
 		return
 	}
@@ -292,13 +300,22 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	}
 	inference, cancel := context.WithTimeout(ctx, stepRecoveryBudget)
 	defer cancel()
-	out.planV2Action, err = c.proposeV2(inference, r, id, &in, &run)
+	if c.upstream == nil {
+		err = planV2Error{503, "MODEL_UNAVAILABLE"}
+	} else {
+		inference = context.WithValue(inference, planV2MeterKey{}, run.Trace.Metrics)
+		out.planV2Action, err = c.proposeV2(inference, r, id, &in, &run)
+	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stop()
 	if ctx.Err() != nil && err == nil {
 		err = context.Canceled
 	}
 	if e := c.issuePlanV2(finish, r, id, &in, &run, &out, err); e != nil {
+		if cp := run.Pending.Checkpoint; cp != nil && cp.Cause != "" {
+			wait := max(int64(1), (cp.ReadyAt-c.now().UnixMilli()+999)/1000)
+			w.Header().Set("Retry-After", strconv.FormatInt(wait, 10))
+		}
 		planV2WriteError(w, e)
 		return
 	}

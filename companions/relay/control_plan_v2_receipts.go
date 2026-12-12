@@ -261,6 +261,21 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		modelErr = planV2Error{409, "KNOWLEDGE_SCOPE_CHANGED"}
 	}
 	p := &run.Pending
+	// Settle just the planning attempt. A provider outage is not a native
+	// failure or a new logical step, and no action was sent to the device.
+	if run.Trace.Metrics != nil {
+		run.Trace.Metrics.Settled++
+	}
+	if c.holdPlanV2(run, modelErr) {
+		if err = savePlanV2(ctx, tx, run); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		return modelErr
+	}
+	p.Checkpoint = nil
 	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_steps SET finished=1 WHERE task_id=? AND step_id=? AND finished=0`, in.TaskID, p.ID)); err != nil {
 		return err
 	}
@@ -287,6 +302,9 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	}
 	if run.Hint != "" {
 		p.AdviceMAC = c.planV2AdviceMAC(run, run.Hint)
+	}
+	if in.ResumeOf != "" && run.Trace.Metrics != nil {
+		run.Trace.Metrics.Replanned++
 	}
 	p.Action = out.Type
 	p.IssuedAt = c.now().UnixMilli()
@@ -450,9 +468,13 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			return
 		}
 	}
+	status := planV2Status(in.TaskID, run.Step, run.Trace.State)
+	if in.State == "STATUS" && in.ActionID == "" && run.canResumePlanV2(c.now()) && !dispatchPaused(ctx, tx) {
+		status["next_observation_in_ms"] = max(int64(0), run.Pending.Checkpoint.ReadyAt-c.now().UnixMilli())
+	}
 	if tx.Commit() != nil {
 		controlStorageError(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, planV2Status(in.TaskID, run.Step, run.Trace.State))
+	writeJSON(w, http.StatusOK, status)
 }

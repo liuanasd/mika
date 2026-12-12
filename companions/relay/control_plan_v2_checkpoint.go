@@ -1,0 +1,189 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"slices"
+	"time"
+)
+
+// These fields live inside the existing task ledger. They carry no capability,
+// provider session, raw input, image, generated text, app inventory or credentials.
+// A retry rotates ONLY an unissued reservation. Each logical step continues to
+// have exactly one control_steps row and at most one executable proposal.
+const planV2ResumeLimit = 2
+
+type planV2Checkpoint struct {
+	Observation        string
+	StartedAt, ReadyAt int64  // UTC milliseconds; never extend the original lease
+	Cause              string `json:",omitempty"`
+}
+
+type planV2Call struct {
+	Millis   int64 `json:"ms"`
+	Status   int   `json:"http"`             // zero means no HTTP reply
+	Tokens   int   `json:"tokens,omitempty"` // missing provider usage != zero
+	Overflow bool  `json:"overflow,omitempty"`
+	Fast     bool  `json:"fast,omitempty"` // alternate logical route, not provider identity
+}
+
+type planV2Metrics struct {
+	Version, Attempts, Settled  int
+	Outages, Resumes, Replanned int
+	Incomplete                  bool         `json:",omitempty"`
+	Calls                       []planV2Call `json:",omitempty"`
+}
+
+type planV2MeterKey struct{}
+
+// Gateway invokes this once per actual outbound call, including failures,
+// never for a cooldown, internal rejection or cache hit. V2 calls for a
+// reservation are synchronous and sequential; no process-global map.
+func recordPlanV2Call(ctx context.Context, elapsed time.Duration, status int, usageTotal int, contextOverflow, fast bool) {
+	m, _ := ctx.Value(planV2MeterKey{}).(*planV2Metrics)
+	if m == nil {
+		return
+	}
+	if len(m.Calls) >= 2*(planV2MaxSteps+planV2ResumeLimit) {
+		m.Incomplete = true
+		return
+	}
+	if usageTotal < 0 || usageTotal > 1<<30 {
+		usageTotal = 0
+	}
+	m.Calls = append(m.Calls, planV2Call{max(int64(0), elapsed.Milliseconds()), status, usageTotal, contextOverflow, fast})
+}
+
+func (run *planV2Run) planV2Live(now time.Time) bool {
+	return run.Created > 0 && now.Unix() >= run.Created && now.Unix()-run.Created < int64(planV2Deadline/time.Second) &&
+		run.Trace.Revision == 1 && run.Trace.State == stateRunning && run.Trace.Unresolved == 0 && !run.Trace.Guarded
+}
+
+// Scoped device binding and goal/app pins are verified separately. A new
+// frame ID is mandatory, but not evidence of equivalent controls by itself.
+func (c *controlPlane) planV2Observation(in *planV2Input) string {
+	return c.planV2MAC("checkpoint", in.TaskID, in.Step, in.Package, in.Version, in.Controls, in.Capabilities, in.Receipt)
+}
+
+func (c *controlPlane) beginPlanV2Observation(in *planV2Input, run *planV2Run) {
+	now := c.now()
+	p := &run.Pending
+	*p = planV2Pending{
+		ID: "act_" + digest(secret())[:32], Before: run.Trace.PageAnchor, EnteredText: p.EnteredText,
+		OldLabels: p.OldLabels, RetiredFrames: p.RetiredFrames,
+		// If the process dies without an outcome, wait beyond the existing
+		// inference + finalize budgets before retiring the orphaned attempt.
+		Checkpoint: &planV2Checkpoint{Observation: c.planV2Observation(in), StartedAt: now.UnixMilli(),
+			ReadyAt: now.Add(stepRecoveryBudget + 5*time.Second).UnixMilli()},
+	}
+	if run.Trace.Metrics == nil {
+		// An in-flight task predating the meter has no baseline call counts.
+		run.Trace.Metrics = &planV2Metrics{Version: 1, Incomplete: true}
+	}
+	run.Trace.Metrics.Attempts++
+}
+
+func (run *planV2Run) canResumePlanV2(now time.Time) bool {
+	p, m := run.Pending, run.Trace.Metrics
+	cp := p.Checkpoint
+	return cp != nil && m != nil && m.Version == 1 && m.Resumes >= 0 && m.Resumes < planV2ResumeLimit &&
+		m.Attempts > 0 && m.Attempts < planV2MaxSteps+planV2ResumeLimit && len(p.RetiredFrames) == m.Resumes &&
+		run.planV2Live(now) && run.Step >= 1 && run.Step <= planV2MaxSteps && len(run.Trace.Steps) == run.Step-1 &&
+		!p.Checked && !p.LocalOnly && p.Action == "" && p.IssuedAt == 0 && planV2ActionID.MatchString(p.ID) &&
+		validDigest(cp.Observation) && cp.StartedAt >= run.Created*1000 && cp.StartedAt <= now.UnixMilli() &&
+		cp.ReadyAt >= cp.StartedAt && cp.ReadyAt < run.Created*1000+planV2Deadline.Milliseconds()
+}
+
+// Only explicitly transient transport/provider failures qualify. No grant
+// retry, account/quota rotation, context overflow retry, tool-policy retry,
+// blank output retry loop, or post-issue replay is allowed.
+func (c *controlPlane) holdPlanV2(run *planV2Run, err error) bool {
+	if err == nil || run.Pending.Checkpoint == nil || run.Trace.Metrics == nil {
+		return false
+	}
+	var e planV2Error
+	cause := "NETWORK_INTERRUPTED"
+	if errors.As(err, &e) {
+		switch {
+		case e.status == 429 && e.code == "MODEL_UPSTREAM_RATE_LIMITED",
+			e.status == 504 && e.code == "MODEL_UPSTREAM_TIMEOUT",
+			e.status == 503 && (e.code == "MODEL_UPSTREAM_UNAVAILABLE" || e.code == "MODEL_UNAVAILABLE"):
+			cause = e.code
+		default:
+			return false
+		}
+	} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	now := c.now()
+	m := run.Trace.Metrics
+	m.Outages++
+	if m.Resumes < 0 || m.Resumes >= planV2ResumeLimit {
+		return false
+	}
+	wait := 2 << m.Resumes
+	if c.upstream != nil {
+		wait = max(wait, c.upstream.planV2RetryAfterSeconds())
+	}
+	if wait >= int(planV2Deadline/time.Second) {
+		return false
+	}
+	cp := run.Pending.Checkpoint
+	cp.Cause = cause
+	cp.ReadyAt = now.Add(time.Duration(wait) * time.Second).UnixMilli()
+	return run.canResumePlanV2(now)
+}
+
+func (c *controlPlane) resumePlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run, scope string) error {
+	now := c.now()
+	p := run.Pending
+	if !run.canResumePlanV2(now) || in.Step != run.Step || c.planV2Scope(in) != scope ||
+		!c.currentPlanV2(ctx, tx, r, id, in, run) || c.planV2Observation(in) != p.Checkpoint.Observation ||
+		now.UnixMilli() < p.Checkpoint.ReadyAt || r.Header.Get("X-Mika-V2-Distill") != "" || r.Header.Get("X-Mika-V2-Reuse") != "" {
+		return errPlanV2Stale
+	}
+	if in.Step > 1 {
+		last := run.Trace.Steps[in.Step-2]
+		if in.Receipt == nil || last.EvidenceID != in.Receipt.ActionID || last.Result != "APPLIED" || in.Receipt.Result != "APPLIED" {
+			return errPlanV2Stale
+		}
+	}
+	if !in.Learn || in.Epoch != run.Trace.LearningEpoch {
+		run.Trace.LearningAllowed = false
+	}
+	if !in.Reuse || in.Epoch != run.Trace.LearningEpoch {
+		run.Trace.ReuseAllowed = false
+	}
+	if !run.Trace.LearningAllowed && !run.Trace.ReuseAllowed {
+		run.Trace.LearningEpoch = 0
+	}
+	prior := c.planV2MAC("frame", in.TaskID, in.ResumeOf)
+	next := c.planV2MAC("frame", in.TaskID, in.FrameID)
+	if prior == next || slices.Contains(p.RetiredFrames, next) {
+		return errPlanV2Stale
+	}
+	run.Pending.RetiredFrames = append(p.RetiredFrames, prior)
+	m := run.Trace.Metrics
+	if p.Checkpoint.Cause == "" {
+		// No final meter sample survived this attempt (process or connection
+		// loss). Preserve that uncertainty rather than assuming zero calls.
+		m.Incomplete = true
+	}
+	m.Resumes++
+	c.beginPlanV2Observation(in, run)
+	// A transaction rekeys an unissued reservation before another model call.
+	// Concurrent, old or late results can no longer satisfy currentPlanV2.
+	result, err := tx.ExecContext(ctx, `UPDATE control_steps SET step_id=?,request_hash=?,started_at=?
+       WHERE task_id=? AND step_id=? AND request_hash=? AND finished=0 AND response IS NULL
+       AND NOT EXISTS(SELECT 1 FROM control_steps WHERE task_id=? AND request_hash=?)`,
+		run.Pending.ID, next, now.Unix(), in.TaskID, p.ID, prior, in.TaskID, next)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errPlanV2Stale
+	}
+	return savePlanV2(ctx, tx, run)
+}
