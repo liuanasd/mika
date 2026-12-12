@@ -17,7 +17,8 @@ class PluginSkillsProvider(
     private val log: (String, Throwable?) -> Unit = { _, _ -> },
 ) : PluginSkills {
 
-    private class SkillRef(val pluginId: String, val info: GuideInfo, val markdown: File)
+    private class SkillRef(val pluginId: String, val info: GuideInfo, val markdown: File,
+                           val scriptSource: PluginRecord?)
 
     override fun entries(): List<GuideInfo> = load().map { it.info }
 
@@ -25,12 +26,20 @@ class PluginSkillsProvider(
         load().firstOrNull { it.info.name == info.name }?.let { readFile(it, file) }
 
     /** 任务开始时的固定快照:本次任务里启用/停用从下一次任务生效。 */
-    fun snapshot(): PluginSkills {
+    fun snapshot(stillAvailable: (PluginRecord) -> Boolean = { false }): PluginSkills {
         val refs = load()
         return object : PluginSkills {
-            override fun entries(): List<GuideInfo> = refs.map { it.info }
+            override fun entries(): List<GuideInfo> {
+                // Freeze the enabled set, not runtime settings validity.
+                val availability = mutableMapOf<PluginRecord, Boolean>()
+                return refs.mapNotNull { ref ->
+                    val record = ref.scriptSource
+                    if (record == null || availability.getOrPut(record) { stillAvailable(record) }) ref.info else null
+                }
+            }
             override fun read(info: GuideInfo, file: String): String? =
-                refs.firstOrNull { it.info.name == info.name }?.let { readFile(it, file) }
+                refs.firstOrNull { it.info.name == info.name }
+                    ?.takeIf { it.scriptSource?.let(stillAvailable) != false }?.let { readFile(it, file) }
         }
     }
 
@@ -43,7 +52,7 @@ class PluginSkillsProvider(
                 .getOrNull() ?: continue
             if (manifest.id != record.id || manifest.version != record.version) continue
             for (skill in manifest.skills) {
-                runCatching { ref(record, dir, skill) }
+                runCatching { ref(record, dir, skill, manifest.requiresScript) }
                     .onFailure { log("could not load skill ${record.id}/${skill.name}", it) }
                     .getOrNull()?.let { out += it }
             }
@@ -51,7 +60,7 @@ class PluginSkillsProvider(
         return out
     }
 
-    private fun ref(record: PluginRecord, pluginDir: File, skill: PluginSkillDecl): SkillRef? {
+    private fun ref(record: PluginRecord, pluginDir: File, skill: PluginSkillDecl, scripted: Boolean): SkillRef? {
         if (!PluginManifest.SKILL_NAME.matches(skill.name)) return null
         if (skill.path != "skills/${skill.name}" || skill.path.contains("..")) return null
         val base = pluginDir.canonicalFile
@@ -81,6 +90,7 @@ class PluginSkillsProvider(
                 sites = many("sites") + domains,
             ),
             markdown = markdown,
+            scriptSource = record.takeIf { scripted },
         )
     }
 

@@ -47,7 +47,8 @@ class PluginRegistry(
     }
 
     /** 任务开始时固定一份,本次任务里启用/停用从下一次任务生效。 */
-    internal fun skillsSnapshot(launcher: VerifiedPluginLauncher? = null): PluginSkills = skillsFor(launcher).snapshot()
+    internal fun skillsSnapshot(launcher: VerifiedPluginLauncher? = null): PluginSkills =
+        skillsFor(launcher).snapshot { record -> availableManifest(record, launcher)?.requiresScript == true }
 
     /** Unsupported packages remain listed for removal, never task admission. */
     internal fun available(record: PluginRecord, launcher: VerifiedPluginLauncher?): Boolean =
@@ -56,11 +57,13 @@ class PluginRegistry(
     private fun availableManifest(record: PluginRecord, launcher: VerifiedPluginLauncher?): PluginManifest? {
         val m = manifest(record.id) ?: return null
         if (m.id != record.id || m.version != record.version || m.validate(appVersion).isNotEmpty()) return null
+        if (!m.requiresScript) return m // documentation-only skills need no shell or settings
+        launcher ?: return null
         if (m.id == TRANSLATE_PLUGIN) {
-            if (m.version != OFFLINE_TRANSLATE_VERSION || launcher == null ||
+            if (m.version != OFFLINE_TRANSLATE_VERSION || launcher.currentFile() == null ||
                 !launcher.supportsOfflineSegments() || !offlineTranslationBundle(File(root, record.id))) return null
-        }
-        return m.takeIf { (it.tools.isEmpty() && it.promptTransform == null) || launcher?.currentFile() != null }
+        } else if (!launcher.scriptsReady()) return null
+        return m
     }
 
     fun enabledPlugins(): List<PluginRecord> = _plugins.value.filter { it.enabled }
@@ -75,10 +78,16 @@ class PluginRegistry(
     }
 
     /** 启用插件的工具规格(名字拼成 `plugin_<id去点>_<工具名>`);脚本目录是插件目录。 */
-    internal fun toolSpecs(launcher: VerifiedPluginLauncher? = null): List<PluginToolSpec> =
-        enabledPlugins().flatMap { record ->
+    internal fun toolSpecs(launcher: VerifiedPluginLauncher? = null): List<PluginToolSpec> = scripts(launcher).tools
+
+    internal class Scripts(val tools: List<PluginToolSpec>, val transforms: Boolean)
+
+    internal fun scripts(launcher: VerifiedPluginLauncher?): Scripts {
+        var transforms = false
+        val tools = enabledPlugins().flatMap { record ->
             val m = availableManifest(record, launcher) ?: return@flatMap emptyList<PluginToolSpec>()
             val dir = pluginDir(record.id) ?: return@flatMap emptyList<PluginToolSpec>()
+            if (m.promptTransform != null && m.id != TRANSLATE_PLUGIN) transforms = true
             m.tools.map { tool ->
                 PluginToolSpec(
                     name = "plugin_${record.id.replace('.', '_')}_${tool.name}",
@@ -91,6 +100,8 @@ class PluginRegistry(
                 )
             }.distinctBy { it.name }
         }
+        return Scripts(tools, transforms)
+    }
 
     /** 重新扫目录对账;启动时和安装后调用。 */
     fun reload() = synchronized(lock) {
@@ -190,3 +201,6 @@ private fun String?.toRisk(): Risk = when (this?.lowercase()) {
     "external" -> Risk.External
     else -> Risk.Read
 }
+
+internal val PluginManifest.requiresScript: Boolean
+    get() = id == TRANSLATE_PLUGIN || tools.isNotEmpty() || promptTransform != null

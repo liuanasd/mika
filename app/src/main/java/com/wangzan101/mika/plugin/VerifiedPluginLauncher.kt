@@ -25,11 +25,15 @@ internal class VerifiedPluginLauncher private constructor(
         if (installed(context) == identity) File(identity.first().path) else null
     }.getOrNull()
 
+    fun scriptsReady(): Boolean = runCatching {
+        currentFile() != null && EnvVarStore.get(context).scriptSettingsAvailable()
+    }.getOrDefault(false)
+
     fun supportsOfflineSegments(): Boolean = runCatching {
         // Android does not guarantee awk. Do not substitute a downloaded
         // interpreter, a shell tool outside the supervisor, or a network call.
-        val vars = EnvVarStore.get(context).pluginEnvironment() ?: return@runCatching false
-        vars.keys.none(::retiredTranslateSetting) && System.getenv().keys.none(::retiredTranslateSetting) &&
+        EnvVarStore.get(context).scriptSettingsAvailable(offlineOnly = true) &&
+            System.getenv().keys.none(::retiredTranslateSetting) &&
             SEGMENT_TOOLS.all { File("/system/bin", it).let { f -> f.isFile && f.canExecute() } }
     }.getOrDefault(false)
 

@@ -112,10 +112,11 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
             stopped = { stopPressed || job?.isActive != true },
         ).also { taskPluginRunner = it }
     }
-    val pluginTools = if (launcher != null) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        (service.application as MikaApp).plugins.toolSpecs(launcher)
-    } else emptyList()
-    val promptHook = if (launcher == null) null else com.wangzan101.mika.plugin.PluginPromptHook(
+    val scripts = if (launcher != null) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        (service.application as MikaApp).plugins.scripts(launcher)
+    } else null
+    val pluginTools = scripts?.tools.orEmpty()
+    val promptHook = if (scripts?.transforms != true) null else com.wangzan101.mika.plugin.PluginPromptHook(
         (service.application as MikaApp).plugins, pluginRunner, { model.name })
     // 一个任务里沙箱命令累计时长上限(设置 › 干活时,默认 30 分钟);主任务和它派的子任务同档,各自独立累计
     val sandboxBudgetMs = FeatureFlags.get(service).sandboxBudgetMinutes() * 60_000L
@@ -284,7 +285,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         // 看/操作 Mika 自己;开关关着时只给只读状态
         self = selfPort,
         selfOperate = selfPort?.takeIf { FeatureFlags.get(service).selfOperate() },
-        pluginTools = pluginTools, pluginScriptRunner = if (launcher != null) pluginRunner else null,
+        pluginTools = pluginTools, pluginScriptRunner = if (pluginTools.isNotEmpty()) pluginRunner else null,
         pluginArgsDir = java.io.File(service.cacheDir, "plugin-args"))
     dispatcher = tools
     tools.sensitiveGate = taskGate.sensitiveActions(key, pendingActionsDir, sensitiveJournal)

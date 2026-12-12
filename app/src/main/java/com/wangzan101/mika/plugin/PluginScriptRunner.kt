@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class PluginScriptRunner internal constructor(
     private val shell: String = "/system/bin/sh",
-    private val envProvider: () -> Map<String, String>? = { emptyMap() },
+    private val envProvider: () -> Map<String, String>? = { null },
     private val launcher: VerifiedPluginLauncher? = null,
     private val stopped: () -> Boolean = { false },
 ) : ScriptRunner, AutoCloseable {
@@ -70,9 +70,11 @@ class PluginScriptRunner internal constructor(
     val terminationUnverified get() = jobs.isNotEmpty() || missingReap.get()
     val outcomeUnverified get() = outcomeUnknown.get()
 
-    internal suspend fun canTransform(): Boolean {
+    internal suspend fun canTransform(): Boolean = withContext(Dispatchers.IO) {
         checkRunning()
-        return launcher?.currentFile() != null
+        val ready = launcher?.scriptsReady() == true
+        checkRunning()
+        ready
     }
 
     override fun close() {
