@@ -317,6 +317,48 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	return tx.Commit()
 }
 
+// The caller already checked the owner or authenticated device and tenant
+// in this snapshot. Preserve the v1 status URL for diagnostics but do not
+// manufacture a legacy read receipt or expose any fields usable for dispatch.
+func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w http.ResponseWriter, r *http.Request, id controlIdentity, task controlTask) bool {
+	var binding string
+	var invalid, proven bool
+	var step int
+	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, p.step_no,
+		EXISTS(SELECT 1 FROM control_feedback f WHERE f.task_id=p.task_id AND f.status=p.state
+		AND p.state='VERIFIED_DONE' AND f.worker_status='v2_recorded' AND json_extract(f.report,'$.confirmed')=1
+		AND json_extract(p.trace_json,'$.Confirmed')=1 AND json_extract(p.trace_json,'$.Guarded')=0
+		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')=p.step_no
+		AND json_extract(p.trace_json,'$.Steps[#-1].Result')='VERIFIED')
+		FROM control_plan_v2 p WHERE p.task_id=?`, task.ID).Scan(&binding, &invalid, &step, &proven)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		controlStorageError(w)
+		return true
+	}
+	if !id.owner && (invalid || binding != c.planV2Binding(r, id)) {
+		controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
+		return true
+	}
+	if task.Status == stateVerified && !proven {
+		controlStorageError(w)
+		return true
+	}
+	projection := map[string]any{"task_id": task.ID, "step": step, "status": task.Status, "control_only": true}
+	if task.Status == stateRunning || task.Status == stateHuman {
+		projection["status"] = "CONTROL_ONLY"
+		projection["relay_status"] = task.Status
+	}
+	if tx.Commit() != nil {
+		controlStorageError(w)
+		return true
+	}
+	writeJSON(w, http.StatusOK, projection)
+	return true
+}
+
 // Independent STOP/status path: no model slot, no execution permissions or
 // resumption. A Stop racing the initial POST places a bounded tombstone. It
 // cannot assert the disposition of an operation already handed to Android.
@@ -331,6 +373,10 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 	}
 	if !planV2TaskID.MatchString(in.TaskID) || (in.State != "STATUS" && in.State != stateCancelled) || (in.ActionID != "" && (in.State != "STATUS" || !planV2ActionID.MatchString(in.ActionID))) {
 		controlError(w, 400, "INVALID_PLAN_STATE")
+		return
+	}
+	if id.cutoverOnly && in.State != stateCancelled {
+		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
 		return
 	}
 	if c.limitState(w, id, in.State) {

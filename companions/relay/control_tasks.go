@@ -786,6 +786,12 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
 		return
 	}
+	// Native proposals have no v1 claim, workflow list or scalar proposal.
+	// Even a legacy poller may only observe them, never resume execution.
+	if task.WorkflowID == generalID && planV2TaskID.MatchString(task.ID) &&
+		c.writePlanV2Projection(ctx, tx, w, r, identity, task) {
+		return
+	}
 	// Only public fixed enums and the phone's real guard metadata are exposed.
 	// A run ID is a receipt, not an internal workflow list or a model prompt.
 	var summary string
