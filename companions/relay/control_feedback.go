@@ -345,8 +345,8 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 	}
 	// Auto NEED_HUMAN: keep phone-visible PAUSED_FOR_HUMAN instead of terminal fail.
 	finalStatus := report.Status
-	if reason, ok := needHumanReason(report.Code); ok && report.Status != stateVerified {
-		_ = reason
+	reason, needsHuman := needHumanReason(report.Code)
+	if needsHuman && report.Status != stateVerified {
 		finalStatus = stateHuman
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_feedback
@@ -382,8 +382,20 @@ func (c *controlPlane) feedback(w http.ResponseWriter, r *http.Request, identity
 		controlError(w, http.StatusConflict, "TASK_NOT_CLAIMED")
 		return
 	}
+	// A committed PAUSED feedback must never look like an ordinary manual
+	// pause while a second transaction prepares the mandatory observation.
+	if finalStatus == stateHuman {
+		if err = storeHumanHoldTx(ctx, tx, task.ID, reason, "", c.now(), defaultHumanHoldTimeout); err != nil {
+			controlStorageError(w)
+			return
+		}
+	}
 	if tx.Commit() != nil {
 		controlStorageError(w)
+		return
+	}
+	if finalStatus == stateHuman {
+		feedbackReceipt(w, report)
 		return
 	}
 	anchor := "feedback"

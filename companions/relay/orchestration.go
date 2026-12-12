@@ -244,6 +244,24 @@ func suspendNeedHuman(ctx context.Context, db *sql.DB, taskID, reason, detail st
 			return fmt.Errorf("unsupported NEED_HUMAN reason %q", reason)
 		}
 	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_tasks SET status=?
+		WHERE id=? AND status IN ('RUNNING','PAUSED_FOR_HUMAN')`, stateHuman, taskID)); err != nil {
+		return err
+	}
+	if err = storeHumanHoldTx(ctx, tx, taskID, reason, detail, now, timeout); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// storeHumanHoldTx follows the caller's scoped PAUSED transition. A repeat
+// cannot extend an open timeout, clear a circuit break or erase a pending read.
+func storeHumanHoldTx(ctx context.Context, tx *sql.Tx, taskID, reason, detail string, now time.Time, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = defaultHumanHoldTimeout
 	}
@@ -253,33 +271,15 @@ func suspendNeedHuman(ctx context.Context, db *sql.DB, taskID, reason, detail st
 	if len(detail) > 450 {
 		detail = detail[:450]
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=? WHERE id=? AND status IN ('RUNNING','PAUSED_FOR_HUMAN')`,
-		stateHuman, taskID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		// Allow recording a hold even if status already paused (idempotent re-entry).
-		var st string
-		if err = tx.QueryRowContext(ctx, `SELECT status FROM control_tasks WHERE id=?`, taskID).Scan(&st); err != nil {
-			return err
-		}
-		if st != stateHuman {
-			return errors.New("task not running")
-		}
-	}
 	timeoutAt := now.Add(timeout).Unix()
-	_, err = tx.ExecContext(ctx, `INSERT INTO control_human_holds(task_id,reason,detail,suspended_at,timeout_at,resume_observe_pending)
- VALUES(?,?,?,?,?,0)
+	err := requireHoldUpdate(tx.ExecContext(ctx, `INSERT INTO control_human_holds(task_id,reason,detail,suspended_at,timeout_at,resume_observe_pending)
+ SELECT id,?,?,?,?,0 FROM control_tasks WHERE id=? AND status=?
  ON CONFLICT(task_id) DO UPDATE SET reason=excluded.reason, detail=excluded.detail,
  suspended_at=excluded.suspended_at, timeout_at=excluded.timeout_at,
- resume_observe_pending=0, resolved_at=NULL, circuit_broken=0`,
-		taskID, reason, detail, now.Unix(), timeoutAt)
+ resolved_at=NULL
+ WHERE control_human_holds.resolved_at IS NOT NULL AND control_human_holds.circuit_broken=0
+ AND control_human_holds.resume_observe_pending=0`,
+		reason, detail, now.Unix(), timeoutAt, taskID, stateHuman))
 	if err != nil {
 		return err
 	}
@@ -290,16 +290,7 @@ func suspendNeedHuman(ctx context.Context, db *sql.DB, taskID, reason, detail st
  VALUES(?,?,?,?,?)`, newOrchestrationID("alrt_"), "NEED_HUMAN", taskID, string(payload), now.Unix()); err != nil {
 		return err
 	}
-	// If this task is a child, stop the parent as well.
-	var parentID string
-	err = tx.QueryRowContext(ctx, `SELECT parent_id FROM control_parent_children WHERE child_task_id=?`, taskID).Scan(&parentID)
-	if err == nil {
-		_, _ = tx.ExecContext(ctx, `UPDATE control_parent_children SET status=? WHERE child_task_id=?`, stateHuman, taskID)
-		_, _ = tx.ExecContext(ctx, `UPDATE control_parent_tasks SET status=?, updated_at=? WHERE id=?`, stateHuman, now.Unix(), parentID)
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	return tx.Commit()
+	return transitionHoldParentTx(ctx, tx, taskID, stateHuman, now)
 }
 
 var errStaleHumanHold = errors.New("human hold no longer resumable")
@@ -343,12 +334,34 @@ func resumeNeedHuman(ctx context.Context, db *sql.DB, taskID string, now time.Ti
 // A manual pause can have no NEED_HUMAN row, or only an older resolved one.
 // Never allow a broken or expired hold to fall through as a manual pause.
 func resolveHumanHoldTx(ctx context.Context, tx *sql.Tx, taskID string, now time.Time) error {
-	var pending bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM control_human_holds WHERE task_id=? AND (resolved_at IS NULL OR circuit_broken=1)
-	)`, taskID).Scan(&pending)
-	if err != nil || !pending {
+	var resolved sql.NullInt64
+	var broken int
+	err := tx.QueryRowContext(ctx, `SELECT resolved_at,circuit_broken FROM control_human_holds WHERE task_id=?`, taskID).
+		Scan(&resolved, &broken)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Pre-upgrade feedback could commit before its automatic hold. Do not
+		// invent a receipt or silently resume such a gap as a manual pause.
+		var code string
+		err = tx.QueryRowContext(ctx, `SELECT error_code FROM control_feedback WHERE task_id=? AND status<>?`, taskID, stateVerified).Scan(&code)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, needed := needHumanReason(code); needed {
+			return errStaleHumanHold
+		}
+		return nil
+	}
+	if err != nil {
 		return err
+	}
+	if broken != 0 {
+		return errStaleHumanHold
+	}
+	if resolved.Valid {
+		return nil
 	}
 	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_human_holds
 		SET resume_observe_pending=1, resolved_at=?
@@ -356,24 +369,47 @@ func resolveHumanHoldTx(ctx context.Context, tx *sql.Tx, taskID string, now time
 		now.Unix(), taskID, now.Unix())); err != nil {
 		return err
 	}
-	// A stale or ambiguous child binding must not resurrect a stopped parent.
+	return transitionHoldParentTx(ctx, tx, taskID, stateRunning, now)
+}
+
+// A phone hold may stop its own task, never a different tenant's child.
+// Only an unambiguous paused pair can resume. A stale parent cannot veto
+// blocking the phone task or be revived by a late pause or timeout.
+func transitionHoldParentTx(ctx context.Context, tx *sql.Tx, taskID, next string, now time.Time) error {
 	var count int
-	var parentID string
-	err = tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(parent_id),'')
-		FROM control_parent_children WHERE child_task_id=?`, taskID).Scan(&count, &parentID)
+	var parentID, parentState, childState string
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(p.id),''), COALESCE(MIN(p.status),''), COALESCE(MIN(c.status),'')
+		FROM control_parent_children c JOIN control_tasks t ON t.id=c.child_task_id
+		LEFT JOIN control_parent_tasks p ON p.id=c.parent_id AND p.device_id=t.device_id AND p.tenant_id=t.tenant_id
+		WHERE c.child_task_id=?`, taskID).Scan(&count, &parentID, &parentState, &childState)
 	if err != nil || count == 0 {
 		return err
 	}
-	if count != 1 {
+	paused := count == 1 && parentState == stateHuman && childState == stateHuman
+	switch next {
+	case stateRunning:
+		if !paused {
+			return errStaleHumanHold
+		}
+	case stateFailed:
+		if !paused {
+			return nil
+		}
+	case stateHuman:
+		// Attached slots remain QUEUED until their first parent transition.
+		if count != 1 || (parentState != stateRunning && parentState != stateHuman) ||
+			(childState != stateQueued && childState != stateRunning && childState != stateHuman) {
+			return nil
+		}
+	default:
 		return errStaleHumanHold
 	}
 	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_parent_children SET status=?
-		WHERE child_task_id=? AND parent_id=? AND status=?`, stateRunning, taskID, parentID, stateHuman)); err != nil {
+		WHERE child_task_id=? AND parent_id=? AND status=?`, next, taskID, parentID, childState)); err != nil {
 		return err
 	}
 	return requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_parent_tasks SET status=?, updated_at=?
-		WHERE id=? AND status=? AND device_id=(SELECT device_id FROM control_tasks WHERE id=?)`,
-		stateRunning, now.Unix(), parentID, stateHuman, taskID))
+		WHERE id=? AND status=?`, next, now.Unix(), parentID, parentState))
 }
 
 func requireHoldUpdate(res sql.Result, err error) error {
@@ -457,32 +493,35 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 	if err = rows.Err(); err != nil {
 		return 0, err
 	}
+	expired := 0
 	for _, id := range ids {
 		if _, err = tx.ExecContext(ctx, `UPDATE control_human_holds SET circuit_broken=1, resolved_at=?, resume_observe_pending=0 WHERE task_id=?`,
 			now.Unix(), id); err != nil {
 			return 0, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED',terminal_source='relay_hold_timeout',terminal_at=? WHERE id=? AND status=?`, now.Unix(), id, stateHuman); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED',terminal_source='relay_hold_timeout',terminal_at=? WHERE id=? AND status=?`, now.Unix(), id, stateHuman)
+		if err != nil {
 			return 0, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return 0, err
+		} else if n == 0 {
+			continue // Already terminal: no timeout alert or parent mutation.
 		}
 		payload, _ := json.Marshal(map[string]any{"task_id": id, "reason": "NEED_HUMAN_TIMEOUT"})
 		if _, err = tx.ExecContext(ctx, `INSERT INTO control_alert_records(id,kind,task_id,payload_json,created_at)
  VALUES(?,?,?,?,?)`, newOrchestrationID("alrt_"), "NEED_HUMAN_TIMEOUT", id, string(payload), now.Unix()); err != nil {
 			return 0, err
 		}
-		var parentID string
-		err = tx.QueryRowContext(ctx, `SELECT parent_id FROM control_parent_children WHERE child_task_id=?`, id).Scan(&parentID)
-		if err == nil {
-			_, _ = tx.ExecContext(ctx, `UPDATE control_parent_children SET status='FAILED' WHERE child_task_id=?`, id)
-			_, _ = tx.ExecContext(ctx, `UPDATE control_parent_tasks SET status='FAILED', updated_at=? WHERE id=?`, now.Unix(), parentID)
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		if err = transitionHoldParentTx(ctx, tx, id, stateFailed, now); err != nil {
 			return 0, err
 		}
+		expired++
 	}
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
-	return len(ids), nil
+	return expired, nil
 }
 
 // recordRuleFailure increments consecutive failures and demotes to stale at threshold.

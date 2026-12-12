@@ -252,13 +252,9 @@ func (c *controlPlane) getL3MemoryHTTP(w http.ResponseWriter, r *http.Request, i
 	writeJSON(w, http.StatusOK, map[string]any{"tenant_id": tenant, "memory_key": key, "memory_value": json.RawMessage(value)})
 }
 
-// applyFeedbackOrchestration runs after a feedback row is committed: NEED_HUMAN
-// auto-suspend, parent advance, and drift demotion. Does not relax gates.
+// applyFeedbackOrchestration handles only terminal feedback after commit.
+// NEED_HUMAN is recorded atomically by the authenticated feedback writer.
 func applyFeedbackOrchestration(ctx context.Context, store *controlStore, report feedbackReport, workflowID, app, anchor string, now time.Time) {
-	if reason, ok := needHumanReason(report.Code); ok && report.Status != stateVerified {
-		_ = suspendNeedHuman(ctx, store.db, report.TaskID, reason, "", now, defaultHumanHoldTimeout)
-		return
-	}
 	vars := sessionVars{}
 	if report.Status == stateVerified {
 		vars["last_verified_package"] = report.Package
