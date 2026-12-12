@@ -3,6 +3,7 @@ package com.wangzan101.mika.task
 import android.content.pm.PackageManager
 import com.wangzan101.mika.cloud.MikaCloudRuntime
 import com.wangzan101.mika.cloud.CloudStopFence
+import com.wangzan101.mika.cloud.isOwnSettingsRead
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.agent.FailKind
@@ -56,6 +57,7 @@ internal class TaskRunCloud(
     @Volatile private var displayEpoch: Long? = null
     @Volatile private var uncertainMovement = false
     private val dispatching = AtomicBoolean()
+    @Volatile private var requireRunningStatus = false
     private var movementCount = 0
     private var deliveredHold: com.wangzan101.mika.core.cloud.CloudGuardEvent? = null
     private var scopedDisplayLease: AutoCloseable? = null
@@ -74,15 +76,7 @@ internal class TaskRunCloud(
 
     fun isOpen(): Boolean = !frozen && !uncertainMovement && ownerCurrent() && !frozen
 
-    private fun approvedLegacyProfile(): Boolean {
-        val pkg = GeneralExploreBoundary.SETTINGS
-        return assignment.status == "RUNNING" && !workflow.scopedV3 &&
-            workflow.systemPrompt == "CLOUD_MANAGED" && workflow.rules.isEmpty() &&
-            workflow.scope.allowedPackages == setOf(pkg) && workflow.preconditions.targetPackage == pkg &&
-            workflow.completion.postconditions.packageName == pkg &&
-            (workflow.executionPolicy == null && workflow.id == "system_device_info" ||
-                workflow.id == GeneralExploreBoundary.ID && workflow.executionPolicy?.profile == GeneralExploreBoundary.PROFILE)
-    }
+    private fun approvedLegacyProfile() = assignment.isOwnSettingsRead()
 
     fun nativeCurrent(): Boolean {
         val epoch = displayEpoch ?: return false
@@ -90,7 +84,8 @@ internal class TaskRunCloud(
     }
 
     private fun transportReady() = !pausePending && !cloudPaused && appliedPauseRevision == pauseRevision.get()
-    fun canMove() = nativeCurrent() && transportReady() && !runtime.pauseRequested(assignment, runKey)
+    fun canMove() = nativeCurrent() && transportReady() && !runtime.pauseRequested(assignment, runKey) &&
+        (!requireRunningStatus || runtime.movementFresh(assignment, runKey))
 
     // One physical dispatch at a time. Reserve on IO before the last main-thread frame
     // check. A lost Android callback, cancellation, or stale focus never earns OBSERVED.
@@ -105,6 +100,11 @@ internal class TaskRunCloud(
         val result: ActionResult
         try {
             if (!canMove() || ++movementCount > workflow.scope.maxSteps) return unavailable
+            // A model response is not a control heartbeat. Re-read the authenticated
+            // running state after inference, before even reserving a native movement.
+            if (!runtime.confirmMovement(assignment, runKey)) return unavailable
+            requireRunningStatus = true
+            if (!canMove()) return unavailable
             // Keep the token visible to finally even if cancellation races a successful commit.
             withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                 if (canMove()) reserved = runtime.reserveMovement(assignment, runKey, kind, nonce)
@@ -123,6 +123,7 @@ internal class TaskRunCloud(
                 }
             } finally {
                 if (reserved && !settled) uncertainMovement = true
+                requireRunningStatus = false
                 dispatching.set(false)
             }
         }
@@ -162,7 +163,7 @@ internal class TaskRunCloud(
                 }
             },
             pause = { wait ->
-                val general = com.wangzan101.mika.core.cloud.GeneralExploreBoundary.applies(workflow)
+                val general = GeneralExploreBoundary.applies(workflow)
                 // Scoped v83 binds the authenticated PAUSED transition to a real held event.
                 // The watcher sends it after the native guard records the pre-action target.
                 if (general && !workflow.scopedV3) syncState(true)

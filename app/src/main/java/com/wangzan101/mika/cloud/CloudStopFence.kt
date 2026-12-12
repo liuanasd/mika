@@ -2,6 +2,7 @@ package com.wangzan101.mika.cloud
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import com.wangzan101.mika.core.cloud.CloudFenceReceipt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -108,7 +109,8 @@ internal class CloudStopFence(
     }
 
     /** Commit before publishing a ticket. A retry, another process or a later session cannot reuse it. */
-    fun sealClaim(taskId: String, epoch: Any, previouslyVisible: Boolean): Boolean = !blocks(taskId) && write {
+    fun sealClaim(taskId: String, epoch: Any, previouslyVisible: Boolean, binding: String? = null): Boolean =
+        !blocks(taskId) && write {
         val key = digest(taskId)
         val firstClaim = when (phase(key)) {
             null -> {
@@ -122,7 +124,15 @@ internal class CloudStopFence(
             }
             else -> false
         }
-        if (firstClaim) lastClaim = key to epoch
+        if (firstClaim) {
+            // A boot-bound evidence row must originate from this exact original
+            // admission, never from a cached cancellation, late retry or reboot.
+            if (binding != null) execSQL(
+                "INSERT INTO admission_proofs(task_hash,binding_hash) VALUES(?,?)",
+                arrayOf(key, binding)
+            )
+            lastClaim = key to epoch
+        }
         firstClaim
     }
 
@@ -151,7 +161,39 @@ internal class CloudStopFence(
      * come from restored cancellation history, so it is not a device action ACK,
      * proof of cancellation origin, proof of OS quiescence or proof of no effect.
      */
-    internal data class Readback(val uncertainMovements: Int)
+    internal data class Readback(val uncertainMovements: Int, val receiptStored: Boolean)
+
+    // On IO only. A terminal STOP tombstone and the original claim's binding
+    // must both exist in committed local storage before asking for a challenge.
+    @Synchronized
+    fun canProve(taskId: String, binding: String): Boolean {
+        val db = database ?: return false
+        if (!ready || taskId in stopping) return false
+        return try {
+            check(db.isOpen && !db.inTransaction())
+            db.rawQuery("""SELECT 1 FROM admission_proofs AS a JOIN stop_fences AS f
+                ON f.id_hash=a.task_hash WHERE f.phase='STOP_REQUESTED' AND a.task_hash=?
+                AND a.binding_hash=? AND a.receipt_hash IS NULL""", arrayOf(digest(taskId), binding))
+                .use { it.moveToFirst() }
+        } catch (_: Exception) {
+            markBroken()
+            false
+        }
+    }
+
+    fun recordProof(receipt: CloudFenceReceipt, binding: String): Boolean = write {
+        val key = digest(receipt.taskId)
+        if (phase(key) != STOP_REQUESTED) return@write false
+        compileStatement("""UPDATE admission_proofs SET receipt_hash=?,lease_epoch=?,stop_epoch=?
+            WHERE task_hash=? AND binding_hash=? AND receipt_hash IS NULL""").use {
+            it.bindString(1, receipt.digest)
+            it.bindLong(2, receipt.leaseEpoch)
+            it.bindLong(3, receipt.stopEpoch)
+            it.bindString(4, key)
+            it.bindString(5, binding)
+            it.executeUpdateDelete() == 1
+        }
+    }.also { if (it) changed.update { version -> version + 1 } }
 
     @Synchronized
     fun readback(taskId: String): Readback? {
@@ -161,18 +203,24 @@ internal class CloudStopFence(
             check(db.isOpen && !db.inTransaction())
             db.rawQuery("""
                 SELECT (SELECT count(*) FROM legacy_navigation AS n
-                         WHERE n.task_hash=f.id_hash AND n.outcome IN ('IN_FLIGHT','UNKNOWN'))
+                         WHERE n.task_hash=f.id_hash AND n.outcome IN ('IN_FLIGHT','UNKNOWN')),
+                       EXISTS(SELECT 1 FROM admission_proofs AS a WHERE a.task_hash=f.id_hash
+                              AND a.receipt_hash IS NOT NULL AND a.lease_epoch>0 AND a.stop_epoch>0)
                   FROM stop_fences AS f WHERE f.id_hash=? AND f.phase='STOP_REQUESTED'
             """.trimIndent(), arrayOf(digest(taskId))).use {
-                if (it.moveToFirst()) Readback(it.getInt(0)) else null
+                if (it.moveToFirst()) Readback(it.getInt(0), it.getInt(1) == 1) else null
             }
         } catch (_: Exception) {
-            broken = true
-            queued.clear()
-            lastClaim = null
-            storageUnavailable()
+            markBroken()
             null
         }
+    }
+
+    private fun markBroken() {
+        broken = true
+        queued.clear()
+        lastClaim = null
+        storageUnavailable()
     }
 
     // Server task IDs are unique across control_tasks. Never scope a deny by a rotating credential.
@@ -215,10 +263,7 @@ internal class CloudStopFence(
                 db.endTransaction()
             }
         } catch (_: Exception) {
-            broken = true
-            queued.clear()
-            lastClaim = null
-            storageUnavailable()
+            markBroken()
             return false
         }
     }
@@ -273,7 +318,26 @@ internal class CloudStopFence(
                     db.endTransaction()
                 }
             }
-            check(db.version == 2 && db.isDatabaseIntegrityOk())
+            if (db.version == 2) {
+                db.beginTransaction()
+                try {
+                    db.execSQL("""CREATE TABLE admission_proofs(
+                        task_hash TEXT PRIMARY KEY NOT NULL CHECK(length(task_hash)=64 AND task_hash NOT GLOB '*[^a-f0-9]*'),
+                        binding_hash TEXT NOT NULL CHECK(length(binding_hash)=64 AND binding_hash NOT GLOB '*[^a-f0-9]*'),
+                        receipt_hash TEXT, lease_epoch INTEGER, stop_epoch INTEGER,
+                        CHECK ((receipt_hash IS NULL AND lease_epoch IS NULL AND stop_epoch IS NULL)
+                            OR (receipt_hash IS NOT NULL AND length(receipt_hash)=64 AND receipt_hash NOT GLOB '*[^a-f0-9]*'
+                                AND lease_epoch IS NOT NULL AND lease_epoch>0 AND stop_epoch IS NOT NULL AND stop_epoch>0))
+                    ) WITHOUT ROWID""")
+                    db.version = 3
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+            check(db.version == 3 && db.isDatabaseIntegrityOk())
+            db.rawQuery("SELECT task_hash,binding_hash,receipt_hash,lease_epoch,stop_epoch FROM admission_proofs LIMIT 1",
+                null).use { it.moveToFirst() }
             db.rawQuery("SELECT task_hash,nonce_hash,movement,outcome FROM legacy_navigation LIMIT 1", null).use { it.moveToFirst() }
             db.rawQuery("SELECT id_hash,phase FROM stop_fences LIMIT 1", null).use { it.moveToFirst() }
             if (fresh) check(marker.edit().putBoolean("created", true).commit())

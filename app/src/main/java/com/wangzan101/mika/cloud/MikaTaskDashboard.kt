@@ -139,7 +139,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     val localRuns by produceState<List<RunSummary>>(emptyList(), section, revision, busy) {
         if (section == Section.History) value = withContext(Dispatchers.IO) { RunStore(app).list() }
     }
-    val canSend = !state.stopStorageUnavailable && state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(draft,
+    val canSend = !state.stopStorageUnavailable && !state.stopIdentityUnavailable &&
+        state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(draft,
         device?.remaining ?: 0, accessible != null, busy || liveId != null, state.ota.requiresUpgrade())
     fun start() {
         if (pending) return
@@ -195,6 +196,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                     if (item.status == "CANCELLED" && info != CLOUD_CANCEL_RECEIPT) Text(CLOUD_CANCEL_RECEIPT)
                     if (!state.stopStorageUnavailable) fence?.let {
                         Text("本机已持久记录禁止重新领用此任务，不代表系统操作已结束。")
+                        if (it.receiptStored)
+                            Text("云端已签收本机禁止重领的记录；已交给系统的操作结果仍须核对。")
                         if (it.uncertainMovements > 0)
                             Text("仍有 ${it.uncertainMovements} 项导航结果未确定，请核对实际页面，勿重复执行。")
                     }
@@ -310,7 +313,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                             }
                         }
                         if (draft.codePointCount(0, draft.length) > CloudApi.MAX_INTENT) Text("要求超过 ${CloudApi.MAX_INTENT} 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
-                        val message = if (state.stopStorageUnavailable) cloudError("E_STORAGE_UNAVAILABLE") else notice ?: when {
+                        val message = if (state.stopStorageUnavailable) cloudError("E_STORAGE_UNAVAILABLE")
+                            else if (state.stopIdentityUnavailable) cloudError("E_STOP_IDENTITY_UNAVAILABLE")
+                            else notice ?: when {
                             liveId != null && liveId == state.fencedTaskId -> cloudError("TASK_FENCED")
                             busy || liveId != null -> "设备有任务在运行或等待处理。"
                             device != null && device.remaining <= 0 -> "今日额度不足，请在云端接入中查看。"

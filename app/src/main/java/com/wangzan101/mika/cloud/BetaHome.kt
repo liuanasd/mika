@@ -321,6 +321,8 @@ private fun BetaCard(title: String, content: @Composable () -> Unit) {
 }
 
 internal fun cloudError(code: String): String = when (code) {
+    "FOLLOW_UP_FENCED" -> "任务或设备状态已变，未继续处理之前的排队要求。请核对最新回执。"
+    "E_STOP_IDENTITY_UNAVAILABLE" -> "本机无法验证已登记的停止凭据，不会降级领用任务。请核对设备绑定。"
     "E_STORAGE_UNAVAILABLE" -> "本机停止记录不可用，已阻止继续执行。请先核对云端回执和实际操作，不要重复提交。"
     "TASK_FENCED" -> "这项任务不能再次执行，请先核对原任务回执和实际结果。"
     "TEACHING_IN_PROGRESS" -> "当前正在教学，未提交新任务。"

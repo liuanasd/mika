@@ -26,10 +26,17 @@ import kotlinx.coroutines.flow.map
 /** Mika 的无障碍服务:操作和事件转给当前已连接实例,任务持有旧实例时也能在重连后恢复。 */
 open class ScreenAccessibility : AccessibilityService() {
 
+    // A reconnect can reuse this very Service object. A reference equality
+    // check alone is not authority to continue a previous cloud execution.
+    @Volatile internal var cloudConnection: Any? = null
+        private set
+
     private class DisplayEvent(val displayId: Int, val event: AccessibilityEvent)
 
 
     override fun onServiceConnected() {
+        cloudConnection = null
+        settingsWindow = null
         super.onServiceConnected()
         // 不少 App 把显示结果的文字控件标成「对无障碍不重要」,不读它们就看不到结果;配置文件里已声明,
         // 这里再按运行时补一次,防止系统沿用旧的服务配置
@@ -39,6 +46,7 @@ open class ScreenAccessibility : AccessibilityService() {
                 serviceInfo = info
             }
         }
+        cloudConnection = Any()
         _instance.value = this
         splash = MainSplashSkip(this) { pkg ->
             val app = application as? com.wangzan101.mika.MikaApp
@@ -61,6 +69,8 @@ open class ScreenAccessibility : AccessibilityService() {
     }
 
     private fun clearInstance() {
+        cloudConnection = null
+        settingsWindow = null
         _instance.compareAndSet(this, null)
         overlayHost?.closeAll()
         overlayHost = null

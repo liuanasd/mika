@@ -30,6 +30,7 @@ data class CloudDevice(
     @SerialName("remaining_tasks") val remaining: Int,
     @SerialName("daily_quota") val quota: Int,
     @SerialName("knowledge_capability") val knowledgeCapability: Boolean = false,
+    @SerialName("stop_capability") val stopCapability: Boolean = false,
 )
 
 @Serializable
@@ -159,13 +160,13 @@ class CloudApi private constructor(
         val stepTransport = transport.forCloudStep()
         // Do not allow an optional privacy operation to occupy an unbounded
         // exchange. Check even decompressed/chunked responses before string().
-        val decisionTransport = transport.newBuilder()
+        private fun bounded(max: Long) = transport.newBuilder()
             .callTimeout(7, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 val response = chain.proceed(chain.request())
                 try {
-                    if (response.peekBody(2_049L).use { it.contentLength() > 2_048L }) {
-                        throw IOException("KNOWLEDGE_RESPONSE_TOO_LARGE")
+                    if (response.peekBody(max + 1).use { it.contentLength() > max }) {
+                        throw IOException("CONTROL_RESPONSE_TOO_LARGE")
                     }
                     response
                 } catch (e: IOException) {
@@ -173,6 +174,8 @@ class CloudApi private constructor(
                     throw e
                 }
             }.build()
+        val decisionTransport = bounded(2_048L)
+        val statusTransport = bounded(16_384L)
     }
 
     private val wire = CloudWorkflow.wire
@@ -238,20 +241,66 @@ class CloudApi private constructor(
     }
 
     /** No task type or catalog choice goes on the wire. Routing is entirely on the server. */
-    suspend fun dispatchIntent(input: String, requestId: String = newRequestId(), dashboardEntry: Boolean = false): CloudTaskReceipt? {
+    suspend fun dispatchIntent(input: String, requestId: String = newRequestId(), dashboardEntry: Boolean = false): CloudTaskReceipt? =
+        dispatchChecked(input, requestId, dashboardEntry, null)
+
+    /** The callback can only close admission. A confirmed receipt after a local
+     * STOP must still be returned to the original session for cancellation.
+     */
+    suspend fun dispatchFollowUp(input: String, requestId: String, stillQueued: () -> Boolean): CloudTaskReceipt? =
+        dispatchChecked(input, requestId, false, stillQueued)
+
+    private suspend fun dispatchChecked(input: String, requestId: String, dashboardEntry: Boolean,
+                                        stillQueued: (() -> Boolean)?): CloudTaskReceipt? {
         require(clientVersion >= GENERAL_MIN_VERSION && validIntent(input))
         val body = exchange("tasks/dispatch", buildJsonObject {
             put("request_id", requestId)
             put("input", input)
-        }, dashboardEntry = dashboardEntry) ?: return null
+        }, dashboardEntry = dashboardEntry, stillQueued = stillQueued) ?: return null
         return runCatching { wire.decodeFromString<CloudTaskReceipt>(body) }.getOrNull()?.takeIf { it.isValid() }
     }
 
     /** Accept only a matching cancellation receipt, not a generic 2xx or another task's status. */
     suspend fun cancelTask(taskId: String) {
+        cancelAndInspect(taskId)
+    }
+
+    /** A true result means only the v1 Relay cancellation projection was present.
+     * No boot/session headers or cryptographic precondition on urgent cancellation.
+     */
+    suspend fun cancelAndInspect(taskId: String): Boolean {
         require(CloudTaskReceipt.ID.matches(taskId))
-        val body = read<JsonObject>("tasks/state", buildJsonObject { put("task_id", taskId); put("status", "CANCELLED") })
-        check(body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive("CANCELLED"))
+        val raw = checkNotNull(exchange("tasks/state", buildJsonObject {
+            put("task_id", taskId)
+            put("status", "CANCELLED")
+        }))
+        val body = wire.parseToJsonElement(raw) as JsonObject
+        check(body.toString() == raw.trimEnd('\r', '\n') &&
+            body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive("CANCELLED"))
+        return relayCancellation(raw, taskId)
+    }
+
+    private fun stopCredential(): String {
+        requireCurrentSession()
+        check(clientVersion >= SCOPED_MIN_VERSION && network.origin == DEFAULT_BASE.toHttpUrl())
+        return token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")
+    }
+
+    suspend fun stopChallenge(taskId: String, session: CloudFenceSession): CloudFenceChallenge {
+        require(CloudTaskReceipt.ID.matches(taskId))
+        val bound = stopCredential()
+        val raw = checkNotNull(exchange("tasks/state", buildJsonObject {
+            put("op", "stop_challenge")
+            put("task_id", taskId)
+        }, expectedDeviceToken = bound, fence = session))
+        return CloudFenceChallenge.receive(raw, taskId, session, bound, fingerprint)
+    }
+
+    suspend fun sendAdmissionProof(challenge: CloudFenceChallenge, signature: ByteArray): CloudFenceReceipt {
+        val bound = stopCredential()
+        val payload = challenge.request(signature, bound, fingerprint)
+        val raw = checkNotNull(exchange("tasks/state", payload, expectedDeviceToken = bound, fence = challenge.session))
+        return challenge.receipt(raw)
     }
 
     /** Explicit privacy UI only. GET capability and challenge must use one live credential. */
@@ -302,7 +351,9 @@ class CloudApi private constructor(
     }
 
     /** Authenticated per-device GET of a known ID only; never enumerate other users or tasks. */
-    suspend fun taskStatus(taskId: String): CloudTaskReceipt {
+    suspend fun taskStatus(taskId: String): CloudTaskReceipt = statusRead(taskId).task
+
+    suspend fun statusRead(taskId: String): CloudStatusRead {
         require(CloudTaskReceipt.ID.matches(taskId))
         requireCurrentSession()
         val bound = token() ?: throw CloudHttpError(401, "DEVICE_NOT_ACTIVATED")
@@ -317,14 +368,26 @@ class CloudApi private constructor(
                 fetch()
             }
         } ?: throw CloudHttpError(504, "STATUS_UNAVAILABLE")
-        return wire.decodeFromString<CloudTaskReceipt>(body).also { require(it.isValid() && it.taskId == taskId) }
+        // The control projection is a compact Go JSON object, not a model's
+        // free-form result. Reject duplicate keys and coerced authority fields.
+        val root = wire.parseToJsonElement(body) as JsonObject
+        require(root.toString() == body.trimEnd('\r', '\n'))
+        val receipt = wire.decodeFromJsonElement(CloudTaskReceipt.serializer(), root)
+        require(receipt.isValid() && receipt.taskId == taskId && root["task_id"] == JsonPrimitive(taskId) &&
+            root["workflow_id"] == JsonPrimitive(receipt.workflowId) &&
+            root["workflow_version"] == JsonPrimitive(receipt.workflowVersion) &&
+            root["status"] == JsonPrimitive(receipt.status))
+        return CloudStatusRead(receipt, receipt.status == "CANCELLED" && relayCancellation(body, taskId))
     }
 
     suspend fun claim(requestId: String): CloudAssignment? = claim(requestId, null)
 
-    suspend fun claim(requestId: String, expectedDeviceToken: String?): CloudAssignment? {
+    suspend fun claim(requestId: String, expectedDeviceToken: String?): CloudAssignment? =
+        claim(requestId, expectedDeviceToken, null)
+
+    suspend fun claim(requestId: String, expectedDeviceToken: String?, fence: CloudFenceSession?): CloudAssignment? {
         val body = exchange("tasks/claim", buildJsonObject { put("request_id", requestId) },
-            expectedDeviceToken = expectedDeviceToken) ?: return null
+            expectedDeviceToken = expectedDeviceToken, fence = fence) ?: return null
         return decodeLegacyClaim(body)
     }
 
@@ -381,7 +444,10 @@ class CloudApi private constructor(
         expectedDeviceToken: String? = null): T =
         wire.decodeFromString(checkNotNull(exchange(path, payload, auth, expectedDeviceToken = expectedDeviceToken)))
 
-    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null, dashboardEntry: Boolean = false, expectedDeviceToken: String? = null, knowledge: Boolean = false): String? {
+    private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null,
+                                 dashboardEntry: Boolean = false, expectedDeviceToken: String? = null,
+                                 knowledge: Boolean = false, fence: CloudFenceSession? = null,
+                                 stillQueued: (() -> Boolean)? = null): String? {
         requireCurrentSession()
         val url = network.origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
@@ -413,9 +479,19 @@ class CloudApi private constructor(
                 payload != null && payload.size == 1 && payload["knowledge_decision"] is JsonObject)
         }
         if (knowledge || negotiate) request.header("X-Mika-Knowledge", "decision_v1")
+        if (negotiate || fence != null) request.header("X-Mika-Stop", "fence_v1")
+        if (fence != null) {
+            check(!knowledge && auth && expectedDeviceToken != null && clientVersion >= SCOPED_MIN_VERSION &&
+                network.origin == DEFAULT_BASE.toHttpUrl() && payload != null &&
+                (path == "tasks/claim" && payload.keys == setOf("request_id") || path == "tasks/state" &&
+                    (payload["op"] == JsonPrimitive("stop_challenge") || payload["op"] == JsonPrimitive("stop_fence"))))
+            request.header("X-Mika-Boot", fence.bootId)
+                .header("X-Mika-Session", fence.sessionId)
+                .header("X-Mika-Stop-Key", fence.keyId)
+        }
         if (payload != null) {
             val encoded = wire.encodeToString(payload)
-            if (knowledge) require(encoded.toByteArray(Charsets.UTF_8).size <= 2_048)
+            if (knowledge || fence != null) require(encoded.toByteArray(Charsets.UTF_8).size <= 2_048)
             request.post(encoded.toRequestBody(JSON))
         }
         val isStep = path == "agent/step"
@@ -425,9 +501,12 @@ class CloudApi private constructor(
         requireCurrentSession()
         val transport = when {
             isStep -> network.stepTransport
-            knowledge || negotiate -> network.decisionTransport
+            path == "tasks/status" -> network.statusTransport
+            knowledge || negotiate || path == "tasks/state" -> network.decisionTransport
             else -> network.transport
         }
+        if (stillQueued != null && (path != "tasks/dispatch" || !stillQueued()))
+            throw CloudHttpError(409, "FOLLOW_UP_FENCED")
         val response = HttpSupport.execute(transport, prepared)
         requireCurrentSession()
         if (auth && token() != credential) {
