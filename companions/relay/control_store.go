@@ -192,7 +192,7 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err != nil {
 		return fail(err)
 	}
-	if _, err = tx.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema+claimReceiptSchema+pauseReceiptSchema+observedIssueSchema); err != nil {
+	if _, err = tx.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema+claimReceiptSchema+pauseReceiptSchema+observedIssueSchema+planV2Schema); err != nil {
 		_ = tx.Rollback()
 		return fail(err)
 	}

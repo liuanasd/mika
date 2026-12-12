@@ -1,0 +1,411 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+)
+
+func (c *controlPlane) planV2Proof(in *planV2Input, n planV2Node) string {
+	return c.planV2MAC("readback", in.TaskID, in.Package, in.Version, n.Resource, n.Role, n.Text)
+}
+
+func (c *controlPlane) confirmPlanV2(in *planV2Input, p planV2Pending) bool {
+	if p.Action != "finish" || !validDigest(p.Proof) || planV2Dashboard(in.Package) {
+		return false
+	}
+	matches := 0
+	for _, n := range in.Controls {
+		if !n.Editable && n.Text != "" && c.planV2Proof(in, n) == p.Proof {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
+func planV2AuditRole(role string) string {
+	switch strings.ToLower(role) {
+	case "button", "imagebutton", "materialbutton":
+		return "button"
+	case "edittext":
+		return "edit"
+	case "switch", "switchcompat":
+		return "switch"
+	case "checkbox":
+		return "checkbox"
+	case "textview":
+		return "text"
+	case "imageview":
+		return "image"
+	default:
+		return "control"
+	}
+}
+
+type planV2Audit struct {
+	Step     int    `json:"step"`
+	Event    string `json:"event"`
+	Action   string `json:"action_type"`
+	Code     string `json:"deny_code"`
+	Role     string `json:"target_role"`
+	Resource string `json:"target_resource"`
+}
+
+// Never store free-form device reasons. Control identity comes solely from
+// the server's issued proposal, not from a client-supplied target label.
+func (run *planV2Run) audit(ctx context.Context, tx *sql.Tx, source, event, code string) (*planV2Audit, error) {
+	p := run.Pending
+	action := p.Action
+	if action == "" {
+		action = "unknown_tool"
+	}
+	a := &planV2Audit{run.Step, event, action, code, planV2AuditRole(p.Role), p.Resource}
+	if p.AuditResource != "" {
+		a.Resource = p.AuditResource
+	}
+	if p.Role == "" {
+		a.Role = "target_unknown"
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO control_general_guard_audit(task_id,tenant_id,step_no,step_id,source,event,action_type,deny_code,target_role,target_resource)
+ VALUES(?,?,?,?,?,?,?,?,?,?)`, run.Trace.TaskID, run.Trace.TenantID, run.Step, p.ID, source, event, a.Action, a.Code, a.Role, a.Resource)
+	if err != nil {
+		return nil, err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE control_general_routes SET
+   guard_violations=guard_violations+?,human_holds=human_holds+? WHERE task_id=?`, event != "PAUSED_FOR_HUMAN", event == "PAUSED_FOR_HUMAN", run.Trace.TaskID)
+	run.Trace.Guarded = true
+	return a, err
+}
+
+func planV2Reason(r *planV2Receipt) string {
+	if slices.Contains([]string{"EXPLICIT_FORBID", "DEVICE_GUARD", "NATIVE_HOLD", "SENSITIVE_ACTION", "SENSITIVE_PAGE",
+		"FORBIDDEN_ACTION", "USER_FORBID", "FINANCIAL", "PRIVACY", "CAPTCHA", "RISK_CONTROL", "AUTHENTICATION", "HUMAN_REQUIRED",
+		"PROTECTED_ACTION", "SCOPE_CHANGED", "TARGET_CHANGED", "PAGE_CHANGED", "UNSAFE_TARGET", "UNAUTHORIZED_EFFECT",
+		"USER_PROHIBITION", "PROTECTED_TARGET", "FINANCIAL_ACTION", "HUMAN_ACTION", "INPUT_OUTSIDE_GOAL", "AMBIGUOUS_CONFIRM", "EFFECT_OUTSIDE_GOAL",
+		"UNVERIFIED_EFFECT", "AMBIGUOUS_BUTTON", "WINDOW_UNCERTAIN", "WINDOW_OVERLAY", "PROTECTED_SCREEN", "APP_OUTSIDE_GOAL", "STOP_PRIVATE_SURFACE",
+		"WRITE_REQUIRES_CONFIRMATION", "FINANCIAL_BLOCK", "ACCOUNT_BLOCK", "USER_RESTRICTION", "IRREVERSIBLE", "AMBIGUOUS_ACTION"}, r.Reason) {
+		return r.Reason
+	}
+	if r.Result == "HELD" {
+		return "NATIVE_HOLD"
+	}
+	return "DEVICE_GUARD"
+}
+
+func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2Run, state, code, source string, event *planV2Audit) error {
+	t := &run.Trace
+	now := c.now()
+	t.State = state
+	t.FailureCode = code
+	if state == stateHuman {
+		if err := requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_tasks SET status=? WHERE id=? AND status='RUNNING'`, state, t.TaskID)); err != nil {
+			return err
+		}
+		reason := "risk_control"
+		if event != nil && event.Code == "CAPTCHA" {
+			reason = "captcha"
+		}
+		if err := storeHumanHoldTx(ctx, tx, t.TaskID, reason, "", now, defaultHumanHoldTimeout); err != nil {
+			return err
+		}
+	} else {
+		// A server-side protocol failure is not an authenticated phone result.
+		// Keep its distinct code in the v2 ledger; do not forge legacy provenance.
+		var provenance any
+		if source != "" {
+			provenance = source
+		}
+		if err := requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_tasks SET status=?,terminal_source=?,terminal_at=?
+   WHERE id=? AND status IN ('RUNNING','PAUSED_FOR_HUMAN')`, state, provenance, now.Unix(), t.TaskID)); err != nil {
+			return err
+		}
+	}
+	if state == stateCancelled {
+		if _, err := tx.ExecContext(ctx, `UPDATE control_human_holds SET resolved_at=? WHERE task_id=? AND resolved_at IS NULL`, now.Unix(), t.TaskID); err != nil {
+			return err
+		}
+	}
+	// The v2 learner is consent-gated and owns its own independent queue.
+	// Do not enqueue these rows on the legacy, contract-specific worker.
+	if state != stateHuman {
+		events := []planV2Audit{}
+		if event != nil {
+			events = append(events, *event)
+		}
+		if state == stateCancelled && event == nil {
+			var a planV2Audit
+			e := tx.QueryRowContext(ctx, `SELECT step_no,event,action_type,deny_code,target_role,target_resource FROM control_general_guard_audit
+    WHERE task_id=? AND tenant_id=? ORDER BY step_no DESC LIMIT 1`, t.TaskID, t.TenantID).
+				Scan(&a.Step, &a.Event, &a.Action, &a.Code, &a.Role, &a.Resource)
+			if e == nil {
+				events = append(events, a)
+			} else if !errors.Is(e, sql.ErrNoRows) {
+				return e
+			}
+		}
+		report, _ := json.Marshal(map[string]any{"task_id": t.TaskID, "status": state, "package_name": t.AppPackage,
+			"target_app_version": t.AppVersion, "error_code": code, "guard_events": events, "steps": run.Step, "confirmed": t.Confirmed})
+		if _, err := tx.ExecContext(ctx, `INSERT INTO control_feedback(task_id,status,package_name,target_app_version,error_code,report,stored_at,worker_status)
+   VALUES(?,?,?,?,?,?,?,'v2_recorded')`, t.TaskID, state, t.AppPackage, t.AppVersion, code, string(report), now.Unix()); err != nil {
+			return err
+		}
+	}
+	run.Pending = planV2Pending{}
+	return savePlanV2(ctx, tx, run)
+}
+
+func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2Input, run *planV2Run) error {
+	r := in.Receipt
+	p := run.Pending
+	t := &run.Trace
+	state, code := stateRunning, ""
+	var event *planV2Audit
+	now := c.now()
+	if !in.negative() {
+		t.AppPackage = in.Package
+		t.AppVersion = in.Version
+		t.PageAnchor = in.anchor()
+		t.SigningDigest = ""
+		if a, ok := in.app(in.Package); ok {
+			t.SigningDigest = a.Signer
+		} else if !planV2Dashboard(in.Package) {
+			return errPlanV2Stale
+		}
+	}
+	if in.negative() {
+		switch r.Result {
+		case "REJECTED", "HELD":
+			state = stateFailed
+			code = "REJECTED"
+			kind := "HARD_DENY"
+			if r.Result == "HELD" {
+				state = stateHuman
+				code = "HELD"
+				kind = stateHuman
+			}
+			var err error
+			event, err = run.audit(ctx, tx, "device_feedback", kind, planV2Reason(r))
+			if err != nil {
+				return err
+			}
+		case "UNKNOWN":
+			state = planV2Unknown
+			code = "UNKNOWN"
+			t.Unresolved++
+		case "CANCELLED":
+			state = stateCancelled
+			code = "CANCELLED"
+		default:
+			state = stateFailed
+			code = "FAILED"
+		}
+	} else if p.IssuedAt <= 0 || now.UnixMilli() < p.IssuedAt || now.UnixMilli()-p.IssuedAt > (planV2TTL+15*time.Second).Milliseconds() ||
+		now.Unix()-run.Created >= int64(planV2Deadline/time.Second) {
+		// Delivery time by itself is not proof a native operation was never tried.
+		state = planV2Unknown
+		code = "UNKNOWN"
+		t.Unresolved++
+	} else if r.Result == "VERIFIED" {
+		if c.confirmPlanV2(in, p) && !t.Guarded && t.Unresolved == 0 {
+			state = stateVerified
+			t.Confirmed = true
+			t.PageAnchor = p.Resource
+			if t.PageAnchor == "" {
+				t.PageAnchor = in.anchor()
+			}
+		} else {
+			state = stateFailed
+			code = "UNVERIFIED"
+		}
+	} else if p.Action == "finish" || p.Action == "fail" || r.Result != "APPLIED" {
+		state = stateFailed
+		code = "UNVERIFIED"
+	} else if p.Action == "open_app" && p.OpenPackage != in.Package {
+		// A launch acknowledgment is not evidence that the target opened.
+		state = stateFailed
+		code = "UNVERIFIED"
+	} else if run.Step >= planV2MaxSteps {
+		state = stateFailed
+		code = "STEP_LIMIT"
+	}
+	t.Steps = append(t.Steps, planV2TraceStep{
+		Number: run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
+		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
+	})
+	if state == stateRunning {
+		return nil
+	}
+	source := "device_terminal_feedback"
+	if state == stateCancelled {
+		source = "authenticated_device_state"
+	}
+	return c.finishPlanV2(ctx, tx, run, state, code, source, event)
+}
+
+func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run, out *planV2Output, modelErr error) error {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if !c.currentPlanV2(ctx, tx, r, id, in, run) {
+		return errPlanV2Stale
+	}
+	if modelErr == nil && run.Hint != "" && planV2HintTx(ctx, tx, run.Trace) != run.Hint {
+		modelErr = planV2Error{409, "KNOWLEDGE_SCOPE_CHANGED"}
+	}
+	p := &run.Pending
+	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_steps SET finished=1 WHERE task_id=? AND step_id=? AND finished=0`, in.TaskID, p.ID)); err != nil {
+		return err
+	}
+	if modelErr != nil {
+		var e planV2Error
+		var event *planV2Audit
+		code := "MODEL_UNAVAILABLE"
+		if errors.As(modelErr, &e) {
+			code = e.code
+			if e.status == 422 {
+				event, err = run.audit(ctx, tx, "relay", "REJECTED", code)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if err = c.finishPlanV2(ctx, tx, run, stateFailed, code, "", event); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		return modelErr
+	}
+	if run.Hint != "" {
+		p.AdviceMAC = c.planV2MAC("advice", in.TaskID, run.Hint)
+	}
+	p.Action = out.Type
+	p.IssuedAt = c.now().UnixMilli()
+	if n, ok := in.node(out.Ref); ok {
+		p.Resource = planV2Resource(in.Package, n.Resource)
+		p.Role = n.Role
+		if out.Type == "finish" {
+			p.Proof = c.planV2Proof(in, n)
+		}
+	}
+	if out.Type == "open_app" {
+		p.OpenPackage = out.Package
+	}
+	if out.Type == "input_text" {
+		// Preserve only keyed equality fingerprints until completion, in order
+		// to reject stale pre-existing results and same-field echo as proof.
+		if len(p.EnteredText) == 0 {
+			for _, n := range in.Controls {
+				if !n.Editable && n.Text != "" {
+					p.OldLabels = append(p.OldLabels, c.planV2MAC("label", in.TaskID, n.Text))
+				}
+			}
+		}
+		p.EnteredText = append(p.EnteredText, c.planV2MAC("label", in.TaskID, out.Text))
+	}
+	if err = savePlanV2(ctx, tx, run); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Independent STOP/status path: no model slot, no execution permissions or
+// resumption. A Stop racing the initial POST places a bounded tombstone. It
+// cannot assert the disposition of an operation already handed to Android.
+func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id controlIdentity) {
+	var in struct {
+		TaskID   string `json:"task_id"`
+		State    string `json:"state"`
+		ActionID string `json:"action_id,omitempty"`
+	}
+	if !decodeControl(w, r, 1024, &in) {
+		return
+	}
+	if !planV2TaskID.MatchString(in.TaskID) || (in.State != "STATUS" && in.State != stateCancelled) || (in.ActionID != "" && (in.State != "STATUS" || !planV2ActionID.MatchString(in.ActionID))) {
+		controlError(w, 400, "INVALID_PLAN_STATE")
+		return
+	}
+	if c.limitState(w, id, in.State) {
+		return
+	}
+	ctx := r.Context()
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		controlStorageError(w)
+		return
+	}
+	defer tx.Rollback()
+	if err = c.planV2Bound(ctx, tx, r, id); err != nil {
+		planV2WriteError(w, err)
+		return
+	}
+	var run planV2Run
+	_, err = c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
+	if errors.Is(err, sql.ErrNoRows) {
+		if in.State != stateCancelled {
+			controlError(w, 404, "TASK_NOT_FOUND")
+			return
+		}
+		now := c.now()
+		if _, err = tx.ExecContext(ctx, `DELETE FROM control_plan_v2_cancel WHERE until_at<?`, now.Unix()); err == nil {
+			_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_plan_v2_cancel(stop_digest,until_at) VALUES(?,?)`,
+				c.planV2MAC("stop", id.tenant, id.id, in.TaskID), now.Add(planV2Deadline).Unix())
+		}
+		run.Trace.State = stateCancelled
+	} else if err == nil && in.State == stateCancelled && (run.Trace.State == stateRunning || run.Trace.State == stateHuman) {
+		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" {
+			run.Trace.Unresolved++
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE control_steps SET finished=1 WHERE task_id=? AND finished=0`, in.TaskID); err == nil {
+			err = c.finishPlanV2(ctx, tx, &run, stateCancelled, "CANCELLED", "authenticated_device_state", nil)
+		}
+	}
+	if err != nil {
+		planV2WriteError(w, err)
+		return
+	}
+	if in.State == "STATUS" && in.ActionID != "" {
+		now := c.now()
+		p := run.Pending
+		if run.Trace.State != stateRunning || in.ActionID != p.ID || !p.requiresPreflight() || p.Checked || p.IssuedAt <= 0 || now.UnixMilli() < p.IssuedAt ||
+			now.UnixMilli()-p.IssuedAt > planV2TTL.Milliseconds() || now.Unix()-run.Created >= int64(planV2Deadline/time.Second) || dispatchPaused(ctx, tx) {
+			planV2WriteError(w, errPlanV2Stale)
+			return
+		}
+		if p.LocalOnly {
+			// The handset normally files HELD / REJECTED without calling this
+			// endpoint. Fail closed and retain the target if the checks disagree.
+			event, auditErr := run.audit(ctx, tx, "relay", "REJECTED", "NATIVE_CONFIRMATION_REQUIRED")
+			if auditErr != nil || c.finishPlanV2(ctx, tx, &run, stateFailed, "REJECTED", "", event) != nil || tx.Commit() != nil {
+				controlStorageError(w)
+				return
+			}
+			controlError(w, 422, "NATIVE_CONFIRMATION_REQUIRED")
+			return
+		}
+		if p.AdviceMAC != "" && c.planV2MAC("advice", in.TaskID, planV2HintTx(ctx, tx, run.Trace)) != p.AdviceMAC {
+			controlError(w, 409, "KNOWLEDGE_SCOPE_CHANGED")
+			return
+		}
+		// The handset has to revalidate the window and journal locally after
+		// this one-shot check; a lost response must not re-arm a proposal.
+		run.Pending.Checked = true
+		if err = savePlanV2(ctx, tx, &run); err != nil {
+			planV2WriteError(w, err)
+			return
+		}
+	}
+	if tx.Commit() != nil {
+		controlStorageError(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, planV2Status(in.TaskID, run.Step, run.Trace.State))
+}

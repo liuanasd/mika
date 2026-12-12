@@ -1,0 +1,335 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// One ownership/quota ledger across all transports. The extra row cannot
+// create a second dispatch source, and its claims cannot be replayed via v1.
+// No response body is cached: server retries must not duplicate side effects.
+const planV2Schema = `
+CREATE TABLE IF NOT EXISTS control_plan_v2 (
+ task_id TEXT PRIMARY KEY REFERENCES control_tasks(id),
+ trace_json TEXT NOT NULL CHECK(json_valid(trace_json)),
+ state TEXT NOT NULL,
+ step_no INTEGER NOT NULL CHECK(step_no BETWEEN 0 AND 15),
+ pending_json TEXT NOT NULL CHECK(json_valid(pending_json)),
+ binding_hash TEXT NOT NULL CHECK(length(binding_hash)=64),
+ invalidated INTEGER NOT NULL DEFAULT 0 CHECK(invalidated IN(0,1))
+);
+CREATE TABLE IF NOT EXISTS control_plan_v2_cancel (
+ stop_digest TEXT PRIMARY KEY, until_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS plan_v2_cancel_time ON control_plan_v2_cancel(until_at);
+CREATE TRIGGER IF NOT EXISTS control_plan_v2_rotate_device
+ AFTER UPDATE OF token_hash,fingerprint_hash,revoked,user_id,tenant_id ON control_devices
+ WHEN OLD.token_hash IS NOT NEW.token_hash OR OLD.fingerprint_hash IS NOT NEW.fingerprint_hash
+  OR OLD.revoked IS NOT NEW.revoked OR OLD.user_id IS NOT NEW.user_id OR OLD.tenant_id IS NOT NEW.tenant_id
+ BEGIN UPDATE control_plan_v2 SET invalidated=1 WHERE task_id IN
+  (SELECT id FROM control_tasks WHERE device_id=OLD.id); END;
+CREATE TRIGGER IF NOT EXISTS control_plan_v2_rotate_tenant
+ AFTER UPDATE OF tenant_id ON control_users WHEN OLD.tenant_id IS NOT NEW.tenant_id
+ BEGIN UPDATE control_plan_v2 SET invalidated=1 WHERE task_id IN
+  (SELECT t.id FROM control_tasks t JOIN control_devices d ON d.id=t.device_id WHERE d.user_id=OLD.id); END;
+CREATE TRIGGER IF NOT EXISTS control_plan_v2_task_fence
+ AFTER UPDATE OF device_id,tenant_id,request_hash,workflow_id,workflow_version,claim_id,claimed_at ON control_tasks
+ WHEN OLD.device_id IS NOT NEW.device_id OR OLD.tenant_id IS NOT NEW.tenant_id
+  OR OLD.request_hash IS NOT NEW.request_hash OR OLD.workflow_id IS NOT NEW.workflow_id
+  OR OLD.workflow_version IS NOT NEW.workflow_version OR OLD.claim_id IS NOT NEW.claim_id
+  OR OLD.claimed_at IS NOT NEW.claimed_at
+ BEGIN UPDATE control_plan_v2 SET invalidated=1 WHERE task_id=OLD.id; END;
+`
+
+// The prior screenshot/tree is not retained. A keyed digest of the app/UI
+// object and value is sufficient to check the next independent device read.
+type planV2Pending struct {
+	Checked                                                bool
+	AdviceMAC                                              string
+	AuditResource                                          string
+	LocalOnly                                              bool
+	ID, Action, Resource, Role, Before, Proof, OpenPackage string
+	IssuedAt                                               int64
+	EnteredText                                            []string
+	OldLabels                                              []string
+}
+
+func (p planV2Pending) requiresPreflight() bool {
+	switch p.Action {
+	case "open_app", "tap", "input_text", "scroll", "back":
+		return true
+	}
+	return false
+}
+
+type planV2Run struct {
+	Trace       planV2Trace
+	Pending     planV2Pending
+	Step        int
+	Created     int64
+	NewTerminal bool
+	Hint        string
+}
+
+var errPlanV2Stale = planV2Error{http.StatusConflict, "PLAN_CHANGED_OR_EXPIRED"}
+var errPlanV2Auth = planV2Error{http.StatusUnauthorized, "AUTHENTICATION_REQUIRED"}
+
+func (c *controlPlane) planV2Binding(r *http.Request, id controlIdentity) string {
+	return c.planV2MAC("binding", id.id, id.tenant, id.version, digest(bearer(r)), digest(r.Header.Get("X-Mika-Device-Fingerprint")))
+}
+func (c *controlPlane) planV2Scope(in *planV2Input) string {
+	return c.planV2MAC("scope", in.TaskID, in.Goal, in.Apps)
+}
+
+func (c *controlPlane) planV2Bound(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity) error {
+	ok, e := liveControlDeviceBinding(ctx, tx, r, id)
+	if e != nil {
+		return e
+	}
+	if !ok || len(c.redeemKey) == 0 {
+		return errPlanV2Auth
+	}
+	return nil
+}
+
+func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) error {
+	now := c.now()
+	if dispatchPaused(ctx, tx) {
+		return planV2Error{503, "DISPATCH_PAUSED"}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM control_plan_v2_cancel WHERE until_at<?`, now.Unix()); err != nil {
+		return err
+	}
+	var stopped bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_plan_v2_cancel WHERE stop_digest=?)`,
+		c.planV2MAC("stop", id.tenant, id.id, in.TaskID)).Scan(&stopped); err != nil {
+		return err
+	}
+	if stopped {
+		return errPlanV2Stale
+	}
+	// Never reuse an active task as the next one, and never guess a successful
+	// result when a device went away between issue and native acknowledgment.
+	if _, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='UNKNOWN',terminal_source='relay_claim_expiry',terminal_at=?
+  WHERE device_id=? AND tenant_id=? AND status='RUNNING' AND claimed_at<=?
+  AND EXISTS(SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id)`, now.Unix(), id.id, id.tenant, now.Add(-planV2Deadline).Unix()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, expireQueuedSQL+" AND tenant_id=?", now.Unix(), id.id, now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix(), id.tenant); err != nil {
+		return err
+	}
+	var busy bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_tasks WHERE device_id=? AND status IN('QUEUED','RUNNING','PAUSED_FOR_HUMAN'))`, id.id).Scan(&busy); err != nil {
+		return err
+	}
+	if busy {
+		return planV2Error{409, "DEVICE_BUSY"}
+	}
+	var quota int
+	if err := tx.QueryRowContext(ctx, `SELECT u.daily_quota FROM control_users u JOIN control_devices d ON d.user_id=u.id
+  WHERE d.id=? AND d.tenant_id=u.tenant_id AND d.tenant_id=? AND d.revoked=0`, id.id, id.tenant).Scan(&quota); err != nil {
+		return err
+	}
+	remaining, err := c.remaining(ctx, tx, id.id, quota)
+	if err != nil {
+		return err
+	}
+	if remaining < 1 {
+		return planV2Error{429, "DAILY_QUOTA_EXHAUSTED"}
+	}
+	if err = ensureGeneralBase(ctx, tx, c.store, now.Unix()); err != nil {
+		return err
+	}
+	// The inactive template satisfies the existing relational FK only. It is
+	// never loaded, executed, used to choose an app or advertised to the handset.
+	_, err = tx.ExecContext(ctx, `INSERT INTO control_tasks(id,device_id,tenant_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,claimed_at,claim_id,quota_day)
+  VALUES (?,?,?,?,?,?,2,'','RUNNING',?,?,?,?)`, in.TaskID, id.id, id.tenant, in.TaskID, c.planV2Scope(in), generalID, now.Unix(), now.Unix(), in.TaskID, c.store.quotaDay(now))
+	if err != nil {
+		return err
+	}
+	t := &run.Trace
+	run.Created = now.Unix()
+	t.TaskID = in.TaskID
+	t.TenantID = id.tenant
+	t.DeviceID = id.id
+	t.Revision = 1
+	t.State = stateRunning
+	t.TaskKey = "ge_" + c.planV2MAC("intent", id.tenant, normalizeAlias(in.Goal))[:24]
+	t.AppPackage = in.Package
+	t.AppVersion = in.Version
+	t.PageAnchor = in.anchor()
+	if a, ok := in.app(in.Package); ok {
+		t.SigningDigest = a.Signer
+	}
+	if len(in.Apps) == 1 {
+		app := in.Apps[0]
+		t.EntryPackage = app.Package
+		t.EntrySigningDigest = app.Signer
+		t.EntryVersion = app.Version
+		t.EntryAnchor = app.Package
+	}
+	_, denials := explicitGeneralDenials(normalizeAlias(in.Goal))
+	forbidJSON, _ := json.Marshal(denials)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO control_general_routes(task_id,task_key,app_package,anchor,action,forbid_json)
+  VALUES(?,?,?,'','native_plan_v2',?)`, t.TaskID, t.TaskKey, t.EntryPackage, string(forbidJSON)); err != nil {
+		return err
+	}
+	traceJSON, _ := json.Marshal(t)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO control_plan_v2(task_id,trace_json,state,step_no,pending_json,binding_hash)
+  VALUES(?,?,'RUNNING',0,'{}',?)`, t.TaskID, string(traceJSON), c.planV2Binding(r, id)); err != nil {
+		return err
+	}
+	// Failure of the optional signed learning enrollment never manufactures
+	// consent, and never prevents the cold route from planning a fresh task.
+	if len(in.Apps) == 1 && (in.Learn || in.Reuse) {
+		if _, err = tx.ExecContext(ctx, "SAVEPOINT v2_consent"); err != nil {
+			return err
+		}
+		t.LearningAllowed = in.Learn
+		t.LearningEpoch = in.Epoch
+		t.ReuseAllowed = in.Reuse
+		if e := planV2Consent(ctx, tx, c, r, id, t, digest(strings.TrimSpace(in.Goal))); e != nil {
+			if _, err = tx.ExecContext(ctx, "ROLLBACK TO v2_consent"); err != nil {
+				return err
+			}
+			t.LearningAllowed = false
+			t.ReuseAllowed = false
+		}
+		if _, err = tx.ExecContext(ctx, "RELEASE v2_consent"); err != nil {
+			return err
+		}
+		if !t.LearningAllowed && !t.ReuseAllowed {
+			t.LearningEpoch = 0
+		}
+	}
+	return nil
+}
+
+func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, task string, run *planV2Run) (string, error) {
+	var trace, pending, state, scope string
+	err := tx.QueryRowContext(ctx, `SELECT p.trace_json,p.pending_json,t.status,p.step_no,t.created_at,t.request_hash
+  FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
+  WHERE t.id=? AND t.device_id=? AND t.tenant_id=? AND p.binding_hash=? AND p.invalidated=0
+  AND t.workflow_id=? AND t.workflow_version=2 AND t.claim_id=t.id`, task, id.id, id.tenant, c.planV2Binding(r, id), generalID).
+		Scan(&trace, &pending, &state, &run.Step, &run.Created, &scope)
+	if err != nil {
+		return "", err
+	}
+	if json.Unmarshal([]byte(trace), &run.Trace) != nil || json.Unmarshal([]byte(pending), &run.Pending) != nil ||
+		run.Trace.TaskID != task || run.Trace.TenantID != id.tenant || run.Trace.DeviceID != id.id {
+		return "", errPlanV2Stale
+	}
+	if run.Trace.State != state {
+		// Expiry, credential changes and legacy STOP outrank an outstanding plan.
+		if state == stateRunning {
+			return "", errPlanV2Stale
+		}
+		run.Trace.State = state
+	}
+	return scope, nil
+}
+
+func savePlanV2(ctx context.Context, tx *sql.Tx, run *planV2Run) error {
+	trace, _ := json.Marshal(run.Trace)
+	pending, _ := json.Marshal(run.Pending)
+	return requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2 SET trace_json=?,pending_json=?,state=?,step_no=?
+ WHERE task_id=? AND invalidated=0 AND EXISTS(SELECT 1 FROM control_tasks WHERE id=? AND status=?)`,
+		string(trace), string(pending), run.Trace.State, run.Step, run.Trace.TaskID, run.Trace.TaskID, run.Trace.State))
+}
+
+func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input) (planV2Run, error) {
+	var run planV2Run
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return run, err
+	}
+	defer tx.Rollback()
+	if err = c.planV2Bound(ctx, tx, r, id); err != nil {
+		return run, err
+	}
+	scope, err := c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if in.Step != 1 || !planV2Dashboard(in.Package) {
+			return run, errPlanV2Stale
+		}
+		if err = c.startPlanV2(ctx, tx, r, id, in, &run); err != nil {
+			return run, err
+		}
+	case err != nil:
+		return run, err
+	case run.Trace.State != stateRunning:
+		// A lost terminal acknowledgment may be queried again. Never replay
+		// an action envelope or restart an old task.
+		if in.Receipt == nil || len(run.Trace.Steps) == 0 || in.Receipt.ActionID != run.Trace.Steps[len(run.Trace.Steps)-1].EvidenceID ||
+			in.Step != run.Step+1 || in.Receipt.Result != run.Trace.Steps[len(run.Trace.Steps)-1].Result {
+			return run, errPlanV2Stale
+		}
+		return run, nil
+	default:
+		if in.Step != run.Step+1 || in.Receipt == nil || in.Receipt.ActionID != run.Pending.ID ||
+			(in.Receipt.Result == "APPLIED" && run.Pending.requiresPreflight() && !run.Pending.Checked) ||
+			run.Pending.Action == "" || (!in.negative() && c.planV2Scope(in) != scope) {
+			return run, errPlanV2Stale
+		}
+		if !in.Learn || in.Epoch != run.Trace.LearningEpoch {
+			run.Trace.LearningAllowed = false
+		}
+		if !in.Reuse || in.Epoch != run.Trace.LearningEpoch {
+			run.Trace.ReuseAllowed = false
+		}
+		if !run.Trace.LearningAllowed && !run.Trace.ReuseAllowed {
+			run.Trace.LearningEpoch = 0
+		}
+	}
+	var duplicate bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_steps WHERE task_id=? AND request_hash=?)`, in.TaskID, c.planV2MAC("frame", in.TaskID, in.FrameID)).Scan(&duplicate); err != nil {
+		return run, err
+	}
+	if duplicate && !in.negative() {
+		return run, planV2Error{409, "FRAME_REPLAYED"}
+	}
+	if in.Receipt != nil {
+		if err = c.receivePlanV2(ctx, tx, in, &run); err != nil {
+			return run, err
+		}
+		if run.Trace.State != stateRunning {
+			run.NewTerminal = true
+			return run, tx.Commit()
+		}
+	}
+	if dispatchPaused(ctx, tx) {
+		return run, planV2Error{503, "DISPATCH_PAUSED"}
+	}
+	run.Step = in.Step
+	run.Pending = planV2Pending{ID: "act_" + digest(secret())[:32], Before: run.Trace.PageAnchor, EnteredText: run.Pending.EnteredText, OldLabels: run.Pending.OldLabels}
+	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_tasks SET step_count=? WHERE id=? AND status='RUNNING' AND step_count=?`, in.Step, in.TaskID, in.Step-1)); err != nil {
+		return run, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO control_steps(task_id,step_id,request_hash,started_at) VALUES(?,?,?,?)`,
+		in.TaskID, run.Pending.ID, c.planV2MAC("frame", in.TaskID, in.FrameID), c.now().Unix()); err != nil {
+		return run, err
+	}
+	if err = savePlanV2(ctx, tx, &run); err != nil {
+		return run, err
+	}
+	return run, tx.Commit()
+}
+
+func (c *controlPlane) currentPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) bool {
+	if c.planV2Bound(ctx, tx, r, id) != nil || dispatchPaused(ctx, tx) || c.now().Unix()-run.Created >= int64(planV2Deadline/time.Second) {
+		return false
+	}
+	var live bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
+  JOIN control_steps s ON s.task_id=p.task_id WHERE p.task_id=? AND t.device_id=? AND t.tenant_id=?
+  AND t.claim_id=t.id AND t.request_hash=? AND p.binding_hash=? AND p.invalidated=0
+  AND t.status='RUNNING' AND p.state='RUNNING' AND p.step_no=? AND t.step_count=? AND s.step_id=? AND s.finished=0)`,
+		in.TaskID, id.id, id.tenant, c.planV2Scope(in), c.planV2Binding(r, id), in.Step, in.Step, run.Pending.ID).Scan(&live)
+	return err == nil && live
+}

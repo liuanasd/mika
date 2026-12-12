@@ -171,6 +171,22 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		controlError(w, http.StatusForbidden, "DEVICE_REQUIRED")
 		return
 	}
+	// A phone producing v2 observations never falls back to a remotely
+	// dispatched v1 contract. A proposal is not an execution credential.
+	v2 := r.Header.Values("X-Mika-Plan")
+	if len(v2) != 0 {
+		if len(v2) != 1 || v2[0] != "v2" || identity.version < scopedGeneralMin ||
+			!hasControlDeviceBindingHeaders(r, identity) ||
+			(path != "/api/v1/agent/step" && path != "/api/v1/tasks/state") {
+			controlError(w, http.StatusBadRequest, "UNSUPPORTED_PLAN_PROTOCOL")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if path == "/api/v1/tasks/state" {
+			c.planV2State(w, r, identity)
+			return
+		}
+	}
 	// Classify a bounded state body once, after auth, before charging its
 	// bucket. A missing optional proof header is not itself a STOP request.
 	if path == "/api/v1/tasks/state" {
@@ -199,7 +215,11 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		select {
 		case c.stepIngress <- struct{}{}:
 			defer func() { <-c.stepIngress }()
-			c.agentStep(w, r, identity)
+			if len(v2) != 0 {
+				c.planV2Step(w, r, identity)
+			} else {
+				c.agentStep(w, r, identity)
+			}
 		default:
 			w.Header().Set("Retry-After", "1")
 			controlError(w, http.StatusServiceUnavailable, "MODEL_STEP_BUSY")

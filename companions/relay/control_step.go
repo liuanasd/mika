@@ -108,6 +108,7 @@ type stepInput struct {
 }
 
 type modelRequest struct {
+	planV2     bool             // server-only; native v2 accepts a single structured proposal
 	entryUsage *generalEntryUse // server metadata, never sent to phone or model
 	stepScope  stepScope
 	knowledge  *stepKnowledgeFence
@@ -303,6 +304,14 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		return normalized, errors.New("inference must return one choice")
 	}
 	message := &normalized.Choices[0].Message
+	if spec.planV2 {
+		if providerRefused(wire) || normalized.Choices[0].Finish == "content_filter" {
+			return normalized, errPreEvidenceRefused
+		}
+		if len(message.ToolCalls) != 0 {
+			return normalized, errGeneralAction
+		}
+	}
 	message.Role = "assistant"
 	if spec.generalFinalOnly {
 		if len(message.ToolCalls) != 0 {
@@ -619,6 +628,10 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 	} else if superseded != nil {
 		status, code := stepScopeError(superseded)
 		controlError(w, status, code)
+	} else if audit != nil && audit.Event == "REJECTED" && (errors.Is(err, errGeneralAction) || errors.Is(err, errGuardObserve) || errors.Is(err, errFinalReplyExpected)) {
+		// A received reply rejected by the local protocol is not a gateway outage.
+		// Keep the existing audit and the fail-closed result unchanged.
+		controlError(w, http.StatusUnprocessableEntity, stepFailureCode(err))
 	} else if err != nil {
 		controlError(w, http.StatusBadGateway, stepFailureCode(err))
 	} else if e := c.releaseStep(inference, r, identity, input, request.stepScope, observation, isProposal, request.generalFinalOnly); e != nil {

@@ -266,7 +266,9 @@ func genericTools(tools []modelTool) []modelTool {
 		case "phone_scroll":
 			out = append(out, mk(t.Function.Name, "Scroll a semantic vertical container, never draw an arbitrary gesture.", `{"type":"object","properties":{"direction":{"type":"string","enum":["up","down"]},"amount":{"type":"integer","enum":[3]}},"required":["direction"],"additionalProperties":false}`))
 		case "end_not_done":
-			out = append(out, t)
+			// This is only a negative verdict. The phone receives fixed safe copy,
+			// not a model-controlled reason. Advertise exactly what is needed.
+			out = append(out, mk("end_not_done", "End truthfully as incomplete when no safe evidence-backed route remains. Call this tool with an empty JSON object {}. Do not include prose or arguments.", `{"type":"object","properties":{},"additionalProperties":false}`))
 		}
 	}
 	if slices.ContainsFunc(out, func(t modelTool) bool { return t.Function.Name == "phone_observe" }) {
@@ -571,7 +573,14 @@ func validateGeneralResponse(req modelRequest, resp modelResponse) bool {
 	case "phone_scroll":
 		return keys("direction", "amount") && (str("direction") == "up" || str("direction") == "down") && (a["amount"] == nil || string(a["amount"]) == "3")
 	case "end_not_done":
-		return keys("message", "subtype", "recoverable") && len(str("message")) > 0 && boundedText(str("message"), 1024)
+		if req.generalFinalOnly || req.generalObserveOnly ||
+			!slices.ContainsFunc(req.Tools, func(t modelTool) bool { return t.Function.Name == "end_not_done" }) {
+			return false
+		}
+		// Permit the advertised empty object. Keep strict compatibility with
+		// earlier model adapters; generalUserProjection erases every argument.
+		return len(a) == 0 || (keys("message", "subtype", "recoverable") &&
+			len(str("message")) > 0 && boundedText(str("message"), 1024))
 	}
 	return false
 }
