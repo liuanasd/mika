@@ -373,6 +373,7 @@ internal class V2PlanEngine(
         var launchFailure = "none"
         var after: PlanFrame? = null
         var handed = false
+        var tapRoute = "none"
         var reserved = false
         var ack: Boolean? = null
         var outcome = "INTERRUPTED"
@@ -400,17 +401,23 @@ internal class V2PlanEngine(
                     }
                     handed = true
                     stage = "ANDROID_CALL"
-                })
+                }, route = { tapRoute = it })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PlanHalt) {
                 if (launching) launchFailure = e.reason
                 outcome = e.reason
-                if (handed || e.reason !in setOf("STALE_FRAME", "SCREEN_CHANGED", "EXPIRED_FRAME",
+                if ((handed && !(a.type == "tap" && e.reason == "WINDOW_TRANSITION")) || e.reason !in setOf("STALE_FRAME", "SCREEN_CHANGED", "EXPIRED_FRAME",
                         "WINDOW_TRANSITION", "WINDOW_UNCERTAIN", "NO_WINDOW", "NO_PACKAGE",
                         "NO_SAFE_SURFACE", "NO_ACTION_SUPPORT")) throw e
                 // A consumed preflight is NOT a native call. Ask for a new decision using a
                 // fresh frame; the stale action id is spent and may never be executed.
+                if (e.reason == "WINDOW_TRANSITION") delay(700)
+                if (handed) return screen.stable().also {
+                    after = it
+                    noChange = if (it.same(frame)) "NO_EFFECT" else ""
+                    issued = false
+                }
                 noChange = if (a.type == "tap" || a.type == "input_text") "NOT_ISSUED" else "PAGE_CHANGED"
                 stage = "REFRESH_UNISSUED"
                 return screen.stable().also { after = it }
@@ -431,6 +438,7 @@ internal class V2PlanEngine(
             delay(when {
                 a.type == "input_text" && target?.search == true -> 850L
                 reversibleToggle -> 1_000L
+                a.type == "tap" -> 650L
                 launching -> 600L
                 else -> 380L
             })
@@ -439,9 +447,10 @@ internal class V2PlanEngine(
                 repeatFrame = !reversibleToggle,
             ) { candidate ->
                 when {
+                    a.type == "tap" -> !candidate.same(frame)
                     !acknowledged || target == null -> true
                     a.type == "input_text" -> matchesField(candidate, target)
-                    reversibleToggle -> true
+
                     isEffect -> !candidate.same(frame)
                     else -> true
                 }
@@ -462,22 +471,21 @@ internal class V2PlanEngine(
             } else if (!isEffect && (!acknowledged || observed.same(frame))) {
                 noChange = "NO_EFFECT"
             }
-            if (reversibleToggle) {
-                // Ship the fresh frame whether the state changed or not. Relay chooses the next step.
-                if (acknowledged) touched = true
-                lastWriteSurface = witnessed(frame)
-                changedEffect = !observed.same(frame)
-                if (!acknowledged || !changedEffect) noChange = "NO_EFFECT"
-            } else if (isEffect) {
-                planRequire(acknowledged, "NATIVE_NOT_ACKNOWLEDGED", "系统未确认本次修改，未重复执行。")
-                lastWriteSurface = witnessed(frame)
-                if (a.type == "input_text") {
-                    changedEffect = observed.items.any { !it.editable && it.text == a.text &&
-                        evidence(it) !in lastWriteSurface.orEmpty() }
-                } else {
-                    planRequire(!observed.same(frame), "EFFECT_NOT_OBSERVED", "未观察到本次修改的结果，未重复提交。")
-                    changedEffect = true
+            if (a.type == "tap") {
+                val frameChanged = !observed.same(frame)
+                noChange = if (frameChanged) "" else "NO_EFFECT"
+                if (isEffect && (acknowledged || frameChanged)) {
+                    touched = true
+                    lastWriteSurface = witnessed(frame)
+                    changedEffect = frameChanged
                 }
+                // The receipt describes the latest screen, not merely the Android return value.
+                // Keep the doubt marker for a possibly issued non-reversible write.
+                if (frameChanged || !isEffect || reversibleToggle) issued = false
+            } else if (isEffect) {
+                lastWriteSurface = witnessed(frame)
+                changedEffect = observed.items.any { !it.editable && it.text == a.text &&
+                    evidence(it) !in lastWriteSurface.orEmpty() }
                 issued = false
             }
             outcome = noChange.ifEmpty { "APPLIED" }
@@ -492,7 +500,7 @@ internal class V2PlanEngine(
                     target != null && it.resource == target.resource && it.role == target.role && it.path == target.path
                 }?.checked
                 Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool stage=$stage handed=$handed" +
-                    " ack=$ack reason=$outcome receipt=${noChange.ifEmpty { outcome }}" +
+                    " ack=$ack tap_route=$tapRoute reason=$outcome receipt=${noChange.ifEmpty { outcome }}" +
                     " role=${target?.role} checked_before=${target?.checked} checked_after=$checkedAfter before_nodes=${frame.nodeCount}" +
                     " after_nodes=${after?.nodeCount ?: -1} after_controls=${after?.items?.size ?: -1}")
             } else {

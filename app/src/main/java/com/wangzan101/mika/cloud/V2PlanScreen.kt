@@ -1,6 +1,10 @@
 package com.wangzan101.mika.cloud
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.graphics.Region
+import android.os.Build
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
@@ -19,6 +23,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -92,9 +99,15 @@ internal class V2PlanScreen(
             !app.phone.smsLogin.privateLoginActive, "SESSION_CHANGED", "设备状态或授权已变化，本次操作已停止。")
     }
 
-    private class Live(val frame: PlanFrame, val nodes: Map<String, AccessibilityNodeInfo>)
+    private class Live(
+        val frame: PlanFrame,
+        val nodes: Map<String, AccessibilityNodeInfo>,
+        val taps: Map<String, Row> = emptyMap(),
+        val blockedBounds: List<Rect> = emptyList(),
+    )
     private class Row(val node: AccessibilityNodeInfo, val path: String, val parent: Row?) {
         var dangerous = false
+        var directlyBlocked = false
         var descendants = 0
         val labels = mutableListOf<String>()
         var switch: Row? = null
@@ -103,14 +116,14 @@ internal class V2PlanScreen(
     private fun window(): AccessibilityWindowInfo {
         checkLease()
         val windows = service.windowsOn(Display.DEFAULT_DISPLAY)
-        // Native actions are routed to a particular node/window, not screen coordinates.
-        // A passive overlay or the IME does not change the foreground app.
+        // An old app window below a newly focused dialog may still be active during
+        // animations. Only an intersecting foreground window can own this input.
         val applications = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         val win = applications.filter { it.isFocused }.maxByOrNull { it.layer }
             ?: applications.singleOrNull { it.isActive }
             ?: throw PlanHalt("WINDOW_UNCERTAIN", "无法确认当前应用窗口。")
         planRequire(windows.none { other -> other.id != win.id &&
-            other.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+            other.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD && other.layer >= win.layer &&
             (other.isFocused || other.isActive && other.layer >= win.layer ||
                 other.type == AccessibilityWindowInfo.TYPE_APPLICATION && other.layer > win.layer) },
             "WINDOW_TRANSITION", "应用窗口正在切换。")
@@ -199,7 +212,8 @@ internal class V2PlanScreen(
             }
             val blocked = sensitive || !PlanPrivacy.safeLabel(combined.trim(), 960) ||
                 noBody.containsMatchIn(resource.substringAfterLast('/'))
-            row.dangerous = blocked
+            row.directlyBlocked = blocked
+            if (blocked) row.dangerous = true
             var p = row.parent
             while (p != null) {
                 if (blocked) p.dangerous = true
@@ -227,6 +241,7 @@ internal class V2PlanScreen(
             ScreenSnapshot("v2", pkg, scratch, display.widthPixels, display.heightPixels)),
             "STOP_PRIVATE_SURFACE", "页面暂不可安全采集，请亲自处理。")
         val live = linkedMapOf<String, AccessibilityNodeInfo>()
+        val taps = linkedMapOf<String, Row>()
         val items = ArrayList<PlanControl>()
         var budget = 0
         val ordered = entries.filter { it in names }.sortedByDescending {
@@ -244,12 +259,7 @@ internal class V2PlanScreen(
                 it.length <= 160 && rid.matches(it) && it.substringBefore(':') in setOf(pkg, "android") &&
                     !PlanPrivacy.hiddenId(it) && PlanPrivacy.safeLabel(it.substringAfter('/'))
             }.orEmpty()
-            val parent = generateSequence(row) { it.parent }.take(6).firstOrNull {
-                it.node.isClickable || it.node.isScrollable || it.node.isEditable
-            }
-            val click = parent?.takeIf { it.node.isClickable && it.node.isVisibleToUser && it.node.isEnabled &&
-                !it.node.isEditable && !it.node.isScrollable && (it === row || it.descendants <= 4) &&
-                it.node.actionList.any { a -> a.id == AccessibilityNodeInfo.ACTION_CLICK } }
+            val click = if (clickableRow(row, row)) row else clickableParent(row)
             val editable = n.isEditable && n.isEnabled &&
                 n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
             val scrollable = n.isScrollable && n.isEnabled && !n.isEditable && !n.isCheckable
@@ -265,8 +275,8 @@ internal class V2PlanScreen(
             val hint = hints[row].orEmpty()
             if (name.isBlank() && !editable && !scrollable && toggle == null) continue
             val ref = "e" + (items.size + 1)
-            val clickable = !editable && !scrollable && click != null && n.isEnabled
-            val node = if (clickable) requireNotNull(click).node else n
+            val clickable = !editable && !scrollable && n.isEnabled && (click != null || n.isCheckable)
+            val node = click?.node?.takeIf { clickable } ?: n
             val actionLabel = listOf(node.viewIdResourceName.orEmpty().substringAfterLast('/'),
                 node.contentDescription?.take(160), n.contentDescription?.take(160),
                 click?.labels?.joinToString(" ")).filterNotNull().joinToString(" ")
@@ -278,7 +288,8 @@ internal class V2PlanScreen(
             if (budget + cost > 33_000) continue
             budget += cost
             items += control
-            live[ref] = node
+            live[ref] = n
+            if (clickable) taps[ref] = row
             if (items.size >= 80) break
         }
         val latest = window()
@@ -287,7 +298,8 @@ internal class V2PlanScreen(
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         return Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
-            foreground = child, nodeCount = entries.size), live)
+            foreground = child, nodeCount = entries.size), live, taps,
+            entries.filter { it.directlyBlocked }.map { Rect().also(it.node::getBoundsInScreen) })
     }
 
     /** Require two matching observations. A stable pre-change frame immediately following
@@ -301,6 +313,7 @@ internal class V2PlanScreen(
         // Re-observe a slow launch, never re-issue it. An unexpected package is not read.
         val rounds = if (launched == null) 22 else 42
         var last: PlanHalt? = null
+        var waitedForTransition = false
         repeat(rounds) { attempt ->
             currentCoroutineContext().ensureActive()
             try {
@@ -316,15 +329,127 @@ internal class V2PlanScreen(
                         "LAUNCH_PENDING", "NO_SAFE_SURFACE", "NO_PACKAGE")) throw e
                 previous = null
                 last = e
+                if (e.reason == "WINDOW_TRANSITION" && !waitedForTransition) {
+                    waitedForTransition = true
+                    delay(700)
+                }
             }
             delay(165)
         }
+        if (last?.reason == "WINDOW_TRANSITION")
+            throw PlanHalt("WINDOW_TRANSITION", "窗口持续切换，等待你接管。", "HELD")
         throw last ?: PlanHalt("UNSTABLE_SCREEN", "页面尚未稳定，未执行旧步骤。")
     }
 
-    /** Bind again just before the only native handoff. No arbitrary gesture, shell, clipboard, URI or IME fallback. */
+    private fun clickableRow(row: Row, target: Row): Boolean = row.node.run {
+        isClickable && isVisibleToUser && isEnabled && !isPassword && !isEditable && !isScrollable &&
+            (row === target || !row.dangerous && row.descendants <= 4)
+    }
+
+    private fun clickableParent(target: Row): Row? = generateSequence(target.parent) { it.parent }
+        .take(4).takeWhile { !it.node.isEditable && !it.node.isScrollable }
+        .firstOrNull { clickableRow(it, target) }
+
+    /** Do not use a cloud-provided coordinate. A gesture belongs to the exact currently bound node. */
+    private fun gestureFor(live: Live, row: Row): GestureDescription? {
+        val bounds = Rect().also(row.node::getBoundsInScreen)
+        val x = bounds.centerX()
+        val y = bounds.centerY()
+        val display = service.resources.displayMetrics
+        if (bounds.width() < 4 || bounds.height() < 4 || x !in 0 until display.widthPixels ||
+            y !in 0 until display.heightPixels || live.blockedBounds.any { it.contains(x, y) }) return null
+        val win = window()
+        if (win.id != live.frame.window || !Rect().also(win::getBoundsInScreen).contains(x, y)) return null
+        if (service.windowsOn(Display.DEFAULT_DISPLAY).any { other ->
+                other.id != win.id && other.layer >= win.layer && if (Build.VERSION.SDK_INT >= 30) {
+                    Region().also(other::getRegionInScreen).contains(x, y)
+                } else {
+                    Rect().also(other::getBoundsInScreen).contains(x, y)
+                }
+            }) return null
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        return GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 65)).build()
+    }
+
+    private suspend fun tap(
+        live: Live, proposal: PlanProposal, deadline: Long, handoff: () -> Unit, route: (String) -> Unit,
+    ): Boolean {
+        val frame = live.frame
+        val control = frame.target(proposal.targetRef)
+        val reversible = control.checked != null &&
+            (control.role in setOf("Switch", "SwitchCompat", "ToggleButton", "RadioButton") ||
+                frame.pkg == "com.android.settings")
+        var accepted = false
+        fun currentFrame(): Live? {
+            val next = try { inspect() } catch (e: PlanHalt) {
+                if (e.reason in setOf("WINDOW_TRANSITION", "WINDOW_UNCERTAIN", "SCREEN_CHANGED", "NO_WINDOW")) return null
+                throw e
+            }
+            return next.takeIf { frame.same(it.frame) && SystemClock.elapsedRealtime() < deadline }
+        }
+        suspend fun unchangedAfterAttempt(ack: Boolean): Live? {
+            if (ack && !reversible) return null
+            // A return value by itself cannot prove that nothing happened.
+            delay(if (ack) 750L else 320L)
+            return currentFrame()
+        }
+        fun issueNative(candidate: Row, bound: Live, name: String): Boolean {
+            checkLease()
+            if (ScreenAccessibility.windowGeneration() != bound.frame.generation ||
+                SystemClock.elapsedRealtime() >= deadline) return false
+            handoff()
+            route(name)
+            return candidate.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        val target = requireNotNull(live.taps[proposal.targetRef])
+        var next = live
+        if (clickableRow(target, target)) {
+            accepted = issueNative(target, live, "node")
+            next = unchangedAfterAttempt(accepted) ?: return accepted
+        }
+        val freshTarget = next.taps[proposal.targetRef] ?: return accepted
+        val parent = clickableParent(freshTarget)
+        if (parent != null) {
+            PlanPrivacy.guard(goal, control.copy(actionLabel = listOf(control.actionLabel,
+                parent.node.viewIdResourceName.orEmpty(), parent.labels.joinToString(" ")).joinToString(" ")), null)
+            val parentAck = issueNative(parent, next, "parent")
+            accepted = accepted || parentAck
+            next = unchangedAfterAttempt(parentAck) ?: return accepted
+        }
+        val fresh = next
+        val exact = fresh.taps[proposal.targetRef] ?: return accepted
+        val touch = withContext(Dispatchers.Main.immediate) {
+            currentCoroutineContext().ensureActive()
+            val gesture = gestureFor(fresh, exact) ?: return@withContext false
+            withTimeoutOrNull(1_400) {
+                suspendCancellableCoroutine<Boolean> { waiting ->
+                    checkLease()
+                    if (ScreenAccessibility.windowGeneration() != fresh.frame.generation ||
+                        SystemClock.elapsedRealtime() >= deadline) {
+                        waiting.resume(false)
+                    } else {
+                        handoff()
+                        route("gesture")
+                        val callback = object : AccessibilityService.GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription) {
+                                if (waiting.isActive) waiting.resume(true)
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription) {
+                                if (waiting.isActive) waiting.resume(false)
+                            }
+                        }
+                        if (!service.dispatchGesture(gesture, callback, null) && waiting.isActive) waiting.resume(false)
+                    }
+                }
+            } ?: true // No callback does not justify sending another touch.
+        }
+        return accepted || touch
+    }
+
+    /** Rebind before input; touch fallback is limited to the original native control. */
     suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
-                    reserve: () -> Unit, handoff: () -> Unit) =
+                    reserve: () -> Unit, handoff: () -> Unit, route: (String) -> Unit) =
         withContext(Dispatchers.IO) {
             val intent = if (proposal.type == "open_app") {
                 val dest = targets.singleOrNull { it.pkg == proposal.packageName }
@@ -341,12 +466,14 @@ internal class V2PlanScreen(
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, proposal.text)
             } else null
             val action = when (proposal.type) {
-                "tap" -> AccessibilityNodeInfo.ACTION_CLICK
+                "tap" -> null
                 "input_text" -> AccessibilityNodeInfo.ACTION_SET_TEXT
                 "scroll" -> if (proposal.direction == "down") AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                     else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 else -> null
             }
+            if (proposal.type == "tap")
+                planRequire(live.taps.containsKey(proposal.targetRef), "NO_ACTION_SUPPORT", "当前控件不能点击。")
             if (action != null) {
                 planRequire(node != null && node.windowId == frame.window && node.isVisibleToUser && node.isEnabled &&
                     !node.isPassword && node.packageName?.toString() == frame.pkg &&
@@ -374,6 +501,7 @@ internal class V2PlanScreen(
             checkLease()
             planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
+            if (proposal.type == "tap") return@withContext tap(live, proposal, expires, handoff, route)
             handoff()
             when {
                 action != null -> requireNotNull(node).performAction(action, input)
