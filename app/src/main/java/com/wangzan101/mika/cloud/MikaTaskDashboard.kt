@@ -127,7 +127,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
     val localRuns by produceState<List<RunSummary>>(emptyList(), section, revision, busy) {
         if (section == Section.History) value = withContext(Dispatchers.IO) { RunStore(app).list() }
     }
-    val canSend = state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(draft,
+    val canSend = !state.stopStorageUnavailable && state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(draft,
         device?.remaining ?: 0, accessible != null, busy || liveId != null, state.ota.requiresUpgrade())
     fun start() {
         if (pending) return
@@ -276,7 +276,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                             }
                         }
                         if (draft.codePointCount(0, draft.length) > CloudApi.MAX_INTENT) Text("要求超过 ${CloudApi.MAX_INTENT} 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
-                        val message = notice ?: when {
+                        val message = if (state.stopStorageUnavailable) cloudError("E_STORAGE_UNAVAILABLE") else notice ?: when {
+                            liveId != null && liveId == state.fencedTaskId -> cloudError("TASK_FENCED")
                             busy || liveId != null -> "设备有任务在运行或等待处理。"
                             device != null && device.remaining <= 0 -> "今日额度不足，请在云端接入中查看。"
                             device != null && accessible == null -> "需先开启无障碍服务。"
@@ -289,7 +290,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
                 if (busy || task !is TaskState.Idle) item { CloudTaskStatus(task, busy) }
                 if (liveId != null) item {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("当前任务 · " + userStatus(receipts.first { it.taskId == liveId }.status), color = Ink)
+                        Text("云端任务 · " + userStatus(receipts.first { it.taskId == liveId }.status), color = Ink)
                         TextButton(onClick = {
                             if (!pending) {
                                 val stop = app.cloud.stopTask(liveId)

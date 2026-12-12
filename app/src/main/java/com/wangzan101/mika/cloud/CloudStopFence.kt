@@ -1,0 +1,205 @@
+package com.wangzan101.mika.cloud
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Local v1 replay fence, not a command ACK, execution permit or record of Android side effects.
+ *
+ * A stop cannot wait on flash. Seal each server task ID *before* exposing its receipt or handing
+ * a claim to the service. Only this process may consume a freshly queued ID once. On process loss
+ * even a row whose STOP_REQUESTED write was interrupted denies re-admission; an old queue entry
+ * requires reconciliation, never automatic resumption. No goals, credentials or UI data live here.
+ */
+internal class CloudStopFence(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val storageUnavailable: () -> Unit,
+) {
+    @Volatile private var restored = false
+    @Volatile private var broken = false
+    private var database: SQLiteDatabase? = null
+    private val stopping = ConcurrentHashMap.newKeySet<String>()
+    private val queued = linkedMapOf<String, Any>() // ephemeral identity epoch, never reconstructed
+    private var lastClaim: Pair<String, Any>? = null // only to recognize a racing submit response
+
+    val ready: Boolean get() = restored && !broken
+
+    /** Consulted at admission, retry and action boundaries; never acquires a disk lock. */
+    fun blocks(taskId: String): Boolean = !ready || taskId in stopping
+
+    /** Called on IO before polling. Seal legacy cached live IDs too; expiry is not a new grant. */
+    fun restore(entries: List<CloudReceiptEntry>) {
+        restored = write {
+            entries.forEach { row ->
+                if (row.inProgress || row.status == "CANCELLED") {
+                    val key = digest(row.taskId)
+                    if (phase(key) == null) insertFence(key, if (row.inProgress) SEALED else STOP_REQUESTED)
+                }
+            }
+            true
+        }
+    }
+
+    /** Bind only a newly observed queued submission to its original in-memory session. */
+    fun witness(taskId: String, epoch: Any, awaitingClaim: Boolean): Boolean = !blocks(taskId) && write {
+        val key = digest(taskId)
+        when (phase(key)) {
+            null -> {
+                insertFence(key, if (awaitingClaim) QUEUED else SEALED)
+                if (awaitingClaim) {
+                    queued[key] = epoch
+                    // Losing a permit only closes admission. Persistent fences are never evicted.
+                    if (queued.size > CloudReceiptHistory.LIMIT) queued.remove(queued.keys.first())
+                }
+                true
+            }
+            QUEUED -> queued[key] === epoch
+            SEALED -> lastClaim?.let { it.first == key && it.second === epoch } == true
+            else -> false
+        }
+    }
+
+    /** Commit before publishing a ticket. A retry, another process or a later session cannot reuse it. */
+    fun sealClaim(taskId: String, epoch: Any, previouslyVisible: Boolean): Boolean = !blocks(taskId) && write {
+        val key = digest(taskId)
+        val firstClaim = when (phase(key)) {
+            null -> {
+                insertFence(key, SEALED)
+                !previouslyVisible // a legacy receipt outside the current startup cache is not new
+            }
+            QUEUED -> {
+                val sameSession = queued.remove(key) === epoch
+                setPhase(key, SEALED)
+                sameSession
+            }
+            else -> false
+        }
+        if (firstClaim) lastClaim = key to epoch
+        firstClaim
+    }
+
+    /** The caller closes the active run first. Never synchronously open, hash or write on this path. */
+    fun request(taskId: String) {
+        if (broken || !stopping.add(taskId)) return
+        scope.launch(Dispatchers.IO) {
+            write {
+                val key = digest(taskId)
+                queued.remove(key)
+                if (lastClaim?.first == key) lastClaim = null
+                when (phase(key)) {
+                    null -> insertFence(key, STOP_REQUESTED)
+                    STOP_REQUESTED -> Unit
+                    else -> setPhase(key, STOP_REQUESTED)
+                }
+                true
+            }
+            stopping.remove(taskId)
+        }
+    }
+
+    // Server task IDs are unique across control_tasks. Never scope a deny by a rotating credential.
+    private fun digest(taskId: String): String =
+        MessageDigest.getInstance("SHA-256").digest("mika:stop:v1:$taskId".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
+    private fun SQLiteDatabase.phase(key: String): String? =
+        rawQuery("SELECT phase FROM stop_fences WHERE id_hash=?", arrayOf(key)).use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+
+    private fun SQLiteDatabase.insertFence(key: String, phase: String) {
+        // Fail closed at capacity. Recycling even an old tombstone could revive an old claim.
+        check(compileStatement("SELECT count(*) FROM stop_fences").use { it.simpleQueryForLong() } < MAX_FENCES)
+        execSQL("INSERT INTO stop_fences(id_hash,phase) VALUES(?,?)", arrayOf(key, phase))
+    }
+
+    private fun SQLiteDatabase.setPhase(key: String, phase: String) {
+        compileStatement("UPDATE stop_fences SET phase=? WHERE id_hash=?").use {
+            it.bindString(1, phase)
+            it.bindString(2, key)
+            check(it.executeUpdateDelete() == 1)
+        }
+    }
+
+    /** IO workers only. Never hold the cloud runtime monitor here; a commit error publishes nothing. */
+    @Synchronized
+    private fun write(body: SQLiteDatabase.() -> Boolean): Boolean {
+        if (broken) return false
+        try {
+            val db = database ?: open().also { database = it }
+            check(db.isOpen && !db.inTransaction())
+            db.beginTransaction()
+            return try {
+                val result = db.body()
+                db.setTransactionSuccessful()
+                result
+            } finally {
+                db.endTransaction()
+            }
+        } catch (_: Exception) {
+            broken = true
+            queued.clear()
+            lastClaim = null
+            storageUnavailable()
+            return false
+        }
+    }
+
+    private fun open(): SQLiteDatabase {
+        check(!context.isDeviceProtectedStorage)
+        val dir = File(context.noBackupFilesDir, "cloud-stop-v1")
+        val file = File(dir, "fences.db")
+        val marker = context.getSharedPreferences("cloud-stop-provision", Context.MODE_PRIVATE)
+        // A partial first provision or loss of either half is a recovery event, not an empty ledger.
+        val fresh = !marker.getBoolean("created", false)
+        if (fresh) check(dir.mkdir() && file.createNewFile())
+        else check(dir.isDirectory && file.isFile && file.length() > 0)
+        val params = SQLiteDatabase.OpenParams.Builder()
+            .setOpenFlags(SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS)
+            .setJournalMode("DELETE")
+            .setSynchronousMode("EXTRA")
+            .setErrorHandler { error("STOP fence storage unavailable") }
+            .build()
+        val db = SQLiteDatabase.openDatabase(file, params)
+        try {
+            db.rawQuery("PRAGMA journal_mode", null).use {
+                check(it.moveToFirst() && it.getString(0).equals("delete", ignoreCase = true))
+            }
+            db.rawQuery("PRAGMA synchronous", null).use { check(it.moveToFirst() && it.getInt(0) == 3) }
+            if (fresh) {
+                db.beginTransaction()
+                try {
+                    db.execSQL("""CREATE TABLE stop_fences(
+                        id_hash TEXT PRIMARY KEY NOT NULL CHECK(length(id_hash)=64 AND id_hash NOT GLOB '*[^a-f0-9]*'),
+                        phase TEXT NOT NULL CHECK(phase IN ('QUEUED','SEALED','STOP_REQUESTED'))
+                    )""")
+                    db.version = 1
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+            check(db.version == 1 && db.isDatabaseIntegrityOk())
+            db.rawQuery("SELECT id_hash,phase FROM stop_fences LIMIT 1", null).use { it.moveToFirst() }
+            if (fresh) check(marker.edit().putBoolean("created", true).commit())
+            return db
+        } catch (failure: Throwable) {
+            db.close()
+            throw failure
+        }
+    }
+
+    companion object {
+        private const val QUEUED = "QUEUED"
+        private const val SEALED = "SEALED"
+        private const val STOP_REQUESTED = "STOP_REQUESTED"
+        private const val MAX_FENCES = 65_536L
+    }
+}

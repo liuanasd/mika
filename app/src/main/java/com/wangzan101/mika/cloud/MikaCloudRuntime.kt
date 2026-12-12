@@ -54,6 +54,8 @@ internal data class BetaState(
     val error: String? = null,
     val accountVerifiedAtMs: Long? = null,
     val accountReachable: Boolean? = null,
+    val stopStorageUnavailable: Boolean = false,
+    val fencedTaskId: String? = null,
 )
 
 /** Credentials remain encrypted. Separate per-device history stores only bounded server receipt metadata. */
@@ -86,6 +88,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     @Volatile private var active: Active? = null
     // A cancellation can race with claim, service startup, or the last local action. Never stop an unrelated run.
     private val locallyStopped = linkedSetOf<String>()
+    private val stopFence = CloudStopFence(app, app.appScope, ::stopStorageFailed)
     private val submitting = AtomicBoolean()
     private data class IntentAttempt(val device: String, val digest: String, val id: String)
     @Volatile private var ambiguousSubmit: IntentAttempt? = null
@@ -110,6 +113,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 if (deviceToken == null && restored != null) setClaimCredential(restored)
             }
             if (deviceToken != null) history.restoreCached(prefs.getString("receipt_scope", null))
+            // No admission until local stop state and any legacy receipt IDs have been reconciled.
+            stopFence.restore(receipts.value)
             refresh()
             RunUploader.shared(app).flush(api) { deviceToken != null }
             var accountRetryMs = 10_000L
@@ -264,10 +269,14 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     /** No first-catalog fallback. On an ambiguous retry, reuse the exact idempotency key, never re-route on the phone. */
     suspend fun submitIntent(input: String, dashboardEntry: Boolean = false): String? = withContext(Dispatchers.IO) {
-        val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
-        val identity = deviceToken ?: return@withContext "DEVICE_NOT_ACTIVATED"
+        val origin = synchronized(this@MikaCloudRuntime) {
+            val owner = state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED"
+            ClaimIdentity(owner, identityEpoch, deviceToken ?: return@withContext "DEVICE_NOT_ACTIVATED")
+        }
+        val owner = origin.owner
         val goal = input.trim()
         val block = when {
+            state.value.stopStorageUnavailable -> "E_STORAGE_UNAVAILABLE"
             !CloudApi.validIntent(input) -> "INVALID_GOAL"
             app.teachReady && app.teach.blocksTasks() -> "TEACHING_IN_PROGRESS"
             MikaPause.get(app).paused() -> "MIKA_PAUSED"
@@ -281,11 +290,17 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             val digest = MessageDigest.getInstance("SHA-256").digest(goal.toByteArray()).joinToString("") { "%02x".format(it) }
             val request = ambiguousSubmit?.takeIf { it.device == owner && it.digest == digest }
                 ?: IntentAttempt(owner, digest, CloudApi.newRequestId()).also { ambiguousSubmit = it }
-            val receipt = api.dispatchIntent(goal, request.id, dashboardEntry = dashboardEntry)
-            if (identity != deviceToken) return@withContext "DEVICE_NOT_ACTIVATED"
+            val receipt = identityApi(origin).dispatchIntent(goal, request.id, dashboardEntry = dashboardEntry)
             if (receipt != null) {
-                history.record(owner, receipt)
-                ambiguousSubmit = null
+                // An idempotent dispatch retry can see RUNNING while this session's first claim is in flight.
+                val awaitingClaim = receipt.status == "QUEUED" || receipt.status == "RUNNING"
+                val witnessed = stopFence.witness(receipt.taskId, origin.epoch, awaitingClaim)
+                synchronized(this@MikaCloudRuntime) {
+                    if (!matchesIdentity(origin)) return@withContext "DEVICE_NOT_ACTIVATED"
+                    history.record(owner, receipt)
+                    ambiguousSubmit = null
+                }
+                if (!witnessed) return@withContext if (stopFence.ready) "TASK_FENCED" else "E_STORAGE_UNAVAILABLE"
             }
             wake.trySend(Unit)
             app.appScope.launch(Dispatchers.IO) { refresh() }
@@ -301,7 +316,19 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     /** Also called by the service for notification/overlay cancellation, without echoing a new intent. */
     fun fenceRun(runKey: String) {
-        active?.takeIf { it.runKey == runKey }?.stopRequested = true
+        val run = active?.takeIf { it.runKey == runKey } ?: return
+        run.stopRequested = true
+        stopFence.request(run.taskId)
+    }
+
+    private fun stopStorageFailed() {
+        // Permanently fail closed for this process. Still permit cloud cancellation and reconciliation.
+        val run = active
+        run?.stopRequested = true
+        mutable.update { it.copy(stopStorageUnavailable = true) }
+        if (run != null) app.appScope.launch(Dispatchers.Main) {
+            if (active === run) runCatching { TaskService.cancel(app, run.runKey) }
+        }
     }
 
     fun isRunStopRequested(runKey: String): Boolean =
@@ -311,7 +338,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     /**
      * Latch on the caller's stack. Network, view lifetime, lost credentials and history eviction must
-     * not keep a live run eligible for more actions. This is an in-process fence, not a durable ACK.
+     * not keep a live run eligible for more actions. No device or action ACK is inferred from disk.
      */
     fun stopTask(taskId: String, expectedRunKey: String? = null): Deferred<StopReceipt> {
         val observed = active?.takeIf { it.taskId == taskId }
@@ -319,6 +346,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             return CompletableDeferred(StopReceipt.NO_MATCH)
         }
         observed?.stopRequested = true
+        if (observed != null) stopFence.request(taskId)
         val runKey: String?
         val target = synchronized(this) {
             val run = active?.takeIf { it.taskId == taskId }
@@ -396,6 +424,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     // Only called under the runtime monitor. A new epoch also fences logout/re-login of the same owner.
     private fun latchLocalStop(taskId: String): Boolean {
         val first = locallyStopped.add(taskId)
+        if (first) stopFence.request(taskId)
         if (locallyStopped.size > 64) {
             // Do not resurrect a pending admission when trimming older task fences.
             locallyStopped.firstOrNull { id ->
@@ -437,7 +466,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         api.restrictedTo { synchronized(this) { matchesIdentity(origin) } }
 
     private fun admissible(claim: PendingClaim): Boolean =
-        currentClaim(claim.owner, claim.epoch) && claim.assignment.taskId !in locallyStopped &&
+        currentClaim(claim.owner, claim.epoch) && !stopFence.blocks(claim.assignment.taskId) &&
+            claim.assignment.taskId !in locallyStopped &&
             android.os.SystemClock.elapsedRealtime() < claim.expiresAtMs
 
     @Synchronized fun hasAssignment(ticket: String?): Boolean =
@@ -456,7 +486,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     @Synchronized fun isActiveClaimCurrent(taskId: String, runKey: String? = null): Boolean {
         val run = active ?: return false
         return run.taskId == taskId && (runKey == null || run.runKey == runKey) &&
-            !run.stopRequested && taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
+            !run.stopRequested && !stopFence.blocks(taskId) && taskId !in locallyStopped && currentClaim(run.owner, run.epoch)
     }
 
     /** Every inference retry and pause transition belongs to one consumed acceptance, never its successor. */
@@ -542,7 +572,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     private fun canClaim(): Boolean {
         val current = state.value
-        if (current.debugDirect || deviceToken == null || current.device == null ||
+        if (!stopFence.ready || current.debugDirect || deviceToken == null || current.device == null ||
             current.ota?.minVersionCode?.let { it > BuildConfig.VERSION_CODE } == true) return false
         if (ScreenAccessibility.instance.value == null || FeatureFlags.get(app).quitRequested() || MikaPause.get(app).paused()) return false
         return app.getSystemService(PowerManager::class.java).isInteractive && !app.getSystemService(KeyguardManager::class.java).isDeviceLocked
@@ -575,6 +605,21 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             assignment = claimed
             claimed.workflow.validate(BuildConfig.VERSION_CODE)
             val projected = PendingClaim(origin.owner, origin.epoch, expiresAt, claimed)
+            val previouslyVisible = synchronized(this) {
+                if (!admissible(projected)) return
+                receipts.value.any { it.taskId == claimed.taskId }
+            }
+            // No runtime lock during flash I/O. Only the first sealed claim may publish a ticket;
+            // stop, expiry and account changes during the commit are checked again below.
+            if (!stopFence.sealClaim(claimed.taskId, origin.epoch, previouslyVisible)) {
+                synchronized(this) {
+                    if (matchesIdentity(origin) && stopFence.ready) {
+                        mutable.update { it.copy(fencedTaskId = claimed.taskId) }
+                    }
+                }
+                // Neither redispatch nor claim a terminal outcome. Relay's original lease can expire.
+                return
+            }
             synchronized(this) {
                 if (!admissible(projected)) return
                 check(canClaim())

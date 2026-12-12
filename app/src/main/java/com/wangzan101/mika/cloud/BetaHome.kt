@@ -128,7 +128,8 @@ internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
             }
             BetaUpdateCard(ota = state.ota, forced = forced, checking = pending,
                 onRefresh = { submit { cloud.refresh() } })
-            state.error?.let { Text(cloudError(it), color = MaterialTheme.colorScheme.error) }
+            val error = if (state.stopStorageUnavailable) "E_STORAGE_UNAVAILABLE" else state.error
+            error?.let { Text(cloudError(it), color = MaterialTheme.colorScheme.error) }
         }
     }
 }
@@ -320,6 +321,8 @@ private fun BetaCard(title: String, content: @Composable () -> Unit) {
 }
 
 internal fun cloudError(code: String): String = when (code) {
+    "E_STORAGE_UNAVAILABLE" -> "本机停止记录不可用，已阻止继续执行。请先核对云端回执和实际操作，不要重复提交。"
+    "TASK_FENCED" -> "这项任务不能再次执行，请先核对原任务回执和实际结果。"
     "TEACHING_IN_PROGRESS" -> "当前正在教学，未提交新任务。"
     "MIKA_PAUSED" -> "Mika 已暂停，未提交新任务。"
     "NO_CLOUD_WORKFLOW", "GOAL_SCOPE_UNSUPPORTED" -> "当前不能安全执行这项需求，请具体说明要查询的应用和内容。"
