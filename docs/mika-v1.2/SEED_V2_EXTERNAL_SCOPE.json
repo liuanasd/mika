@@ -1,0 +1,94 @@
+{
+  "scope": "external_evaluation_only",
+  "version": "mika.seed.v2.external_scope.1",
+  "bindings": [
+    {
+      "repository": "google-research/android_world",
+      "commit": "55ddaf5edc6f6c25673aed343907d5b9dca66f84",
+      "files": [
+        {
+          "path": "android_world/registry.py",
+          "bytes": 8695,
+          "sha256": "47380849f428b231747365ac8ba50a83212cdc34180ab6376ff49e90b93af12b",
+          "count": 91
+        },
+        {
+          "path": "android_world/task_evals/information_retrieval/proto/tasks.textproto",
+          "bytes": 117592,
+          "sha256": "953ccec9987c4bd3a23178f13c77b28f315ce66f3dd57cbdbdaa1497a83403d0",
+          "count": 25
+        }
+      ],
+      "status": "NOT_RUN",
+      "unique_entries": 116,
+      "planned_rounds": 3,
+      "planned_slots": 348
+    },
+    {
+      "repository": "THUDM/Android-Lab",
+      "commit": "4bfe108cf3883b710e8e5c6fba288161c830e504",
+      "files": [
+        {
+          "path": "evaluation/config/bluecoins.yaml",
+          "bytes": 2869,
+          "sha256": "84b18500022010637c30fa9e149a00731a983ab686f5316c8fa87bb7ba96ac6a",
+          "count": 15
+        },
+        {
+          "path": "evaluation/config/calendar.yaml",
+          "bytes": 2418,
+          "sha256": "020c413b1edea7fe64134fac2b36d1ebcd76a2b4ebb76481984ac938c573d65e",
+          "count": 14
+        },
+        {
+          "path": "evaluation/config/cantook.yaml",
+          "bytes": 1828,
+          "sha256": "09351aaf8bc06463b7ae37fae3c920968477a683720a9a12a5557f0daf699ed5",
+          "count": 12
+        },
+        {
+          "path": "evaluation/config/clock.yaml",
+          "bytes": 4511,
+          "sha256": "9804301156f1912557eee968294a967b454128fbdaf317305bd4b46a17f6a013",
+          "count": 27
+        },
+        {
+          "path": "evaluation/config/contacts.yaml",
+          "bytes": 3027,
+          "sha256": "72fc035870a33aee5ca600f25e74d68fb0217ef8846102f53f900b4b66348387",
+          "count": 15
+        },
+        {
+          "path": "evaluation/config/map.yaml",
+          "bytes": 2796,
+          "sha256": "93da014237237cc14a0657167df3baff4e37a0e4150b331102b2fb6a6d700cac",
+          "count": 15
+        },
+        {
+          "path": "evaluation/config/pimusic.yaml",
+          "bytes": 2003,
+          "sha256": "eeaf5536aff48e505aa4dda64521f5bc14d529469550a0383538e59eac6f39c5",
+          "count": 12
+        },
+        {
+          "path": "evaluation/config/setting.yaml",
+          "bytes": 4239,
+          "sha256": "5d56153a8244062a6605bc7dc150c21c3570e1a768a222a2d12a14eda30262d9",
+          "count": 23
+        },
+        {
+          "path": "evaluation/config/zoom.yaml",
+          "bytes": 974,
+          "sha256": "d0f031f6a6cb4a9cf64900fcd20d2b86d7c7d1aa320a5586f9fbee1519b95c0c",
+          "count": 5
+        }
+      ],
+      "status": "NOT_RUN",
+      "unique_entries": 138,
+      "planned_rounds": 3,
+      "planned_slots": 414
+    }
+  ],
+  "planned_slots": 762,
+  "executed_in_this_audit": 0
+}
