@@ -289,10 +289,15 @@ internal class V2PlanScreen(
             foreground = child, nodeCount = entries.size), live)
     }
 
-    suspend fun stable(launched: String? = null): PlanFrame = withContext(Dispatchers.IO) {
+    /** Require two matching observations. A stable pre-change frame immediately following
+     * ACTION_CLICK / ACTION_SET_TEXT is not necessarily the final, asynchronous post-state. */
+    suspend fun stable(
+        launched: String? = null,
+        ready: (PlanFrame) -> Boolean = { true },
+    ): PlanFrame = withContext(Dispatchers.IO) {
         var previous: PlanFrame? = null
         // Re-observe a slow launch, never re-issue it. An unexpected package is not read.
-        val rounds = if (launched == null) 15 else 42
+        val rounds = if (launched == null) 22 else 42
         var last: PlanHalt? = null
         repeat(rounds) { attempt ->
             currentCoroutineContext().ensureActive()
@@ -300,7 +305,8 @@ internal class V2PlanScreen(
                 // If Android silently declined the launch, the last observations must describe
                 // the actual previous app rather than fabricate a successful transition.
                 val frame = inspect(launched.takeIf { attempt < rounds - 4 }).frame
-                if (previous?.same(frame) == true) return@withContext frame
+                if (previous?.same(frame) == true && (ready(frame) || attempt == rounds - 1))
+                    return@withContext frame
                 previous = frame
                 last = null
             } catch (e: PlanHalt) {
@@ -315,7 +321,8 @@ internal class V2PlanScreen(
     }
 
     /** Bind again just before the only native handoff. No arbitrary gesture, shell, clipboard, URI or IME fallback. */
-    suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long, issue: () -> Unit) =
+    suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
+                    reserve: () -> Unit, handoff: () -> Unit) =
         withContext(Dispatchers.IO) {
             val intent = if (proposal.type == "open_app") {
                 val dest = targets.singleOrNull { it.pkg == proposal.packageName }
@@ -352,17 +359,20 @@ internal class V2PlanScreen(
                     checkLease()
                     planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                         SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "启动时页面已变化。")
-                    issue()
+                    handoff()
                     // On Android 16, prefer the actual app activity when it is still visible.
                     if (!app.foreground.launchFromVisibleActivity(intent)) service.startActivity(intent)
                     true
                 }
             }
-            issue()
+            // Persist the effect marker first, but do not report Android execution until
+            // the final post-commit window/STOP check has succeeded.
+            reserve()
             currentCoroutineContext().ensureActive()
             checkLease()
             planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
+            handoff()
             when {
                 action != null -> requireNotNull(node).performAction(action, input)
                 proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)

@@ -90,6 +90,14 @@ internal class PlanJournal(app: MikaApp) {
         check(prefs.edit().putString(name, task).commit() && prefs.getString(name, null) == task)
     }
 
+    /** Only the exact reservation made in this invocation, before entering Android.
+     * Never remove another task's marker or a marker whose native result is uncertain. */
+    @Synchronized fun unreserve(scope: String, task: String, key: String) {
+        val name = prefix(scope) + key
+        check(prefs.getString(name, null) == task)
+        check(prefs.edit().remove(name).commit())
+    }
+
     @Synchronized fun settle(scope: String, task: String) {
         val entries = prefs.all.filter { it.key.startsWith(prefix(scope)) && it.value == task }
         if (entries.isEmpty()) return
@@ -130,6 +138,8 @@ internal class V2PlanEngine(
     private var touched = false
     private var issued = false
     private var step = 0
+    private var stage = "INITIAL_OBSERVATION"
+    private var tool = "none"
     var attempted = false
         private set
 
@@ -171,6 +181,8 @@ internal class V2PlanEngine(
                 step = index
                 progress(if (proof.isBlank()) "云端正在规划第 " + index.coerceAtMost(30) + " 步" else "正在核对最终回执")
                 attempted = true
+                stage = "PLAN"
+                tool = "none"
                 val round = recovery.plan(live, taskId, index, frame, screen, expires, mayRefresh = {
                     running() && !issued && !touched && proof.isEmpty()
                 }) { observation, resumeOf ->
@@ -200,13 +212,16 @@ internal class V2PlanEngine(
                     }
                 }
                 check(index <= 30 && proof.isEmpty() && received - started in 0..70_000L)
+                stage = "ACTION_DECODE"
                 val action = PlanProposal(response, taskId, frame, index)
+                tool = action.type
                 require(used.add(action.id))
                 consent = consent.accepted(response)
                 val deadline = minOf(received + 60_000L, expires)
                 val target = frame.items.firstOrNull { it.ref == action.targetRef }
                 try {
                     noChange = ""
+                    stage = "GUARD"
                     frame = apply(live, frame, action, deadline)
                     pendingReceipt = PlanReceipt(action.id, when {
                         proof.isNotBlank() -> "VERIFIED"
@@ -219,17 +234,11 @@ internal class V2PlanEngine(
                         issued && touched -> "UNKNOWN"
                         else -> e.verdict
                     }
-                    val code = when (e.reason) {
-                        "USER_PROHIBITION" -> "EXPLICIT_FORBID"
-                        "FINANCIAL_ACTION" -> "FINANCIAL_BLOCK"
-                        "PROTECTED_TARGET" -> "SENSITIVE_ACTION"
-                        "DUPLICATE_EFFECT", "INPUT_UNKNOWN", "RESULT_UNKNOWN" -> "UNVERIFIED_EFFECT"
-                        "PROTECTED_SCREEN", "STOP_PRIVATE_SURFACE" -> "SENSITIVE_PAGE"
-                        "STALE_FRAME", "SCREEN_CHANGED" -> "PAGE_CHANGED"
-                        "APP_OUTSIDE_GOAL", "APP_CHANGED" -> "SCOPE_CHANGED"
-                        else -> "DEVICE_GUARD"
-                    }
-                    val r = PlanReceipt(action.id, verdict, code, target?.resource.orEmpty())
+                    // PlanHalt.reason is a local constant, never a provider response or node text.
+                    Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool stage=$stage" +
+                        " result=$verdict reason=${e.reason} unresolved=$issued")
+                    val r = PlanReceipt(action.id, verdict, e.reason, target?.resource.orEmpty())
+                    stage = "REPORT_TERMINAL"
                     val result = live.planV2(body(null, index + 1, r))
                     val state = planState(result, taskId, index + 1)
                     return status(if (state == "UNKNOWN" && !touched) "FAILED" else state, e.userMessage)
@@ -239,6 +248,13 @@ internal class V2PlanEngine(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val reason = when (e) {
+                is CloudHttpError -> "http=${e.status} relay_code=" +
+                    (e.code.takeIf { Regex("[A-Z][A-Z0-9_]{1,63}").matches(it) } ?: "REDACTED")
+                is PlanHalt -> "reason=${e.reason}"
+                else -> "error_type=${e.javaClass.simpleName}"
+            }
+            Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool stage=$stage $reason unresolved=$issued")
             // Only reconcile the terminal state. Never resend any native operation.
             val result = withContext(NonCancellable) {
                 withTimeoutOrNull(4_000) {
@@ -280,6 +296,7 @@ internal class V2PlanEngine(
             throw PlanHalt("NO_PATH", why, "FAILED")
         }
         if (a.type == "finish") {
+            stage = "FINAL_EVIDENCE"
             progress("正在独立复读结果")
             val item = frame.target(a.targetRef)
             val second = screen.stable()
@@ -296,6 +313,7 @@ internal class V2PlanEngine(
             return second
         }
         if (a.type == "wait" || a.type == "observe") {
+            stage = "OBSERVE"
             progress("正在重新观察当前页面")
             delay(if (a.type == "wait") 850L else 220L)
             return screen.stable()
@@ -339,6 +357,7 @@ internal class V2PlanEngine(
             else -> "正在返回上一页"
         })
         requireCurrent()
+        stage = "PREFLIGHT"
         val receipt = live.planStatusV2(taskId, a.id)
         planRequire(planState(receipt, taskId, step) == "RUNNING", "STALE_TASK", "任务已停止，未执行旧步骤。")
         currentCoroutineContext().ensureActive()
@@ -346,35 +365,85 @@ internal class V2PlanEngine(
         var launchFailure = "none"
         var after: PlanFrame? = null
         var handed = false
+        var reserved = false
+        var ack: Boolean? = null
+        var outcome = "INTERRUPTED"
+        fun matchesField(view: PlanFrame, item: PlanControl): Boolean {
+            if (view.pkg != frame.pkg) return false
+            val candidates = view.items.filter { it.editable && it.resource == item.resource && it.text == a.text }
+            return candidates.any { it.path == item.path } || candidates.size == 1 &&
+                frame.items.count { it.editable && it.resource == item.resource } == 1
+        }
+        fun matchesToggle(view: PlanFrame, item: PlanControl): Boolean {
+            val before = item.checked ?: return false
+            if (view.pkg != frame.pkg) return false
+            val matches = view.items.filter { it.resource == item.resource && it.role == item.role && it.checked == !before }
+            return matches.any { it.path == item.path && (it.text == item.text || item.text.isBlank()) } ||
+                item.text.isNotBlank() && matches.count { it.text == item.text } == 1 &&
+                frame.items.count { it.resource == item.resource && it.role == item.role && it.text == item.text } == 1
+        }
         try {
+            stage = "BEFORE_HANDOFF"
             val acknowledged = try {
-                screen.act(frame, a, deadline) {
+                screen.act(frame, a, deadline, reserve = {
                     requireCurrent()
                     if (effectKey != null) {
                         planRequire(effects.add(effectKey), "DUPLICATE_EFFECT", "这项操作已执行，未重复提交。")
                         journal.reserve(scope, taskId, effectKey)
-                        requireCurrent()
+                        reserved = true
+                    }
+                }, handoff = {
+                    requireCurrent()
+                    if (effectKey != null) {
                         issued = true
                         touched = true
                     }
                     handed = true
-                }
+                    stage = "ANDROID_CALL"
+                })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PlanHalt) {
                 if (launching) launchFailure = e.reason
-                if (handed || isEffect || e.reason !in setOf("STALE_FRAME", "SCREEN_CHANGED",
-                        "EXPIRED_FRAME", "WINDOW_TRANSITION", "NO_ACTION_SUPPORT")) throw e
-                noChange = "PAGE_CHANGED"
+                outcome = e.reason
+                if (handed || e.reason !in setOf("STALE_FRAME", "SCREEN_CHANGED", "EXPIRED_FRAME",
+                        "WINDOW_TRANSITION", "WINDOW_UNCERTAIN", "NO_WINDOW", "NO_PACKAGE",
+                        "NO_SAFE_SURFACE", "NO_ACTION_SUPPORT")) throw e
+                // A consumed preflight is NOT a native call. Ask for a new decision using a
+                // fresh frame; the stale action id is spent and may never be executed.
+                noChange = if (a.type == "tap" || a.type == "input_text") "NOT_ISSUED" else "PAGE_CHANGED"
+                stage = "REFRESH_UNISSUED"
                 return screen.stable().also { after = it }
             } catch (e: Exception) {
                 if (!launching || !handed) throw e
                 launchFailure = e.javaClass.simpleName
                 false
+            } finally {
+                if (!handed && reserved && effectKey != null) {
+                    journal.unreserve(scope, taskId, effectKey)
+                    effects.remove(effectKey)
+                }
             }
-            delay(if (launching) 600L else 380L)
-            val observed = screen.stable(a.packageName.takeIf { launching && acknowledged })
+            ack = acknowledged
+            stage = "POST_OBSERVATION"
+            // Allow the IME and asynchronous result list to settle. Only observe, never
+            // attempt another click or text operation while awaiting post-state evidence.
+            delay(when {
+                a.type == "input_text" && target?.search == true -> 850L
+                launching -> 600L
+                else -> 380L
+            })
+            val observed = screen.stable(a.packageName.takeIf { launching && acknowledged }) { candidate ->
+                when {
+                    !acknowledged || target == null -> true
+                    a.type == "input_text" -> matchesField(candidate, target)
+                    target.checked != null && a.type == "tap" -> matchesToggle(candidate, target)
+                    isEffect -> !candidate.same(frame)
+                    else -> true
+                }
+            }
             after = observed
+            stage = "POST_EVIDENCE"
             if (launching) {
                 if (observed.pkg == frame.pkg) {
                     noChange = if (acknowledged) "LAUNCH_TIMEOUT" else "LAUNCH_DENIED"
@@ -382,42 +451,45 @@ internal class V2PlanEngine(
                 } else {
                     landed = observed.pkg != app.packageName
                 }
+            } else if (a.type == "input_text") {
+                planRequire(acknowledged, "NATIVE_NOT_ACKNOWLEDGED", "系统未确认输入，未重复操作。")
+                planRequire(matchesField(observed, requireNotNull(target)), "INPUT_UNKNOWN",
+                    "未能核实编辑后的内容，未重复填写。")
             } else if (!isEffect && (!acknowledged || observed.same(frame))) {
                 noChange = "NO_EFFECT"
             }
             if (isEffect) {
                 val item = requireNotNull(target)
-                planRequire(acknowledged, "RESULT_UNKNOWN", "系统未确认本次修改，未重复执行。")
+                planRequire(acknowledged, "NATIVE_NOT_ACKNOWLEDGED", "系统未确认本次修改，未重复执行。")
+                lastWriteSurface = witnessed(frame)
                 if (a.type == "input_text") {
-                    planRequire(observed.pkg == frame.pkg && observed.items.any { field ->
-                        field.editable && field.text == a.text && field.resource == item.resource &&
-                            (field.path == item.path || observed.items.count { it.editable &&
-                                it.resource == item.resource && it.text == a.text } == 1)
-                    }, "INPUT_UNKNOWN", "未能核实编辑后的内容，未重复填写。")
-                    // An editor echo cannot prove a submit. Await a later commit or an
-                    // independent non-editable result in the target page.
-                    lastWriteSurface = witnessed(frame)
                     changedEffect = observed.items.any { !it.editable && it.text == a.text &&
                         evidence(it) !in lastWriteSurface.orEmpty() }
                 } else {
-                    val toggle = item.checked
-                    val changed = if (toggle == null) !observed.same(frame) else
-                        observed.pkg == frame.pkg && observed.items.any {
-                            it.resource == item.resource && it.checked == !toggle &&
-                                (it.text == item.text && it.text.isNotBlank() || it.path == item.path)
-                        }
-                    planRequire(changed, "RESULT_UNKNOWN", "本次操作后未观察到预期变化，未重复操作。")
-                    lastWriteSurface = witnessed(frame)
+                    if (item.checked == null)
+                        planRequire(!observed.same(frame), "EFFECT_NOT_OBSERVED", "未看到本次修改的结果，未重复操作。")
+                    else
+                        planRequire(matchesToggle(observed, item), "TOGGLE_NOT_OBSERVED", "未核实开关变化，未重复操作。")
                     changedEffect = true
                 }
                 issued = false
             }
+            outcome = noChange.ifEmpty { "APPLIED" }
             return observed
         } catch (e: PlanHalt) {
+            outcome = e.reason
             if (launching && launchFailure == "none") launchFailure = e.reason
             throw e
         } finally {
-            if (launching) {
+            if (!launching) {
+                val checkedAfter = after?.items?.singleOrNull {
+                    target != null && it.resource == target.resource && it.role == target.role && it.path == target.path
+                }?.checked
+                Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool stage=$stage handed=$handed" +
+                    " ack=$ack reason=$outcome receipt=${noChange.ifEmpty { outcome }}" +
+                    " role=${target?.role} checked_before=${target?.checked} checked_after=$checkedAfter before_nodes=${frame.nodeCount}" +
+                    " after_nodes=${after?.nodeCount ?: -1} after_controls=${after?.items?.size ?: -1}")
+            } else {
                 val end = after
                 // Never include the goal, labels, control text, Intent contents or exception messages.
                 Log.i("MikaPlanV2", "task_id=$taskId step=$step action=open_app target=${a.packageName}" +
