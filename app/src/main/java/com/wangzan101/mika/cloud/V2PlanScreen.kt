@@ -28,7 +28,7 @@ import java.security.MessageDigest
 internal data class PlanControl(
     val ref: String, val resource: String, val text: String, val role: String,
     val clickable: Boolean, val editable: Boolean, val scrollable: Boolean,
-    val hint: String, val checked: Boolean?, val search: Boolean, val path: String,
+    val hint: String, val checked: Boolean?, val selected: Boolean?, val search: Boolean, val path: String,
     val protectedParent: Boolean, val actionLabel: String,
 ) {
     fun projected() = buildJsonObject {
@@ -37,6 +37,7 @@ internal data class PlanControl(
         put("text", text)
         if (editable && hint.isNotBlank()) put("hint", hint)
         checked?.let { put("checked", it) }
+        selected?.let { put("selected", it) }
         put("role", role)
         put("clickable", clickable)
         put("editable", editable)
@@ -271,7 +272,9 @@ internal class V2PlanScreen(
                 node.contentDescription?.take(160), n.contentDescription?.take(160),
                 click?.labels?.joinToString(" ")).filterNotNull().joinToString(" ")
             val control = PlanControl(ref, resource, name, cls, clickable, editable, scrollable,
-                hint, toggle?.node?.isChecked, searchField.containsMatchIn("$resource $name $hint"), row.path,
+                hint, toggle?.node?.isChecked ?: n.isSelected.takeIf { cls == "RadioButton" || cls == "ToggleButton" },
+                n.isSelected.takeIf { toggle != null || n.isSelected || cls == "RadioButton" },
+                searchField.containsMatchIn("$resource $name $hint"), row.path,
                 click?.dangerous == true, actionLabel)
             val cost = control.projected().toString().toByteArray().size + 1
             if (budget + cost > 33_000) continue
@@ -293,6 +296,7 @@ internal class V2PlanScreen(
      * ACTION_CLICK / ACTION_SET_TEXT is not necessarily the final, asynchronous post-state. */
     suspend fun stable(
         launched: String? = null,
+        repeatFrame: Boolean = true,
         ready: (PlanFrame) -> Boolean = { true },
     ): PlanFrame = withContext(Dispatchers.IO) {
         var previous: PlanFrame? = null
@@ -305,7 +309,7 @@ internal class V2PlanScreen(
                 // If Android silently declined the launch, the last observations must describe
                 // the actual previous app rather than fabricate a successful transition.
                 val frame = inspect(launched.takeIf { attempt < rounds - 4 }).frame
-                if (previous?.same(frame) == true && (ready(frame) || attempt == rounds - 1))
+                if ((!repeatFrame || previous?.same(frame) == true) && (ready(frame) || attempt == rounds - 1))
                     return@withContext frame
                 previous = frame
                 last = null

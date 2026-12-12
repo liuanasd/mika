@@ -98,6 +98,11 @@ internal class PlanJournal(app: MikaApp) {
         check(prefs.edit().remove(name).commit())
     }
 
+    // Clear only the known legacy auto-rotate reservation on the Dev installation.
+    @Synchronized fun removeLegacyRotation(scope: String) {
+        settle(scope, "task_e4cc3634136942c0b08331fcf2ebed9e")
+    }
+
     @Synchronized fun settle(scope: String, task: String) {
         val entries = prefs.all.filter { it.key.startsWith(prefix(scope)) && it.value == task }
         if (entries.isEmpty()) return
@@ -170,6 +175,7 @@ internal class V2PlanEngine(
     }
 
     suspend fun execute(): PlanStatus {
+        if (app.packageName.endsWith(".dev")) journal.removeLegacyRotation(scope)
         progress("正在核对本机状态")
         val live = client.restrictedTo(::running)
         try {
@@ -341,10 +347,12 @@ internal class V2PlanEngine(
             }
             else -> throw PlanHalt("UNSUPPORTED", "不支持该操作。", "REJECTED")
         }
-        val effectKey = if (isEffect) {
+        val reversibleToggle = a.type == "tap" && target != null && (
+            target.role in setOf("Switch", "SwitchCompat", "ToggleButton", "RadioButton") ||
+                frame.pkg == "com.android.settings" && target.checked != null)
+        val effectKey = if (isEffect && !reversibleToggle) {
             val item = requireNotNull(target)
-            // Store only a digest. Include the field locator for repeated values in different
-            // form inputs and the intended post-state for reversible switches.
+            // Store only a digest. Include the field locator for repeated values in different inputs.
             val parts = listOf(PlanApplications.folded(goal), frame.pkg, a.type, item.resource,
                 item.role, if (item.editable) item.path else item.text, item.checked, a.text)
             planHash(parts.joinToString("") { it.toString().let { part -> "${part.length}:$part" } }.toByteArray())
@@ -373,14 +381,6 @@ internal class V2PlanEngine(
             val candidates = view.items.filter { it.editable && it.resource == item.resource && it.text == a.text }
             return candidates.any { it.path == item.path } || candidates.size == 1 &&
                 frame.items.count { it.editable && it.resource == item.resource } == 1
-        }
-        fun matchesToggle(view: PlanFrame, item: PlanControl): Boolean {
-            val before = item.checked ?: return false
-            if (view.pkg != frame.pkg) return false
-            val matches = view.items.filter { it.resource == item.resource && it.role == item.role && it.checked == !before }
-            return matches.any { it.path == item.path && (it.text == item.text || item.text.isBlank()) } ||
-                item.text.isNotBlank() && matches.count { it.text == item.text } == 1 &&
-                frame.items.count { it.resource == item.resource && it.role == item.role && it.text == item.text } == 1
         }
         try {
             stage = "BEFORE_HANDOFF"
@@ -430,14 +430,18 @@ internal class V2PlanEngine(
             // attempt another click or text operation while awaiting post-state evidence.
             delay(when {
                 a.type == "input_text" && target?.search == true -> 850L
+                reversibleToggle -> 1_000L
                 launching -> 600L
                 else -> 380L
             })
-            val observed = screen.stable(a.packageName.takeIf { launching && acknowledged }) { candidate ->
+            val observed = screen.stable(
+                launched = a.packageName.takeIf { launching && acknowledged },
+                repeatFrame = !reversibleToggle,
+            ) { candidate ->
                 when {
                     !acknowledged || target == null -> true
                     a.type == "input_text" -> matchesField(candidate, target)
-                    target.checked != null && a.type == "tap" -> matchesToggle(candidate, target)
+                    reversibleToggle -> true
                     isEffect -> !candidate.same(frame)
                     else -> true
                 }
@@ -458,18 +462,20 @@ internal class V2PlanEngine(
             } else if (!isEffect && (!acknowledged || observed.same(frame))) {
                 noChange = "NO_EFFECT"
             }
-            if (isEffect) {
-                val item = requireNotNull(target)
+            if (reversibleToggle) {
+                // Ship the fresh frame whether the state changed or not. Relay chooses the next step.
+                if (acknowledged) touched = true
+                lastWriteSurface = witnessed(frame)
+                changedEffect = !observed.same(frame)
+                if (!acknowledged || !changedEffect) noChange = "NO_EFFECT"
+            } else if (isEffect) {
                 planRequire(acknowledged, "NATIVE_NOT_ACKNOWLEDGED", "系统未确认本次修改，未重复执行。")
                 lastWriteSurface = witnessed(frame)
                 if (a.type == "input_text") {
                     changedEffect = observed.items.any { !it.editable && it.text == a.text &&
                         evidence(it) !in lastWriteSurface.orEmpty() }
                 } else {
-                    if (item.checked == null)
-                        planRequire(!observed.same(frame), "EFFECT_NOT_OBSERVED", "未看到本次修改的结果，未重复操作。")
-                    else
-                        planRequire(matchesToggle(observed, item), "TOGGLE_NOT_OBSERVED", "未核实开关变化，未重复操作。")
+                    planRequire(!observed.same(frame), "EFFECT_NOT_OBSERVED", "未观察到本次修改的结果，未重复提交。")
                     changedEffect = true
                 }
                 issued = false
