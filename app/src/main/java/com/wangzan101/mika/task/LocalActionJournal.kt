@@ -1,6 +1,7 @@
 package com.wangzan101.mika.task
 
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import com.wangzan101.mika.core.controlcontract.ControlContract
 import com.wangzan101.mika.core.controlcontract.ControlContract.Action
@@ -50,8 +51,8 @@ internal class LocalActionJournal private constructor(
             }
 
             internal fun stored(id: String, binding: String): Key {
-                val uuid = UUID.fromString(id)
-                check(uuid.toString() == id && uuid.version() == 4 && uuid.variant() == 2)
+                // Never repeat malformed stored values in exception messages.
+                check(ACTION_ID.matches(id))
                 check(HEX.matches(binding))
                 return Key(id, binding)
             }
@@ -154,10 +155,57 @@ internal class LocalActionJournal private constructor(
     private fun SQLiteDatabase.read(where: String, args: Array<String>?): Entry? =
         rawQuery("SELECT id,binding,state FROM actions WHERE $where LIMIT 2", args).use { c ->
             if (!c.moveToFirst()) return@use null
-            val row = Entry(Key.stored(c.getString(0), c.getString(1)), Action.valueOf(c.getString(2)))
+            val row = c.entry()
             check(!c.moveToNext())
             row
         }
+
+    private fun Cursor.entry(): Entry {
+        check(getType(0) == Cursor.FIELD_TYPE_STRING && getType(1) == Cursor.FIELD_TYPE_STRING &&
+            getType(2) == Cursor.FIELD_TYPE_STRING)
+        val storedState = getString(2)
+        val state = checkNotNull(Action.entries.firstOrNull { it.name == storedState })
+        return Entry(Key.stored(getString(0), getString(1)), state)
+    }
+
+    /**
+     * SQLite integrity_check covers file structure, not lost tombstones or a missing UNKNOWN.
+     * In this v1 file there are no deletions and exactly one revision bump per transition.
+     * Check every retained record in the same transaction as the owner/watermark. Do not
+     * repair or classify on open: only the exclusive host can fence a previous owner.
+     * This consistency check does not authenticate a snapshot or replace an external pin.
+     */
+    private fun verifyStoredHistory(minimumRevision: Long) = transaction {
+        check(scalar("SELECT count(*) FROM meta") == 1L)
+        val recorded = revision()
+        check(recorded >= minimumRevision)
+        val count = scalar("SELECT count(*) FROM actions")
+        check(count in 0L..MAX_RECORDS)
+        var seen = 0L
+        var expected = 0L
+        var unresolved = false
+        rawQuery("SELECT id,binding,state,evidence FROM actions", null).use { c ->
+            while (c.moveToNext()) {
+                val state = c.entry().state
+                if (state == Action.PREPARED || state == Action.POSSIBLY_DISPATCHED || state == Action.UNKNOWN) {
+                    check(!unresolved)
+                    unresolved = true
+                }
+                if (state == Action.VERIFIED_EFFECT || state == Action.VERIFIED_NO_EFFECT) {
+                    check(c.getType(3) == Cursor.FIELD_TYPE_STRING && HEX.matches(c.getString(3)))
+                } else check(c.isNull(3))
+                expected += when (state) {
+                    Action.PREPARED -> 1L
+                    Action.NOT_DISPATCHED, Action.POSSIBLY_DISPATCHED -> 2L
+                    Action.UNKNOWN -> 3L
+                    // v1 reconcile() always records UNKNOWN before examining evidence.
+                    Action.VERIFIED_EFFECT, Action.VERIFIED_NO_EFFECT -> 4L
+                }
+                seen++
+            }
+        }
+        check(seen == count && expected == recorded)
+    }
 
     private fun SQLiteDatabase.advance(row: Entry, next: Action, proof: Proof, evidence: String? = null) {
         check(ControlContract.canAdvanceAction(row.state, next, proof))
@@ -175,7 +223,7 @@ internal class LocalActionJournal private constructor(
     private fun SQLiteDatabase.scalar(sql: String): Long = compileStatement(sql).use { it.simpleQueryForLong() }
 
     private fun SQLiteDatabase.revision(): Long =
-        compileStatement("SELECT revision FROM meta WHERE slot=1 AND owner=?").use {
+        compileStatement("SELECT revision FROM meta WHERE slot=1 AND owner=? AND typeof(revision)='integer'").use {
             it.bindString(1, storeId.toString())
             it.simpleQueryForLong().also { value -> check(value in 0..ControlContract.MAX_COUNTER) }
         }
@@ -214,6 +262,7 @@ internal class LocalActionJournal private constructor(
 
     companion object {
         private const val MAX_RECORDS = 32_768L // Halt at capacity; no unsafe tombstone recycling.
+        private val ACTION_ID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
         private val HEX = Regex("[0-9a-f]{64}")
 
         /** Only for a verified first pairing with no prior journal. Never a fallback for open(). */
@@ -258,7 +307,7 @@ internal class LocalActionJournal private constructor(
                     version = 1
                 }
                 check(db.version == 1 && db.isDatabaseIntegrityOk())
-                check(journal.snapshot().revision >= minimumRevision)
+                journal.verifyStoredHistory(minimumRevision)
                 return journal
             } catch (failure: Throwable) {
                 journal.close()
