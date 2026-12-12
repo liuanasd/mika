@@ -43,7 +43,10 @@ internal data class PlanControl(
         put("resource_id", resource)
         put("text", text)
         if (editable && hint.isNotBlank()) put("hint", hint)
-        checked?.let { put("checked", it) }
+        checked?.let {
+            put("checked", it)
+            put("row_ref", path)
+        }
         put("role", role)
         put("clickable", clickable)
         put("editable", editable)
@@ -116,17 +119,35 @@ internal class V2PlanScreen(
     private fun window(): AccessibilityWindowInfo {
         checkLease()
         val windows = service.windowsOn(Display.DEFAULT_DISPLAY)
-        // An old app window below a newly focused dialog may still be active during
-        // animations. Only an intersecting foreground window can own this input.
-        val applications = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-        val win = applications.filter { it.isFocused }.maxByOrNull { it.layer }
-            ?: applications.singleOrNull { it.isActive }
+        val dm = service.resources.displayMetrics
+        val display = Rect(0, 0, dm.widthPixels, dm.heightPixels)
+        fun onDisplay(win: AccessibilityWindowInfo): Rect? =
+            Rect().also(win::getBoundsInScreen).takeIf { it.intersect(display) }
+        val applications = windows.filter {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && onDisplay(it) != null
+        }
+        val active = applications.filter { it.isFocused || it.isActive }
+        val anchor = active.filter { it.isFocused }.maxByOrNull { it.layer }
+            ?: active.maxByOrNull { it.layer }
             ?: throw PlanHalt("WINDOW_UNCERTAIN", "无法确认当前应用窗口。")
-        planRequire(windows.none { other -> other.id != win.id &&
-            other.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD && other.layer >= win.layer &&
-            (other.isFocused || other.isActive && other.layer >= win.layer ||
-                other.type == AccessibilityWindowInfo.TYPE_APPLICATION && other.layer > win.layer) },
-            "WINDOW_TRANSITION", "应用窗口正在切换。")
+        val anchorBounds = requireNotNull(onDisplay(anchor))
+        val owner = anchor.root?.packageName?.toString()
+            ?: throw PlanHalt("NO_WINDOW", "当前应用窗口尚未准备好。")
+        // After a modal is presented, OEMs can report keyboard focus on the previous
+        // activity. Prefer the overlapping top window of that same app; never merge trees.
+        val win = applications.asSequence()
+            .filter { it.layer >= anchor.layer &&
+                onDisplay(it)?.let { b -> Rect.intersects(anchorBounds, b) } == true &&
+                it.root?.let { n -> n.windowId == it.id && n.packageName?.toString() == owner } == true }
+            .maxByOrNull { it.layer } ?: anchor
+        val newBounds = requireNotNull(onDisplay(win))
+        planRequire(windows.none { other ->
+            other.id != win.id && other.layer >= win.layer &&
+                other.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                onDisplay(other)?.let { Rect.intersects(newBounds, it) } == true &&
+                (other.isFocused || other.isActive ||
+                    other.type == AccessibilityWindowInfo.TYPE_APPLICATION && other.layer > win.layer)
+        }, "WINDOW_TRANSITION", "应用窗口正在切换。")
         return win
     }
 

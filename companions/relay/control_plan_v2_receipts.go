@@ -12,6 +12,11 @@ import (
 
 func (c *controlPlane) planV2Proof(in *planV2Input, n planV2Node) string {
 	if n.Checked != nil {
+		// Disambiguate repeated switches without relying on the ephemeral
+		// action ref. Both issuance and a fresh observation use this MAC.
+		if n.RowRef != "" {
+			return c.planV2MAC("checked-row-readback-v1", in.TaskID, in.Package, in.Version, n.RowRef, n.Resource, n.Role, n.Text, *n.Checked)
+		}
 		return c.planV2MAC("checked-readback", in.TaskID, in.Package, in.Version, n.Resource, n.Role, n.Text, *n.Checked)
 	}
 	return c.planV2MAC("readback", in.TaskID, in.Package, in.Version, n.Resource, n.Role, n.Text)

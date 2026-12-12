@@ -134,7 +134,8 @@ internal class V2PlanEngine(
     private var noChange = ""
     private var changedEffect = false
     private var lastWriteSurface: Set<List<Any?>>? = null
-    private fun evidence(item: PlanControl) = listOf(item.resource, item.role, item.text, item.checked)
+    private fun evidence(item: PlanControl) =
+        listOf(item.resource, item.role, item.text, item.checked, item.path.takeIf { item.checked != null })
     private fun witnessed(frame: PlanFrame): Set<List<Any?>> =
         frame.items.filterNot { it.editable }.mapTo(mutableSetOf(), ::evidence)
     private var pendingReceipt: PlanReceipt? = null

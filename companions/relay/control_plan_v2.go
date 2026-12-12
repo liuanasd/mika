@@ -59,6 +59,7 @@ type planV2Node struct {
 	Text       string `json:"text"`
 	Hint       string `json:"hint,omitempty"`
 	Checked    *bool  `json:"checked,omitempty"`
+	RowRef     string `json:"row_ref,omitempty"`
 	Role       string `json:"role"`
 	Clickable  bool   `json:"clickable"`
 	Editable   bool   `json:"editable"`
@@ -142,6 +143,7 @@ var (
 	planV2Frame       = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	planV2ActionID    = regexp.MustCompile(`^act_[a-f0-9]{32}$`)
 	planV2Ref         = regexp.MustCompile(`^e[0-9]{1,4}$`)
+	planV2RowRef      = regexp.MustCompile(`^r(/(0|[1-9][0-9]?|[1-3][0-9]{2}|4[0-7][0-9]))*$`)
 	planV2Role        = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,96}$`)
 	planV2ActionTypes = []string{"open_app", "tap", "scroll", "input_text", "back", "wait", "observe", "finish", "fail"}
 	// Defense in depth, not the primary firewall. The client must suppress
@@ -280,6 +282,10 @@ func (in *planV2Input) validate() string {
 			return "INVALID_PLAN_CONTROL"
 		}
 		refs[n.Ref] = true
+		// Evidence-only child path, not an action selector or model input.
+		if n.RowRef != "" && (n.Checked == nil || len(n.RowRef) >= 128 || !planV2RowRef.MatchString(n.RowRef)) {
+			return "INVALID_PLAN_CONTROL"
+		}
 		_, resourceName, _ := strings.Cut(n.Resource, ":id/")
 		if !planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) || privateObservationAnchor.MatchString(resourceName) || planV2Protected.MatchString(n.Text+" "+n.Hint+" "+resourceName) {
 			continue
