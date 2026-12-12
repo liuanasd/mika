@@ -11,6 +11,7 @@ import com.wangzan101.mika.core.model.ModelGroup
 import com.wangzan101.mika.core.model.ModelNeed
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
+import com.wangzan101.mika.core.model.RequestToolOffers
 import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.StreamingChatModel
 import com.wangzan101.mika.core.model.ToolSpec
@@ -329,11 +330,13 @@ class GroupPool(
         throw last ?: ModelError.GroupUnavailable(groupName)
     }
 
-    private fun needOf(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelNeed {
+    private suspend fun needOf(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelNeed {
         val images = messages.sumOf { m -> m.parts.count { it is Part.Image } }
-        val overhead = TokenEstimate.of(system) + tools.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
+        val offers = RequestToolOffers.bound(kotlin.coroutines.coroutineContext, tools)
+        val toolBudget = offers?.reservedToolTokens ?: tools.sumOf { TokenEstimate.of(it.name + it.description + it.parametersJsonSchema) }
+        val overhead = TokenEstimate.of(system) + toolBudget
         return ModelNeed(
-            toolCalls = tools.isNotEmpty(), vision = images > 0, images = images,
+            toolCalls = offers != null || tools.isNotEmpty(), vision = images > 0, images = images,
             estimatedTokens = TokenEstimate.of(messages) + overhead,
         )
     }

@@ -4,6 +4,7 @@ import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.ModelRole
+import com.wangzan101.mika.core.model.RequestToolOffers
 import com.wangzan101.mika.core.model.StreamingChatModel
 import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.model.Usage
@@ -82,13 +83,22 @@ private open class MeteredModel(
         tally?.checkBudget()
         beforeCall(source)
         val step = context[ConversationMeter.MainRequest]?.step
-        if (step != null && conversation != null) {
-            runCatching { conversation.request(RequestComposition.estimate(name, step, capabilities.contextTokens, system, tools, messages)) }
+        val offers = RequestToolOffers.bound(context, tools)
+        fun estimate(selected: List<ToolSpec>) {
+            if (step != null && conversation != null) {
+                runCatching { conversation.request(RequestComposition.estimate(name, step, capabilities.contextTokens, system, selected, messages)) }
+            }
         }
+        if (offers == null) estimate(tools)
         val attempts = ModelHttpAttempts { started -> beforeRetry(source, started) }
         val startedAt = tally?.deepSeekCost?.let { Instant.now() }
         val reply = try {
-            withContext(attempts) { call() }
+            try {
+                withContext(attempts) { call() }
+            } finally {
+                // Account for the last actual selection; never rebuild it for metering.
+                if (offers != null) estimate(offers.latest)
+            }
         } catch (e: Throwable) {
             runCatching { conversation?.record(null, attempts.started) }
             note(null, tally, attempts.started, startedAt)

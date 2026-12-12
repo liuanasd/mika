@@ -111,10 +111,12 @@ class AnthropicModel(
         return thinkingType != "disabled" && opaque !in staleThinking && SignedThinking.block(p, endpoint) != null
     }
 
-    private suspend fun request(system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean): Request {
+    private suspend fun request(system: String, messages: List<Message>, candidates: List<ToolSpec>, stream: Boolean): Request {
         val systemText = (listOf(system) + messages.filter { it.role == Role.System }
             .map { m -> m.parts.filterIsInstance<Part.Text>().joinToString("\n") { it.text } })
             .filter { it.isNotEmpty() }.joinToString("\n\n")
+        val offers = RequestToolOffers.forPayload(candidates)
+        val tools = offers.specs
         val payload = buildJsonObject {
             put("model", model)
             put("max_tokens", maxTokens)
@@ -144,7 +146,7 @@ class AnthropicModel(
             .withHeaders(headers)
             .headerOrReject("x-api-key", apiKey)
             .header("anthropic-version", "2023-06-01")
-            .postInference(InferenceProtocol.Anthropic, payload)
+            .postInference(InferenceProtocol.Anthropic, payload, offers)
             .build()
     }
 

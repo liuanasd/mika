@@ -78,10 +78,12 @@ class GeminiModel(
         return stream.finish()
     }
 
-    private suspend fun request(system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean, key: String = resolveKey()): Request {
+    private suspend fun request(system: String, messages: List<Message>, candidates: List<ToolSpec>, stream: Boolean, key: String = resolveKey()): Request {
         val systemText = (listOf(system) + messages.filter { it.role == Role.System }
             .map { m -> m.parts.filterIsInstance<Part.Text>().joinToString("\n") { it.text } })
             .filter { it.isNotBlank() }.joinToString("\n\n")
+        val offers = RequestToolOffers.forPayload(candidates)
+        val tools = offers.specs
         val payload = buildJsonObject {
             if (systemText.isNotBlank()) putJsonObject("systemInstruction") {
                 putJsonArray("parts") { add(buildJsonObject { put("text", systemText) }) }
@@ -109,7 +111,7 @@ class GeminiModel(
         return Request.Builder().url(if (stream) streamEndpoint else endpoint)
             .withHeaders(headers)
             .headerOrReject("x-goog-api-key", key)
-            .postInference(InferenceProtocol.Gemini, payload)
+            .postInference(InferenceProtocol.Gemini, payload, offers)
             .build()
     }
 

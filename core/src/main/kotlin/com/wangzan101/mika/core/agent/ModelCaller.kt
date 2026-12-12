@@ -11,6 +11,7 @@ import com.wangzan101.mika.core.model.ModelError
 import com.wangzan101.mika.core.model.ModelNeed
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
+import com.wangzan101.mika.core.model.RequestToolOffers
 import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.StreamingChatModel
@@ -423,6 +424,8 @@ internal class ModelCaller(
         var truncationRetried = false
         var truncationHint: ModelCallHint? = null
         var truncationPrompt: Message? = null
+        // A retry can change health, never membership, permission or raw slot.
+        val liveProbe = if (specs.any(tools::isLiveOffer)) tools.liveOfferProbe(specs) else null
         while (true) {
             val useCompactPrompt = flags.leanContext
             val effectivePrompt = effectivePromptOf(systemPrompt, useCompactPrompt)
@@ -491,20 +494,27 @@ internal class ModelCaller(
                     ): ModelReply {
                     val prompt = promptTransform?.invoke(effectivePrompt) ?: effectivePrompt
                     measuredStep?.request(callMessages)
-                    // Re-evaluate the same raw slots for every actual send,
-                    // including retries. Compaction copies specs, so gate first.
-                    val live = tools.retainLiveOffers(specs)
-                    val offered = if (live.size == specs.size) budgetSpecs else effectiveSpecsOf(live, useCompactPrompt)
-                    // Usage anchors must count what was offered, not the larger
-                    // reservation, or a recovery on the next turn is undercounted.
-                    sentOverhead = if (offered === budgetSpecs) overhead else overheadFor(offered)
-                    val result = if (onText == null) using.complete(prompt, callMessages, offered)
-                    else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, offered, onText)
-                    else using.complete(prompt, callMessages, offered).also { result ->
-                        result.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }
-                            .takeIf(String::isNotEmpty)?.let { t -> outerThinking?.invoke(t) }
-                        result.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
-                            .takeIf(String::isNotEmpty)?.let(onText)
+                    suspend fun callAdapter(offered: List<ToolSpec>): ModelReply =
+                        if (onText == null) using.complete(prompt, callMessages, offered)
+                        else if (using is StreamingChatModel) using.completeStreaming(prompt, callMessages, offered, onText)
+                        else using.complete(prompt, callMessages, offered).also { result ->
+                            result.parts.filterIsInstance<Part.Thinking>().joinToString("") { it.text }
+                                .takeIf(String::isNotEmpty)?.let { t -> outerThinking?.invoke(t) }
+                            result.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
+                                .takeIf(String::isNotEmpty)?.let(onText)
+                        }
+                    val result = if (liveProbe == null) callAdapter(budgetSpecs) else {
+                        // A single adapter call can build several HTTP bodies. Pass
+                        // only static specs by default and bind every payload build
+                        // to this one request's raw slots, before compacting them.
+                        val offers = RequestToolOffers(
+                            budgetSpecs.filterNot(tools::isLiveOffer),
+                            overhead - TokenEstimate.of(effectivePrompt), liveProbe,
+                        ) { live -> effectiveSpecsOf(live, useCompactPrompt) }
+                        withContext(offers) { callAdapter(offers.staticOnly) }.also {
+                            // Account for the successful payload, not an earlier retry.
+                            sentOverhead = overheadFor(offers.latest)
+                        }
                     }
                     result.usage?.let { measuredStep?.response(it) }
                     return result

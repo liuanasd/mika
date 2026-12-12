@@ -54,12 +54,14 @@ internal data class ReportedTokens(val input: Int?, val output: Int?, val cached
 internal data class InferenceRequest(val protocol: InferenceProtocol, val payload: JsonObject, val provider: String)
 
 internal suspend inline fun Request.Builder.postInference(
-    protocol: InferenceProtocol, payload: JsonObject, provider: () -> String = { protocol.provider },
+    protocol: InferenceProtocol, payload: JsonObject, offers: PayloadTools? = null,
+    provider: () -> String = { protocol.provider },
 ): Request.Builder {
     val context = currentCoroutineContext()
     // 追踪和请求计数都靠这个标记辨认推理流量；同协程里的令牌刷新、目录请求不能算成模型调用。
     if (context[TraceCall] != null || context[ModelHttpAttempts] != null) {
         tag(InferenceRequest::class.java, InferenceRequest(protocol, payload, provider()))
     }
-    return post(payload.toString().toRequestBody("application/json".toMediaType()))
+    val body = payload.toString().toRequestBody("application/json".toMediaType())
+    return post(offers?.guard(body) ?: body)
 }

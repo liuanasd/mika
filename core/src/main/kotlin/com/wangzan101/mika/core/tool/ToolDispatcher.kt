@@ -210,6 +210,15 @@ class ToolDispatcher internal constructor(
 
     internal fun retainLiveOffers(specs: List<ToolSpec>): List<ToolSpec> = registry.retainLive(specs)
 
+    internal fun isLiveOffer(spec: ToolSpec): Boolean = registry.declared(spec.name) is LiveGatedTool
+
+    /** Preserve raw slot identities; do not capture the model or rerun group selection. */
+    internal fun liveOfferProbe(specs: List<ToolSpec>): () -> List<ToolSpec> {
+        val cohort = specs.toList()
+        val bound = registry
+        return { bound.retainLive(cohort) }
+    }
+
     /** 会改变屏幕、页面状态(要过锁屏/暂停关卡):由工具声明的风险推出。 */
     fun writesScreen(name: String): Boolean = registry.declared(name)?.writesScreen == true
 

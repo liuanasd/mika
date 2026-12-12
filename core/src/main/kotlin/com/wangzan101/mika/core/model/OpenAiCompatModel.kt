@@ -158,7 +158,7 @@ class OpenAiCompatModel(
         }
     }
 
-    private suspend fun request(system: String, messages: List<Message>, tools: List<ToolSpec>, stream: Boolean, includeUsage: Boolean = true, key: String? = resolveKey()): BuiltRequest {
+    private suspend fun request(system: String, messages: List<Message>, candidates: List<ToolSpec>, stream: Boolean, includeUsage: Boolean = true, key: String? = resolveKey()): BuiltRequest {
         val hint = coroutineContext[ModelCallHint]
         val configuredOff = reasoningEffort != null && (reasoningEffort.equals("none", ignoreCase = true) || reasoningEffort.equals("off", ignoreCase = true))
         val (effectiveEffort, autoEffortUsed) = when {
@@ -169,6 +169,10 @@ class OpenAiCompatModel(
             else -> null to false
         }
         val capUsed = (hint?.maxTokens ?: maxTokens)?.takeIf { !omitMaxTokens }
+        // One selection for both the reasoning policy and the tool array.
+        // This builder runs again on stream/usage, parameter and key retries.
+        val offers = RequestToolOffers.forPayload(candidates)
+        val tools = offers.specs
         val payload = buildJsonObject {
             put("model", model)
             if (capUsed != null) {
@@ -201,7 +205,7 @@ class OpenAiCompatModel(
             .withHeaders(headers)
             .header("Accept", if (stream) "text/event-stream" else "application/json")
             .apply { if (!key.isNullOrEmpty()) headerOrReject("Authorization", "Bearer $key") }
-            .postInference(InferenceProtocol.Chat, payload)
+            .postInference(InferenceProtocol.Chat, payload, offers)
             .build()
         return BuiltRequest(req, autoEffortUsed, capUsed)
     }
