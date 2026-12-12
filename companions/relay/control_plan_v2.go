@@ -99,10 +99,12 @@ type planV2Trace struct {
 	LearningAllowed, ReuseAllowed, Confirmed, Guarded           bool
 	LearningEpoch                                               int64
 	Steps                                                       []planV2TraceStep
+	ExternalSeedEligible                                        bool `json:",omitempty"`
 }
 type planV2TraceStep struct {
 	Number                                                                               int
 	ActionType, AppPackage, BeforeAnchor, PageAnchor, TargetResource, Result, EvidenceID string
+	ExternalSeedRelease                                                                  string `json:",omitempty"`
 }
 
 var (

@@ -51,6 +51,7 @@ CREATE TRIGGER IF NOT EXISTS control_plan_v2_task_fence
 type planV2Pending struct {
 	Checked                                                bool
 	AdviceMAC                                              string
+	ExternalSeedRelease                                    string `json:",omitempty"`
 	AuditResource                                          string
 	LocalOnly                                              bool
 	ID, Action, Resource, Role, Before, Proof, OpenPackage string
@@ -159,6 +160,9 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	t.DeviceID = id.id
 	t.Revision = 1
 	t.State = stateRunning
+	// Keep private consent and external aggregate evaluation disjoint even
+	// if enrollment fails or a device withdraws part way through the run.
+	t.ExternalSeedEligible = seedPublicDir != "" && !in.Learn && !in.Reuse
 	t.TaskKey = "ge_" + c.planV2MAC("intent", id.tenant, normalizeAlias(in.Goal))[:24]
 	t.AppPackage = in.Package
 	t.AppVersion = in.Version
@@ -279,6 +283,9 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		}
 		if !in.Learn || in.Epoch != run.Trace.LearningEpoch {
 			run.Trace.LearningAllowed = false
+		}
+		if in.Learn || in.Reuse {
+			run.Trace.ExternalSeedEligible = false
 		}
 		if !in.Reuse || in.Epoch != run.Trace.LearningEpoch {
 			run.Trace.ReuseAllowed = false

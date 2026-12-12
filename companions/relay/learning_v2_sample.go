@@ -58,6 +58,14 @@ func planLearnAnchor(pkg, resource string) bool {
 // action or unresolved write cannot train a way around the guard.
 func projectPlanSample(t planV2Trace) (planSample, string) {
 	var out planSample
+	if t.ExternalSeedEligible {
+		return out, "EXTERNAL_SEED_SCOPE"
+	}
+	for _, step := range t.Steps {
+		if step.ExternalSeedRelease != "" {
+			return out, "EXTERNAL_SEED_SCOPE"
+		}
+	}
 	if t.Guarded {
 		return out, "GUARD_OR_HANDOFF"
 	}

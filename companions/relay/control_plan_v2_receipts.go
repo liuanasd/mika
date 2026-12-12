@@ -234,7 +234,8 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		code = "STEP_LIMIT"
 	}
 	t.Steps = append(t.Steps, planV2TraceStep{
-		Number: run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
+		ExternalSeedRelease: p.ExternalSeedRelease,
+		Number:              run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
 		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
 	})
 	if state == stateRunning {
@@ -256,7 +257,7 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	if !c.currentPlanV2(ctx, tx, r, id, in, run) {
 		return errPlanV2Stale
 	}
-	if modelErr == nil && run.Hint != "" && planV2HintTx(ctx, tx, run.Trace) != run.Hint {
+	if modelErr == nil && run.Hint != "" && c.planV2LiveAdvice(ctx, tx, run) != run.Hint {
 		modelErr = planV2Error{409, "KNOWLEDGE_SCOPE_CHANGED"}
 	}
 	p := &run.Pending
@@ -285,7 +286,7 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		return modelErr
 	}
 	if run.Hint != "" {
-		p.AdviceMAC = c.planV2MAC("advice", in.TaskID, run.Hint)
+		p.AdviceMAC = c.planV2AdviceMAC(run, run.Hint)
 	}
 	p.Action = out.Type
 	p.IssuedAt = c.now().UnixMilli()
@@ -437,7 +438,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			controlError(w, 422, "NATIVE_CONFIRMATION_REQUIRED")
 			return
 		}
-		if p.AdviceMAC != "" && c.planV2MAC("advice", in.TaskID, planV2HintTx(ctx, tx, run.Trace)) != p.AdviceMAC {
+		if p.AdviceMAC != "" && c.planV2AdviceMAC(&run, c.planV2LiveAdvice(ctx, tx, &run)) != p.AdviceMAC {
 			controlError(w, 409, "KNOWLEDGE_SCOPE_CHANGED")
 			return
 		}

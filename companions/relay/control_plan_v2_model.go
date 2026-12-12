@@ -68,9 +68,18 @@ var planV2Handoff = regexp.MustCompile(`(?i)发消息|发送|投递|发简历|�
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
 	var empty planV2Action
 	run.Hint = c.planV2Advice(ctx, run.Trace)
+	if run.Trace.ExternalSeedEligible {
+		seed := c.planV2ExternalSeed(ctx, run.Trace)
+		run.Hint, run.Pending.ExternalSeedRelease = seed.Text, seed.Release
+	}
+	allowedAttempts := 0
 	guard := &stepKnowledgeFence{db: c.store.db, current: func(bounded context.Context, tx *sql.Tx) bool {
-		return c.currentPlanV2(bounded, tx, r, id, in, run) &&
-			(run.Hint == "" || planV2HintTx(bounded, tx, run.Trace) == run.Hint)
+		if !c.currentPlanV2(bounded, tx, r, id, in, run) ||
+			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) {
+			return false
+		}
+		allowedAttempts++
+		return true
 	}}
 	spec := modelRequest{
 		Model: defaults3A.Planner, recoveryModel: defaults3A.Fast, MaxTokens: 1024,
@@ -79,6 +88,20 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	}
 	cutoff, _ := ctx.Deadline()
 	response, err := c.upstream.chatPhoneStep(ctx, spec, cutoff)
+	// A withdrawn release must not authorize a stale result. If it changed
+	// before a proposal was issued, try one cold decision within the same
+	// deadline. The ordinary live task, stop and owner fences still apply.
+	if run.Pending.ExternalSeedRelease != "" && ctx.Err() == nil && allowedAttempts < 2 && time.Until(cutoff) >= minRetryWindow &&
+		(err == nil || errors.Is(err, errKnowledgeDecisionDenied)) &&
+		c.planV2ExternalSeed(ctx, run.Trace).Release != run.Pending.ExternalSeedRelease {
+		run.Hint, run.Pending.ExternalSeedRelease = "", ""
+		spec.Messages[1] = stringMessage("user", planV2ModelData(in, run.Trace, ""))
+		previous := response.Usage
+		response, err = c.upstream.chat(ctx, spec)
+		response.Usage.Prompt += previous.Prompt
+		response.Usage.Completion += previous.Completion
+		response.Usage.Total += previous.Total
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, errKnowledgeDecisionDenied):
