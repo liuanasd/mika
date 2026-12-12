@@ -1,5 +1,6 @@
 package com.wangzan101.mika.task
 
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.core.screen.uistate.IdleScroll
@@ -185,7 +186,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         },
         onDemandVision = if (onlyTree) null else if (a.cloud != null) cloudOnDemandVision() else runtimeOnDemandVision(sink).takeUnless { conditionCheck },
         allowPinnedSettings = a.cloud != null,
-        smsLogin = if (provenance.origin == RunOrigin.Ui && !conditionCheck && !runSpec.readOnly) {
+        smsLogin = if (!DevPrivacyFence.enabled && provenance.origin == RunOrigin.Ui && !conditionCheck && !runSpec.readOnly) {
             com.wangzan101.mika.cap.phone.sms.AndroidSmsLogin(service, phoneServices.smsLogin, appAccess,
                 accessedPhone, privatePhone) { phone?.screen }.also { smsLogin = it }
         } else null,
@@ -270,7 +271,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         computeSandboxTimeoutSec = { (service.application as MikaApp).computeSandbox.config.value.defaultTimeoutSec },
         computeSandboxAllowNetwork = { (service.application as MikaApp).computeSandbox.config.value.allowNetwork },
         // 这两天的通知原文和存着的各天、各周、各月的归纳(主动能力攒下的):只给用户在手机上发起的任务;主动能力没开时不去碰它
-        notices = if (provenance.origin == RunOrigin.Ui && !conditionCheck && FeatureFlags.get(service).proactive()) {
+        notices = if (!DevPrivacyFence.enabled && provenance.origin == RunOrigin.Ui && !conditionCheck && FeatureFlags.get(service).proactive()) {
             (service.application as MikaApp).proactive.noticeSource()
         } else null,
         // 机主结果推送:只给用户明说「发我微信」的手机 UI 主任务;绑定快照、复查与同文幂等都在发送器一侧
@@ -281,7 +282,7 @@ internal suspend fun TaskRun.assembleTools(a: RunAssembly, m: RunModels, ph: Run
         // 仅用户明确配置并启用时提供通用搜索;否则继续用浏览器搜索。
         webSearch = com.wangzan101.mika.settings.WebSearchSettings.get(service).service(),
         // 已 root 的手机上用户打开了「允许 Mika 执行 root 命令」才登记 root 工具(子任务、条件检查不给)
-        root = phoneServices.shellManager.root.takeIf { !conditionCheck && it.commandsAllowed() }
+        root = phoneServices.shellManager.root.takeIf { !DevPrivacyFence.enabled && !conditionCheck && it.commandsAllowed() }
             ?.let { r -> RootCommands(RootShell::su, r::commandsAllowed) { a -> if (a == null) r.suGone() else r.commandsDenied(a) } },
         // 看/操作 Mika 自己;开关关着时只给只读状态
         self = selfPort,

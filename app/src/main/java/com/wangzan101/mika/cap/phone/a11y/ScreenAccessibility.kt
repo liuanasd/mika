@@ -12,6 +12,7 @@ import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.calls.onCallerLabelEvent
 import com.wangzan101.mika.core.screen.uistate.ScreenEvent
 import kotlinx.coroutines.channels.BufferOverflow
@@ -125,6 +126,16 @@ open class ScreenAccessibility : AccessibilityService() {
             return
         }
         settingsWindow = null
+        // A notification parcel can carry secondary fields not represented by
+        // event.text. Do not clone or relay it, even to the legacy teach path.
+        if (DevPrivacyFence.enabled && (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED ||
+                DevPrivacyFence.privateApp(event.packageName?.toString()) ||
+                app.appAccess.current().classifications[event.packageName.toString()]?.category ==
+                    com.wangzan101.mika.core.device.access.AppCategory.Finance ||
+                DevPrivacyFence.sensitive(event.contentDescription) || DevPrivacyFence.sensitive(event.beforeText) ||
+                event.text.any(DevPrivacyFence::sensitive))) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && splash != null && eventDisplayId == Display.DEFAULT_DISPLAY) splash?.onWindowState()
         // Do not copy local consent fields or privately filled code events into teaching/observers.
         val pkg = event.packageName?.toString()

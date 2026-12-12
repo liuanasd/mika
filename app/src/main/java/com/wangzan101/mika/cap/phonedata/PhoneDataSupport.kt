@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.core.device.shell.ShellCommandRunner
 import com.wangzan101.mika.shell.IMikaShell
 import com.wangzan101.mika.core.device.shell.PermissionCommands
@@ -24,7 +25,11 @@ import java.time.format.DateTimeFormatter
 
 /** 一组数据要的运行时权限和权限操作(appops);内置助手(shell)替 Mika 授。 */
 internal enum class Access(val permissions: List<String>, val appOps: List<String> = emptyList()) {
-    Sms(listOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS), listOf("WRITE_SMS")),
+    Sms(
+        if (DevPrivacyFence.enabled) listOf(Manifest.permission.SEND_SMS)
+        else listOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS),
+        if (DevPrivacyFence.enabled) emptyList() else listOf("WRITE_SMS"),
+    ),
     CallLog(listOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.WRITE_CALL_LOG)),
     Contacts(listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS)),
     Calendar(listOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)),

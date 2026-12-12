@@ -20,7 +20,7 @@ import kotlin.math.roundToInt
 internal class ScreenActions(private val screen: AndroidScreen) {
 
     suspend fun systemCommand(command: String): SystemCommandResult? = withContext(Dispatchers.IO) {
-        if (!screen.hasDisplay) return@withContext null
+        if (com.wangzan101.mika.DevPrivacyFence.enabled || !screen.hasDisplay) return@withContext null
         val result = screen.shell.runSystemCommand(screen.displayId, command)
         SystemCommandResult(result.getInt("exitCode", -1), result.getString("output").orEmpty())
     }

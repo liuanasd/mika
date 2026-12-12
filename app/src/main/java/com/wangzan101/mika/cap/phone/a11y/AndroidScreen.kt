@@ -1,6 +1,8 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import com.wangzan101.mika.core.tool.StepTimer
+import com.wangzan101.mika.DevPrivacyFence
+import com.wangzan101.mika.core.device.access.AppCategory
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -212,9 +214,9 @@ class AndroidScreen(
     private val splash = SplashScan(this)
     override suspend fun skipScan(thorough: Boolean, ids: List<String>): com.wangzan101.mika.core.screen.uistate.SkipScan? = splash.scan(thorough, ids)
     override val splashMemory: com.wangzan101.mika.core.screen.uistate.SplashMemory get() = SplashButtons.of(a11y)
-    override suspend fun clickSkip(key: Int): Boolean = splash.click(key)
+    override suspend fun clickSkip(key: Int): Boolean = taskSurfaceAllowed() && splash.click(key)
     override suspend fun pageContent(cap: Int): Int? = splash.content(cap)
-    override suspend fun tapSkip(x: Int, y: Int): Boolean = withContext(Dispatchers.IO) { hasDisplay && tapAt(x, y) }
+    override suspend fun tapSkip(x: Int, y: Int): Boolean = withContext(Dispatchers.IO) { hasDisplay && taskSurfaceAllowed() && tapAt(x, y) }
     override fun uiChanges(): Flow<Unit> = kotlinx.coroutines.flow.flow {
         if (hasDisplay) emitAll(a11y.eventsFor(displayId).filter { it.eventType and IGNORED_EVENTS == 0 }.map { })
     }
@@ -413,6 +415,7 @@ class AndroidScreen(
 
     override suspend fun setWheel(ref: String, snapshotId: String, value: String): WheelOutcome = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext WheelOutcome(false, null, null, 0, "none", error = "no_app_open")
+        if (!taskSurfaceAllowed()) return@withContext WheelOutcome(false, null, null, 0, "none", error = "app_access_protected")
         val (node, _) = resolve(ref, snapshotId) ?: return@withContext WheelOutcome(false, null, null, 0, "none", error = "ref_expired")
         val driver = WheelDriver(
             screenWidth, screenHeight,
@@ -521,6 +524,21 @@ class AndroidScreen(
         read().entries.count { it.element.meaningful } >= 2
     }.getOrDefault(false)
 
+    /** A cached ref, a guessed coordinate or a fallback may never override a
+     * newly protected page. Fail closed if there isn't one readable owner. */
+    internal fun taskSurfaceAllowed(): Boolean {
+        if (!DevPrivacyFence.enabled) return true
+        if (!hasDisplay) return false
+        val generation = ScreenAccessibility.windowGeneration()
+        val live = read()
+        val pkg = live.topPackage ?: return false
+        val access = appAccess.current()
+        return !live.passwordField && live.entries.isNotEmpty() && !DevPrivacyFence.privateApp(pkg) &&
+            live.windows.singleOrNull { it.type == "application" }?.packageName == pkg &&
+            access.denial(pkg) == null && access.classifications[pkg]?.category != AppCategory.Finance &&
+            generation == ScreenAccessibility.windowGeneration()
+    }
+
     internal suspend fun verified(
         relocatedTo: String? = null,
         fallback: (suspend (EventClock) -> Boolean)? = null,
@@ -537,6 +555,7 @@ class AndroidScreen(
                 return ActionResult.Failed("display_dead")
             }
         }
+        if (!taskSurfaceAllowed()) return ActionResult.Failed("app_access_protected")
         val beforeTree = treeHash()
         val beforeFrame = frameSignature()
         val beforeInitialPkg = foregroundTaskPackage() ?: ScreenReader.topPackage(windows())
@@ -548,7 +567,7 @@ class AndroidScreen(
         val w = if (mainScreenMode) null else spill.armSpillWatch()
         var changed = withEventClock { clock ->
             clock.mark()
-            if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
+            if (StepTimer.measure(StepTimer.Part.Gesture) { taskSurfaceAllowed() && action() }) {
                 capture.invalidateMainFrameCache()
                 if (mainSurfaceWithoutFrame) {
                     awaitChange(clock, beforeTree, null, fallback = null, capMs = MAIN_SURFACE_SETTLE_MS, pollMs = 40L)
@@ -557,14 +576,14 @@ class AndroidScreen(
                     val retry: (suspend () -> Boolean)? = if (backup != null) {
                         {
                             if (!handedOver() && ScreenReader.topPackage(windows()) == beforePkg && textInput.imeBounds() == beforeIme) {
-                                backup(clock)
+                                taskSurfaceAllowed() && backup(clock)
                             } else false
                         }
                     } else null
                     awaitChange(clock, beforeTree, beforeFrame, retry)
                 }
             } else if (fallback != null && !mainSurfaceWithoutFrame) {
-                if (fallback(clock)) {
+                if (taskSurfaceAllowed() && fallback(clock)) {
                     capture.invalidateMainFrameCache()
                     awaitChange(clock, beforeTree, beforeFrame)
                 } else null
@@ -581,7 +600,7 @@ class AndroidScreen(
             } else {
                 val nudged = withEventClock { clock ->
                     clock.mark()
-                    if (secondaryRetry(clock)) awaitChange(clock, beforeTree, beforeFrame) else false
+                    if (taskSurfaceAllowed() && secondaryRetry(clock)) awaitChange(clock, beforeTree, beforeFrame) else false
                 }
                 if (nudged) changed = true
             }
@@ -592,7 +611,7 @@ class AndroidScreen(
             if (!changed && retryWhenUnchanged && focusGuard.onPostActionFrame(displayId, targetPackage, afterFrameHash, changed = false, handedOver = handedOver())) {
                 val retried = withEventClock { clock ->
                     clock.mark()
-                    if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
+                    if (StepTimer.measure(StepTimer.Part.Gesture) { taskSurfaceAllowed() && action() }) {
                         awaitChange(clock, beforeTree, frameSignature(), null)
                     } else false
                 }

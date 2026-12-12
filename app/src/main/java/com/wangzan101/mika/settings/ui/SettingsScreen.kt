@@ -811,7 +811,9 @@ internal fun SettingsContent(
                 onClick = onOpenRecommendations,
             ) { RowChevron() }
             ListRow(MikaIcons.Shield, stringResource(R.string.appaccess_title), onClick = onOpenAppAccess) { RowChevron() }
-            ListRow(MikaIcons.Shield, stringResource(R.string.sms_login_title), onClick = onOpenSmsLogin) { RowChevron() }
+            if (!com.wangzan101.mika.DevPrivacyFence.enabled) {
+                ListRow(MikaIcons.Shield, stringResource(R.string.sms_login_title), onClick = onOpenSmsLogin) { RowChevron() }
+            }
             val runContext = LocalContext.current
             var keepScreens by remember { mutableStateOf(FeatureFlags.get(runContext).keepRunScreens()) }
             val setKeepScreens: (Boolean) -> Unit = { on ->

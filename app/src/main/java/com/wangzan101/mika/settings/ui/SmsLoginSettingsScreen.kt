@@ -29,6 +29,11 @@ import com.wangzan101.mika.ui.theme.MikaIcons
 
 @Composable
 fun SmsLoginSettingsScreen(onBack: () -> Unit) {
+    // A restored navigation stack must not re-enter the permission flow.
+    if (com.wangzan101.mika.DevPrivacyFence.enabled) {
+        LaunchedEffect(Unit) { onBack() }
+        return
+    }
     val context = LocalContext.current
     val runtime = remember { PhoneServices.of(context).smsLogin }
     val access = remember { (context.applicationContext as com.wangzan101.mika.MikaApp).appAccess }

@@ -586,6 +586,9 @@ class ProactiveRuntime(
 
     /** 包名这一关在读通知内容之前:不在白名单里(或是 Mika 自己、或被应用访问禁用)的连内容都不读。 */
     private fun gatedRecord(sbn: StatusBarNotification): NoticeRecord? {
+        // Notification extras can include OTPs in arbitrary vendor fields.
+        // Old per-app preferences do not opt task agents into that source.
+        if (com.wangzan101.mika.DevPrivacyFence.enabled) return null
         val pkg = sbn.packageName ?: return null
         if (!BlockedApps.readable(pkg, allowed.current(), access())) return null
         return NoticeMapper.read(sbn)?.copy(importance = service?.importanceOf(sbn.key))?.toRecord()

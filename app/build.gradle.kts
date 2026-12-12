@@ -283,6 +283,14 @@ android {
         }
     }
 
+    // Do not inherit inbox/OTP delivery permissions from the legacy APK in either
+    // side-by-side variant. Changing a settings file cannot restore an OS grant.
+    if (providers.gradleProperty("devInstall").isPresent) {
+        listOf("debug", "perf").forEach { variant ->
+            sourceSets.getByName(variant).manifest.srcFile("src/devInstall/AndroidManifest.xml")
+        }
+    }
+
     buildFeatures {
         compose = true
         aidl = true

@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import com.wangzan101.mika.core.tool.StepTimer
+import com.wangzan101.mika.DevPrivacyFence
 import android.content.res.Resources
 import android.graphics.Rect
 import android.os.SystemClock
@@ -28,8 +29,23 @@ import kotlin.math.min
  */
 internal class TextInput(private val screen: AndroidScreen) {
 
+    /** A task may edit a verified ordinary native field, not an invisible
+     * editor or web credential form. No focus taps, clipboard or key fallback. */
+    private suspend fun nativeEdit(ref: String?, snapshotId: String?, text: String): ActionResult {
+        val denied = ActionResult.Failed("app_access_protected")
+        if (ref == null || snapshotId == null || DevPrivacyFence.unsafeInput(text) ||
+            !screen.taskSurfaceAllowed()) return denied
+        val found = screen.findField(ref, snapshotId, tapToFocus = false) as? AndroidScreen.Field.Found
+            ?: return denied
+        val node = found.node
+        if (found.relocatedTo != null || !node.isEditable || !node.isEnabled || !node.isVisibleToUser ||
+            DevPrivacyFence.protectedNode(node) || screen.inWebView(node)) return denied
+        return screen.verified(retryWhenUnchanged = false) { screen.setText(node, text) }
+    }
+
     internal suspend fun typeText(ref: String?, snapshotId: String?, text: String): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
+        if (DevPrivacyFence.enabled) return@withContext nativeEdit(ref, snapshotId, text)
         val found = when (val f = screen.findField(ref, snapshotId)) {
             is AndroidScreen.Field.Found -> f
             is AndroidScreen.Field.Missing -> return@withContext when {
@@ -145,6 +161,7 @@ internal class TextInput(private val screen: AndroidScreen) {
 
     internal suspend fun clearText(ref: String?, snapshotId: String?): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
+        if (DevPrivacyFence.enabled) return@withContext nativeEdit(ref, snapshotId, "")
         val found = when (val f = screen.findField(ref, snapshotId, tapToFocus = false)) {
             is AndroidScreen.Field.Found -> f
             is AndroidScreen.Field.Missing -> return@withContext when {
@@ -182,6 +199,7 @@ internal class TextInput(private val screen: AndroidScreen) {
      * 点了就换到别的 App(点到了链接、按钮)时不打字。
      */
     internal suspend fun typeAt(x: Int, y: Int, text: String): ActionResult = withContext(Dispatchers.IO) {
+        if (DevPrivacyFence.enabled) return@withContext ActionResult.Failed("app_access_protected")
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
         val hit = pointHit(x, y)
         val anchor = hit?.contextPasteAnchor()
@@ -286,6 +304,7 @@ internal class TextInput(private val screen: AndroidScreen) {
 
     /** 清空这一点上的输入框,做法同 [typeAt]。 */
     internal suspend fun clearAt(x: Int, y: Int): ActionResult = withContext(Dispatchers.IO) {
+        if (DevPrivacyFence.enabled) return@withContext ActionResult.Failed("app_access_protected")
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
         val hit = pointHit(x, y)
         val target = hit?.node?.takeIf(ScreenReader::canSetText) ?: hit?.contextPasteAnchor()

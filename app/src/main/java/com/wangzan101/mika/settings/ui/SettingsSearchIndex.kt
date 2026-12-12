@@ -163,7 +163,10 @@ internal object SettingsSearchIndex {
 
     /** 在 [have] 这些能力下设置里看得到的条目。 */
     fun available(have: Set<SettingsRequirement>): List<SettingsSearchEntry> =
-        entries.filter { e -> e.requires.let { it == null || it in have } }
+        entries.filter { e ->
+            !(com.wangzan101.mika.DevPrivacyFence.enabled && e.id == "sms_login") &&
+                e.requires.let { it == null || it in have }
+        }
 
     /** 按当前界面语言取字([text] 由字符串资源编号取字)。 */
     fun resolve(entries: List<SettingsSearchEntry>, text: (Int) -> String): List<SettingsSearchItem> =

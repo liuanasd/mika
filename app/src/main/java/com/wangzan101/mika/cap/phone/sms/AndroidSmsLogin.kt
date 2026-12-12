@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.provider.Telephony
 import androidx.core.content.ContextCompat
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.cap.phone.a11y.AndroidScreen
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.cap.phone.sms.*
@@ -21,7 +22,12 @@ import kotlinx.coroutines.sync.Mutex
 
 /** Process-wide admission prevents two tasks consuming the same incoming SMS. */
 class SmsLoginRuntime(context: Context) {
-    val settings = SmsLoginSettings(java.io.File(context.filesDir, "sms-login-consent.txt"))
+    // Accessibility observes privateLoginActive even outside a login. That
+    // must not decrypt legacy profiles after an in-place Dev upgrade.
+    val settings by lazy {
+        check(!DevPrivacyFence.enabled)
+        SmsLoginSettings(java.io.File(context.filesDir, "sms-login-consent.txt"))
+    }
     internal val lock = Mutex()
     private val privatePackages = java.util.concurrent.ConcurrentHashMap<String, String>()
     val privateLoginActive: Boolean get() = privatePackages.isNotEmpty()
@@ -37,7 +43,8 @@ class SmsLoginRuntime(context: Context) {
         val signature = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return null
         java.security.MessageDigest.getInstance("SHA-256").digest(signature.toByteArray()).joinToString("") { "%02x".format(it) }
     }.getOrNull()
-    fun permitted(context: Context) = ContextCompat.checkSelfPermission(context, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
+    fun permitted(context: Context) = !DevPrivacyFence.enabled &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
 }
 
 /** UI main task only. No inbox query, static receiver, notifications, clipboard, code logs or retries. */
@@ -53,6 +60,7 @@ class AndroidSmsLogin(
     private var attempted = false
     override fun close() { protection?.close(); protection = null; privacy.close() }
     override suspend fun login(packageName: String): SmsLoginStatus {
+        if (DevPrivacyFence.enabled) return SmsLoginStatus.DISABLED
         if (attempted) return SmsLoginStatus.UNAVAILABLE
         val consent = runtime.settings.state.value
         if (!consent.enabled) return SmsLoginStatus.DISABLED

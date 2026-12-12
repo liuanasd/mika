@@ -260,6 +260,10 @@ class BackupEngine(
         // before temporary imports appear in the tree. Excluded data stays outside
         // the replacement scope, just as it is outside the export scope.
         val targets = manifest.entries.associate { it.path to targetFile(it.path) }
+        if (com.wangzan101.mika.DevPrivacyFence.enabled &&
+            File(filesDir, "sms-login-consent.txt").canonicalFile in targets.values) {
+            throw BackupException("This build does not import automatic SMS login profiles.")
+        }
         val obsolete = if (replace) {
             val retained = targets.values.toSet()
             val prefs = sharedPrefsDir.listFiles()?.filter { it.isFile && it.name.endsWith(".xml") }.orEmpty()
@@ -327,6 +331,7 @@ class BackupEngine(
         return filesDir.walkTopDown()
             .onEnter { dir -> dir == filesDir || dir.name !in excludedDirs }
             .filter { it.isFile && !it.name.endsWith(".tmp") }
+            .filterNot { com.wangzan101.mika.DevPrivacyFence.enabled && it.name == "sms-login-consent.txt" }
             .map { file -> "files/${file.relativeTo(filesDir).invariantSeparatorsPath}" to file }
             .sortedBy { it.first }
             .toList()

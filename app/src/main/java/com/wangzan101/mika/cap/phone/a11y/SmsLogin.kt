@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import android.view.accessibility.AccessibilityNodeInfo
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -57,7 +58,7 @@ internal class SmsLogin(private val screen: AndroidScreen) {
     }
 
     internal fun smsPrimaryUser(): Boolean {
-        if (!screen.hasDisplay) return false
+        if (DevPrivacyFence.enabled || !screen.hasDisplay) return false
         val top = runCatching { screen.shell.topTaskId(screen.displayId) }.getOrDefault(-1)
         return top >= 0 && screen.userOf(top) == 0
     }
@@ -105,7 +106,9 @@ internal class SmsLogin(private val screen: AndroidScreen) {
 
     internal suspend fun smsLoginScreen(pkg: String, resourceId: String,
         scope: com.wangzan101.mika.core.cap.phone.sms.SmsLoginScope): ScreenSnapshot? {
-        if (!screen.hasDisplay) return null
+        // All native request, fill and submit paths converge here. Reject
+        // before resolving any user, taking a snapshot or looking up a field.
+        if (DevPrivacyFence.enabled || !screen.hasDisplay) return null
         // Do not guess which installation/account owns a copied or work-profile app.
         val top = runCatching { screen.shell.topTaskId(screen.displayId) }.getOrDefault(-1)
         if (top < 0 || screen.userOf(top) != 0) return null

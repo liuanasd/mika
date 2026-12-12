@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cap.phonedata
 
 import android.content.Context
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.core.cap.phonedata.PhoneDataPort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +42,9 @@ class AndroidPhoneData(
     }
 
     private suspend fun run(kind: String, block: suspend () -> JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        if (DevPrivacyFence.deniesPhoneData(kind)) {
+            return@withContext failResult("protected_source", "This task cannot access private messages, notifications or clipboard contents. Do not retry through other tools.")
+        }
         val access = accessFor(kind)
         shell.ensure(access)
         try {
@@ -95,7 +99,10 @@ class AndroidPhoneData(
         }
     }
 
-    override suspend fun sendSms(to: String, text: String, sim: String?): JsonObject = run("sms_send") { comms.send(to, text, sim) }
+    override suspend fun sendSms(to: String, text: String, sim: String?): JsonObject {
+        if (DevPrivacyFence.unsafeInput(text)) return failResult("protected_source", "Private content cannot be sent.")
+        return run("sms_send") { comms.send(to, text, sim) }
+    }
 
     /** 相册里一项的 uri 和显示名,与读媒体同一项权限;找不到抛异常。 */
     suspend fun mediaSource(id: String): Pair<android.net.Uri, String> = withContext(Dispatchers.IO) {

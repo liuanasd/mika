@@ -3,6 +3,7 @@ package com.wangzan101.mika.cap.phone.a11y
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.core.cap.phone.WheelMath
 import com.wangzan101.mika.core.screen.uistate.ElementLocator
 import com.wangzan101.mika.core.screen.uistate.UiElement
@@ -65,12 +66,21 @@ internal object ScreenReader {
         val seen = HashSet<String>()
         var hash = FNV_OFFSET
         var password = false
+        var denyFrame = false
         var lastLabel: String? = null
         val rect = Rect()
 
         fun visit(n: AccessibilityNodeInfo, depth: Int, inList: Boolean): List<UiTreeNode> {
-            if (depth > MAX_DEPTH) return emptyList()
+            if (denyFrame) return emptyList()
+            if (depth > MAX_DEPTH) {
+                denyFrame = DevPrivacyFence.enabled
+                return emptyList()
+            }
             val visible = n.isVisibleToUser
+            if (visible && DevPrivacyFence.protectedNode(n)) {
+                denyFrame = true
+                return emptyList()
+            }
             val editable = visible && canSetText(n)
             var ref: String? = null
             var clippedBounds = listOf(0, 0, 0, 0)
@@ -149,6 +159,9 @@ internal object ScreenReader {
                 active = w.isActive, focused = w.isFocused,
                 nodes = root?.let { visit(it, 0, false) }.orEmpty(),
             )
+        }
+        if (denyFrame || (DevPrivacyFence.enabled && trees.any { DevPrivacyFence.sensitive(it.title) })) {
+            return ScreenRead(emptyList(), 0L, emptyList(), passwordField = true, hasAppWindow = false, topPackage = null)
         }
         return ScreenRead(
             entries = entries,

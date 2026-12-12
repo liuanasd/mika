@@ -5,6 +5,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
+import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.core.screen.uistate.OpenedElsewhere
 import com.wangzan101.mika.core.screen.uistate.ScreenCheck
 import com.wangzan101.mika.core.screen.uistate.ScreenDiagnosis
@@ -83,12 +84,28 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         packages.ifEmpty { listOfNotNull(foregroundTaskPackage()) }
     }
 
-    internal fun read() = ScreenReader.read(
-        windows(),
-        screen.screenWidth,
-        screen.screenHeight,
-        excludeRect = if (screen.mainScreenMode) OverlayExclusion.currentRect() else null,
-    )
+    internal fun read(): ScreenRead {
+        val active = windows()
+        if (DevPrivacyFence.enabled) {
+            val policy = screen.appAccess.current()
+            // Do not traverse a protected app merely to decide whether a later
+            // action is permitted. Deny the whole surface on mixed owners.
+            val owners = active.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .map { it.root?.packageName?.toString() }.distinct()
+            if (owners.size > 1 || owners.any { pkg ->
+                    pkg == null || DevPrivacyFence.privateApp(pkg) || policy.denial(pkg) != null ||
+                        policy.classifications[pkg]?.category == com.wangzan101.mika.core.device.access.AppCategory.Finance
+                }) {
+                return ScreenRead(emptyList(), 0L, emptyList(), passwordField = true, hasAppWindow = false, topPackage = null)
+            }
+        }
+        return ScreenReader.read(
+            active,
+            screen.screenWidth,
+            screen.screenHeight,
+            excludeRect = if (screen.mainScreenMode) OverlayExclusion.currentRect() else null,
+        )
+    }
     internal fun treeHash() = ScreenReader.hash(windows())
 
     /** 显式使用系统命令或事件工具时按需建屏;普通任务等到第一次打开 App 才建。 */
@@ -115,11 +132,18 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
         // 上一个动作过了一会儿才开到用户主屏上的:先挪回来再读(只在模型要读的这一屏上做,不在判效果的那一眼里做)
         val late = if (register) screen.spill.lateSpill() else null
         var r = read()
+        fun suppressed(): ScreenSnapshot {
+            invalidateMainFrameCache()
+            return ScreenSnapshot(snapshotId(), null, emptyList(), screen.screenWidth, screen.screenHeight,
+                hasWindow = false, protected = true, captureError = "CAPTURE_PROTECTED")
+        }
+        if (DevPrivacyFence.enabled && r.passwordField) return@withContext suppressed()
         var after = treeHash()
         var foreground = if (r.topPackage == null) foregroundTaskPackage() else null
         // 多会话虚拟屏释放或系统回收焦点后可能瞬间空屏:若目标 App 不在用户主屏，自动拉回本虚拟屏自愈，防止会话 1 死档。
         if (register && r.topPackage == null && !r.anyAppWindow && foreground == null && recoverLostTargetApp()) {
             r = read()
+            if (DevPrivacyFence.enabled && r.passwordField) return@withContext suppressed()
             after = treeHash()
             foreground = if (r.topPackage == null) foregroundTaskPackage() else null
         }
@@ -227,6 +251,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     private data class BoundCaptureTarget(val id: Int, val bounds: android.graphics.Rect, val source: GuardedCaptureSource)
 
     internal suspend fun externalSafeFrame(expected: ScreenSnapshot): ByteArray? = withContext(Dispatchers.IO) {
+        if (DevPrivacyFence.enabled) return@withContext null
         val epoch = standAlone() ?: return@withContext null
         val policy = com.wangzan101.mika.core.safety.gate.SensitiveActionRules
         if (!screen.hasDisplay || !policy.cloudCaptureAllowed(expected)) return@withContext null
@@ -284,6 +309,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     }
 
     private suspend fun captureLegacyFrame(): ByteArray? {
+        if (DevPrivacyFence.enabled) return null // unbound legacy pixels must not bypass the tree veto
         if (screen.mainScreenMode) {
             return captureMainJpeg()
         }
@@ -389,6 +415,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
      * (规则见 [StillFrameRead])。局部在动(动图头像、光标)不影响字的位置,照用,不再整个丢掉。
      */
     suspend fun readVisibleText(): List<VisibleTextLine>? = withContext(Dispatchers.IO) {
+        if (DevPrivacyFence.enabled) return@withContext null
         val epoch = standAlone() ?: return@withContext null
         if (!screen.hasDisplay) return@withContext null
         if (screen.mainScreenMode) {
@@ -427,6 +454,7 @@ internal class ScreenCapture(private val screen: AndroidScreen) {
     }
 
     suspend fun frameGrid(): FrameGrid? = withContext(Dispatchers.IO) {
+        if (DevPrivacyFence.enabled) return@withContext null
         if (standAlone() == null) return@withContext null
         if (!frameServable()) return@withContext null
         val bmp = screen.display.current?.frames?.value ?: return@withContext null
