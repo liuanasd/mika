@@ -179,6 +179,7 @@ fun ChatScreen(
     }
     val recommendedTasks by recommendedTasksFlow.collectAsState()
     val ui by vm.ui.collectAsState()
+    val pluginStopSnapshot by vm.pluginStops.collectAsState()
     val projects by vm.projects.collectAsState()
     val currentProject = remember(projects, ui.projectId) { ui.projectId?.let { pid -> projects.firstOrNull { it.id == pid } } }
     var deviceBrowserConversation by remember { mutableStateOf<String?>(null) }
@@ -465,6 +466,7 @@ fun ChatScreen(
                     }
                 }
                 val exchangeConversationId = ui.conversationId
+                val recoverySession = pluginStopSnapshot.session
                 ui.exchanges.forEachIndexed { i, ex ->
                     callMarkRows(calls.before(i), highlightKey, reduceMotion)
                     timeMarkAt(ui.exchanges, i, calls)?.let { at -> item(timeMarkKey(i)) { TimeMarkLine(at, timeMarkKey(i)) } }
@@ -477,7 +479,7 @@ fun ChatScreen(
                         recover = recovery@{ resume ->
                             // A previously composed card can still receive a click while the
                             // terminal event / updated history is arriving. Recheck before send.
-                            if (!vm.canRecover(exchangeConversationId, i, ex)) return@recovery
+                            if (!vm.canRecover(exchangeConversationId, i, ex, recoverySession)) return@recovery
                             val label = if (resume) R.string.chat_resume_request else R.string.chat_restart_request
                             vm.send(context.getString(label, ex.goal), check)
                         },

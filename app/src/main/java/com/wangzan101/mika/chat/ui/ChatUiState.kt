@@ -167,6 +167,8 @@ data class Exchange(
     val thinking: String? = null,
     /** 此刻正在执行的工具名(用于实时胶囊「正在运行：…」)。 */
     val liveTool: String? = null,
+    /** Exact display identity, independent of the optional process recording. */
+    val executionId: String? = null,
 )
 
 /**

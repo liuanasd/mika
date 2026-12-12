@@ -73,6 +73,7 @@ data class ShownTaskEvent(
     val state: TaskState,
     val runId: String? = null,
     val stoppedWithUnknownPluginEffects: Boolean = false,
+    val executionId: String? = null,
 )
 
 /** 进程内 TaskCenter 的展示状态，由 App 容器持有，Service 只是写入它的宿主。[lowRam] 是低内存设备，任务总数上限按它定。 */

@@ -655,6 +655,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     private fun retireClaimIdentity() {
         identityEpoch = Any()
+        app.conversations.pluginStops.retire()
         queueEpoch = Any()
         claimLink = null
         proofLinks.clear()

@@ -202,7 +202,8 @@ internal fun TaskService.recordTurn(store: ConversationStore, run: TaskRun, end:
             else Turn(goal, end.answer, "succeeded", verified = end.verified.takeIf { end.reviewed })
         is TaskState.Failed -> Turn(goal, end.reason, "failed")
         TaskState.Cancelled -> if (run.stoppedWithUnknownPluginEffects)
-            Turn(goal, tr(R.string.recovery_stopped_plugin), "cancelled", verified = false, outcomeSystemType = PLUGIN_STOP_REVIEW_TYPE)
+            Turn(goal, tr(R.string.recovery_stopped_plugin), "cancelled", verified = false,
+                outcomeSystemType = PLUGIN_STOP_REVIEW_TYPE, pluginStopId = run.runState.executionId)
         else Turn(goal, Conversation.CANCELLED_OUTCOME, "cancelled", outcomeSystemType = "task_cancelled")
         else -> return
     }.copy(runId = runId, remoteTaskId = run.mcpExternalId, steers = steers, groups = groups, interruptedReplies = interrupted, finishedReplies = finished,

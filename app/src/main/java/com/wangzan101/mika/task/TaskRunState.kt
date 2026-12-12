@@ -3,6 +3,7 @@ package com.wangzan101.mika.task
 import android.graphics.Bitmap
 import com.wangzan101.mika.cap.phone.display.PipInput
 import com.wangzan101.mika.chat.SharedFile
+import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.agent.GeneratedAudio
 import com.wangzan101.mika.core.agent.GeneratedPhoto
@@ -40,6 +41,9 @@ internal class TaskRunState(
         fun copyOut() { shown.value = own.value }
     }
 
+    private val pluginStops = ConversationStore.shared(service).pluginStops
+    private val ticket = pluginStops.begin(conversationId)
+    val executionId = ticket.executionId
     internal val _runId = Mirrored<String?>(null, service.taskState._runId)
     internal val _sharedFiles = Mirrored<List<SharedFile>>(emptyList(), service.taskState._sharedFiles)
     internal val _audios = Mirrored<List<GeneratedAudio>>(emptyList(), service.taskState._audios)
@@ -47,7 +51,8 @@ internal class TaskRunState(
     internal val _videos = Mirrored<List<GeneratedVideo>>(emptyList(), service.taskState._videos)
     internal val _state = Mirrored<TaskState>(TaskState.Running(0, TaskService.PREPARING), service.taskState._state)
     /** 同一状态带上对话编号,和 [_state] 一起写:界面据此只收屏上那个对话的状态。 */
-    internal val _tagged = Mirrored<ShownTaskEvent?>(ShownTaskEvent(conversationId, _state.value), service.taskState._shownTask)
+    internal val _tagged = Mirrored<ShownTaskEvent?>(
+        ShownTaskEvent(conversationId, _state.value, executionId = executionId), service.taskState._shownTask)
     internal val _takeoverStage = Mirrored(Takeover.Stage.None, service.taskState._takeoverStage)
     internal val _frames = Mirrored<Bitmap?>(null, service.taskState._frames)
     /** 个人助手的缩略图只收本任务获准展示的手机画面。 */
@@ -98,8 +103,10 @@ internal class TaskRunState(
 
     internal fun setState(s: TaskState, stoppedWithUnknownPluginEffects: Boolean = false) {
         synchronized(service.taskState.shownLock) {
+            val unknown = s == TaskState.Cancelled && stoppedWithUnknownPluginEffects
+            if (s is TaskState.Terminal) pluginStops.finish(ticket, _runId.value, unknown)
             _tagged.value = ShownTaskEvent(conversationId, s, _runId.value,
-                stoppedWithUnknownPluginEffects = s == TaskState.Cancelled && stoppedWithUnknownPluginEffects)
+                stoppedWithUnknownPluginEffects = unknown, executionId = executionId)
             _state.value = s
         }
         service.taskState.refreshGlobalBanner()

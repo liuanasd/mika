@@ -203,6 +203,7 @@ internal object ChatReduce {
             else -> ExchangeStatus.Failed(t.outcome)
         }
         return Exchange(t.userText, emptyList(), status, live = false, runId = t.runId,
+            executionId = t.pluginStopId?.takeIf { status is ExchangeStatus.Cancelled && status.pluginEffectsUnknown },
             memoryNotes = t.memoryNotes, usedMemory = t.usedMemory, skillNotes = t.skillNotes,
             audios = t.audios,
             photos = t.photos,

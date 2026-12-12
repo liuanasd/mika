@@ -62,6 +62,8 @@ data class Turn(
     val toolCalls: List<ToolCallSummary> = emptyList(),
     /** 这一轮的模型思考过程摘要(折叠态按需展开);只给界面展示,不进给模型的上文。 */
     val thinking: String? = null,
+    /** Opaque UI receipt identity only for stopped plugins. Never a task/control token. */
+    val pluginStopId: String? = null,
 )
 
 object Conversation {

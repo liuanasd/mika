@@ -1,5 +1,6 @@
 package com.wangzan101.mika.chat.ui
 import com.wangzan101.mika.chat.SharedFile
+import com.wangzan101.mika.chat.PluginStopArchive
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.task.ShownTaskEvent
@@ -198,11 +199,18 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
     fun follow(conversationId: String, p: Parked? = null) {
         val fresh = liveIndex < 0
         if (fresh) {
+            val execution = vm.liveExecutionId(conversationId)
+            if (vm.pluginStops.value.find(conversationId, execution) != null) {
+                syncSaved(conversationId)
+                return
+            }
+            val previous = p?.takeIf { execution == null || it.exchange.executionId == execution }
             // 先把这个对话的那一问一答摆好,再让服务显示它:服务一换显示,状态可能当场就送进来(onShown),
             // 那时这一问一答必须已经在,不然会另起一条没有原话的
-            val live = p?.exchange ?: Exchange(runGoal(conversationId).orEmpty(), emptyList(), ExchangeStatus.Working, live = true, startedAt = clock())
-            screenSeen = p?.screenSeen ?: false
-            pipClosed = p?.pipClosed ?: false
+            val live = previous?.exchange ?: Exchange(runGoal(conversationId).orEmpty(), emptyList(),
+                ExchangeStatus.Working, live = true, startedAt = clock(), executionId = execution)
+            screenSeen = previous?.screenSeen ?: false
+            pipClosed = previous?.pipClosed ?: false
             _ui.update {
                 liveIndex = it.exchanges.size
                 it.copy(exchanges = it.exchanges + live, composer = ComposerMode.Busy, pip = session.gated(PipUi(visible = true)),
@@ -240,7 +248,7 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
      * 存储里这个对话变了(别处跑完存进一轮、改了某一轮):屏上按存下的那份重排。这里跟过的那几轮按运行编号认
      * (没有编号的按原话),用这里的那份(带步骤和用时),不重复;还没存进去的接在后面;正在跟的那一问一答留在最后。
      */
-    fun syncSaved(conversationId: String) = syncSaved(conversationId, session.saved(conversationId))
+    fun syncSaved(conversationId: String) = syncSaved(conversationId, session.saved(session.savedRecords(conversationId)))
 
     /** [stored] 是这个对话存下的条目(可以先在后台读好),和屏上正在跟的合并。 */
     fun syncSaved(conversationId: String, stored: List<Exchange>) {
@@ -249,42 +257,96 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
             val live = ui.exchanges.getOrNull(liveIndex)
             val tracked = ui.exchanges.filterIndexed { i, ex -> ex.live && i != liveIndex }.toMutableList()
             // 从最近的往前配:同一句原话说过好几次时,配上的是最近那次
-            val merged = stored.asReversed().map { s ->
+            val effective = session.withPluginStops(conversationId, stored)
+            val merged = effective.asReversed().map { s ->
                 val mine = tracked.lastOrNull {
-                    if (s.runId != null) it.runId == s.runId
-                    else {
-                        val warning = (s.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true
-                        val sameRisk = warning == ((it.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true)
-                        it.runId == null && sameRisk && (it.goal == s.goal || (warning && (it.goal.isEmpty() || s.goal.isEmpty())))
-                    }
+                    // A STOP is never correlated by goal, an empty placeholder or two null run IDs.
+                    if ((s.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true ||
+                        (it.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true)
+                        s.executionId != null && it.executionId == s.executionId
+                    else if (s.runId != null) it.runId == s.runId
+                    else it.runId == null && it.goal == s.goal
                 }
                     ?: return@map s
                 tracked.remove(mine)
                 // 停止后补上的交代记在存下的那份里
                 // A delayed, ordinary cancellation summary cannot clear a live safety warning.
-                val m = if (mine.status is ExchangeStatus.Cancelled && !mine.status.pluginEffectsUnknown &&
-                    s.status is ExchangeStatus.Cancelled && s.status.summary != null) mine.copy(status = s.status) else mine
+                val m = when {
+                    (s.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true ->
+                        mine.copy(status = s.status, draft = null)
+                    mine.status is ExchangeStatus.Cancelled && !mine.status.pluginEffectsUnknown &&
+                        s.status is ExchangeStatus.Cancelled && s.status.summary != null -> mine.copy(status = s.status)
+                    else -> mine
+                }
                 // 留页的记录(留下的站点、后来关掉的原因)也只在存下的那份里
                 val k = if (s.keptPage != null) m.copy(keptPage = s.keptPage, keptPageClosed = s.keptPageClosed) else m
                 if (k.goal.isEmpty()) k.copy(goal = s.goal) else k
             }.asReversed()
-            val exchanges = merged + tracked + listOfNotNull(live)
+            // A terminal event can race a fallback card and the eventual insert.
+            // Prefer the full tracked row and leave unrelated recorder-less stops separate.
+            val seen = mutableSetOf<String>()
+            live?.executionId?.let(seen::add)
+            val exchanges = (merged + tracked).filter {
+                it.executionId == null || seen.add(it.executionId)
+            } + listOfNotNull(live)
             if (exchanges == ui.exchanges) return@update ui
             liveIndex = if (live != null) exchanges.lastIndex else -1
             ui.copy(exchanges = exchanges)
         }
     }
 
+    /** Archive updates are independent of the currently mirrored task. A second
+     * run, a switch of displays or a failed history insert cannot swallow STOP. */
+    fun onPluginStops(previous: PluginStopArchive.Snapshot, snapshot: PluginStopArchive.Snapshot) {
+        val id = _ui.value.conversationId ?: return
+        if (snapshot.session !== previous.session ||
+            (previous.stops.any { it.conversationId == id } && snapshot.stops.none { it.conversationId == id })) {
+            _ui.update { ui ->
+                if (ui.conversationId != id) return@update ui
+                val current = ui.exchanges.getOrNull(liveIndex)
+                val kept = ui.exchanges.filterNot {
+                    it.live && (it.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true
+                }
+                if (current != null) liveIndex = kept.indexOfFirst { it === current }
+                ui.copy(exchanges = kept)
+            }
+        }
+        if (id in _deleted.value || snapshot.stops.none { it.conversationId == id }) return
+        val live = _ui.value.exchanges.getOrNull(liveIndex)
+        val stop = snapshot.find(id, live?.executionId)
+        if (stop != null) {
+            onState(ShownTaskEvent(id, TaskState.Cancelled, stop.runId, true, stop.executionId))
+        } else {
+            _ui.update { ui ->
+                if (ui.conversationId != id) ui else ui.copy(exchanges = session.withPluginStops(id, ui.exchanges))
+            }
+        }
+    }
+
     private fun onState(event: ShownTaskEvent) {
         val s = event.state
+        val archive = vm.pluginStops.value
+        val prior = archive.find(event.conversationId, _ui.value.exchanges.getOrNull(liveIndex)?.executionId)
+        // StateFlow may conflate A's last frame with B's first. Finish A by its
+        // exact identity before allowing B to claim the live row.
+        if (prior != null && prior.executionId != event.executionId) {
+            onState(ShownTaskEvent(event.conversationId, TaskState.Cancelled, prior.runId, true, prior.executionId))
+        }
+        val stop = archive.find(event.conversationId, event.executionId)
+        if (s.active() && stop != null) {
+            onState(ShownTaskEvent(event.conversationId, TaskState.Cancelled, stop.runId, true, stop.executionId))
+            return
+        }
         if (event.stoppedWithUnknownPluginEffects) {
+            if (stop == null) return // stale event after deletion or account change
             val live = _ui.value.exchanges.getOrNull(liveIndex)
-            if (live == null || (live.runId != null && event.runId != null && live.runId != event.runId)) {
+            val bound = live?.executionId ?: vm.liveExecutionId(event.conversationId)
+            if (live == null || bound != event.executionId) {
                 // We missed the active frame, or a different run is already being followed.
                 // Do not convert the latter to a cancellation or wait for recordTurn().
                 _ui.update { ui ->
                     if (ui.conversationId != event.conversationId) ui
-                    else ui.copy(exchanges = session.withPluginStop(ui.exchanges, event.runId))
+                    else ui.copy(exchanges = session.withPluginStops(event.conversationId, ui.exchanges))
                 }
                 return
             }
@@ -309,7 +371,8 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
         }
         _ui.update { ui ->
             val old = ui.exchanges[liveIndex]
-            val ex = reduce(withGoal(old, ui.conversationId), s, appLabel, toolLabels::label,
+            val tagged = if (event.executionId != null) old.copy(executionId = event.executionId) else old
+            val ex = reduce(withGoal(tagged, ui.conversationId), s, appLabel, toolLabels::label,
                 stoppedWithUnknownPluginEffects = event.stoppedWithUnknownPluginEffects).let {
                 if (it.status.active() || !old.status.active()) {
                     // 跑的时候就挂上这个对话的任务的编号,「运行过程」当场可用;结束那一下仍走下面那一支
@@ -321,6 +384,9 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
                     steers = it.steers.map { n -> if (n.state.unconsumed) n.copy(state = SteerState.Next) else n }), runNotes.value))
             }
             val exchanges = ui.exchanges.toMutableList().also { it[liveIndex] = ex }
+            if (event.stoppedWithUnknownPluginEffects) {
+                exchanges.removeAll { it !== ex && it.executionId == event.executionId }
+            }
             ui.copy(
                 exchanges = exchanges,
                 pip = session.gated(pipFor(ui.pip, old.status, ex)),
@@ -331,11 +397,12 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
                 },
             )
         }
-        _ui.value.exchanges.getOrNull(liveIndex)?.let(::maybeAutoRead)
+        if (s is TaskState.Succeeded) _ui.value.exchanges.getOrNull(liveIndex)?.let(::maybeAutoRead)
         if (!s.active() && s != TaskState.Idle) {
             liveIndex = -1
-            // 这一轮可能已先一步存进对话、补到了屏上:按运行编号并成一条
-            _ui.value.conversationId?.let(::syncSaved)
+            // STOP already reconciled its exact execution above. Never synchronously
+            // read history in the archive publisher; a later store event can merge it.
+            if (!event.stoppedWithUnknownPluginEffects) _ui.value.conversationId?.let(::syncSaved)
             if (s is TaskState.Succeeded) {
                 lingerJob = scope.launch {
                     delay(ChatViewModel.DONE_LINGER_MS)

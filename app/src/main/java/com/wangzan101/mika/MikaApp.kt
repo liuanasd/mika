@@ -641,6 +641,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
             endedRunId = taskState.endedRunId,
             // 按对话取它自己的任务,不用服务对外那一份(并行时那是显示中的别的任务)
             liveRunId = { taskState.run(it)?.runId?.value },
+            liveExecutionId = { taskState.run(it)?.runState?.executionId },
             endedRunIds = taskState.endedRunIds,
             shownTaskEvents = taskState.shownTask,
             activeConversations = taskState.activeConversations,

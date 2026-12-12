@@ -155,23 +155,19 @@ internal class ChatSession(private val vm: ChatViewModel) {
     }
 
     /** 这个对话存下的轮次,连同各轮导出的文件和此刻的记忆与技能提示。 */
-    fun saved(conversationId: String): List<Exchange> {
-        val stored = saved(savedRecords(conversationId))
-        val shown = vm.currentShownTask ?: return stored
-        if (shown.conversationId != conversationId || !shown.stoppedWithUnknownPluginEffects) return stored
-        return withPluginStop(stored, shown.runId)
-    }
+    fun saved(conversationId: String): List<Exchange> =
+        withPluginStops(conversationId, saved(savedRecords(conversationId)))
 
-    /** Last shown STOP is also available on reattach before (or without) a saved turn.
-     * Keep only the typed warning if there is no matching row. Never borrow another goal. */
-    fun withPluginStop(rows: List<Exchange>, runId: String?): List<Exchange> {
-        val index = rows.indexOfLast { it.runId == runId &&
-            (runId != null || (it.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true) }
-        val status = ChatReduce.stoppedPluginStatus()
-        if (index < 0) return rows + Exchange("", emptyList(), status, live = true, runId = runId)
-        val row = rows[index]
-        if (row.status == status && row.live) return rows
-        return rows.toMutableList().apply { this[index] = row.copy(status = status, live = true, draft = null) }
+    /** Reattach even if history was unreadable or never written. A lost row can
+     * only contribute a fixed warning, never a guessed goal or replay payload. */
+    fun withPluginStops(id: String, rows: List<Exchange>): List<Exchange> {
+        val stops = store.pluginStops.snapshot.value.stops.filter { it.conversationId == id }
+        if (stops.isEmpty()) return rows
+        val seen = rows.mapNotNullTo(mutableSetOf()) { it.executionId }
+        return rows + stops.filterNot { it.executionId in seen }.map {
+            Exchange("", emptyList(), ChatReduce.stoppedPluginStatus(), live = true,
+                runId = it.runId, executionId = it.executionId)
+        }
     }
 
     /** 读盘、解析这个对话存下的轮次;可以在后台线程调(解析整份对话 JSON 不该占主线程)。 */

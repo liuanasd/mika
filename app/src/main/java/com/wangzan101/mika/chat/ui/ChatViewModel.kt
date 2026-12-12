@@ -189,6 +189,7 @@ class ChatViewModel(
     /** 聊天走前台:打的字交给这条会话的前台,派出的任务挂成卡片;没给时(只在测试里)照旧直接开任务。 */
     desk: DeskChatDeps? = null,
     private val shownTaskEvents: StateFlow<ShownTaskEvent?>? = null,
+    internal val liveExecutionId: (String) -> String? = { null },
 ) {
     private fun Pair<String, TaskState>.legacyEvent() = ShownTaskEvent(first, second,
         runId = if (second !is TaskState.Terminal) null else if (endedRunIds == null) endedRunId.value else endedRunIds.value[first])
@@ -196,19 +197,22 @@ class ChatViewModel(
     internal val currentShownTask: ShownTaskEvent?
         get() = if (shownTaskEvents != null) shownTaskEvents.value else shownTask.value?.legacyEvent()
 
-    internal fun canRecover(conversationId: String?, index: Int, card: Exchange): Boolean {
+    internal val pluginStops = store.pluginStops.snapshot
+
+    internal fun canRecover(conversationId: String?, index: Int, card: Exchange, sessionAtRender: Any): Boolean {
         val now = ui.value
         if (conversationId == null || now.conversationId != conversationId) return false
         val current = now.exchanges.getOrNull(index) ?: return false
+        val snapshot = pluginStops.value
+        if (snapshot.session !== sessionAtRender || current.executionId != card.executionId ||
+            snapshot.blocksRecovery(conversationId, current.executionId, current.runId)) return false
         if (current.runId != card.runId || current.goal != card.goal || current.status != card.status) return false
         when (val status = current.status) {
             is ExchangeStatus.Cancelled -> if (status.pluginEffectsUnknown) return false
             is ExchangeStatus.Failed -> Unit
             else -> return false
         }
-        val pending = currentShownTask
-        return pending?.stoppedWithUnknownPluginEffects != true || pending.conversationId != conversationId ||
-            (pending.runId != null && current.runId != null && pending.runId != current.runId)
+        return true
     }
 
     internal val session = ChatSession(this)
@@ -390,6 +394,14 @@ class ChatViewModel(
 
     init {
         scope.launch {
+            var previous = pluginStops.value
+            pluginStops.collect {
+                val snapshot = pluginStops.value
+                live.onPluginStops(previous, snapshot)
+                previous = snapshot
+            }
+        }
+        scope.launch {
             val events = shownTaskEvents ?: shownTask.map { it?.legacyEvent() }
             events.collect { event -> if (event != null) live.onShown(event) }
         }
@@ -447,7 +459,8 @@ class ChatViewModel(
         val current = store.currentChat() as? CurrentChat.Open
         val resolvedCurrent = current?.let { store.deskParent(it.id) ?: it.id }
         val pending = sharedDrafts?.readPending()?.takeIf { resolvedCurrent != null && it.conversationId == resolvedCurrent }
-        if (resolvedCurrent != null && (resolvedCurrent in drafts.value || pending != null || store.exists(resolvedCurrent))) {
+        if (resolvedCurrent != null && (resolvedCurrent in drafts.value || pending != null ||
+            pluginStops.value.stops.any { it.conversationId == resolvedCurrent } || store.exists(resolvedCurrent))) {
             _ui.value = session.restoreDraft(_ui.value.rebuildForConversation(conversationId = resolvedCurrent, exchanges = session.saved(resolvedCurrent)))
                 .copy(pendingSharedDraft = pending)
         }

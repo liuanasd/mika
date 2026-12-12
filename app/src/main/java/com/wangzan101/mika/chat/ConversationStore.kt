@@ -52,6 +52,8 @@ class ConversationStore(
 ) {
     constructor(context: Context) : this(File(context.filesDir, "conversations"))
 
+    internal val pluginStops = PluginStopArchive()
+
     fun newConversation(): String = UUID.randomUUID().toString()
 
     // Separate invalidation: model requests must not reload the transcript, reorder chats or reset auto-archive.
@@ -279,6 +281,7 @@ class ConversationStore(
         }
         usageRevision.value++
         deleted += safe(conversationId)
+        pluginStops.forget(conversationId)
         liveDeskParents.remove(safe(conversationId))
         pendingSettings.remove(safe(conversationId))
         firstMessages.remove(main)
@@ -821,6 +824,7 @@ class ConversationStore(
                 verified = field("verified")?.toBooleanStrictOrNull(),
                 remoteTaskId = field("remoteTaskId"),
                 outcomeSystemType = field("outcomeSystemType"),
+                pluginStopId = field("pluginStopId"),
                 deskTasks = (o["deskTasks"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList(),
                 callId = field("callId"),
                 toolCalls = objects(o, "toolCalls").mapNotNull { tc ->
@@ -873,6 +877,9 @@ class ConversationStore(
 
     @Synchronized
     fun append(conversationId: String, turn: Turn, files: List<SharedFile> = emptyList()) {
+        // Late STOP from a deleted conversation or a retired identity must not
+        // re-create history. Only newly written, typed receipts carry this ID.
+        if (turn.pluginStopId != null && pluginStops.snapshot.value.find(conversationId, turn.pluginStopId) == null) return
         bumpArchiveVersion(conversationId)
         deleted -= safe(conversationId)
         // 先解除归档再写:write 发出的 changes 里读到的就是取消归档后的状态
@@ -932,6 +939,7 @@ class ConversationStore(
                 it.verified?.let { v -> put("verified", v) }
                 it.remoteTaskId?.let { id -> put("remoteTaskId", id) }
                 it.outcomeSystemType?.let { type -> put("outcomeSystemType", type) }
+                it.pluginStopId?.let { id -> put("pluginStopId", id) }
                 // 只存种类和编号:记忆内容只在加密的记忆文件里,界面现取
                 if (it.memoryNotes.isNotEmpty()) put("memoryNotes", JsonArray(it.memoryNotes.map { n ->
                     buildJsonObject {
