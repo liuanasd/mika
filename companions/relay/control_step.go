@@ -351,10 +351,17 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 		return
 	}
 	var response modelResponse
-	var err error
-	if request.generalReobserve {
+	var err, reobserveStorageErr error
+	var force bool
+	if !request.generalReobserve {
+		force, reobserveStorageErr = consumeForcedObserve(ctx, c.store.db, input.TaskID)
+	}
+	if reobserveStorageErr != nil {
+		// An uncertain resume marker must never be interpreted as no marker.
+		err = reobserveStorageErr
+	} else if request.generalReobserve {
 		response = forcedPhoneObserveResponse()
-	} else if force, forceErr := consumeForcedObserve(ctx, c.store.db, input.TaskID); forceErr == nil && force {
+	} else if force {
 		// After NEED_HUMAN resume, VPS forces exactly one phone_observe before
 		// continuing. No model call; phone protocol unchanged.
 		if request.generalFinalOnly {
@@ -463,7 +470,7 @@ func (c *controlPlane) agentStep(w http.ResponseWriter, r *http.Request, identit
 			return
 		}
 	}
-	if dbErr != nil {
+	if dbErr != nil || reobserveStorageErr != nil {
 		controlStorageError(w)
 	} else if err != nil {
 		controlError(w, http.StatusBadGateway, stepFailureCode(err))
