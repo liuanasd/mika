@@ -103,10 +103,10 @@ internal class TaskRunControl(
      * 任务的终态:[execute] 收尾之后才写,不经 [publish]。不论显示的是不是自己,都先把本次的运行编号记到
      * 自己对话名下([TaskService.endedRunIds]),界面收到结束状态时按对话取;显示中时也写 [TaskService.endedRunId]。
      */
-    fun end(end: TaskState) = synchronized(service.taskState.shownLock) {
+    fun end(end: TaskState, stoppedWithUnknownPluginEffects: Boolean) = synchronized(service.taskState.shownLock) {
         service.taskState._endedRunIds.value = service.taskState._endedRunIds.value + (conversationId to state._runId.value)
         if (shownRef()) service.taskState._endedRunId.value = state._runId.value
-        state.setState(end)
+        state.setState(end, stoppedWithUnknownPluginEffects)
     }
 
     /** 超出并行上限在排队;放出来开跑时 [dequeue]。 */

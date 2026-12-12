@@ -47,7 +47,7 @@ internal class TaskRunState(
     internal val _videos = Mirrored<List<GeneratedVideo>>(emptyList(), service.taskState._videos)
     internal val _state = Mirrored<TaskState>(TaskState.Running(0, TaskService.PREPARING), service.taskState._state)
     /** 同一状态带上对话编号,和 [_state] 一起写:界面据此只收屏上那个对话的状态。 */
-    internal val _tagged = Mirrored<Pair<String, TaskState>?>(conversationId to _state.value, service.taskState._shownTask)
+    internal val _tagged = Mirrored<ShownTaskEvent?>(ShownTaskEvent(conversationId, _state.value), service.taskState._shownTask)
     internal val _takeoverStage = Mirrored(Takeover.Stage.None, service.taskState._takeoverStage)
     internal val _frames = Mirrored<Bitmap?>(null, service.taskState._frames)
     /** 个人助手的缩略图只收本任务获准展示的手机画面。 */
@@ -96,9 +96,10 @@ internal class TaskRunState(
     internal val publishLock = Any()
     internal var ended = false
 
-    internal fun setState(s: TaskState) {
+    internal fun setState(s: TaskState, stoppedWithUnknownPluginEffects: Boolean = false) {
         synchronized(service.taskState.shownLock) {
-            _tagged.value = conversationId to s
+            _tagged.value = ShownTaskEvent(conversationId, s, _runId.value,
+                stoppedWithUnknownPluginEffects = s == TaskState.Cancelled && stoppedWithUnknownPluginEffects)
             _state.value = s
         }
         service.taskState.refreshGlobalBanner()

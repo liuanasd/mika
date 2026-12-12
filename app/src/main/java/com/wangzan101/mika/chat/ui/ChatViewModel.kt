@@ -34,6 +34,7 @@ import com.wangzan101.mika.settings.Prerequisites
 import com.wangzan101.mika.takeover.Takeover
 import com.wangzan101.mika.task.SteerNote
 import com.wangzan101.mika.task.SteerState
+import com.wangzan101.mika.task.ShownTaskEvent
 import com.wangzan101.mika.task.QueuedFollowUp
 import com.wangzan101.mika.task.QueuedSource
 import kotlinx.coroutines.CancellationException
@@ -95,8 +96,8 @@ class ChatViewModel(
     internal val liveRunId: (conversationId: String) -> String? = { null },
     /** 每个对话最近结束的任务的运行记录编号;给了就按卡片所在的对话取,不用上面那个(它只跟显示中的任务)。 */
     internal val endedRunIds: StateFlow<Map<String, String?>>? = null,
-    /** 服务显示中的任务:(对话, 状态),两者一起写;界面按它带的对话认状态,别的对话的状态不进来。 */
-    internal val shownTask: StateFlow<Pair<String, TaskState>?> = MutableStateFlow(null),
+    /** Legacy preview input. The app uses only the atomic [shownTaskEvents] stream. */
+    private val shownTask: StateFlow<Pair<String, TaskState>?> = MutableStateFlow(null),
     /** 正在跑或排队的任务所在的对话。 */
     internal val activeConversations: StateFlow<List<String>> = MutableStateFlow(emptyList()),
     /** 该对话正在跑的任务的原话;切过去接着显示时用。 */
@@ -187,7 +188,29 @@ class ChatViewModel(
     internal val computeSandboxEnabled: () -> Boolean = { false },
     /** 聊天走前台:打的字交给这条会话的前台,派出的任务挂成卡片;没给时(只在测试里)照旧直接开任务。 */
     desk: DeskChatDeps? = null,
+    private val shownTaskEvents: StateFlow<ShownTaskEvent?>? = null,
 ) {
+    private fun Pair<String, TaskState>.legacyEvent() = ShownTaskEvent(first, second,
+        runId = if (second !is TaskState.Terminal) null else if (endedRunIds == null) endedRunId.value else endedRunIds.value[first])
+
+    internal val currentShownTask: ShownTaskEvent?
+        get() = if (shownTaskEvents != null) shownTaskEvents.value else shownTask.value?.legacyEvent()
+
+    internal fun canRecover(conversationId: String?, index: Int, card: Exchange): Boolean {
+        val now = ui.value
+        if (conversationId == null || now.conversationId != conversationId) return false
+        val current = now.exchanges.getOrNull(index) ?: return false
+        if (current.runId != card.runId || current.goal != card.goal || current.status != card.status) return false
+        when (val status = current.status) {
+            is ExchangeStatus.Cancelled -> if (status.pluginEffectsUnknown) return false
+            is ExchangeStatus.Failed -> Unit
+            else -> return false
+        }
+        val pending = currentShownTask
+        return pending?.stoppedWithUnknownPluginEffects != true || pending.conversationId != conversationId ||
+            (pending.runId != null && current.runId != null && pending.runId != current.runId)
+    }
+
     internal val session = ChatSession(this)
     internal val live = ChatLiveFollow(this, session)
     internal val chats = ChatConversationOps(this, session)
@@ -366,7 +389,10 @@ class ChatViewModel(
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     init {
-        scope.launch { shownTask.collect { t -> if (t != null) live.onShown(t.first, t.second) } }
+        scope.launch {
+            val events = shownTaskEvents ?: shownTask.map { it?.legacyEvent() }
+            events.collect { event -> if (event != null) live.onShown(event) }
+        }
         // 排队条:只显示当前对话、明确排队、还没被服务取走的项;fallback 由穿插话那行 SteerState.Next 表示。
         // 和整个 ChatUi 组合(不只是 conversationId):换对话/重建 ChatUi 时即使编号没变,也要把队列补回去。
         scope.launch {

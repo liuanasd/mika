@@ -66,6 +66,15 @@ class SteerJoin {
     }
 }
 
+/** A single chat emission: terminal safety facts never depend on a later disk
+ * write or on whichever run is currently selected when the UI catches up. */
+data class ShownTaskEvent(
+    val conversationId: String,
+    val state: TaskState,
+    val runId: String? = null,
+    val stoppedWithUnknownPluginEffects: Boolean = false,
+)
+
 /** 进程内 TaskCenter 的展示状态，由 App 容器持有，Service 只是写入它的宿主。[lowRam] 是低内存设备，任务总数上限按它定。 */
 class TaskCenterState(lowRam: Boolean) {
     val shownLock = Any()
@@ -75,8 +84,8 @@ class TaskCenterState(lowRam: Boolean) {
     val runs: StateFlow<List<TaskRun>> = _runs.asStateFlow()
     val _activeConversations = MutableStateFlow<List<String>>(emptyList())
     val activeConversations: StateFlow<List<String>> = _activeConversations.asStateFlow()
-    val _shownTask = MutableStateFlow<Pair<String, TaskState>?>(null)
-    val shownTask: StateFlow<Pair<String, TaskState>?> = _shownTask.asStateFlow()
+    internal val _shownTask = MutableStateFlow<ShownTaskEvent?>(null)
+    val shownTask: StateFlow<ShownTaskEvent?> = _shownTask.asStateFlow()
     fun run(conversationId: String): TaskRun? = _runs.value.firstOrNull { it.conversationId == conversationId }
     fun show(conversationId: String) { run(conversationId)?.show() }
 

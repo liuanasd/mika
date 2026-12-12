@@ -464,6 +464,7 @@ fun ChatScreen(
                         EmptyState(ui.conversationId, Modifier.fillParentMaxHeight(), reduceMotion = reduceMotion, inputEmpty = input.isEmpty(), onPick = pickTask)
                     }
                 }
+                val exchangeConversationId = ui.conversationId
                 ui.exchanges.forEachIndexed { i, ex ->
                     callMarkRows(calls.before(i), highlightKey, reduceMotion)
                     timeMarkAt(ui.exchanges, i, calls)?.let { at -> item(timeMarkKey(i)) { TimeMarkLine(at, timeMarkKey(i)) } }
@@ -473,7 +474,10 @@ fun ChatScreen(
                         highlightKey = highlightKey,
                         joinedAbove = replyJoinsAbove(ui.exchanges, i, calls),
                         joinedBelow = replyJoinsAbove(ui.exchanges, i + 1, calls),
-                        recover = { resume ->
+                        recover = recovery@{ resume ->
+                            // A previously composed card can still receive a click while the
+                            // terminal event / updated history is arriving. Recheck before send.
+                            if (!vm.canRecover(exchangeConversationId, i, ex)) return@recovery
                             val label = if (resume) R.string.chat_resume_request else R.string.chat_restart_request
                             vm.send(context.getString(label, ex.goal), check)
                         },

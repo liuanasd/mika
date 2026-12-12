@@ -516,7 +516,7 @@ class TaskRun(
      */
     fun end(end: TaskState, stoppedWithUnknownPluginEffects: Boolean = false) {
         this.stoppedWithUnknownPluginEffects = end == TaskState.Cancelled && stoppedWithUnknownPluginEffects
-        runControl.end(end)
+        runControl.end(end, this.stoppedWithUnknownPluginEffects)
         runCatching {
             val store = (service.application as MikaApp).supervisionStore
             val answer = (end as? TaskState.Succeeded)?.answer

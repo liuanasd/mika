@@ -2,6 +2,7 @@ package com.wangzan101.mika.chat.ui
 import com.wangzan101.mika.chat.SharedFile
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.record.RunEvent
+import com.wangzan101.mika.task.ShownTaskEvent
 import com.wangzan101.mika.task.SteerNote
 import com.wangzan101.mika.task.SteerState
 import com.wangzan101.mika.task.unconsumed
@@ -34,10 +35,7 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
     private val actions = vm.actions
     private val appLabel = vm.appLabel
     private val screenOpen = vm.screenOpen
-    private val endedRunId = vm.endedRunId
     private val liveRunId = vm.liveRunId
-    private val endedRunIds = vm.endedRunIds
-    private val shownTask = vm.shownTask
     private val activeConversations = vm.activeConversations
     private val runGoal = vm.runGoal
     private val runState = vm.runState
@@ -167,7 +165,9 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
      * 只收屏上这个对话的任务的状态;界面刚起来还没有对话时接上正在跑的那个(连同那个对话存下的轮次)。
      * 服务换去显示别的对话的任务(别处刚开始了一个)时,这里正在跟的任务还在跑就让服务显示回来,不让它停在半路。
      */
-    fun onShown(conversationId: String, s: TaskState) {
+    fun onShown(event: ShownTaskEvent) {
+        val conversationId = event.conversationId
+        val s = event.state
         // 删掉的对话的任务正在停下:不接到屏上
         if (conversationId in _deleted.value) return
         val current = _ui.value.conversationId
@@ -188,7 +188,7 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
                 return
             }
         }
-        onState(s)
+        onState(event)
     }
 
     /**
@@ -210,9 +210,9 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
             }
         }
         actions.show(conversationId)
-        val shown = shownTask.value?.takeIf { it.first == conversationId } ?: return
+        val shown = vm.currentShownTask?.takeIf { it.conversationId == conversationId } ?: return
         // 正在跟的那一问一答不拿服务里已收尾的状态去结束它(那可能是上一个任务的)
-        if (!fresh && !shown.second.active()) return
+        if (!fresh && !shown.state.active()) return
         // 服务对外的这几项此刻都是这个任务的了:按它们补齐(状态流只在变化时送,切过来不一定再送一次)
         if (!screenSeen && screenOpen.value) screenSeen = true
         _ui.update { it.copy(takeoverStage = takeoverStage.value) }
@@ -222,7 +222,7 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
         onVideos(generatedVideos.value)
         onActivities(activities.value)
         onSteers(steers.value)
-        onState(shown.second)
+        onState(shown)
     }
 
     /**
@@ -250,11 +250,20 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
             val tracked = ui.exchanges.filterIndexed { i, ex -> ex.live && i != liveIndex }.toMutableList()
             // 从最近的往前配:同一句原话说过好几次时,配上的是最近那次
             val merged = stored.asReversed().map { s ->
-                val mine = tracked.lastOrNull { if (s.runId != null) it.runId == s.runId else it.runId == null && it.goal == s.goal }
+                val mine = tracked.lastOrNull {
+                    if (s.runId != null) it.runId == s.runId
+                    else {
+                        val warning = (s.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true
+                        val sameRisk = warning == ((it.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true)
+                        it.runId == null && sameRisk && (it.goal == s.goal || (warning && (it.goal.isEmpty() || s.goal.isEmpty())))
+                    }
+                }
                     ?: return@map s
                 tracked.remove(mine)
                 // 停止后补上的交代记在存下的那份里
-                val m = if (mine.status is ExchangeStatus.Cancelled && s.status is ExchangeStatus.Cancelled && s.status.summary != null) mine.copy(status = s.status) else mine
+                // A delayed, ordinary cancellation summary cannot clear a live safety warning.
+                val m = if (mine.status is ExchangeStatus.Cancelled && !mine.status.pluginEffectsUnknown &&
+                    s.status is ExchangeStatus.Cancelled && s.status.summary != null) mine.copy(status = s.status) else mine
                 // 留页的记录(留下的站点、后来关掉的原因)也只在存下的那份里
                 val k = if (s.keptPage != null) m.copy(keptPage = s.keptPage, keptPageClosed = s.keptPageClosed) else m
                 if (k.goal.isEmpty()) k.copy(goal = s.goal) else k
@@ -266,7 +275,20 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
         }
     }
 
-    fun onState(s: TaskState) {
+    private fun onState(event: ShownTaskEvent) {
+        val s = event.state
+        if (event.stoppedWithUnknownPluginEffects) {
+            val live = _ui.value.exchanges.getOrNull(liveIndex)
+            if (live == null || (live.runId != null && event.runId != null && live.runId != event.runId)) {
+                // We missed the active frame, or a different run is already being followed.
+                // Do not convert the latter to a cancellation or wait for recordTurn().
+                _ui.update { ui ->
+                    if (ui.conversationId != event.conversationId) ui
+                    else ui.copy(exchanges = session.withPluginStop(ui.exchanges, event.runId))
+                }
+                return
+            }
+        }
         if (liveIndex < 0) {
             // 任务不是从这里开始的(比如界面重建前就在跑):接着显示,只是没有用户那句话
             if (!s.active()) return
@@ -287,14 +309,15 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
         }
         _ui.update { ui ->
             val old = ui.exchanges[liveIndex]
-            val ex = reduce(withGoal(old, ui.conversationId), s, appLabel, toolLabels::label).let {
+            val ex = reduce(withGoal(old, ui.conversationId), s, appLabel, toolLabels::label,
+                stoppedWithUnknownPluginEffects = event.stoppedWithUnknownPluginEffects).let {
                 if (it.status.active() || !old.status.active()) {
                     // 跑的时候就挂上这个对话的任务的编号,「运行过程」当场可用;结束那一下仍走下面那一支
-                    val live = if (it.status.active() && it.runId == null) ui.conversationId?.let(liveRunId) else null
+                    val live = if (it.status.active() && it.runId == null) event.runId ?: ui.conversationId?.let(liveRunId) else null
                     if (live != null) it.copy(runId = live) else it
                 }
                 // 收尾时还没交到任务手里的插话:服务把它当成这个对话的下一件事
-                else session.withSummarizing(session.withNotes(it.copy(runId = endedRunFor(ui.conversationId), elapsedMs = elapsedOf(old),
+                else session.withSummarizing(session.withNotes(it.copy(runId = event.runId, elapsedMs = elapsedOf(old),
                     steers = it.steers.map { n -> if (n.state.unconsumed) n.copy(state = SteerState.Next) else n }), runNotes.value))
             }
             val exchanges = ui.exchanges.toMutableList().also { it[liveIndex] = ex }
@@ -335,12 +358,6 @@ internal class ChatLiveFollow(private val vm: ChatViewModel, private val session
     }
 
     private fun elapsedOf(ex: Exchange): Long? = ex.startedAt.takeIf { it > 0 }?.let { (clock() - it).coerceAtLeast(0) }
-
-    private fun endedRunFor(conversationId: String?): String? {
-        // 没有对话编号(接上界面重建前就在跑的任务)时只能用显示中的那个
-        val byConversation = endedRunIds ?: return endedRunId.value
-        return if (conversationId == null) endedRunId.value else byConversation.value[conversationId]
-    }
 
     private fun pipFor(old: PipUi, before: ExchangeStatus, ex: Exchange): PipUi {
         val st = ex.status

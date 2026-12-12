@@ -19,7 +19,6 @@ import com.wangzan101.mika.files.ui.LibraryFileHandle
 /** 共用状态:屏上这个对话的界面状态、各对话草稿、在跟的任务、删除中的对话,以及各块都要用的草稿与对话小工具。 */
 internal class ChatSession(private val vm: ChatViewModel) {
     private val store = vm.store
-    private val shownTask = vm.shownTask
     private val runNotes = vm.runNotes
     private val summarizing = vm.summarizing
     private val sharedDrafts = vm.sharedDrafts
@@ -132,7 +131,7 @@ internal class ChatSession(private val vm: ChatViewModel) {
     }
 
     /** 服务对外的那几项(接管进度、有没有屏、导出的文件)此刻是不是屏上这个对话的任务的:看显示中的是谁。 */
-    fun ownTask() = shownTask.value?.first == _ui.value.conversationId
+    fun ownTask() = vm.currentShownTask?.conversationId == _ui.value.conversationId
 
     fun withNotes(ex: Exchange, notes: Map<String, RunNotes>): Exchange {
         val n = ex.runId?.let(notes::get) ?: return ex
@@ -156,7 +155,24 @@ internal class ChatSession(private val vm: ChatViewModel) {
     }
 
     /** 这个对话存下的轮次,连同各轮导出的文件和此刻的记忆与技能提示。 */
-    fun saved(conversationId: String): List<Exchange> = saved(savedRecords(conversationId))
+    fun saved(conversationId: String): List<Exchange> {
+        val stored = saved(savedRecords(conversationId))
+        val shown = vm.currentShownTask ?: return stored
+        if (shown.conversationId != conversationId || !shown.stoppedWithUnknownPluginEffects) return stored
+        return withPluginStop(stored, shown.runId)
+    }
+
+    /** Last shown STOP is also available on reattach before (or without) a saved turn.
+     * Keep only the typed warning if there is no matching row. Never borrow another goal. */
+    fun withPluginStop(rows: List<Exchange>, runId: String?): List<Exchange> {
+        val index = rows.indexOfLast { it.runId == runId &&
+            (runId != null || (it.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true) }
+        val status = ChatReduce.stoppedPluginStatus()
+        if (index < 0) return rows + Exchange("", emptyList(), status, live = true, runId = runId)
+        val row = rows[index]
+        if (row.status == status && row.live) return rows
+        return rows.toMutableList().apply { this[index] = row.copy(status = status, live = true, draft = null) }
+    }
 
     /** 读盘、解析这个对话存下的轮次;可以在后台线程调(解析整份对话 JSON 不该占主线程)。 */
     fun savedRecords(conversationId: String): List<Pair<Turn, List<SharedFile>>> =

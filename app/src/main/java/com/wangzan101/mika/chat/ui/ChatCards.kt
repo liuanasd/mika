@@ -227,10 +227,14 @@ internal fun StatusCard(
                 openRun = runId?.let { id -> openRun?.let { fn -> { fn(id) } } },
             )
             Text(stringResource(R.string.chat_stopped), Modifier.padding(start = 2.dp), style = MikaType.Body, color = MikaTheme.colors.ink2)
-            if (status.summarizing) Text(
+            if (status.pluginEffectsUnknown) Text(
+                stringResource(R.string.recovery_stopped_plugin), Modifier.padding(start = 2.dp, top = 8.dp),
+                style = MikaType.Body, color = MikaTheme.colors.ink,
+            )
+            else if (status.summarizing) Text(
                 StatusCopy.STOP_SUMMARIZING, Modifier.padding(start = 2.dp, top = 4.dp), style = MikaType.Caption, color = MikaTheme.colors.ink3,
             )
-            status.summary?.let { summary ->
+            else status.summary?.let { summary ->
                 Box(Modifier.padding(top = 8.dp)) {
                     AnswerArea(key, summary, Modifier.answerSurface()) {
                         Column {

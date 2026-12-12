@@ -35,8 +35,11 @@ internal object ChatReduce {
         this is ExchangeStatus.NeedsTakeover || this is ExchangeStatus.NeedsInput || this is ExchangeStatus.Paused ||
             this is ExchangeStatus.NeedsConfirmation
 
-    internal fun reduce(ex: Exchange, s: TaskState, appLabel: (String) -> String = { it }, toolLabel: (String) -> String = { it }): Exchange =
-        state(ex, s, appLabel).let {
+    internal fun reduce(
+        ex: Exchange, s: TaskState, appLabel: (String) -> String = { it }, toolLabel: (String) -> String = { it },
+        stoppedWithUnknownPluginEffects: Boolean = false,
+    ): Exchange =
+        state(ex, s, appLabel, stoppedWithUnknownPluginEffects).let {
             it.copy(steps = rows(it, toolLabel, appLabel), stepActions = actionsOf(it.activities, appLabel, toolLabel))
         }
 
@@ -64,10 +67,15 @@ internal object ChatReduce {
         else -> null
     }
 
-    internal fun state(ex: Exchange, s: TaskState, appLabel: (String) -> String): Exchange =
-        stateOf(ex, s, appLabel).let { if (s is TaskState.Held && s.reason.waitingSeat) it else it.copy(seatHolder = null) }
+    internal fun stoppedPluginStatus() =
+        ExchangeStatus.Cancelled(tr(R.string.recovery_stopped_plugin), pluginEffectsUnknown = true)
 
-    private fun stateOf(ex: Exchange, s: TaskState, appLabel: (String) -> String): Exchange = when (s) {
+    internal fun state(ex: Exchange, s: TaskState, appLabel: (String) -> String, stoppedWithUnknownPluginEffects: Boolean = false): Exchange =
+        stateOf(ex, s, appLabel, stoppedWithUnknownPluginEffects).let {
+            if (s is TaskState.Held && s.reason.waitingSeat) it else it.copy(seatHolder = null)
+        }
+
+    private fun stateOf(ex: Exchange, s: TaskState, appLabel: (String) -> String, stoppedWithUnknownPluginEffects: Boolean): Exchange = when (s) {
         TaskState.Idle -> ex
         is TaskState.Running -> {
             val goals = (s.progress as? RunProgress.Task)?.goals
@@ -112,7 +120,11 @@ internal object ChatReduce {
         is TaskState.Succeeded -> ex.copy(status = ExchangeStatus.Done(s.answer.trim(), null, s.verified, s.note, s.unconfirmed, s.reviewed),
             waitingForModel = false, draft = null, line = "", liveTool = null)
         is TaskState.Failed -> ex.copy(status = ExchangeStatus.Failed(s.reason), waitingForModel = false, draft = null, line = "", liveTool = null)
-        TaskState.Cancelled -> ex.copy(status = ExchangeStatus.Cancelled(), waitingForModel = false, draft = null, line = "", liveTool = null)
+        TaskState.Cancelled -> ex.copy(
+            status = if (stoppedWithUnknownPluginEffects || (ex.status as? ExchangeStatus.Cancelled)?.pluginEffectsUnknown == true)
+                stoppedPluginStatus() else ExchangeStatus.Cancelled(),
+            waitingForModel = false, draft = null, line = "", liveTool = null,
+        )
     }
 
     /**
@@ -180,7 +192,7 @@ internal object ChatReduce {
             "unverified" -> answerParts(t.outcome).let { (a, e) -> ExchangeStatus.Done(a, e, verified = false, note = t.note, unconfirmed = t.unconfirmed) }
             "cancelled" -> {
                 if (t.outcomeSystemType == com.wangzan101.mika.task.PLUGIN_STOP_REVIEW_TYPE) {
-                    ExchangeStatus.Cancelled(tr(R.string.recovery_stopped_plugin), pluginEffectsUnknown = true)
+                    stoppedPluginStatus()
                 } else {
                     val summary = Conversation.stopSummary(t)?.let {
                         StopSummary.localizeCancelledHeader(it, uiLocale().toLanguageTag())
