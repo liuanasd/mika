@@ -108,8 +108,20 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			return empty, errPlanV2Stale
 		case errors.Is(err, errUpstreamRateLimit):
 			return empty, planV2Error{429, stepFailureCode(err)}
-		case errors.Is(err, errUpstreamTimeout), errors.Is(err, errRecoveryTime):
-			return empty, planV2Error{504, stepFailureCode(err)}
+		case errors.Is(err, errUpstreamTimeout), errors.Is(err, errRecoveryTime), errors.Is(err, context.DeadlineExceeded):
+			return empty, planV2Error{504, "MODEL_UPSTREAM_TIMEOUT"}
+		case errors.Is(err, errPlanUnavailable), errors.Is(err, errPlanTransport):
+			return empty, planV2Error{503, "MODEL_UPSTREAM_UNAVAILABLE"}
+		case errors.Is(err, errPlanCapability):
+			return empty, planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
+		case errors.Is(err, errPlanContext):
+			return empty, planV2Error{502, "MODEL_CONTEXT_LIMIT"}
+		case errors.Is(err, errPlanBudget):
+			return empty, planV2Error{502, "MODEL_BUDGET_EXHAUSTED"}
+		case errors.Is(err, errPlanQuota):
+			return empty, planV2Error{502, "MODEL_QUOTA_EXHAUSTED"}
+		case errors.Is(err, errPlanAccess):
+			return empty, planV2Error{502, "MODEL_ACCESS_DENIED"}
 		case errors.Is(err, errGeneralAction), errors.Is(err, errPreEvidenceRefused):
 			return empty, planV2Error{422, "MODEL_PROPOSAL_REJECTED"}
 		default:

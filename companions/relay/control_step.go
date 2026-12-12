@@ -21,11 +21,13 @@ import (
 const localModelEndpoint = "http://127.0.0.1:3000/v1/chat/completions"
 
 type stepUpstream struct {
-	url        string
-	key        string
-	client     *http.Client
-	cooldownMu sync.Mutex
-	retryAfter time.Time
+	url             string
+	key             string
+	client          *http.Client
+	cooldownMu      sync.Mutex
+	retryAfter      time.Time
+	nextPlanRequest time.Time
+	rateBackoff     uint8
 }
 
 // A Retry-After from our single gateway applies across routes. Do not
@@ -38,12 +40,9 @@ func (u *stepUpstream) inCooldown() bool {
 
 func (u *stepUpstream) noteRetryAfter(header string) {
 	header = strings.TrimSpace(header)
-	if header == "" {
-		return
-	}
 	now := time.Now()
 	until, err := http.ParseTime(header)
-	if err != nil {
+	if err != nil && header != "" {
 		if seconds, parseErr := strconv.ParseUint(header, 10, 32); parseErr == nil {
 			until = now.Add(time.Duration(seconds) * time.Second)
 		} else {
@@ -53,6 +52,12 @@ func (u *stepUpstream) noteRetryAfter(header string) {
 	}
 	u.cooldownMu.Lock()
 	defer u.cooldownMu.Unlock()
+	// One credential and one shared gateway: a missing or already expired
+	// header does NOT imply permission to rotate models after HTTP 429.
+	u.rateBackoff = min(u.rateBackoff+1, 6)
+	if floor := now.Add(time.Second << u.rateBackoff); until.Before(floor) {
+		until = floor
+	}
 	if until.After(u.retryAfter) {
 		u.retryAfter = until
 	}
@@ -250,7 +255,19 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	if u.inCooldown() {
 		return normalized, errUpstreamRateLimit
 	}
-	body, err := json.Marshal(spec)
+	var body []byte
+	var err error
+	if spec.planV2 {
+		if u.url != localModelEndpoint {
+			return normalized, errPlanCapability
+		}
+		body, err = planV2GatewayBody(spec)
+		if err == nil {
+			err = u.pacePlanV2(ctx)
+		}
+	} else {
+		body, err = json.Marshal(spec)
+	}
 	if err != nil {
 		return normalized, err
 	}
@@ -265,25 +282,59 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	if spec.knowledge != nil && !spec.knowledge.beforeNetwork(ctx) {
 		return normalized, errKnowledgeDecisionDenied
 	}
+	if err := ctx.Err(); err != nil {
+		return normalized, err
+	}
+	if u.inCooldown() {
+		return normalized, errUpstreamRateLimit
+	}
 	// Count only the outbound payload that still contains this reviewed entry line;
 	// force-observe, a cached reply or replaced retry context never implies use.
 	sentEntry := spec.entryUsage != nil && spec.entryUsage.inRequest(spec.Messages)
 	if sentEntry {
 		spec.entryUsage.attempts++
 	}
+	var status int
+	var overflow bool
+	var usage int
+	if spec.planV2 {
+		start := time.Now()
+		defer func() {
+			// Count transport attempts, never local preflight failures.
+			// A missing HTTP response has status 0, not an invented 5xx.
+			recordPlanV2Call(ctx, time.Since(start), status, usage, overflow, spec.Model == defaults3A.Fast && spec.Model != defaults3A.Planner)
+		}()
+	}
 	response, err := u.client.Do(req)
 	if err != nil {
 		if isUpstreamTimeout(err) {
 			return normalized, fmt.Errorf("%w", errUpstreamTimeout)
 		}
+		if spec.planV2 && ctx.Err() == nil {
+			// The entire New-API connection is down. Keep the checkpoint
+			// instead of spending an alternate call to the same endpoint.
+			return normalized, errPlanTransport
+		}
 		return normalized, err
 	}
 	defer response.Body.Close()
+	status = response.StatusCode
 	if sentEntry && response.StatusCode == http.StatusOK {
 		spec.entryUsage.httpOK++
 	}
-	if response.StatusCode == http.StatusTooManyRequests {
-		u.noteRetryAfter(response.Header.Get("Retry-After"))
+	retryAfter := response.Header.Get("Retry-After")
+	if status == http.StatusTooManyRequests || status >= 400 && retryAfter != "" {
+		u.noteRetryAfter(retryAfter)
+	}
+	if spec.planV2 && status != http.StatusOK {
+		err = planV2ProviderError(response)
+		if errors.Is(err, errUpstreamRateLimit) && status != http.StatusTooManyRequests && retryAfter == "" {
+			u.noteRetryAfter("")
+		}
+		overflow = errors.Is(err, errPlanContext)
+		return normalized, err
+	}
+	if status == http.StatusTooManyRequests {
 		return normalized, errUpstreamRateLimit
 	}
 	if response.StatusCode != http.StatusOK {
@@ -292,6 +343,14 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	const maxModelBytes = 256 << 10
 	wire, err := io.ReadAll(io.LimitReader(response.Body, maxModelBytes+1))
 	if err != nil {
+		if spec.planV2 {
+			if isUpstreamTimeout(err) {
+				return normalized, errUpstreamTimeout
+			}
+			if ctx.Err() == nil {
+				return normalized, errPlanTransport
+			}
+		}
 		return normalized, err
 	}
 	if len(wire) > maxModelBytes {
@@ -300,9 +359,17 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	if err := json.Unmarshal(wire, &normalized); err != nil {
 		return normalized, err
 	}
+	if n := normalized.Usage.Total; n > 0 && n <= 1<<24 {
+		usage = n
+	}
 	if len(normalized.Choices) != 1 {
 		return normalized, errors.New("inference must return one choice")
 	}
+	u.cooldownMu.Lock()
+	if !time.Now().Before(u.retryAfter) {
+		u.rateBackoff = 0
+	}
+	u.cooldownMu.Unlock()
 	message := &normalized.Choices[0].Message
 	if spec.planV2 {
 		if providerRefused(wire) || normalized.Choices[0].Finish == "content_filter" {

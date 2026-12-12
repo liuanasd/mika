@@ -92,9 +92,11 @@ func retryableUpstream(err error) bool {
 // This runs only for phone steps and after exactly one successful step reservation.
 // It does not run for the background distiller. Explicit refusals, content filters
 // and malformed replies are never retried. Empty finish_reason=length still gets
-// one same-step correction. HTTP 429 and network timeouts may fall back once to
-// the contract recovery model inside the remaining phone-step budget.
+// one same-step correction. A 429 freezes this gateway across all roles.
 func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cutoff time.Time) (modelResponse, error) {
+	if spec.planV2 {
+		return u.planV2Chat(ctx, spec, cutoff)
+	}
 	// Reserve time for one contract-selected retry. Never circulate the
 	// task among an unreviewed list of providers after the bound is spent.
 	firstCtx, stop := context.WithDeadline(ctx, cutoff.Add(-5*time.Second))
