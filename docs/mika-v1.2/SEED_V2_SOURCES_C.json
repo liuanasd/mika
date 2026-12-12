@@ -1,0 +1,688 @@
+{
+  "admission_by_dataset": {
+    "aguvis_stage2": {
+      "payload_integrity_scope": "NONE",
+      "reasons": [
+        "UPSTREAM_RIGHTS_UNRESOLVED",
+        "ROW_LEVEL_LINEAGE_UNRESOLVED",
+        "EVAL_DERIVATIVES"
+      ],
+      "status": "BLOCK"
+    },
+    "android_control": {
+      "payload_integrity_scope": "NONE",
+      "reasons": [
+        "EVAL_RESERVED"
+      ],
+      "status": "BLOCK"
+    },
+    "android_in_the_wild": {
+      "payload_integrity_scope": "3_GENERAL_SHARDS_ONLY",
+      "reasons": [
+        "SPLIT_COLLISION",
+        "MISSING_SHARD",
+        "COMPOSITE_EPISODE_IDS"
+      ],
+      "status": "BLOCK"
+    }
+  },
+  "aguvis_stage2": {
+    "bytes": 167830746262,
+    "card_license": "apache-2.0",
+    "dataset": "xlangai/aguvis-stage2",
+    "files": [
+      {
+        "oid": "2b21f62709521bd7e37b1db5ce3a2268dea9cb7a",
+        "path": ".gitattributes",
+        "size": 3884
+      },
+      {
+        "oid": "6df5bbf6c94276c4928d6580aefd653d909843b4",
+        "path": "README.md",
+        "size": 661
+      },
+      {
+        "lfs_sha256_not_recomputed": "709b835038a47540f76cab3df203035aa83a9e9e522d69cb81918cc4cf8b812e",
+        "oid": "02d999c64d2fdb6f4132f35f3109f7d3de70558c",
+        "path": "aitw-l1.json",
+        "size": 45296459
+      },
+      {
+        "lfs_sha256_not_recomputed": "18e6285a8bf914b6b2ee415c8f88ba6235537d6f59d4ba8d1708d6f85431b7a2",
+        "oid": "c0cee1d3141d293bff7122f4eeb49559df3116d7",
+        "path": "aitw-l2.json",
+        "size": 49382521
+      },
+      {
+        "lfs_sha256_not_recomputed": "705142cc55400930080979952520e6c5428ae17633bf7448370ac699ab2ec471",
+        "oid": "a56139834d2b09be065309d10df2a7fb65d9251b",
+        "path": "aitw-l3.json",
+        "size": 52836476
+      },
+      {
+        "lfs_sha256_not_recomputed": "0ad28274399b6004af0420010490adfffac0b880a544a3111e9959edeaa12fc8",
+        "oid": "23a232802395696883be8bbebae10881147aa3e9",
+        "path": "aitw.zip",
+        "size": 749255435
+      },
+      {
+        "lfs_sha256_not_recomputed": "918c62375a939f5fb128777ff6657dda9ea569bb0fc2cda5c01ea92bb76bf507",
+        "oid": "93a7a5eec58ed1e82a7243af2269158e54789965",
+        "path": "amex-l1.json",
+        "size": 90887327
+      },
+      {
+        "lfs_sha256_not_recomputed": "ff5bdd4bca829b0fd5e8548ab9176fb893a5444313837d69580491a62ff3529b",
+        "oid": "178183e7e81b3da0a1cf53b63ce1b107a95d5340",
+        "path": "amex-l2.json",
+        "size": 98526259
+      },
+      {
+        "lfs_sha256_not_recomputed": "fd7bd78bc9de917339ce961b81d570a185a86eb1ff3fcd812a71083127f5ab0d",
+        "oid": "ea3c0ed359da6bf33c9a26f477ed2e2bb7c1426e",
+        "path": "amex-l3.json",
+        "size": 106236165
+      },
+      {
+        "lfs_sha256_not_recomputed": "d63df1e99f160a67453ba4d7b6afaadce2bab08fb91c9e52886dde3710a897ab",
+        "oid": "bf30fbcf719791506859af7ea3816c5bb558089d",
+        "path": "amex.zip",
+        "size": 25675121866
+      },
+      {
+        "lfs_sha256_not_recomputed": "4dc9950c1fdce9012e3d3855c0e551be9f418208b4cc5b90a63d2898023f7aeb",
+        "oid": "bd34c8d613a8f30bbfd5bd59d9cf704f2f011e68",
+        "path": "android_control.json",
+        "size": 203954703
+      },
+      {
+        "lfs_sha256_not_recomputed": "64228bac4487ccd9c948ce6953774c47900e0af53ed1b5c546a80465b83b0cb0",
+        "oid": "43104f68a1f6ec1d16e39e2755ae0c167687b4ad",
+        "path": "android_control.zip",
+        "size": 35627898091
+      },
+      {
+        "lfs_sha256_not_recomputed": "d01a48ed989746e2ee097629f718aeb5fba4dceaba1b7bb6598ee1df4055e9d5",
+        "oid": "799597b6e5d4e3acceef9af1f8800f34dfd4af93",
+        "path": "coat.json",
+        "size": 35041279
+      },
+      {
+        "lfs_sha256_not_recomputed": "77372420a9e3c2cde6211f967cc681636fa77f11c87eafa56ffb0165bc96757b",
+        "oid": "e0a84c40cd9eba34dea31eb26ad75601d8d8ab03",
+        "path": "coat.zip",
+        "size": 586831180
+      },
+      {
+        "lfs_sha256_not_recomputed": "e6bd31ca3991ba661998e0a59ec353aae6a92183ce49af6ef7e811cca100a61a",
+        "oid": "772810bf7f656cdad28ae27e697f7e96fd5c6246",
+        "path": "gui-odyssey-l1.json",
+        "size": 372321794
+      },
+      {
+        "lfs_sha256_not_recomputed": "1b429e0b18df3dc4bff5a02f604ce79893c82e2fed1d9ee5f61adf0390a93cf7",
+        "oid": "66f9764a42da56f619d32743dcb17cacc85be031",
+        "path": "gui-odyssey-l2.json",
+        "size": 396761936
+      },
+      {
+        "lfs_sha256_not_recomputed": "e30b52e270382b44518f09b14fc586af61275a8ad60f23446966e81d464265df",
+        "oid": "dc01b6865c53e0da483b4e1caccc489abdce82fe",
+        "path": "gui-odyssey-l3.json",
+        "size": 420025285
+      },
+      {
+        "lfs_sha256_not_recomputed": "3dbaf36c96180c76903e13ca444b9340612113d0ea7f3c20ef7bf3ccf0c7b246",
+        "oid": "5f3043ef2020a036a43550f4f2f85dc7d17feacc",
+        "path": "gui-odyssey.tar.gz.part_00",
+        "size": 21474836480
+      },
+      {
+        "lfs_sha256_not_recomputed": "e858a8e70f3102ef222db2528039c52a0e586ce86b32620e1e8b8ae0258ec3c9",
+        "oid": "9987658c1eea6338982559aca77df161a39647a1",
+        "path": "gui-odyssey.tar.gz.part_01",
+        "size": 21474836480
+      },
+      {
+        "lfs_sha256_not_recomputed": "cc495581fca5585848f858b1f2f7ca50d7b03170202e48e575308eb531e9d18c",
+        "oid": "678d5f5db7b63eae271bebf8cad37ff1a3fc24aa",
+        "path": "gui-odyssey.tar.gz.part_02",
+        "size": 21474836480
+      },
+      {
+        "lfs_sha256_not_recomputed": "4b339fcd492e1fad32c5766eb3d903a7310a2d21ca1bd9063b5faacbc23cc29f",
+        "oid": "8b3cc829c42336dc5c86e98d519ccb0d855c8627",
+        "path": "gui-odyssey.tar.gz.part_03",
+        "size": 19548518166
+      },
+      {
+        "lfs_sha256_not_recomputed": "9242872994189600cb4557f4ef14669abe8741e1c4a052762c2eb6ed3c2808bc",
+        "oid": "69deb4e116a680c4bdb5b00b3f561dd382603ca2",
+        "path": "guiact-web-multi-l1.json",
+        "size": 29289084
+      },
+      {
+        "lfs_sha256_not_recomputed": "2303073e57da5d04e7fff6e2bff1f42f9e490c012e6e46d5aa1c9cdbed8f7b83",
+        "oid": "3bdbe815e0fe2328801b00c218fab795fd3cb7ca",
+        "path": "guiact-web-multi-l2.json",
+        "size": 32781064
+      },
+      {
+        "lfs_sha256_not_recomputed": "4909a7ee0bf35a6def956bf46ae14f91976c8f304776151b6857ccadb13c65c3",
+        "oid": "ec50e50c77c17cd6c05f2f6e43e85945ddaeca66",
+        "path": "guiact-web-multi-l3.json",
+        "size": 36064496
+      },
+      {
+        "lfs_sha256_not_recomputed": "9fa0d86588fb3007038ec6af9ddc93acd8d714b0670304e15d19d084c6e3515b",
+        "oid": "0784592e22488f9f970d48efe0c2747fc091f643",
+        "path": "guiact-web-multi.zip",
+        "size": 10178034190
+      },
+      {
+        "lfs_sha256_not_recomputed": "8271af53ea3412db65e557e3f3e30683d58c2b5e39ce59805ab66bb83b12088c",
+        "oid": "b763eb7de502212100888718337eefb2f9c75b4d",
+        "path": "guiact-web-single.json",
+        "size": 104151877
+      },
+      {
+        "lfs_sha256_not_recomputed": "b3778d99ad0ad05e7f70968d5eb0d78c4867230dd57e6d7008c8e37bc47cdb33",
+        "oid": "2a8c762b0d6c3b2bbc53373b8db3bf7b5bb63666",
+        "path": "guiact-web-single.zip",
+        "size": 1249256941
+      },
+      {
+        "lfs_sha256_not_recomputed": "7b87ca3d808c487b731967f36d3c0dd52d1f065f998d0ed9aae5d692e051f8ea",
+        "oid": "8ff27d69c9752b65836bc0be5558ec88df5b6083",
+        "path": "guide.json",
+        "size": 40967190
+      },
+      {
+        "lfs_sha256_not_recomputed": "5b4aca1ace64ea164f18f8136eba10f03ae3b5fc8bf94c9be7df88c7d2d5522e",
+        "oid": "3d234540bc48e2dea85b97b049bc91ce93c96705",
+        "path": "guide.zip",
+        "size": 6300364839
+      },
+      {
+        "lfs_sha256_not_recomputed": "47d1dfee4b868f65e6f67d55b784e7660cfdf7f1797f8b2107c2c2dd21b09f03",
+        "oid": "cefdf8ce5c32510f63db9fcb85810900a012452d",
+        "path": "mind2web-l1.json",
+        "size": 16035930
+      },
+      {
+        "lfs_sha256_not_recomputed": "32feb9ac7d6c0855450b245b2d5614dd2e29a74fc82a4f9c45094076e3c71702",
+        "oid": "f01c0a518bc7f5ac8b45db5604b8750f2e0bb338",
+        "path": "mind2web-l2.json",
+        "size": 17871674
+      },
+      {
+        "lfs_sha256_not_recomputed": "503a3c7d96c25258555239b2ce373ccdb3d93a587e8f5e65a4fe1590a2e21f76",
+        "oid": "09044010699518b1be120b4ce5fbd2ea3b53322f",
+        "path": "mind2web-l3.json",
+        "size": 19913692
+      },
+      {
+        "lfs_sha256_not_recomputed": "ff91bebef832f0e9af8e628388f6835a8dc6b5e2292966411ca5e34cd973bc7f",
+        "oid": "1057edcafe908bb64d673a087b3bfd767f96d1d2",
+        "path": "mind2web.zip",
+        "size": 1199795537
+      },
+      {
+        "lfs_sha256_not_recomputed": "c05856f933e667c4882422ac45117e8cbc91129d5752d5bc4b9121717f9e4d74",
+        "oid": "02fd75622261f43258e3fa7a56f8f21443fa39b7",
+        "path": "miniwob-l1.json",
+        "size": 19049573
+      },
+      {
+        "lfs_sha256_not_recomputed": "8f5e0b506dc2e01694687e2fbf48d07d9111b93f138f1dbc03d252b3112606e1",
+        "oid": "63580cadfb976e6dcf4b39e2ba490d0edd736f95",
+        "path": "miniwob-l2.json",
+        "size": 20973624
+      },
+      {
+        "lfs_sha256_not_recomputed": "a5cd99cb1f9a905437dc31805d545afceb68884682f8ffc65a9261ca0ef14c58",
+        "oid": "96c4c2822ad7d73426b0db3f69a18d13212651e3",
+        "path": "miniwob-l3.json",
+        "size": 25982260
+      },
+      {
+        "lfs_sha256_not_recomputed": "dae191dc5c20a77838325b686b5c30872b18d35bb407cadce612f2164ebdd86e",
+        "oid": "c3617d761b73cb2afff0d9ce3a62afdc08ac9630",
+        "path": "miniwob.zip",
+        "size": 56805364
+      }
+    ],
+    "revision": "bd6f1ed43498beb8e5474adcb2592c7d521d692e"
+  },
+  "audit_end_utc": "2026-12-12T08:16:18+00:00",
+  "documents": [
+    {
+      "bytes": 5509,
+      "sha256": "e4f8baa15441fb63cad07220cc5a4de177a1f785d4fe1fed5cfcbf3c3867faf1",
+      "url": "https://raw.githubusercontent.com/google-research/google-research/4f8b1d34ffe4f6440b4ed5a14af16b22699e8546/android_control/README.md"
+    },
+    {
+      "bytes": 9129,
+      "sha256": "6d8964c95db41dada1d5867e50a5ec61f6cb90595965d0e72e010b8e4a12dcb2",
+      "url": "https://raw.githubusercontent.com/google-research/google-research/4f8b1d34ffe4f6440b4ed5a14af16b22699e8546/android_in_the_wild/README.md"
+    },
+    {
+      "bytes": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "url": "https://raw.githubusercontent.com/google-research/google-research/4f8b1d34ffe4f6440b4ed5a14af16b22699e8546/LICENSE"
+    },
+    {
+      "bytes": 1007,
+      "sha256": "1022d37738b52c672304dbe71038a4a1f0d2cac5de3c9178652873a5698a8674",
+      "url": "https://raw.githubusercontent.com/google-research/google-research/4f8b1d34ffe4f6440b4ed5a14af16b22699e8546/README.md"
+    },
+    {
+      "bytes": 661,
+      "sha256": "550293f00905615e19e63ac896818f9875dad38fea0ffe196c6302a29719aa72",
+      "url": "https://huggingface.co/datasets/xlangai/aguvis-stage2/raw/bd6f1ed43498beb8e5474adcb2592c7d521d692e/README.md"
+    }
+  ],
+  "gcs": {
+    "aitw_general_bounded_sample": [
+      {
+        "all_have_step_in_range": true,
+        "crc32c": "DJ+Oew==",
+        "generation": "1686097653809761",
+        "md5Hash": "lWBSPyXlFl3AUboekPqk8A==",
+        "name": "android-in-the-wild/general/general-00286-of-00321",
+        "records_framed_crc32c_and_metadata_checked": 2,
+        "sha256": "b000062f50fa603448c82766ffcaceefefefe00e61842725ea6042bd6f12e36d",
+        "size": "102049"
+      },
+      {
+        "all_have_step_in_range": true,
+        "crc32c": "qry8sw==",
+        "generation": "1686096914243791",
+        "md5Hash": "iKc80eqX9V49JVY/kSFZCQ==",
+        "name": "android-in-the-wild/general/general-00180-of-00321",
+        "records_framed_crc32c_and_metadata_checked": 8,
+        "sha256": "6f6887f710206f49105d2d0965d5d4c79045946a5dee0c0eebafe7761c0a0376",
+        "size": "235442"
+      },
+      {
+        "all_have_step_in_range": true,
+        "crc32c": "4Rt1mQ==",
+        "generation": "1686096848357316",
+        "md5Hash": "nR5UBK4ZX4KydQ9I7+cMig==",
+        "name": "android-in-the-wild/general/general-00166-of-00321",
+        "records_framed_crc32c_and_metadata_checked": 6,
+        "sha256": "07e100a590d8491ad1d7aca6e82c61ab4dec8d239f129cb55e0d5103537b7f30",
+        "size": "328302"
+      }
+    ],
+    "aitw_general_check": "Three smallest objects larger than 21 bytes, chosen by compressed size. GCS length + MD5 + CRC32C, gzip framing, TFRecord masked length and data CRC32C, step bounds. No review of screenshot contents or action/answer labels.",
+    "aitw_standard_train_collision_by_ood": {
+      "standard_train_in_any_holdout": 209751,
+      "standard_train_minus_holdout_ids_not_cleared": 341745,
+      "unseen_android_version.json": 27248,
+      "unseen_domain.json": 6466,
+      "unseen_subject.json": 98499,
+      "unseen_verb.json": 114566
+    },
+    "android_control": {
+      "subsplit_ids_outside_test": 0,
+      "test_missing_from_subsplits": 0,
+      "train_ids_in_test_subsplits": 0,
+      "union_test_subsplits": 1543
+    },
+    "bucket": "gresearch",
+    "google_apps_missing": "google_apps-03014-of-08688",
+    "inventories": {
+      "android_control": {
+        "manifest_sha256": "949c823d7f5818570284d2b307d236f6ca9cccd1953b819850e3402f7c647add",
+        "objects": 22,
+        "objects_at_most_21_bytes": 0,
+        "shards": [
+          {
+            "crc32c": "ZUFzIw==",
+            "generation": "1717537205165914",
+            "md5Hash": "QuhP+X5aiP+iD5amlNM6tA==",
+            "name": "android_control/android_control-00000-of-00020",
+            "size": "2492987829"
+          },
+          {
+            "crc32c": "HQE1NQ==",
+            "generation": "1717537500637737",
+            "md5Hash": "YEgUqLKmkb3Myu+sn8w9Hw==",
+            "name": "android_control/android_control-00001-of-00020",
+            "size": "2381590403"
+          },
+          {
+            "crc32c": "urt9RA==",
+            "generation": "1717537877247114",
+            "md5Hash": "mRohMITXMgOv5lW9uKZJzg==",
+            "name": "android_control/android_control-00002-of-00020",
+            "size": "2524501320"
+          },
+          {
+            "crc32c": "xcce7g==",
+            "generation": "1717538172092003",
+            "md5Hash": "1iHt5nD8mJDebNXfbj+J9A==",
+            "name": "android_control/android_control-00003-of-00020",
+            "size": "2521787571"
+          },
+          {
+            "crc32c": "723heA==",
+            "generation": "1717538447138615",
+            "md5Hash": "ZSFUhsEdL1vVQJFe2LqxHQ==",
+            "name": "android_control/android_control-00004-of-00020",
+            "size": "2492154967"
+          },
+          {
+            "crc32c": "a8N/Hw==",
+            "generation": "1717538744465503",
+            "md5Hash": "cYA4TqdZfFsjB7W4EG0mGQ==",
+            "name": "android_control/android_control-00005-of-00020",
+            "size": "2494079253"
+          },
+          {
+            "crc32c": "Gy63ig==",
+            "generation": "1717539074311832",
+            "md5Hash": "7JbtvucLhWuXtqBbzgHMlQ==",
+            "name": "android_control/android_control-00006-of-00020",
+            "size": "2581962545"
+          },
+          {
+            "crc32c": "z4sLnw==",
+            "generation": "1717539507177189",
+            "md5Hash": "2HNcLWRLKhv0UThR5794aA==",
+            "name": "android_control/android_control-00007-of-00020",
+            "size": "2676941243"
+          },
+          {
+            "crc32c": "4Jug6g==",
+            "generation": "1717539815868564",
+            "md5Hash": "yZOE6/Ovq/pmw5LKS1YlLg==",
+            "name": "android_control/android_control-00008-of-00020",
+            "size": "2483337369"
+          },
+          {
+            "crc32c": "gQ8vsg==",
+            "generation": "1717540230695334",
+            "md5Hash": "e18whCgrcbQPau+20rST7Q==",
+            "name": "android_control/android_control-00009-of-00020",
+            "size": "2630264084"
+          },
+          {
+            "crc32c": "XGAQhQ==",
+            "generation": "1717540606015314",
+            "md5Hash": "bYj0TvfhuOWPEMDn5rebZw==",
+            "name": "android_control/android_control-00010-of-00020",
+            "size": "2495033402"
+          },
+          {
+            "crc32c": "UxvAlg==",
+            "generation": "1717540936822111",
+            "md5Hash": "WTUWA7Mb43BC136dE1dtbQ==",
+            "name": "android_control/android_control-00011-of-00020",
+            "size": "2418884116"
+          },
+          {
+            "crc32c": "nKliGg==",
+            "generation": "1717541240506712",
+            "md5Hash": "WHKZpHKm7J2TPT1KcGViuA==",
+            "name": "android_control/android_control-00012-of-00020",
+            "size": "2503753753"
+          },
+          {
+            "crc32c": "9Pftmg==",
+            "generation": "1717541655245559",
+            "md5Hash": "XJsXkpP/+XuN+tSu/tbBAQ==",
+            "name": "android_control/android_control-00013-of-00020",
+            "size": "2516494995"
+          },
+          {
+            "crc32c": "olw2qA==",
+            "generation": "1717541918186796",
+            "md5Hash": "7mIiIt7gp06xBCaBESPb6Q==",
+            "name": "android_control/android_control-00014-of-00020",
+            "size": "2453866804"
+          },
+          {
+            "crc32c": "CNt3Xw==",
+            "generation": "1717542237746755",
+            "md5Hash": "fpY5ZABCLM6bNS6m3Yi3uA==",
+            "name": "android_control/android_control-00015-of-00020",
+            "size": "2345501105"
+          },
+          {
+            "crc32c": "ZeGVgA==",
+            "generation": "1717542722987392",
+            "md5Hash": "B5GCzf12qeGXgWEf0Adu1w==",
+            "name": "android_control/android_control-00016-of-00020",
+            "size": "2398778868"
+          },
+          {
+            "crc32c": "nrE9Xg==",
+            "generation": "1717543085141265",
+            "md5Hash": "4WtwF/Tx1c48pKyH/SGF5Q==",
+            "name": "android_control/android_control-00017-of-00020",
+            "size": "2421224827"
+          },
+          {
+            "crc32c": "tim9dA==",
+            "generation": "1717543461446530",
+            "md5Hash": "Q8JvIFjosrJjLUKu9fgxgg==",
+            "name": "android_control/android_control-00018-of-00020",
+            "size": "2538585489"
+          },
+          {
+            "crc32c": "Kc7hmw==",
+            "generation": "1717543885076524",
+            "md5Hash": "xuJJrmWvdUT1zlKYsKN0pg==",
+            "name": "android_control/android_control-00019-of-00020",
+            "size": "2558503032"
+          }
+        ],
+        "total_bytes": 49930349992
+      },
+      "general": {
+        "manifest_sha256": "008f9641366fe5cb0bad1d064ce8305d4494ae961a8f9a3aacae5febd61e9a2f",
+        "objects": 321,
+        "objects_at_most_21_bytes": 1,
+        "total_bytes": 13624283213
+      },
+      "google_apps": {
+        "manifest_sha256": "9196b23e56b1ee3f33c1ca0d6b45d094c48682613da646f1fa64960eb4af4260",
+        "objects": 8687,
+        "objects_at_most_21_bytes": 0,
+        "total_bytes": 374818863275
+      },
+      "install": {
+        "manifest_sha256": "531e46446aa9744bb990816f976c14e59d24eff1690b48c5535c315125318869",
+        "objects": 1052,
+        "objects_at_most_21_bytes": 0,
+        "total_bytes": 35962438753
+      },
+      "single": {
+        "manifest_sha256": "1e0b48e13c8dca1800cf7f26ac3304a805fd1f47707d773374582ef6ade49f08",
+        "objects": 252,
+        "objects_at_most_21_bytes": 1,
+        "total_bytes": 13413521250
+      },
+      "splits": {
+        "manifest_sha256": "143ad088328d2c949709ee36e624a76903c5c6e16e836c865624943a347148fa",
+        "objects": 5,
+        "objects_at_most_21_bytes": 0,
+        "total_bytes": 60643593
+      },
+      "web_shopping": {
+        "manifest_sha256": "aa77600cb54762814125b8c55d4c07c345df8f9b87ccdf6f4d320d2c926950c9",
+        "objects": 1025,
+        "objects_at_most_21_bytes": 1,
+        "total_bytes": 55712853577
+      }
+    },
+    "manifest_encoding": "Per listed group, selected nonempty objects sorted by name, each record keys [crc32c,generation,md5Hash,name,size] as strings in compact UTF-8 JSON plus LF including last; excludes prefix markers.",
+    "missing_object_status": 404,
+    "missing_shard_neighbors": [
+      {
+        "generation": "1686129283785127",
+        "http": 200,
+        "shard": "03013"
+      },
+      {
+        "generation": "1686134760122093",
+        "http": 200,
+        "shard": "03015"
+      }
+    ],
+    "split_intersections": "Decimal string representation of JSON integers; string IDs unchanged. Exact matches only; composite and near-duplicate leakage not ruled out.",
+    "splits": [
+      {
+        "counts": {
+          "test": 1543,
+          "train": 13603,
+          "validation": 137
+        },
+        "crc32c": "c1hlag==",
+        "duplicates_within_bucket": 0,
+        "generation": "1717536900388589",
+        "md5Hash": "0Xn03OtQxw3DHeE3a90rkg==",
+        "name": "android_control/splits.json",
+        "non_decimal_id_count": 0,
+        "raw_id_types": {
+          "int": 15283
+        },
+        "sha256": "aa0943b0b4eb354796f3daf4a6e36836918c71254db2d4060b45ae98213ad2b6",
+        "size": "98603",
+        "unique_in_file": 15283
+      },
+      {
+        "counts": {
+          "IDD": 721,
+          "app_unseen": 631,
+          "category_unseen": 700,
+          "task_unseen": 803
+        },
+        "crc32c": "DSSVbg==",
+        "duplicates_within_bucket": 0,
+        "generation": "1723564107024194",
+        "md5Hash": "Fa/XPr5xSdHf8cGiS1zp3Q==",
+        "name": "android_control/test_subsplits.json",
+        "non_decimal_id_count": 0,
+        "raw_id_types": {
+          "int": 2855
+        },
+        "sha256": "a20313f0be8ea3dc294e0d3755887564f390210f41ca418a350e179db474cd4e",
+        "size": "18414",
+        "unique_in_file": 1543
+      },
+      {
+        "counts": {
+          "test": 68376,
+          "train": 551496,
+          "validation": 68967
+        },
+        "crc32c": "lvzrIQ==",
+        "duplicates_within_bucket": 0,
+        "generation": "1686765418412027",
+        "md5Hash": "5mo904IIhG4RTkmTj9Y7SA==",
+        "name": "android-in-the-wild/splits/standard.json",
+        "non_decimal_id_count": 0,
+        "raw_id_types": {
+          "int": 688839
+        },
+        "sha256": "324ca94dbbb0778cee7fd1f2bd8dcba20cce592fbef6aec41ee475ed47ae7681",
+        "size": "14050728",
+        "unique_in_file": 688839
+      },
+      {
+        "counts": {
+          "test": 7209,
+          "train": 191934,
+          "validation": 21515
+        },
+        "crc32c": "hyS6cg==",
+        "duplicates_within_bucket": 0,
+        "generation": "1686765465557367",
+        "md5Hash": "sW23PGQnACvCFZqWU+ZfDA==",
+        "name": "android-in-the-wild/splits/unseen_android_version.json",
+        "non_decimal_id_count": 0,
+        "raw_id_types": {
+          "int": 220658
+        },
+        "sha256": "a881a0da91045d631f326cece7df51f37afe81d9f5c8e0a6c7f55ce4f75c3f0d",
+        "size": "4500921",
+        "unique_in_file": 220658
+      },
+      {
+        "counts": {
+          "test": 3695,
+          "train": 25035,
+          "validation": 4359
+        },
+        "crc32c": "VbNk/g==",
+        "duplicates_within_bucket": 0,
+        "generation": "1686765467718018",
+        "md5Hash": "VfTZ79Bp05+x1+uRPFPV/A==",
+        "name": "android-in-the-wild/splits/unseen_domain.json",
+        "non_decimal_id_count": 0,
+        "raw_id_types": {
+          "int": 33089
+        },
+        "sha256": "da8b92c576875de1a0a7856b7371801d43c4841ff3bba08d57c91335e6329f3e",
+        "size": "675016",
+        "unique_in_file": 33089
+      },
+      {
+        "counts": {
+          "test": 60768,
+          "train": 577725,
+          "validation": 67577
+        },
+        "crc32c": "Pima4g==",
+        "duplicates_within_bucket": 0,
+        "generation": "1686765476327931",
+        "md5Hash": "jECeta9HWemYOTIadsUMGA==",
+        "name": "android-in-the-wild/splits/unseen_subject.json",
+        "non_decimal_id_count": 25322,
+        "raw_id_types": {
+          "str": 706070
+        },
+        "sha256": "30e184d7b56bedbf194f2fbf2cfb46d1b4506dc6a8313c8764479836e7b8c6ce",
+        "size": "20608746",
+        "unique_in_file": 706066
+      },
+      {
+        "counts": {
+          "test": 53738,
+          "train": 563433,
+          "validation": 94570
+        },
+        "crc32c": "6MaYPA==",
+        "duplicates_within_bucket": 0,
+        "generation": "1686765483054634",
+        "md5Hash": "5q+Gfh2iWxjqZUj3aOsA8Q==",
+        "name": "android-in-the-wild/splits/unseen_verb.json",
+        "non_decimal_id_count": 26193,
+        "raw_id_types": {
+          "str": 711741
+        },
+        "sha256": "24c88ece7826585c830d4ad63c43a990f7a7b60e09e9f4079c165d4c209a2d65",
+        "size": "20808182",
+        "unique_in_file": 711731
+      }
+    ]
+  },
+  "google_docs_git_revision": "4f8b1d34ffe4f6440b4ed5a14af16b22699e8546",
+  "observed_utc": "2026-12-12T08:13:32+00:00",
+  "policy": {
+    "admission": "BLOCK",
+    "new_candidates": 0,
+    "payloads_imported": 0,
+    "scope": "published_metadata_and_split_identifiers_plus_aitw_general_framing_and_step_metadata",
+    "training_or_runtime_test": "NOT_RUN"
+  },
+  "rights": {
+    "aguvis_card_only": "Apache-2.0",
+    "google_research_datasets": "CC-BY-4.0",
+    "google_research_source_files": "Apache-2.0"
+  },
+  "schema": "mika.seed.v2.audit.c.1"
+}
