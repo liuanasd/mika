@@ -52,7 +52,7 @@ func knowledgeProtocol(r *http.Request, id controlIdentity) bool {
 // Even a later restoration of identical values cannot un-revoke a rotated key.
 func enrolledKnowledgePrincipal(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, now int64) (knowledgePrincipal, error) {
 	var p knowledgePrincipal
-	if !knowledgeProtocol(r, id) {
+	if !knowledgeProtocol(r, id) || !validTenantID(id.tenant) || id.tenant == "default" {
 		return p, errKnowledgeDecisionDenied
 	}
 	tokenHash, fpHash := digest(bearer(r)), digest(r.Header.Get("X-Mika-Device-Fingerprint"))

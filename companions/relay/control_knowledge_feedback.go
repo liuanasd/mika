@@ -180,6 +180,20 @@ func (c *controlPlane) processKnowledgeDecisionTx(ctx context.Context, tx *sql.T
 			if err != nil || !live || expires <= now {
 				return nil, denied
 			}
+		} else {
+			// A retry acknowledges an actual durable withdrawal, never
+			// an isolated ACK left over from a partial restore.
+			var withdrawn bool
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+                SELECT 1 FROM control_knowledge_decisions w
+                JOIN control_knowledge_consents k ON k.receipt_id=w.receipt_id AND k.task_id=w.task_id AND k.purpose=w.purpose
+                JOIN control_knowledge_revocations b ON b.subject_type='consent' AND b.subject_id=k.receipt_id
+                WHERE w.decision_id=? AND w.key_id=? AND w.task_id=? AND w.purpose=?
+                 AND w.choice='revoke' AND w.epoch=2 AND k.tenant_id=? AND k.user_id=? AND k.device_id=?)`,
+				d.decisionID, p.keyID, d.taskID, d.purpose, id.tenant, p.user, id.id).Scan(&withdrawn)
+			if err != nil || !withdrawn {
+				return nil, denied
+			}
 		}
 		return knowledgeAck(d, epoch, expires), nil
 	}

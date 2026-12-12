@@ -129,13 +129,10 @@ func (c *controlPlane) optimizeNext(ctx context.Context) error {
 	// version or error code is not permission to pool other tasks' evidence.
 	// Keep the planner payload shape, but expose only this report's cardinality
 	// until an independently authorized cohort projection exists.
-	const sourceReportCount = 1
-	report.TaskID = ""
-	report.Nodes = nil
 	if ok, e := origin.current(ctx, c.store.db, taskID); e != nil || !ok {
 		return e
 	}
-	candidate, err := c.distill(ctx, report, workflowID, version, kind, sourceReportCount)
+	candidate, err := c.distill(ctx, report, workflowID, version, kind, origin)
 	if err != nil {
 		newStatus := "pending"
 		if attempts >= 3 {
@@ -151,16 +148,20 @@ func (c *controlPlane) optimizeNext(ctx context.Context) error {
 	return c.recordCandidate(ctx, taskID, candidate, origin)
 }
 
-func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workflowID string, version int, kind string, count int) (optimizationCandidate, error) {
+func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workflowID string, version int, kind string, origin knowledgeOrigin) (optimizationCandidate, error) {
+	projection, ok := plannerProjection(report, kind)
+	if !ok || !workflowIDPattern.MatchString(report.TaskID) || !validDigest(origin.receipt) {
+		return optimizationCandidate{}, errKnowledgeDecisionDenied
+	}
 	candidate := optimizationCandidate{
 		ID: "cand_" + secret()[:24], Workflow: workflowID, Version: version, Kind: kind,
-		Package: report.Package, AppVersion: report.Version, Code: report.Code, Status: "candidate",
+		Package: report.Package, AppVersion: report.Version, Code: projection.Reason, Status: "candidate",
 	}
 	requestData, err := json.Marshal(struct {
-		Report       feedbackReport `json:"report"`
-		ClusterCount int            `json:"cluster_count"`
-		Kind         string         `json:"candidate_kind"`
-	}{report, count, kind})
+		Report       knowledgePlannerReport `json:"report"`
+		ClusterCount int                    `json:"cluster_count"`
+		Kind         string                 `json:"candidate_kind"`
+	}{projection, 1, kind})
 	if err != nil {
 		return candidate, err
 	}
@@ -169,7 +170,8 @@ func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workf
 		"Describe how to recognize or recover from the observed state, with no private data, usernames, numbers from the screen, URLs or device operations. " +
 		"Never propose bypassing human confirmations. Do not invent landmarks or facts."
 	response, err := c.upstream.chat(ctx, modelRequest{
-		Model: defaults3A.Planner, MaxTokens: 512,
+		knowledge: origin.plannerFence(c.store.db, report.TaskID),
+		Model:     defaults3A.Planner, MaxTokens: 512,
 		Messages: []modelMessage{stringMessage("system", prompt), stringMessage("user", string(requestData))},
 	})
 	if err != nil {
@@ -188,23 +190,26 @@ func (c *controlPlane) distill(ctx context.Context, report feedbackReport, workf
 	}
 	answer = strings.TrimSpace(answer)
 	answer = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(answer, "```json"), "```"), "```")
-	if json.Unmarshal([]byte(answer), &proposal) != nil || !reviewedHint(proposal.Hint) || scrubUpload(proposal.Hint) != proposal.Hint || len(proposal.Anchors) > len(report.Checkpoints) {
+	if json.Unmarshal([]byte(answer), &proposal) != nil || !reviewedHint(proposal.Hint) || scrubUpload(proposal.Hint) != proposal.Hint || len(proposal.Anchors) > len(projection.Points) {
 		return candidate, errors.New("invalid optimization candidate")
 	}
 	if kind == "trajectory_fragment" || kind == "workflow_proposal" {
 		if kind == "workflow_proposal" && len(proposal.Anchors) == 0 {
 			// Structural anchors come from the signed client's verified observation,
 			// not invented by the planner. A planner can omit but not manufacture them.
-			proposal.Anchors = report.Checkpoints
+			proposal.Anchors = projection.Points
 		}
 		if len(proposal.Anchors) == 0 {
 			return candidate, errors.New("verified trajectory candidate must have anchors")
 		}
-		for _, anchor := range proposal.Anchors {
-			if !slices.Contains(report.Checkpoints, anchor) || slices.Contains(candidate.Anchors, anchor) {
+		last := -1
+		for _, alias := range proposal.Anchors {
+			idx := slices.Index(projection.Points, alias)
+			if idx <= last || slices.Contains(candidate.Anchors, report.Checkpoints[idx]) {
 				return candidate, errors.New("unobserved optimization anchor")
 			}
-			candidate.Anchors = append(candidate.Anchors, anchor)
+			last = idx
+			candidate.Anchors = append(candidate.Anchors, report.Checkpoints[idx])
 		}
 	} else if len(proposal.Anchors) != 0 {
 		return candidate, errors.New("failure report cannot distill navigation")

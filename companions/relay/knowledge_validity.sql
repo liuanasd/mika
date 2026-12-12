@@ -73,6 +73,8 @@ CREATE VIEW control_knowledge_issued_consent AS
  AND k.app_package='com.android.settings' AND k.workflow_id IN ('general_explore','system_device_info')
  AND k.terms_version=1 AND k.expires_at<=k.issued_at+604800
  AND auth.key_policy='p256_hw_strong_biometric_per_use_v1'
+ AND mika_knowledge_key_ok(d.tenant_id,d.user_id,d.id,d.token_hash,d.fingerprint_hash,
+   auth.binding_hash,auth.key_id,auth.attestation_digest,auth.spki_der)=1
  AND k.epoch=(SELECT MAX(n.epoch) FROM control_knowledge_consents n WHERE n.task_id=k.task_id AND n.purpose=k.purpose)
  AND NOT EXISTS (SELECT 1 FROM control_knowledge_revocations b WHERE b.subject_type='consent' AND b.subject_id=k.receipt_id)
  AND ((t.workflow_id<>'general_explore' AND k.task_key='') OR EXISTS (
@@ -115,7 +117,8 @@ CREATE VIEW IF NOT EXISTS control_knowledge_reviewable AS
  JOIN control_knowledge_page_shapes shape ON shape.task_id=p.source_task AND shape.step_id=(
   SELECT x.step_id FROM control_knowledge_page_shapes x JOIN control_steps s
   ON s.task_id=x.task_id AND s.step_id=x.step_id AND s.finished=1 AND length(s.response)>0
-  WHERE x.task_id=p.source_task AND EXISTS(SELECT 1 FROM json_each(x.resource_ids) j WHERE j.value=p.page_anchor)
+  WHERE x.task_id=p.source_task AND EXISTS(SELECT 1 FROM json_each(x.resource_ids) j
+   WHERE j.value=mika_knowledge_member(x.task_id,x.step_id,p.page_anchor))
   ORDER BY s.rowid DESC LIMIT 1)
  WHERE p.status IN ('candidate','active') AND l.created_at<=unixepoch() AND l.expires_at>unixepoch()
  AND substr(p.page_anchor,1,length(p.app_package)+4)=p.app_package||':id/'

@@ -211,11 +211,17 @@ func (s *controlStore) bindKnowledgeShapeTx(ctx context.Context, tx *sql.Tx, in 
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	data := []string{"mika/knowledge/page/v1", settingsPkg, in.AppVersion}
+	data := []string{"mika/knowledge/page/v2", settingsPkg, in.AppVersion}
+	members := make([]string, 0, len(ids))
 	for _, id := range ids {
+		member := knowledgeMember(in.TaskID, in.StepID, id)
+		if member == "" {
+			return nil
+		}
+		members = append(members, member)
 		data = append(data, id, f.ids[id].role)
 	}
-	b, e := json.Marshal(ids)
+	b, e := json.Marshal(members)
 	if e != nil || len(b) > 4608 {
 		return nil
 	}

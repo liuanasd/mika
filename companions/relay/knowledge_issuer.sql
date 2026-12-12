@@ -25,6 +25,29 @@ CREATE TRIGGER IF NOT EXISTS knowledge_head_guard AFTER UPDATE OF generation ON 
  WHEN mika_knowledge_rotate(OLD.generation,OLD.marker,NEW.marker) IS NOT 1
  BEGIN UPDATE control_knowledge_head SET frozen=1 WHERE singleton=1; END;
 
+-- No enrollment path is provided here. If a separately authorized trust
+-- registrar is later supplied, it cannot silently install a key on an older
+-- snapshot, after a service credential change, or reuse an attestation.
+CREATE TRIGGER IF NOT EXISTS knowledge_key_registration_guard BEFORE INSERT ON control_knowledge_device_keys
+ WHEN NEW.revoked_at IS NOT NULL OR NEW.attested_at>unixepoch() OR NEW.expires_at<=unixepoch()
+ OR (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('knowledge_key_independent','stop_key_unique'))<>2
+ OR EXISTS(SELECT 1 FROM control_knowledge_device_keys k WHERE k.attestation_digest=NEW.attestation_digest)
+ OR NOT EXISTS(SELECT 1 FROM control_knowledge_head h WHERE h.singleton=1 AND h.frozen=0
+  AND mika_knowledge_match(h.generation,h.marker)=1)
+ OR NOT EXISTS(SELECT 1 FROM control_devices d JOIN control_users u ON u.id=d.user_id AND u.tenant_id=d.tenant_id
+  WHERE d.tenant_id=NEW.tenant_id AND d.id=NEW.device_id AND d.user_id=NEW.user_id AND d.revoked=0
+  AND mika_knowledge_key_ok(d.tenant_id,d.user_id,d.id,d.token_hash,d.fingerprint_hash,
+   NEW.binding_hash,NEW.key_id,NEW.attestation_digest,NEW.spki_der)=1)
+ BEGIN SELECT RAISE(ABORT,'knowledge registration unavailable'); END;
+CREATE TRIGGER IF NOT EXISTS knowledge_key_registration_head AFTER INSERT ON control_knowledge_device_keys
+ BEGIN
+ UPDATE control_knowledge_head SET generation=generation+1,marker=lower(hex(randomblob(32))) WHERE singleton=1 AND frozen=0;
+ SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM control_knowledge_head h WHERE h.singleton=1 AND h.frozen=0
+  AND mika_knowledge_match(h.generation,h.marker)=1) THEN RAISE(ABORT,'knowledge authority unavailable') END;
+ END;
+CREATE TRIGGER IF NOT EXISTS knowledge_key_forget_user AFTER DELETE ON control_users
+ BEGIN UPDATE control_knowledge_device_keys SET revoked_at=unixepoch() WHERE user_id=OLD.id AND revoked_at IS NULL; END;
+
 -- Only the authenticated signed challenge handler can supply a verified
 -- decision. Never store a signature, prompt, biometrics, or raw account data.
 -- A task/purpose accepts one grant and at most one permanent withdrawal.
@@ -106,7 +129,8 @@ CREATE TRIGGER IF NOT EXISTS knowledge_native_no_replace BEFORE INSERT ON contro
  BEGIN SELECT RAISE(ABORT,'native version evidence already exists'); END;
 
 -- A bounded, purpose-gated structural projection of an existing real read.
--- No labels, field values, image, account, URL, model text or UI coordinates.
+-- Historical column name retained; new rows carry only scope-bound member
+-- digests. No labels, field values, image, account, URL or UI coordinates.
 CREATE TABLE IF NOT EXISTS control_knowledge_page_shapes(
  task_id TEXT NOT NULL,step_id TEXT NOT NULL,
  shape_hash TEXT NOT NULL CHECK(length(shape_hash)=64 AND shape_hash NOT GLOB '*[^0-9a-f]*'),
@@ -120,10 +144,28 @@ CREATE TRIGGER IF NOT EXISTS knowledge_no_page_replace BEFORE INSERT ON control_
  BEGIN SELECT RAISE(ABORT,'page record sealed'); END;
 CREATE TRIGGER IF NOT EXISTS knowledge_no_page_change BEFORE UPDATE ON control_knowledge_page_shapes
  BEGIN SELECT RAISE(ABORT,'page record sealed'); END;
+CREATE TRIGGER IF NOT EXISTS knowledge_only_private_shape BEFORE INSERT ON control_knowledge_page_shapes
+ WHEN NOT EXISTS(SELECT 1 FROM control_knowledge_current_consent k JOIN control_steps s
+  ON s.task_id=k.task_id AND s.step_id=NEW.step_id AND s.finished=0
+  WHERE k.task_id=NEW.task_id AND k.purpose='private_reuse')
+ OR EXISTS(SELECT 1 FROM json_each(NEW.resource_ids) j WHERE j.type<>'text'
+  OR length(j.value)<>64 OR j.value GLOB '*[^0-9a-f]*')
+ BEGIN SELECT RAISE(IGNORE); END;
+-- Remove only this purpose's optional structural projection. Do not touch
+-- the real task receipt, independent export permission or denial tombstones.
+CREATE TRIGGER IF NOT EXISTS knowledge_erase_private_shape AFTER INSERT ON control_knowledge_revocations
+ WHEN NEW.subject_type='consent'
+ BEGIN
+ DELETE FROM control_knowledge_page_shapes WHERE task_id=(
+  SELECT task_id FROM control_knowledge_consents WHERE receipt_id=NEW.subject_id AND purpose='private_reuse');
+ END;
+DROP TRIGGER IF EXISTS knowledge_remove_page;
 CREATE TRIGGER IF NOT EXISTS knowledge_remove_page AFTER DELETE ON control_knowledge_page_shapes
  BEGIN
  INSERT INTO control_knowledge_revocations(subject_type,subject_id,reason)
- SELECT 'consent',receipt_id,'source_removed' FROM control_knowledge_consents WHERE task_id=OLD.task_id AND purpose='private_reuse'
+ SELECT 'consent',k.receipt_id,'source_removed' FROM control_knowledge_consents k
+ WHERE k.task_id=OLD.task_id AND k.purpose='private_reuse' AND NOT EXISTS(
+  SELECT 1 FROM control_knowledge_revocations b WHERE b.subject_type='consent' AND b.subject_id=k.receipt_id)
  ON CONFLICT(subject_type,subject_id) DO NOTHING;
  END;
 
@@ -149,5 +191,23 @@ CREATE TRIGGER IF NOT EXISTS knowledge_invalidate_claim AFTER UPDATE OF invalida
  BEGIN
  INSERT INTO control_knowledge_revocations(subject_type,subject_id,reason)
  SELECT 'consent',receipt_id,'authority_changed' FROM control_knowledge_consents WHERE task_id=OLD.task_id
+ ON CONFLICT(subject_type,subject_id) DO NOTHING;
+ END;
+CREATE TRIGGER IF NOT EXISTS knowledge_remove_claim AFTER DELETE ON control_v1_claim_receipts
+ BEGIN
+ INSERT INTO control_knowledge_revocations(subject_type,subject_id,reason)
+ SELECT 'consent',receipt_id,'authority_changed' FROM control_knowledge_consents WHERE task_id=OLD.task_id
+ ON CONFLICT(subject_type,subject_id) DO NOTHING;
+ END;
+CREATE TRIGGER IF NOT EXISTS knowledge_remove_route AFTER DELETE ON control_general_routes
+ BEGIN
+ INSERT INTO control_knowledge_revocations(subject_type,subject_id,reason)
+ SELECT 'consent',receipt_id,'source_removed' FROM control_knowledge_consents WHERE task_id=OLD.task_id
+ ON CONFLICT(subject_type,subject_id) DO NOTHING;
+ END;
+CREATE TRIGGER IF NOT EXISTS knowledge_remove_task AFTER DELETE ON control_tasks
+ BEGIN
+ INSERT INTO control_knowledge_revocations(subject_type,subject_id,reason)
+ SELECT 'consent',receipt_id,'source_removed' FROM control_knowledge_consents WHERE task_id=OLD.id
  ON CONFLICT(subject_type,subject_id) DO NOTHING;
  END;

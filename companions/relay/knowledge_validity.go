@@ -128,7 +128,8 @@ func knowledgeRead(table string) string {
        SELECT 1 FROM control_knowledge_page_shapes curr JOIN control_steps s ON s.task_id=curr.task_id AND s.step_id=curr.step_id
        WHERE curr.task_id=live.task_id AND s.finished=0 AND curr.shape_hash=a.shape_hash
         AND s.rowid=(SELECT MAX(last.rowid) FROM control_steps last WHERE last.task_id=live.task_id)
-        AND EXISTS(SELECT 1 FROM json_each(curr.resource_ids) j WHERE j.value=a.page_anchor)))
+        AND EXISTS(SELECT 1 FROM json_each(curr.resource_ids) j
+         WHERE j.value=mika_knowledge_member(curr.task_id,curr.step_id,a.page_anchor))))
   OR (a.workflow_id='general_explore' AND a.asset_type='golden_trajectories' AND run.step_count=1
       AND %[2]s.page_anchor='entry:com.wangzan101.mika/dashboard_v1')))`, table, alias, source, version)
 }

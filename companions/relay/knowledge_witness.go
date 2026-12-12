@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"modernc.org/sqlite"
 )
@@ -32,25 +33,36 @@ func (s *controlStore) knowledgeCurrentTx(ctx context.Context, tx *sql.Tx) bool 
 // Only the sequencer trigger advances the sidecar; failed matches return 0.
 func init() {
 	sqlite.MustRegisterScalarFunction("mika_knowledge_match", 2, func(_ *sqlite.FunctionContext, a []driver.Value) (driver.Value, error) {
-		n, _ := a[0].(int64)
+		n, valid := a[0].(int64)
 		h, _ := a[1].(string)
-		if knowledgeHeadPath == "" {
-			return int64(0), nil
-		}
-		if _, err := os.Lstat(knowledgeHeadPath + ".next"); os.IsNotExist(err) && sameKnowledgeHead(n, h) {
+		if valid && currentKnowledgeHead(n, h) {
 			return int64(1), nil
 		}
 		return int64(0), nil
 	})
 	sqlite.MustRegisterScalarFunction("mika_knowledge_rotate", 3, func(_ *sqlite.FunctionContext, a []driver.Value) (driver.Value, error) {
-		n, _ := a[0].(int64)
+		n, valid := a[0].(int64)
 		h, _ := a[1].(string)
 		next, _ := a[2].(string)
-		if advanceKnowledgeHead(n, h, next) {
+		if valid && advanceKnowledgeHead(n, h, next) {
 			return int64(1), nil
 		}
 		return int64(0), nil
 	})
+}
+
+const maxKnowledgeGeneration = 9007199254740991
+
+func currentKnowledgeHead(n int64, marker string) bool {
+	if knowledgeHeadPath == "" {
+		return false
+	}
+	tmp := knowledgeHeadPath + ".next"
+	if _, err := os.Lstat(tmp); !os.IsNotExist(err) || !sameKnowledgeHead(n, marker) {
+		return false
+	}
+	_, err := os.Lstat(tmp)
+	return os.IsNotExist(err)
 }
 
 func knowledgeHeadLine(n int64, marker string) string {
@@ -59,7 +71,7 @@ func knowledgeHeadLine(n int64, marker string) string {
 
 func sameKnowledgeHead(n int64, marker string) bool {
 	p := knowledgeHeadPath
-	if runtime.GOOS != "linux" || n < 0 || !validDigest(marker) || !filepath.IsAbs(p) ||
+	if runtime.GOOS != "linux" || n < 0 || n > maxKnowledgeGeneration || !validDigest(marker) || marker == strings.Repeat("0", 64) || !filepath.IsAbs(p) ||
 		filepath.Clean(p) != p || filepath.Base(p) != "knowledge.head" {
 		return false
 	}
@@ -74,17 +86,23 @@ func sameKnowledgeHead(n int64, marker string) bool {
 	if e != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 || !knowledgeHeadOwner(fi) || fi.Size() > 96 {
 		return false
 	}
-	f, e := os.Open(p)
+	f, e := openKnowledgeHead(p)
 	if e != nil {
 		return false
 	}
 	defer f.Close()
 	opened, e := f.Stat()
-	if e != nil || !os.SameFile(fi, opened) {
+	if e != nil || !os.SameFile(fi, opened) || !knowledgeHeadOwner(opened) || opened.Mode().Perm() != 0600 {
 		return false
 	}
 	b, e := io.ReadAll(io.LimitReader(f, 97))
-	return e == nil && string(b) == knowledgeHeadLine(n, marker)
+	if e != nil || string(b) != knowledgeHeadLine(n, marker) {
+		return false
+	}
+	final, err := os.Lstat(p)
+	finalDir, dirErr := os.Lstat(filepath.Dir(p))
+	return err == nil && dirErr == nil && os.SameFile(fi, final) && os.SameFile(dir, finalDir) &&
+		knowledgeHeadOwner(final) && knowledgeHeadOwner(finalDir) && final.Mode().Perm() == 0600 && finalDir.Mode().Perm() == 0700
 }
 
 // Single-writer CAS across Relay and the local review utilities. The exclusive
@@ -92,7 +110,7 @@ func sameKnowledgeHead(n int64, marker string) bool {
 // surviving .next, failed commit or torn restore disables every knowledge read.
 // Never repair a stale lock or copy back an older head automatically.
 func advanceKnowledgeHead(n int64, marker, next string) bool {
-	if !validDigest(next) || next == marker || !sameKnowledgeHead(n, marker) {
+	if n >= maxKnowledgeGeneration || !validDigest(next) || next == strings.Repeat("0", 64) || next == marker || !currentKnowledgeHead(n, marker) {
 		return false
 	}
 	p := knowledgeHeadPath
@@ -118,5 +136,5 @@ func advanceKnowledgeHead(n int64, marker, next string) bool {
 		return false
 	}
 	defer dir.Close()
-	return dir.Sync() == nil
+	return dir.Sync() == nil && currentKnowledgeHead(n+1, next)
 }

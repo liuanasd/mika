@@ -14,7 +14,8 @@ else:
 
 def authorize(db, kind, row, target, review_ref, now):
     """Inside the caller's BEGIN IMMEDIATE; rollback undoes a refused review."""
-    if not db.in_transaction or not re.fullmatch(r'[0-9a-f]{64}', review_ref or ''):
+    if (not db.in_transaction or not re.fullmatch(r'[0-9a-f]{64}', review_ref or '')
+            or review_ref == '0'*64):
         raise ValueError('a distinct, opaque manual review receipt is required')
     require_witness(db)
     required = {

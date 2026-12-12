@@ -319,11 +319,8 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 		_, e = c.store.db.ExecContext(ctx, `UPDATE control_feedback SET worker_status='ineligible' WHERE task_id=? AND worker_status='pending'`, id)
 		return e
 	}
-	// Send only structural events and the actual terminal/approved resource, never
-	// raw screen, user goal, tenant/device/account identifiers, labels or screenshots.
-	r.Nodes = nil
-	r.ObservedEvidence = nil
-	r.TaskID = ""
+	// The authenticated task ID stays internal to the final consent fence.
+	// distill projects a separate enum-only DTO with opaque checkpoint aliases.
 	r.Checkpoints = nil
 	r.Code = reason
 	if kind == "workflow_proposal" {
@@ -332,7 +329,7 @@ func (c *controlPlane) optimizeGeneralFeedback(ctx context.Context, id string, v
 	if ok, err := origin.current(ctx, c.store.db, id); err != nil || !ok {
 		return err
 	}
-	cand, e := c.distill(ctx, r, "general_explore", version, kind, 1)
+	cand, e := c.distill(ctx, r, "general_explore", version, kind, origin)
 	if e != nil {
 		state := "pending"
 		if attempts >= 3 {

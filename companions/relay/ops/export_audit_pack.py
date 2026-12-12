@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import json
 import math
+import os
 import pathlib
 import re
 import sqlite3
@@ -53,7 +54,10 @@ def checked_int(x, top=2_147_483_647):
 def open_ro(db):
     # Hard isolation: training drafts and promote/rollback never share this handle.
     # SQLite URI mode=ro rejects writes even before query_only.
-    con = sqlite3.connect(pathlib.Path(db).resolve(strict=True).as_uri()+"?mode=ro",uri=True, timeout=5)
+    path = pathlib.Path(db).resolve(strict=True)
+    if not path.is_file() or not hasattr(os,'geteuid') or os.geteuid() != path.stat().st_uid:
+        raise ValueError("run as the database owner")
+    con = sqlite3.connect(path.as_uri()+"?mode=ro",uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     bind_witness(con)
     con.execute("PRAGMA busy_timeout=5000")
@@ -64,7 +68,11 @@ def open_ro(db):
 def effective_rules(con, workflow, tenant):
     # Only trusted column names in these queries. Do not select spec_json, fingerprints or workflow bodies.
     common = "app_package,page_anchor,version,status"
-    output = {"workflow_contract_versions":[n(r[0]) for r in con.execute("SELECT version FROM control_workflows WHERE id=? AND active=1 ORDER BY version",(workflow,))]}
+    output = {"workflow_contract_versions":[n(r[0]) for r in con.execute("""
+        SELECT w.version FROM control_workflows w WHERE w.id=? AND w.active=1
+        AND EXISTS (SELECT 1 FROM control_knowledge_current_consent k WHERE k.workflow_id=w.id
+            AND k.workflow_version=w.version AND k.tenant_id=? AND k.purpose='audit_export')
+        ORDER BY w.version""",(workflow,tenant))]}
     scopes = {}
     def base(row):
         ref = scopes.setdefault((row["app_package"],row["page_anchor"]),len(scopes)+1)
@@ -95,13 +103,15 @@ def effective_rules(con, workflow, tenant):
         output[tab]=result
     return output
 def export(con, workflow, limit, tenant):
-    if not tenant or tenant == "global" or not con.in_transaction:
+    if not tenant or tenant in ("global","default") or not con.in_transaction:
         raise ValueError("explicit tenant and read transaction required")
     require_witness(con)
     if not SLUG.fullmatch(workflow) or re.search(r"\d{6,}",workflow) or not (1 <= limit <= 200):
         raise ValueError("invalid workflow or sample limit")
-    if not con.execute("SELECT 1 FROM control_workflows WHERE id=? LIMIT 1",(workflow,)).fetchone():
-        raise LookupError("workflow not found")
+    if not con.execute("""SELECT 1 FROM control_knowledge_current_consent k
+            WHERE k.workflow_id=? AND k.tenant_id=? AND k.purpose='audit_export' LIMIT 1""",
+            (workflow,tenant)).fetchone():
+        raise LookupError("no authorized audit scope")
     # Never fetch raw report, prompt, nodes/labels, user input, per-step model responses or candidate payload.
     rows = con.execute("""
       SELECT t.id,t.status,t.step_count,t.claimed_at,f.stored_at,f.error_code,f.worker_status,
@@ -152,9 +162,10 @@ def export(con, workflow, limit, tenant):
             pending_assets.append({"table":tab,"id":safe_id(r["id"], re.compile(r"(?:gt|cs|et|ep)_[A-Za-z0-9_-]{24}")),
                                    "status":"candidate","version":checked_int(r["version"]),
                                    "source_cand_id":safe_id(r["source_cand_id"],CAND_ID) if r["source_cand_id"] else None})
+    active=effective_rules(con,workflow,tenant)
     require_witness(con)
     return {"workflow_id":workflow,"exported_at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "window_stats":stats,"current_active_rules":effective_rules(con,workflow,tenant),
+            "window_stats":stats,"current_active_rules":active,
             "pending_candidates":qualified,"pending_typed_assets":pending_assets,"sanitized_traces":traces}
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -165,8 +176,10 @@ def main():
         with contextlib.closing(open_ro(a.db)) as con:
             con.execute("BEGIN")
             output=export(con,a.workflow,a.limit,a.tenant)
+            wire=json.dumps(output,ensure_ascii=False,indent=None if a.compact else 2,separators=(",",":") if a.compact else None,allow_nan=False)
+            require_witness(con)
             con.rollback()
-        print(json.dumps(output,ensure_ascii=False,indent=None if a.compact else 2,separators=(",",":") if a.compact else None,allow_nan=False))
+        print(wire)
     except (ValueError,LookupError,OSError,sqlite3.Error) as e:
         # Do not echo SQL values, free text, paths or DB content on failures.
         print("audit pack unavailable: "+type(e).__name__,file=sys.stderr)
