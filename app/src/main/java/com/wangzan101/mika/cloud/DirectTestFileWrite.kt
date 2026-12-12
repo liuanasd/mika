@@ -22,6 +22,7 @@ internal object DirectTestFileWrite {
     internal data class Request(val name: String, val content: String)
     internal sealed interface Result {
         data class Created(val name: String, val sha256: String) : Result
+        data class PlanFailed(val code: String) : Result
         data object Exists : Result
         data object Unverified : Result
     }

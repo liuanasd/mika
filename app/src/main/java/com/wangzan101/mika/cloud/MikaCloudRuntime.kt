@@ -33,6 +33,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -432,6 +433,51 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             protection.close()
         }
     }
+
+    /**
+     * Direct dashboard submit is the sole source of authority for the private-file pilot.
+     * The cloud only proposes an effect; it never receives or chooses the name or bytes.
+     */
+    internal suspend fun submitPrivateFilePlan(input: String): DirectTestFileWrite.Result =
+        withContext(Dispatchers.IO) {
+            if (!DirectTestFileWrite.recognizes(app, input) || DirectTestFileWrite.parse(input) == null)
+                return@withContext DirectTestFileWrite.Result.Unverified
+            val (origin, queue) = synchronized(this@MikaCloudRuntime) {
+                val owner = state.value.device?.id ?: return@withContext DirectTestFileWrite.Result.PlanFailed("DEVICE_NOT_ACTIVATED")
+                val token = deviceToken ?: return@withContext DirectTestFileWrite.Result.PlanFailed("DEVICE_NOT_ACTIVATED")
+                ClaimIdentity(owner, identityEpoch, token) to queueEpoch
+            }
+            if (!submitting.compareAndSet(false, true))
+                return@withContext DirectTestFileWrite.Result.PlanFailed("SUBMIT_IN_PROGRESS")
+            val ticket = TaskService.reserveStart()
+            try {
+                val deadline = SystemClock.elapsedRealtime() + 22_000L
+                fun live() = synchronized(this@MikaCloudRuntime) {
+                    matchesIdentity(origin) && queueEpoch === queue && active == null && pending.isEmpty() &&
+                        review.value == null && !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+                        !app.taskState.busy.value && canClaim() && SystemClock.elapsedRealtime() < deadline
+                }
+                if (ticket == null || !live()) return@withContext DirectTestFileWrite.Result.PlanFailed("DEVICE_NOT_READY")
+                val request = CloudApi.newRequestId()
+                val granted = withTimeoutOrNull(20_000) {
+                    identityApi(origin).restrictedTo(::live).proposePrivateFile(request)
+                } == true
+                if (!granted) return@withContext DirectTestFileWrite.Result.PlanFailed("FILE_PLAN_UNAVAILABLE")
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                synchronized(this@MikaCloudRuntime) {
+                    if (live()) DirectTestFileWrite.execute(app, input)
+                    else DirectTestFileWrite.Result.PlanFailed("TASK_FENCED")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DirectTestFileWrite.Result.PlanFailed(code(e))
+            } finally {
+                if (ticket != null) TaskService.releaseStartReservation(ticket)
+                submitting.set(false)
+                wake.trySend(Unit)
+            }
+        }
 
     /** No first-catalog fallback. On an ambiguous retry, reuse the exact idempotency key, never re-route on the phone. */
     private suspend fun dispatchIntent(input: String, dashboardEntry: Boolean, offerReview: Boolean,

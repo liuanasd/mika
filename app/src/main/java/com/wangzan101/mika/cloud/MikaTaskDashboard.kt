@@ -154,12 +154,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onSettings: () -> Unit, onMore: () 
         scope.launch {
             try {
                 if (DirectTestFileWrite.recognizes(app, sent)) {
-                    val result = withContext(Dispatchers.IO) { DirectTestFileWrite.execute(app, sent) }
+                    val result = app.cloud.submitPrivateFilePlan(sent)
                     notice = when (result) {
                         is DirectTestFileWrite.Result.Created -> {
                             if (draft == sent) draft = ""
                             "已在测试目录创建 ${result.name}，真机回读一致（SHA-256: ${result.sha256.take(12)}…）。"
                         }
+                        is DirectTestFileWrite.Result.PlanFailed -> "未执行，云端规划或本机校验未通过（${result.code}）。"
                         DirectTestFileWrite.Result.Exists -> "同名测试文件已存在，未覆盖。"
                         DirectTestFileWrite.Result.Unverified -> "未能确认写入。格式：在 Mika 测试目录新建文件 example.txt，内容：Example"
                     }

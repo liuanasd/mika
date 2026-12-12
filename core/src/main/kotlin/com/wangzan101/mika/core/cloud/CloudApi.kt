@@ -246,6 +246,20 @@ class CloudApi private constructor(
             ?.takeIf { it.isValid() && it.workflowId == id }
     }
 
+    suspend fun proposePrivateFile(requestId: String): Boolean {
+        require(CloudTaskReceipt.ID.matches(requestId))
+        check(network.origin == DEFAULT_BASE.toHttpUrl())
+        val raw = exchange("tasks/dispatch", buildJsonObject {
+            put("request_id", requestId)
+            put("plan_kind", "private_file_plan_v1")
+        }) ?: return false
+        val obj = wire.parseToJsonElement(raw) as? JsonObject ?: return false
+        return obj.keys == setOf("request_id", "plan_kind", "action") &&
+            obj["request_id"] == JsonPrimitive(requestId) &&
+            obj["plan_kind"] == JsonPrimitive("private_file_plan_v1") &&
+            obj["action"] == JsonPrimitive("create_and_verify")
+    }
+
     /** No task type or catalog choice goes on the wire. Routing is entirely on the server. */
     suspend fun dispatchIntent(input: String, requestId: String = newRequestId(), dashboardEntry: Boolean = false): CloudTaskReceipt? =
         dispatchChecked(input, requestId, dashboardEntry, null)
