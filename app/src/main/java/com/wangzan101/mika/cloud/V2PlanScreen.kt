@@ -46,6 +46,8 @@ internal data class PlanControl(
 internal class PlanFrame(
     val pkg: String, val version: String, val stamp: String, val window: Int, val generation: Long,
     val items: List<PlanControl>, val id: String = newPlanId(),
+    // Local-only. Include candidates omitted from the bounded cloud projection.
+    val uncertainCommit: Boolean = true, val filledFields: Int = 0,
 ) {
     val caps = buildList {
         add("open_app")
@@ -61,7 +63,8 @@ internal class PlanFrame(
         add("fail")
     }
     fun same(other: PlanFrame) = pkg == other.pkg && window == other.window && generation == other.generation &&
-        stamp == other.stamp && items == other.items && version == other.version
+        stamp == other.stamp && items == other.items && version == other.version &&
+        uncertainCommit == other.uncertainCommit && filledFields == other.filledFields
     fun target(ref: String) = items.singleOrNull { it.ref == ref }
         ?: throw PlanHalt("UNKNOWN_TARGET", "需要重新识别界面，未执行失效的步骤。", "REJECTED")
 }
@@ -135,11 +138,12 @@ internal class V2PlanScreen(
         return result
     }
 
-    private fun inspect(): Live {
+    private fun inspect(launched: String? = null): Live {
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
         val root = win.root ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
         val pkg = root.packageName?.toString() ?: throw PlanHalt("NO_PACKAGE", "无法确认当前应用。")
+        if (launched != null && pkg != launched) throw PlanHalt("LAUNCH_PENDING", "目标应用尚未进入前台。")
         if (pkg == app.packageName) {
             // No goal drafts, credentials, notifications or card contents from the Mika UI can reach a model.
             return Live(PlanFrame(pkg, BuildConfig.VERSION_CODE.toString(), "entry", win.id, generation, emptyList()), emptyMap())
@@ -181,10 +185,16 @@ internal class V2PlanScreen(
             }
             if (edit && raw.isNotEmpty()) values[row] = planHash(raw.toByteArray())
             val blocked = sensitive || !PlanPrivacy.safeLabel(combined.trim()) || noBody.containsMatchIn(resource)
-            val risky = blocked || n.isCheckable || PlanPrivacy.highRisk(combined) ||
-                PlanPrivacy.highRisk(resource.substringAfterLast('/'))
+            // History/status and a native submit are different actions. Validate each alternate
+            // accessibility label and each actual ancestor: a harmless title cannot mask a send ID.
+            val status = PlanPrivacy.recordSurface(name, className, resource) &&
+                listOf(raw, desc, hint).all { it.isBlank() || it.trim() == name }
+            val risky = blocked || n.isCheckable || !status &&
+                (listOf(raw, desc, hint).any(PlanPrivacy::highRisk) ||
+                    PlanPrivacy.highRisk(resource.substringAfterLast('/')))
             if (risky) row.dangerous = true
-            if (risky && n.isClickable && !n.isCheckable) riskyDialog = true
+            if (risky && (n.isClickable || n.isEditable || name.isNotEmpty()) && !n.isCheckable)
+                riskyDialog = true
             if (name.isNotEmpty() || risky) {
                 var p = row.parent
                 while (p != null) {
@@ -247,19 +257,21 @@ internal class V2PlanScreen(
             ScreenAccessibility.windowGeneration() == generation, "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-        return Live(PlanFrame(pkg, target.version, mark, win.id, generation, items), live)
+        return Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
+            uncertainCommit = riskyDialog, filledFields = values.size), live)
     }
 
-    suspend fun stable(): PlanFrame = withContext(Dispatchers.IO) {
+    suspend fun stable(launched: String? = null): PlanFrame = withContext(Dispatchers.IO) {
         var previous: PlanFrame? = null
-        repeat(9) {
+        // Re-observe a slow launch, never re-issue it. An unexpected package is not read.
+        repeat(if (launched == null) 9 else 30) {
             currentCoroutineContext().ensureActive()
             try {
-                val frame = inspect().frame
+                val frame = inspect(launched).frame
                 if (previous?.same(frame) == true) return@withContext frame
                 previous = frame
             } catch (e: PlanHalt) {
-                if (e.reason !in setOf("SCREEN_CHANGED", "WINDOW_UNCERTAIN", "NO_WINDOW", "WINDOW_OVERLAY")) throw e
+                if (e.reason !in setOf("SCREEN_CHANGED", "WINDOW_UNCERTAIN", "NO_WINDOW", "WINDOW_OVERLAY", "LAUNCH_PENDING")) throw e
                 previous = null
             }
             delay(165)

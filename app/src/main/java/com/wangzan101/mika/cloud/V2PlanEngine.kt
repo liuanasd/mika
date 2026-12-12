@@ -233,7 +233,8 @@ internal class V2PlanEngine(
                     val code = when (e.reason) {
                         "USER_PROHIBITION" -> "EXPLICIT_FORBID"
                         "FINANCIAL_ACTION" -> "FINANCIAL_BLOCK"
-                        "HUMAN_ACTION" -> "IRREVERSIBLE"
+                        "HUMAN_ACTION", "UNBOUND_DESTINATION" -> "SENSITIVE_ACTION"
+                        "DELIVERY_NOT_VERIFIED", "WRITE_NOT_VERIFIED" -> "UNVERIFIED_EFFECT"
                         "PROTECTED_SCREEN", "STOP_PRIVATE_SURFACE" -> "SENSITIVE_PAGE"
                         "INPUT_OUTSIDE_GOAL", "EFFECT_OUTSIDE_GOAL" -> "UNAUTHORIZED_EFFECT"
                         "STALE_FRAME", "SCREEN_CHANGED" -> "PAGE_CHANGED"
@@ -295,13 +296,17 @@ internal class V2PlanEngine(
             val second = screen.stable()
             val fresh = second.target(a.targetRef)
             planRequire(landed && frame.same(second) && !item.editable && item.text.isNotBlank() &&
-                item.text == a.text && item == fresh && !PlanPrivacy.highRisk(item.text) &&
+                item.text == a.text && item == fresh && (!PlanPrivacy.highRisk(item.text) ||
+                    PlanPrivacy.recordSurface(item.text, item.role, item.resource) && !item.riskyParent) &&
                 second.items.count { it.text == a.text && !it.editable && it.resource == item.resource &&
                     it.role == item.role } == 1 && SystemClock.elapsedRealtime() < deadline,
                 "EVIDENCE_MISSING", "模型结果与当前页面不一致，未标记完成。")
             // An edit box echo, an already present label, or a screen title unrelated to the
             // requested edit cannot prove a new write. Unknown outcomes stay unknown.
-            if (touched || PlanPrivacy.authorizesMutation(goal)) {
+            // Neither a status tab, a local draft nor any prior message is evidence of a new delivery.
+            planRequire(!PlanPrivacy.requiresDeliveryEvidence(goal), "DELIVERY_NOT_VERIFIED",
+                "没有收到与本次目标、内容和对象相符的送达证据，不会把页面文字当成已送达。")
+            if (touched || PlanPrivacy.requiresWriteEvidence(goal)) {
                 planRequire(entered.isNotEmpty() && a.text in entered && a.text !in previousLabels &&
                     enteredPackage == frame.pkg && frame.items.none { it.editable && it.filled } &&
                     !PlanPrivacy.genericCommit(item.text) && !PlanPrivacy.routine(item.text),
@@ -332,7 +337,8 @@ internal class V2PlanEngine(
                 planRequire(frame.items.count { it.resource == item.resource && it.role == item.role &&
                     it.text == item.text && it.clickable == item.clickable && it.editable == item.editable } == 1,
                     "AMBIGUOUS_BUTTON", "页面有多个相同控件，未猜测点击或输入。")
-                PlanPrivacy.guard(goal, item, frame.items, if (a.type == "input_text") a.text else null)
+                PlanPrivacy.guard(goal, item, frame, if (a.type == "input_text") a.text else null,
+                    entered.singleOrNull()?.takeIf { enteredPackage == frame.pkg })
             }
             "scroll" -> {
                 planRequire(target?.scrollable == true, "NO_ACTION_SUPPORT", "此区域不能滚动。")
@@ -347,9 +353,9 @@ internal class V2PlanEngine(
         }
         if (isEffect) {
             if (a.type == "input_text") {
-                planRequire(PlanPrivacy.authorizesMutation(goal), "EFFECT_OUTSIDE_GOAL", "本次目标不包含此输入动作。")
-                planRequire(a.text !in previousLabels && frame.items.none { !it.editable && it.text == a.text },
-                    "EXISTING_VALUE", "发现已有同名内容，未覆盖或重复写入。")
+                planRequire(a.text !in entered && a.text !in previousLabels &&
+                    frame.items.none { !it.editable && it.text == a.text },
+                    "EXISTING_VALUE", "已有同名内容或已填写过，未覆盖或重复写入。")
             }
             val key = planHash(listOf(frame.pkg, a.type, target?.resource, target?.text, a.text).joinToString("|").toByteArray())
             planRequire(effects.add(key), "DUPLICATE_EFFECT", "同一修改已经尝试过，未重复执行。")
@@ -372,7 +378,7 @@ internal class V2PlanEngine(
             if (isEffect) touched = true
         }
         delay(if (a.type == "open_app") 850L else 420L)
-        val after = screen.stable()
+        val after = screen.stable(a.packageName.takeIf { a.type == "open_app" })
         if (a.type == "open_app") {
             planRequire(after.pkg == a.packageName, "UNVERIFIED_LAUNCH", "没有进入目标应用。")
             landed = true

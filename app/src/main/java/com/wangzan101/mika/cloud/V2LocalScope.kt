@@ -72,6 +72,12 @@ internal object PlanApplications {
         val strongest = named.filterNot { (_, label) ->
             named.any { (_, larger) -> folded(larger) != folded(label) && folded(larger).contains(folded(label)) }
         }
+        if (strongest.isEmpty()) {
+            V2EntryDiscovery.find(pm, goal, available)?.let { (pkg, label) ->
+                val entry = runCatching { bind(app, pkg, label) }.getOrNull()
+                if (entry != null) return listOf(entry) to emptyList()
+            }
+        }
         if (strongest.isEmpty() || strongest.size > 8 || strongest.groupBy { folded(it.second) }.any { it.value.size > 1 })
             return emptyList<PlanApp>() to available
         return strongest.map { (pkg, name) -> bind(app, pkg, name) } to emptyList()
@@ -107,9 +113,29 @@ internal object PlanPrivacy {
     private val commit = Regex("""^(确认|确定|保存|完成|好|好的|是|提交更改|应用|应用更改|继续|ok|yes|confirm|apply|save|done|continue|finish)$""", RegexOption.IGNORE_CASE)
     private val mutate = Regex("""新建|新增|保存|创建|编辑|添加|写入|粘贴|复制到|移动到|重命名|修改|更改|置顶|收藏|标记|设为|切换|启用|关闭功能|开启|下载到|保存到|create|newfolder|addnote|rename|edit|favorite|movehere|paste|copyto|additem|savetodisk|enable|disable""", RegexOption.IGNORE_CASE)
     private val navigation = Regex("""^(更多|更多选项|菜单|打开|返回|下一页|上一页|浏览|全部|展开|收起|搜索|查找|取消|跳过|稍后再说|切换视图|其他选项|导航|查看|查看详情|详情|文件|列表|选项|menu|options|more|moreoptions|search|back|open|nextpage|previouspage|cancel|skip|later|view|details|browse)$""", RegexOption.IGNORE_CASE)
-    private val writeGoal = Regex("""新建|新增|建立|建(?:一|个|立|文件|目录|名)|创建|编辑|添加|写|记下|记录(?:一下|到|下|一条)|建个|复制|拷贝|移动|保存|另存|命名|改(?:成|名|为)|收藏|标记|整理|保存到|create|rename|add|make|new|write|copy|move|save|edit|record|favorite""", RegexOption.IGNORE_CASE)
-    private val prohibitEffect = Regex("""不修改|不改动|不写入|不保存|不创建|不新建|不要写|只查看|仅查看|只看|只查询|只查|只读|readonly|donotchange|donotmodify""", RegexOption.IGNORE_CASE)
-    private val communication = Regex("""发|投|沟通|联系|回复|简历|send|submit|message|apply|contact|resume""", RegexOption.IGNORE_CASE)
+    // These patterns only tighten the evidence required for a proposed finish. They must never
+    // decide whether a task is admitted, whether an app may be opened, or whether an edit is allowed.
+    private val needsWriteProof = Regex("""新建|新增|建立|建(?:一|个|立|文件|目录|名)|创建|编辑|添加|写入|记下|记录(?:一下|到|下|一条)|复制|拷贝|移动到|保存到|另存|命名|改(?:成|名|为)|标记为|create|rename|writeto|copyto|moveto|saveas""")
+    private val prohibitEffect = Regex("""不修改|不改动|不写入|不保存|不创建|不新建|不要写|不能修改|只查看|仅查看|只看|只查询|只查|只读|readonly|donotchange|donotmodify""")
+    private val negativeContact = Regex("""外发|发送|发出|投递|沟通|联系|回复|简历|消息|应聘|提交|send|submit|message|apply|contact|resume|^(?:发|投)$""")
+    private val delivery = Regex("""发(?:送|给|到|消息|邮件|简历|一条)|投递|投简历|提交申请|立即沟通|打招呼|应聘|转发|发布到|send(?:to|a|the)|submitapplication|applynow""")
+    private val preparation = Regex("""只(?:准备|拟|写|草拟|起草|编辑)|先(?:准备|拟|写|草拟|起草|编辑)|准备(?:沟通|发送|投递)|仅拟|草稿|拟稿|草拟|起草|draft""")
+    private val record = Regex("""(?:已(?:发送|投递|发布|提交|回复|申请|沟通)|(?:投递|沟通|回复|发送|申请|提交|发布)(?:记录|历史|列表|状态|详情)|历史(?:沟通|投递|申请|回复)|草稿(?:箱|列表)?|消息(?:列表|中心)|沟通中)(?:\(?[0-9]{1,4}\)?)?|sent|outbox|drafts|applicationhistory|sentmessages|applicationstatus""")
+    private val recordRole = setOf("TextView", "TabView", "ListItem", "MenuItem", "CheckedTextView", "Preference")
+    private val recordId = Regex("""(?:^|[_.-])(?:history|record|records|status|drafts|outbox|sent|inbox)(?:$|[_.-])""")
+    private val actionId = Regex("""(?:^|[_.-])(?:send|submit|post|publish|apply|upload|share|grant|allow|delete|remove|pay|confirm|approve|purchase|transfer|call|dial|commit|btn|button)(?:$|[_.-])""")
+    private val quotes = Regex("""[「『“"]([^」』”"\n\r]{1,160})[」』”"]""")
+    private val caseBreak = Regex("([a-z0-9])([A-Z])")
+    private fun leaf(id: String) = caseBreak.replace(id.substringAfterLast('/'), "$1_$2").lowercase(Locale.ROOT)
+
+    // A display label never turns a real send control into navigation. Check the native clickable
+    // ancestor, hidden descriptions and actual resource independently in V2PlanScreen as well.
+    fun recordSurface(text: String, role: String, id: String): Boolean {
+        val key = leaf(id)
+        return record.matches(PlanApplications.folded(text)) &&
+            (role in recordRole || recordId.containsMatchIn(key)) && !actionId.containsMatchIn(key) &&
+            !destructive.containsMatchIn(key) && !hiddenId(id)
+    }
 
     fun protected(value: String): Boolean {
         val x = PlanApplications.folded(value)
@@ -121,47 +147,82 @@ internal object PlanPrivacy {
         SensitiveFilter.hitPortrait(text) == null && text.none { it.isISOControl() }
     fun validGoal(text: String) = CloudApi.validIntent(text) && safeLabel(text) && !protected(text)
 
-    fun prohibits(goal: String, target: String): Boolean {
+    fun prohibits(goal: String, target: String, recordOnly: Boolean = false): Boolean {
         val name = PlanApplications.folded(target)
         if (name.isBlank()) return false
         return denied.findAll(PlanApplications.folded(goal)).any { match ->
             val ban = match.groupValues[1]
-            ban.contains(name) || name.contains(ban) ||
-                (communication.containsMatchIn(ban) && outbound.containsMatchIn(name)) ||
+            ban.contains(name) || (ban.length > 1 && name.contains(ban) && !recordOnly) ||
+                (!recordOnly && negativeContact.containsMatchIn(ban) && outbound.containsMatchIn(name)) ||
                 (destructive.containsMatchIn(ban) && destructive.containsMatchIn(name)) ||
                 (mutate.containsMatchIn(ban) && mutate.containsMatchIn(name))
         }
     }
 
-    fun authorizesMutation(goal: String) = !prohibitEffect.containsMatchIn(PlanApplications.folded(goal)) &&
-        writeGoal.containsMatchIn(denied.replace(PlanApplications.folded(goal), ""))
+    fun discoveryText(goal: String) = denied.replace(PlanApplications.folded(quotes.replace(goal, "")), "")
+    private fun affirmative(goal: String) = record.replace(discoveryText(goal), "")
 
-    /** The live Android label and descendants, not the model's description, decide the hard gate. */
-    fun guard(goal: String, item: PlanControl, screen: List<PlanControl>, input: String?): Boolean {
+    fun requiresWriteEvidence(goal: String): Boolean {
+        val text = affirmative(goal)
+        return !prohibitEffect.containsMatchIn(PlanApplications.folded(goal)) && needsWriteProof.containsMatchIn(text)
+    }
+
+    fun requiresDeliveryEvidence(goal: String): Boolean {
+        val text = affirmative(goal)
+        return delivery.containsMatchIn(text) && !preparation.containsMatchIn(text)
+    }
+
+    private fun denyChange(goal: String) = prohibitEffect.containsMatchIn(PlanApplications.folded(goal))
+
+    /** The device, not a model or a remote flag, determines what the current control would do.
+     * A user-originated request grants in-scope local work. No positive verb list is consulted. */
+    fun guard(goal: String, item: PlanControl, frame: PlanFrame, input: String?, enteredHere: String?): Boolean {
         val name = PlanApplications.folded(item.text)
-        val target = name + " " + item.resource.substringAfterLast('/').lowercase(Locale.ROOT)
+        val id = leaf(item.resource)
+        val target = "$name $id"
+        val recordOnly = recordSurface(item.text, item.role, item.resource)
         if (protected(target)) throw PlanHalt("PROTECTED_TARGET", "账号、凭据及财产相关操作不由 AI 执行。", "REJECTED")
-        if (prohibits(goal, item.text)) throw PlanHalt("USER_PROHIBITION", "已阻止与本次明确禁令冲突的操作。", "REJECTED")
+        if (prohibits(goal, item.text, recordOnly) || prohibits(goal, id, recordOnly))
+            throw PlanHalt("USER_PROHIBITION", "已阻止与本次明确禁令冲突的操作。", "REJECTED")
+
+        // ACTION_SET_TEXT is a distinct primitive; it never clicks a button or sends an IME action.
+        // Do not mistake an editable hint for a request to send. No existing value is replaced.
+        if (input != null) {
+            val literals = quotes.findAll(goal).map { it.groupValues[1] }.toList()
+            planRequire(input.isNotBlank() && input.length <= 160 && goal.contains(input) && safeLabel(input) &&
+                !protected(input) && !prohibits(goal, input) && !input.contains('/') && !input.contains('\\') &&
+                !input.contains("..") && !input.contains('\n') && item.editable && !item.filled &&
+                !item.riskyParent && (item.search || literals.isEmpty() || input in literals),
+                "INPUT_OUTSIDE_GOAL", "只能在可核对的空白输入框填入你本次给出的内容。")
+            if (!item.search && denyChange(goal))
+                throw PlanHalt("USER_PROHIBITION", "本次要求明确限制了修改，未填写内容。", "REJECTED")
+            return !item.search
+        }
+
         val danger = IrreversibleDetector.matchName(item.text)
         if (danger == IrrevAction.pay || danger == IrrevAction.order)
             throw PlanHalt("FINANCIAL_ACTION", "已阻止可能涉及财产的操作。", "REJECTED")
-        if (danger != null || item.riskyParent || destructive.containsMatchIn(target) || outbound.containsMatchIn(target))
-            throw PlanHalt("HUMAN_ACTION", "已在发送、提交、删除或敏感变更前暂停，请自行处理。")
-        if (input != null) {
-            planRequire(input.isNotBlank() && input.length <= 160 && goal.contains(input) && safeLabel(input) &&
-                !protected(input) && !prohibits(goal, input) && !input.contains('/') && !input.contains('\\') &&
-                !input.contains("..") && !input.contains('\n') && item.editable && !item.filled,
-                "INPUT_OUTSIDE_GOAL", "只可在普通空白输入框填入本次要求中明确给出的内容。")
-            return !item.search
-        }
+        if (!recordOnly && (outbound.containsMatchIn(target) || danger == IrrevAction.send || danger == IrrevAction.submit))
+            throw PlanHalt("UNBOUND_DESTINATION", "无法独立核对收件方、内容和发送范围，未执行此操作。")
+        if (item.riskyParent || destructive.containsMatchIn(target) || (!recordOnly && danger != null))
+            throw PlanHalt("HUMAN_ACTION", "无法安全核实这个控件的实际后果，已在点击前暂停。")
+        if (recordOnly && !item.toggle) return false
+
         val confirm = commit.matches(name)
-        if (confirm && screen.any { destructive.containsMatchIn(it.text) || outbound.containsMatchIn(it.text) })
-            throw PlanHalt("AMBIGUOUS_CONFIRM", "无法排除确认按钮会触发高风险操作，已暂停。")
         val change = confirm || mutate.containsMatchIn(target) || item.toggle
-        if (change && !authorizesMutation(goal))
-            throw PlanHalt("EFFECT_OUTSIDE_GOAL", "目标未明确授权这项改动，已在执行前暂停。")
-        if (item.toggle || (confirm && !item.routineContext))
-            throw PlanHalt("UNVERIFIED_EFFECT", "无法核对这个控件的具体后果，已停止在点击之前。")
+        if (change && denyChange(goal))
+            throw PlanHalt("USER_PROHIBITION", "本次要求明确限制了修改，未点击。", "REJECTED")
+        if (item.toggle)
+            throw PlanHalt("UNVERIFIED_EFFECT", "无法核对这个开关对应的实际变化，未点击。")
+        if (confirm || change && enteredHere != null) {
+            // A label such as 确定 is not proof of what will be submitted. Require an exact fresh
+            // readback of the only filled field in this app and no other high-risk action context.
+            val value = enteredHere?.let { planHash(it.toByteArray()) }
+            val field = frame.items.singleOrNull { it.editable && it.filled }
+            planRequire(value != null && field != null && field.valueHash == value && !field.search &&
+                !frame.uncertainCommit && frame.filledFields == 1 && (item.routineContext || confirm),
+                "AMBIGUOUS_CONFIRM", "不能确认当前提交的对象和填写内容与这次要求一致，未点击。")
+        }
         if (!change && !item.navigation && !navigation.matches(name) && !goal.contains(item.text, true))
             throw PlanHalt("AMBIGUOUS_BUTTON", "无法核对该按钮的实际作用，未点击。")
         return change
