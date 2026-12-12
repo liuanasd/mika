@@ -17,7 +17,10 @@ import androidx.lifecycle.LifecycleOwner
 import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.cloud.KnowledgeChallenge
 import com.wangzan101.mika.core.cloud.KnowledgeChoice
+import com.wangzan101.mika.core.cloud.KnowledgePlanBinding
 import com.wangzan101.mika.core.cloud.KnowledgePurpose
+import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.core.device.access.AppCategory
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyStore
@@ -82,7 +85,7 @@ internal class KnowledgePresence private constructor(
                 try {
                     val prompt = BiometricPrompt.Builder(activity)
                         .setTitle(if (grant) "仅授权本项用途" else "撤销本项用途")
-                        .setSubtitle("系统设置 · 任务尾号 " + challenge.taskId.takeLast(8))
+                        .setSubtitle("任务尾号 " + challenge.taskId.takeLast(8) + " · " + challenge.appPackage)
                         .setDescription(challenge.purpose.explanation + "\n条款 v1 · " + exp)
                         .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                         .setConfirmationRequired(true)
@@ -104,8 +107,14 @@ internal class KnowledgePresence private constructor(
         if (!accepted || !valid()) return null
         currentCoroutineContext().ensureActive()
         return withContext(Dispatchers.IO) {
-            if (!valid() || !ready(activity) || grant && settingsVersion(activity) != challenge.appVersion)
-                return@withContext null
+            if (!valid() || !ready(activity)) return@withContext null
+            if (grant) {
+                val binding = challenge.plan
+                if (binding == null) {
+                    if (challenge.appPackage != GeneralExploreBoundary.SETTINGS ||
+                        settingsVersion(activity) != challenge.appVersion) return@withContext null
+                } else if (!targetMatches(activity, binding, challenge.appVersion)) return@withContext null
+            }
             val message = challenge.signingBytes()
             try {
                 currentCoroutineContext().ensureActive()
@@ -152,6 +161,27 @@ internal class KnowledgePresence private constructor(
                 ?: pkg.longVersionCode.takeIf { it > 0 }?.toString()
             version?.takeIf { it.any { c -> c in '1'..'9' } }
         }.getOrNull()
+
+        /** V2 binds a single actual installed app, its exact version code and current signer.
+         * Re-read before challenge, after authentication and before handing off a grant.
+         * A withdrawal deliberately does not depend on the app remaining installed.
+         */
+        fun targetMatches(context: Context, binding: KnowledgePlanBinding, version: String): Boolean = runCatching {
+            val pkg = binding.appPackage
+            val app = context.applicationContext as MikaApp
+            val access = app.appAccess.current()
+            check(pkg != app.packageName && access.available && access.denial(pkg) == null &&
+                access.classifications[pkg]?.category != AppCategory.Finance)
+            val pm = app.packageManager
+            val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+            check(info.packageName == pkg && info.applicationInfo?.enabled == true &&
+                info.longVersionCode > 0L && info.longVersionCode.toString() == version)
+            if (pkg == GeneralExploreBoundary.SETTINGS) check(settingsVersion(app) != null)
+            val cert = requireNotNull(info.signingInfo?.apkContentsSigners?.singleOrNull())
+            val digest = MessageDigest.getInstance("SHA-256").digest(cert.toByteArray())
+                .joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 255) }
+            digest == binding.signingDigest
+        }.getOrDefault(false)
 
         fun open(activity: Activity, scope: String): KnowledgePresence? = runCatching {
             check(Build.VERSION.SDK_INT >= 31 && ready(activity) && Regex("[0-9a-f]{64}").matches(scope))

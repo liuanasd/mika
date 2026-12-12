@@ -76,31 +76,11 @@ internal fun KnowledgeConsentPanel(app: MikaApp, review: KnowledgeTaskReview) {
     val records by produceState<List<Row>?>(null, review, change) {
         value = book.readFor(review.scope, review.taskId)
     }
-    LifecycleStartEffect(review) { onStopOrDispose { review.close() } }
-    // Keep Mika's own collection pause until the protected UI is removed,
-    // even if a concurrent STOP has already released the claimant.
-    DisposableEffect(review) {
-        val protection = app.appAccess.protectUi()
-        onDispose { review.close(); protection.close() }
-    }
-    Dialog(
-        onDismissRequest = review::close,
-        properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
-    ) {
-        val view = LocalView.current
-        var overlayProtected by remember(view) { mutableStateOf(false) }
-        DisposableEffect(view) {
-            overlayProtected = Build.VERSION.SDK_INT >= 31 && runCatching {
-                val window = view.reviewWindow() ?: return@runCatching false
-                window.setHideOverlayWindows(true)
-                true
-            }.getOrDefault(false)
-            onDispose { overlayProtected = false }
-        }
+    ProtectedConsentDialog(app, review, review::close) { overlayProtected ->
         Surface(shape = MaterialTheme.shapes.large) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (review.newTask) "本次数据用途" else "核对与撤销", style = MaterialTheme.typography.titleLarge)
-                Text("系统设置 · 任务尾号 " + review.taskId.takeLast(8) + " · 条款 v1")
+                Text((if (review.newTask) "系统设置 · " else "") + "任务尾号 " + review.taskId.takeLast(8) + " · 条款 v1")
                 Column(
                     Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -116,6 +96,7 @@ internal fun KnowledgeConsentPanel(app: MikaApp, review: KnowledgeTaskReview) {
                         val row = rows.singleOrNull { it.purpose == purpose.name }
                         if (row == null && !review.newTask) continue
                         HorizontalDivider()
+                        row?.let { Text(it.appPackage, style = MaterialTheme.typography.bodySmall) }
                         Text(purpose.explanation, style = MaterialTheme.typography.titleSmall)
                         Text(when (row?.state) {
                             null -> "尚未选择"
@@ -148,6 +129,95 @@ internal fun KnowledgeConsentPanel(app: MikaApp, review: KnowledgeTaskReview) {
                         app.cloud.stopTask(review.taskId)
                         review.close()
                     }, modifier = Modifier.fillMaxWidth()) { Text("停止任务") }
+                }
+            }
+        }
+    }
+}
+
+/** Keep Mika's own collection pause until the protected UI is removed,
+ * even if a concurrent STOP has already released the claimant. */
+@Composable
+private fun ProtectedConsentDialog(
+    app: MikaApp, review: Any, close: () -> Unit, content: @Composable (Boolean) -> Unit,
+) {
+    LifecycleStartEffect(review) { onStopOrDispose { close() } }
+    DisposableEffect(review) {
+        val protection = app.appAccess.protectUi()
+        onDispose { close(); protection.close() }
+    }
+    Dialog(
+        onDismissRequest = close,
+        properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
+    ) {
+        val view = LocalView.current
+        var overlayProtected by remember(view) { mutableStateOf(false) }
+        DisposableEffect(view) {
+            overlayProtected = Build.VERSION.SDK_INT >= 31 && runCatching {
+                val window = view.reviewWindow() ?: return@runCatching false
+                window.setHideOverlayWindows(true)
+                true
+            }.getOrDefault(false)
+            onDispose { overlayProtected = false }
+        }
+        content(overlayProtected)
+    }
+}
+
+/** V2 is opt-in only: ordinary submissions neither show this dialog nor create a grant. */
+@Composable
+internal fun V2ConsentPanel(review: V2KnowledgeReview) {
+    val context = LocalContext.current
+    val app = context.applicationContext as MikaApp
+    val activity = context.reviewOwner()
+    val coroutine = rememberCoroutineScope()
+    val choices by review.choices.collectAsState()
+    var busy by remember(review) { mutableStateOf(false) }
+    var message by remember(review) { mutableStateOf<String?>(null) }
+    ProtectedConsentDialog(app, review, review::close) { overlayProtected ->
+        Surface(shape = MaterialTheme.shapes.large) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("本次数据用途", style = MaterialTheme.typography.titleLarge)
+                Column(
+                    Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("任务尾号 " + review.taskId.takeLast(8) + " · 条款 v1")
+                    Text(review.packageName + " · 版本号 " + review.versionCode)
+                    Text("仅本次任务。云端归纳会将脱敏动作、控件标记及核对结果交给云端模型，不包含截图、密码或财产数据。不会自动发布。")
+                    Text("各项单独验证身份，授权最长 7 天。可在「我的」撤销，已外发内容无法收回。90 秒内未提交选择则不授权，任务照常执行。")
+                    if (!overlayProtected || activity == null) Text("当前无法安全验证身份，不签发授权。")
+                    for (purpose in listOf(KnowledgePurpose.DISTILL, KnowledgePurpose.PRIVATE_REUSE)) {
+                        HorizontalDivider()
+                        Text(purpose.explanation, style = MaterialTheme.typography.titleSmall)
+                        if (purpose in choices) {
+                            PresenceButton("已签字 · 取消此项", enabled = !busy) {
+                                review.discard(purpose)
+                                message = null
+                            }
+                        } else if (overlayProtected && activity != null) {
+                            PresenceButton("仅授权此项", enabled = !busy) {
+                                if (!busy) {
+                                    busy = true
+                                    message = null
+                                    coroutine.launch {
+                                        try { message = review.authorize(activity, purpose) }
+                                        finally { busy = false }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                if (choices.isNotEmpty() && overlayProtected && activity != null) {
+                    PresenceButton("提交已签用途并执行", enabled = !busy, action = review::submit)
+                }
+                TextButton(onClick = review::close, modifier = Modifier.fillMaxWidth()) {
+                    Text("不授权，直接执行")
+                }
+                TextButton(onClick = { app.cloud.plans.stop(review.taskId) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("停止任务")
                 }
             }
         }

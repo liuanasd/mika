@@ -3,6 +3,7 @@ package com.wangzan101.mika.cloud
 import android.content.Context
 import android.util.AtomicFile
 import com.wangzan101.mika.core.cloud.CloudTaskReceipt
+import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.cloud.KnowledgePurpose
 import java.io.File
 import java.io.FileNotFoundException
@@ -24,9 +25,15 @@ internal class KnowledgeConsentBook(private val app: Context) {
     @Serializable internal data class Row(
         val scope: String, val task: String, val purpose: String, val decision: String,
         val state: State, val epoch: Long, val expiresAt: Long,
+        // V1 history has neither field. Keep it withdrawable without inventing a version.
+        val appPackage: String = GeneralExploreBoundary.SETTINGS, val targetVersion: String? = null,
     ) {
         fun valid(): Boolean = digest.matches(scope) && CloudTaskReceipt.ID.matches(task) &&
             KnowledgePurpose.entries.any { it.name == purpose } && identifier.matches(decision) &&
+            (if (targetVersion == null) appPackage == GeneralExploreBoundary.SETTINGS
+                else appPackage.length in 3..160 && targetPackage.matches(appPackage) &&
+                    !appPackage.startsWith("com.wangzan101.mika") &&
+                    targetVersion.toLongOrNull()?.let { it > 0 && it.toString() == targetVersion } == true) &&
             epoch >= 0 && expiresAt in 0L..253402300799L &&
             (state == State.REVOKE_PENDING || state == State.REVOKED && expiresAt == 0L && epoch > 0L ||
                 (state == State.UNCONFIRMED || state == State.ACCEPTED) && expiresAt > 0 && epoch > 0)
@@ -66,6 +73,7 @@ internal class KnowledgeConsentBook(private val app: Context) {
         require(row.valid())
         val old = read()
         val previous = old.singleOrNull { it.scope == row.scope && it.task == row.task && it.purpose == row.purpose }
+        if (previous != null) check(previous.appPackage == row.appPackage && previous.targetVersion == row.targetVersion)
         when (row.state) {
             State.UNCONFIRMED -> check(previous == null)
             State.ACCEPTED -> check(previous == row.copy(state = State.UNCONFIRMED))
@@ -97,6 +105,7 @@ internal class KnowledgeConsentBook(private val app: Context) {
     private companion object {
         val digest = Regex("[a-f0-9]{64}")
         val identifier = Regex("[a-f0-9]{32}")
+        val targetPackage = Regex("""[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+""")
         const val MAX_BYTES = 1024L * 1024L
         const val MAX_ROWS = 2048
     }

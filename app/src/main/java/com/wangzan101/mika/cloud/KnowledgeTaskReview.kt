@@ -76,12 +76,15 @@ internal class KnowledgeTaskReview(
             val now = System.currentTimeMillis() / 1000
             require(challenge.keyId == signer.keyId && challenge.taskId == taskId && challenge.purpose == purpose &&
                 challenge.decisionId == id && challenge.choice == choice && challenge.termsVersion == 1 &&
-                challenge.appPackage == GeneralExploreBoundary.SETTINGS && challenge.priorEpoch == (if (grant) 0L else 1L) &&
+                challenge.appPackage == (pending?.appPackage ?: GeneralExploreBoundary.SETTINGS) &&
+                challenge.priorEpoch == (if (grant) 0L else 1L) &&
                 challenge.challengeExpiresAt - now in 1L..90L)
             if (grant) {
                 require(challenge.appVersion == liveVersion && challenge.expiresAt == challenge.challengeExpiresAt + 604710L)
             } else {
-                require(challenge.expiresAt == 0L && challenge.priorEpoch >= requireNotNull(pending).epoch)
+                val withdrawal = requireNotNull(pending)
+                require(challenge.expiresAt == 0L && challenge.priorEpoch >= withdrawal.epoch)
+                withdrawal.targetVersion?.let { require(it == challenge.appVersion) }
             }
             fun fresh(): Boolean = valid() && canRequest() &&
                 SystemClock.elapsedRealtime() - started in 0L until 90_000L &&
