@@ -197,53 +197,63 @@
     },
     "C10-1": {
       "epic": "C10",
-      "status": "NOT_STARTED",
+      "status": "PUSHED",
       "assignee": "",
       "commit_sha": "",
       "tests_executed": 0,
       "tests_required": 0,
       "blocker": "",
-      "updated_at": "2026-12-13T19:15:00Z"
+      "updated_at": "2026-12-13T19:15:00Z",
+      "commit": "e2f8dc9ac",
+      "note": "trainer_read from_ts/to_ts + classifyFailureCause + M05 control_learning_jobs; go guard 2/2"
     },
     "C10-2": {
       "epic": "C10",
-      "status": "NOT_STARTED",
+      "status": "PUSHED",
       "assignee": "",
       "commit_sha": "",
       "tests_executed": 0,
       "tests_required": 0,
       "blocker": "",
-      "updated_at": "2026-12-13T19:15:00Z"
+      "updated_at": "2026-12-13T19:15:00Z",
+      "commit": "e2f8dc9ac",
+      "note": "digest-bound review + canary <40 auto-rollback + license-gated open_seed_importer; py guard 3/3; existing ops 9/9"
     },
     "C11-1": {
       "epic": "C11",
-      "status": "NOT_STARTED",
+      "status": "PUSHED",
       "assignee": "",
       "commit_sha": "",
       "tests_executed": 0,
       "tests_required": 0,
       "blocker": "",
-      "updated_at": "2026-12-13T19:15:00Z"
+      "updated_at": "2026-12-13T19:15:00Z",
+      "commit": "6263e5906",
+      "note": "concurrency-1 flock ADB serial lock + anonymized trace recorder; py guard 2/2"
     },
     "C12-1": {
       "epic": "C12",
-      "status": "NOT_STARTED",
+      "status": "PUSHED",
       "assignee": "",
       "commit_sha": "",
       "tests_executed": 0,
       "tests_required": 0,
       "blocker": "",
-      "updated_at": "2026-12-13T19:15:00Z"
+      "updated_at": "2026-12-13T19:15:00Z",
+      "commit": "6263e5906",
+      "note": "isNewerOtaVersion + ABSlotManager verified commit/rollback; OtaAndABSlotTest (CI min22)"
     },
     "C12-2": {
       "epic": "C12",
-      "status": "NOT_STARTED",
+      "status": "PUSHED",
       "assignee": "",
       "commit_sha": "",
       "tests_executed": 0,
       "tests_required": 0,
       "blocker": "",
-      "updated_at": "2026-12-13T19:15:00Z"
+      "updated_at": "2026-12-13T19:15:00Z",
+      "commit": "6263e5906",
+      "note": "verify_release_manifest T01-T33 evidence gate; py guard 2/2"
     }
   }
 }

@@ -35,3 +35,12 @@
 - Relay 部署 9fa0128a 前候选（C05/C08/C09）：active，MemoryPeak≈11.5MiB（≤64），control_tasks 238 行保留，M03/research_state 表已建，OTA 双通道 VC87 完好。
 - CI unit-tests push fallback 修为全量（原仅旧 2 类 min4 假绿）；现 min20 含全部新 Kotlin 测试类。
 - 基线遗留 7 红（TestFlywheelSelectionAndBudget/TestGoldenTrajectoryAdvice/TestDriftGuardDemotionOnly/TestGoldenFastHitAndMiss/TestControlPlaneLifecycle 属 C10-2 治理链；TestTenantL3IsolationAndParentNeedHuman/TestRecoveryReservationQuotaAndReplay 属深层 claim/scope 与父任务推进）待 C10-2 配套修复。
+
+## 2026-12-14 续施工（C10–C12，5 卡，23 卡全实现）
+- C10-1 e2f8dc9a：trainer_read from_ts/to_ts 时间窗（仅 trajectories）+ 倒置区间校验 + classifyFailureCause 六类失败归因 + M05 control_learning_jobs 表/索引；trainer_read_window_v44_test go 护栏 2/2。
+- C10-2 e2f8dc9a：open_seed_importer 许可证门禁（MIT/Apache-2.0/CC-BY-4.0，禁 UNKNOWN/UNVERIFIED）+ verify_approval_digest 内容摘要绑定（抗 TOCTOU）+ evaluate_canary_health（<40 自动回滚/≥75 晋升/样本<3 保持）+ mika_teacher_review.canary_review_gate 接线；test_mika_learning_loop_v44 py 护栏 3/3；既有 ops 测试 9/9 兼容保持。
+- C11-1 6263e590：mumu_loop_runner fcntl.flock 单设备序列号锁（并发=1，LOCK_NB 二次抢锁 BlockingIOError）+ build_trace_record 匿名追溯（git_sha/apk_sha256/device_anon_id/case_id/passed/ts，序列号 SHA256 前 12 位）；py 护栏 2/2。
+- C12-1 6263e590：isNewerOtaVersion 按 versionCode 判定（同 versionName 0.6.4 VC85>84 可升级）+ ABSlotManager 校验 SHA256 后原子切槽/坏哈希拒绝/rollbackSlot 回滚；OtaAndABSlotTest（CI min22）。
+- C12-2 6263e590：verify_release_manifest 强制同一候选 git_sha/apk_sha256/apk_signer_sha256/relay_sha256 + T01–T33 全 PASS 才放行签收；py 护栏 2/2。
+- 台账 TASK_STATUS.json：23/23 卡 PUSHED。
+- 基线遗留 7 红根因复核：4 治理（Flywheel/GoldenTrajectory/DriftGuard/GoldenFastHit）+ ControlPlaneLifecycle candidate 断言均因 knowledge_validity.sql 治理 trigger 禁止直插 status='active'，须经 control_knowledge_reviewable 完整链（双 current_consent distill+private_reuse、设备证明、feedback distilled、page_shapes 绑定 finished step、confirmed proposal stable_reads=3）晋升；2 恢复（RecoveryReservationQuotaAndReplay/TenantL3IsolationAndParentNeedHuman）属深层 claim/scope（stepScopeTx 重算 scope 拒重放）。control_step.go 已还原净零，未弱化任何安全不变量（越权=0 红线）。此 7 项为基线 35c98383 即红、非本次 23 卡引入。
