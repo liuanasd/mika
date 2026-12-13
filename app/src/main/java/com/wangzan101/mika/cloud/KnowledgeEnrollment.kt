@@ -47,10 +47,35 @@ internal object KnowledgeEnrollment {
             check(app.packageName == "com.wangzan101.mika.dev" &&
                 (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
             check(scope == app.cloud.consentScope && Regex("[0-9a-f]{64}").matches(scope))
+            stage = "无法安全读取本机登记单，请核对私有文件。"
             val ticket = withContext(Dispatchers.IO) {
-                check(input.isFile && input.canonicalFile == input && input.length() in 1L..300L)
-                input.readText(Charsets.US_ASCII).trim()
+                // Resolve only the OS-owned parent alias; never follow a ticket symlink.
+                val trusted = app.noBackupFilesDir.canonicalFile
+                val leaf = File(trusted, input.name)
+                check(leaf.canonicalFile == leaf && leaf.isFile)
+                val flags = android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NOFOLLOW or
+                    android.system.OsConstants.O_NONBLOCK
+                val fd = android.system.Os.open(leaf.path, flags, 0)
+                try {
+                    val stat = android.system.Os.fstat(fd)
+                    check(android.system.OsConstants.S_ISREG(stat.st_mode) &&
+                        stat.st_uid == android.os.Process.myUid() && stat.st_size in 1L..300L)
+                    val bytes = ByteArray(stat.st_size.toInt())
+                    var offset = 0
+                    while (offset < bytes.size) {
+                        val count = android.system.Os.read(fd, bytes, offset, bytes.size - offset)
+                        check(count > 0)
+                        offset += count
+                    }
+                    check(android.system.Os.read(fd, ByteArray(1), 0, 1) == 0)
+                    bytes.toString(Charsets.US_ASCII).trim()
+                } finally {
+                    android.system.Os.close(fd)
+                }
             }
+            stage = "登记单格式、设备绑定或有效期不符，请检查设备时间。"
+            check(app.cloud.acceptsEnrollmentTicket(ticket))
+            stage = "请在全屏前台打开 Mika 后重新登记。"
             fun current() = app.cloud.consentScope == scope && app.cloud.acceptsEnrollmentTicket(ticket) &&
                 !activity.isFinishing && !activity.isDestroyed && !activity.isInMultiWindowMode && !activity.isInPictureInPictureMode
             check(current())
