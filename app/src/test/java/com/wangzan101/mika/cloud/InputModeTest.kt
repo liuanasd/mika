@@ -43,6 +43,12 @@ class InputModeTest {
         assertEquals(0f, RefreshPolicy.requested(RefreshPolicy.Activity.Touch, Float.NaN, false), 0f)
     }
 
+    @Test fun islandAndRimShareAQuietBudgetWithoutRaisingSlowPanels() {
+        assertEquals(24f, RefreshPolicy.requested(RefreshPolicy.Activity.Ambient, 144f, false), 0f)
+        assertEquals(15f, RefreshPolicy.requested(RefreshPolicy.Activity.Ambient, 15f, false), 0f)
+        assertEquals(0f, RefreshPolicy.requested(RefreshPolicy.Activity.Ambient, 144f, true), 0f)
+    }
+
     @Test fun interactiveMotionUsesTheCurrentPanelAndStreamIsBounded() {
         for (hz in listOf(60f, 90f, 120f, 144f)) {
             assertEquals(hz, RefreshPolicy.requested(RefreshPolicy.Activity.Touch, hz, false), 0f)

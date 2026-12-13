@@ -22,10 +22,12 @@ internal object RefreshPolicy {
     const val RIPPLE_MS = 220L
     const val DONE_MS = 300L
     const val AMBIENT_MS = 42L
-    enum class Activity { Idle, Stream, Touch }
+    const val AMBIENT_HZ = 24f
+    enum class Activity { Idle, Ambient, Stream, Touch }
     fun requested(activity: Activity, maxHz: Float, constrained: Boolean): Float = when {
         constrained || activity == Activity.Idle -> 0f
         maxHz <= 0f || !maxHz.isFinite() -> 0f
+        activity == Activity.Ambient -> minOf(maxHz, AMBIENT_HZ)
         activity == Activity.Stream -> minOf(maxHz, 45f)
         else -> maxHz
     }

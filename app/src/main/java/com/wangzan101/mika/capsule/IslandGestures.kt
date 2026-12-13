@@ -153,7 +153,7 @@ internal fun IslandIdle(
     val next by tools.ready.collectAsState()
     val width = if (panel) 386f else 160f + geometry.cameraGap
     Column(Modifier.heightIn(max = geometry.maxHeight.dp).islandGlass(IslandInk.blue, compact = !panel)
-        .islandSpring(panel).width(minOf(geometry.available, width).dp)) {
+        .islandSpring(panel, voice = tools.listening).width(minOf(geometry.available, width).dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
             .islandPress(tools, if (expanded) "收起" else "展开 Mika",
                 if (tools.typing) onClose else onExpand, allowVoice = !tools.typing)

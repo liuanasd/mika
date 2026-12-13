@@ -114,7 +114,7 @@ internal fun TaskIsland(
         Modifier.heightIn(max = geometry.maxHeight.dp)
             .graphicsLayer { alpha = opacity }
             .islandGlass(tone, compact = !panel && !liveLine, phase = motion)
-            .islandSpring(panel || liveLine || tools.listening)
+            .islandSpring(panel || tools.listening, ambient = motion != null, voice = tools.listening)
             .width(width.dp)
             .testTag("mika-island"),
     ) {

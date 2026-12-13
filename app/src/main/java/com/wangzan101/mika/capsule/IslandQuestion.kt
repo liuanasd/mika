@@ -113,7 +113,8 @@ internal fun IslandQuestion(tools: IslandTools, geometry: IslandGeometry, close:
     val preview = tools.preview
     val keyboard = LocalSoftwareKeyboardController.current
     Column(Modifier.width(minOf(386f, geometry.available).dp).heightIn(max = geometry.maxHeight.dp)
-        .islandGlass(IslandInk.blue, compact = false)) {
+        .islandGlass(IslandInk.blue, compact = false)
+        .islandFrameRate(open = true, ambient = tools.waiting, voice = tools.listening)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 46.dp).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {

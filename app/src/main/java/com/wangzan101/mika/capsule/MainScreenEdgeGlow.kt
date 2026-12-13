@@ -370,7 +370,7 @@ private class RimView(context: Context) : View(context) {
             val vote = when {
                 changing -> REQUESTED_FRAME_RATE_CATEGORY_HIGH
                 limited || style != Rim.Running -> REQUESTED_FRAME_RATE_CATEGORY_LOW
-                else -> 24f
+                else -> RefreshPolicy.AMBIENT_HZ
             }
             if (requestedFrameRate != vote) requestedFrameRate = vote
         }

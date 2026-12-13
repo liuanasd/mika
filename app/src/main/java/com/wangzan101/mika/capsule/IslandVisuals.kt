@@ -57,11 +57,12 @@ internal fun islandMotion(running: Boolean): State<Float>? = ambientPhase(runnin
 /** Animated size keeps its current velocity when the user changes direction.
  * Blur belongs to our layer only, never to the app below the island. */
 @Composable
-internal fun Modifier.islandSpring(open: Boolean): Modifier {
-    if (MikaTheme.reduceMotion) return this
+internal fun Modifier.islandSpring(open: Boolean, ambient: Boolean = false, voice: Boolean = false): Modifier {
+    val surface = islandFrameRate(open, ambient, voice)
+    if (MikaTheme.reduceMotion) return surface
     val phase = animateFloatAsState(if (open) 1f else 0f,
         spring(dampingRatio = .91f, stiffness = 780f), label = "island-shape")
-    return graphicsLayer {
+    return surface.graphicsLayer {
         val crossing = (1f - abs(phase.value * 2f - 1f)).coerceIn(0f, 1f)
         alpha = 1f - .09f * crossing
         if (android.os.Build.VERSION.SDK_INT >= 31) {
