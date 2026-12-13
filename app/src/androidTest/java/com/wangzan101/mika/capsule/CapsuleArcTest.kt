@@ -70,7 +70,7 @@ class CapsuleArcTest {
             val cx = width - px(12 + 28)
             val cy = px(360)
             val spots = ArcLayout.spots(items.size, DockSide.Right, cx, cy, top = px(40), bottom = px(700), density = density)
-            val ball = px(CapsuleController.BALL_DP) / 2
+            val ball = px(LEGACY_BALL_DP) / 2
             val keep = IntRect(cx - ball, cy - ball, cx + ball, cy + ball)
             frame = ArcFrame.of(spots, DockSide.Right, cx, cy, width, inner = px(12), half = ceil(ArcLayout.BUTTON_DP * density / 2).toInt(), pad = px(8), keep = keep)!!
             arcView = LocalView.current
@@ -162,7 +162,7 @@ class CapsuleArcTest {
     @Test fun tappingWhereTheCapsuleWasCloses() {
         show(idleItems())
         // 胶囊让开后它那块的外侧一半(靠屏幕边):扇形窗口得盖到这里,接住这一下收起
-        val half = (CapsuleController.BALL_DP * compose.density.density / 2).toInt()
+        val half = (LEGACY_BALL_DP * compose.density.density / 2).toInt()
         compose.onNodeWithTag("capsule-arc").performTouchInput {
             click(Offset(width - frame.from.x + half * 0.6f, frame.from.y.toFloat()))
         }
@@ -182,7 +182,7 @@ class CapsuleArcTest {
             val cy = px(360)
             val items = idleItems()
             val spots = ArcLayout.spots(items.size, DockSide.Right, cx, cy, top = px(40), bottom = px(700), density = density)
-            val ball = px(CapsuleController.BALL_DP) / 2
+            val ball = px(LEGACY_BALL_DP) / 2
             val f = ArcFrame.of(spots, DockSide.Right, cx, cy, width, inner = px(12), half = ceil(ArcLayout.BUTTON_DP * density / 2).toInt(), pad = px(8),
                 keep = IntRect(cx - ball, cy - ball, cx + ball, cy + ball))!!
             // 动效开着(收起要放一段)

@@ -99,13 +99,6 @@ import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-/** 融入灵动岛左侧圆形 Aura 图标下拉框的功能入口项。 */
-data class IslandOrbAction(
-    val id: String,
-    val label: String,
-    val onClick: () -> Unit,
-)
-
 /** 灵动岛内部流光粒子与呼吸光效边框纯数学计算（可于 JVM 单元测试验证）。 */
 object IslandEffectMath {
     data class ParticlePoint(
@@ -155,7 +148,7 @@ private val AuroraPalette = listOf(
 
 /**
  * 全局顶部灵动岛式状态提示栏：
- * - 左侧内置圆形 Aura 图标下拉触发器（融合原悬浮球常用功能入口）+ 运行状态胶囊 + 一键中止；
+ * - 运行状态胶囊 + 一键中止；
  * - 内置流光粒子特效与多色呼吸发光边框；
  * - 任务完成：平滑弹出绿色完成横幅 + 轻震动反馈 + 点击返回 Aura 查看详情，3 秒后自动收起；
  * - 出错 / 需接管 / 虚拟屏白屏：弹出红/橙醒目横幅，提供「重试 / 接管 / 切到主屏继续」。
@@ -178,9 +171,6 @@ fun GlobalStatusBanner(
     quickSteerExpanded: Boolean = false,
     onToggleQuickSteer: ((Boolean) -> Unit)? = null,
     onSubmitQuickSteer: ((String) -> Unit)? = null,
-    orbActions: List<IslandOrbAction> = emptyList(),
-    orbDropdownExpanded: Boolean = false,
-    onToggleOrbDropdown: ((Boolean) -> Unit)? = null,
     virtualPreviewFrame: Bitmap? = null,
     virtualPreviewExpanded: Boolean = false,
     onToggleVirtualPreview: ((Boolean) -> Unit)? = null,
@@ -227,9 +217,6 @@ fun GlobalStatusBanner(
                 quickSteerExpanded = quickSteerExpanded,
                 onToggleQuickSteer = onToggleQuickSteer,
                 onSubmitQuickSteer = onSubmitQuickSteer,
-                orbActions = orbActions,
-                orbDropdownExpanded = orbDropdownExpanded,
-                onToggleOrbDropdown = onToggleOrbDropdown,
                 virtualPreviewFrame = virtualPreviewFrame,
                 virtualPreviewExpanded = virtualPreviewExpanded,
                 onToggleVirtualPreview = onToggleVirtualPreview,
@@ -373,9 +360,6 @@ private fun RunningIsland(
     quickSteerExpanded: Boolean,
     onToggleQuickSteer: ((Boolean) -> Unit)?,
     onSubmitQuickSteer: ((String) -> Unit)?,
-    orbActions: List<IslandOrbAction>,
-    orbDropdownExpanded: Boolean,
-    onToggleOrbDropdown: ((Boolean) -> Unit)?,
     virtualPreviewFrame: Bitmap?,
     virtualPreviewExpanded: Boolean,
     onToggleVirtualPreview: ((Boolean) -> Unit)?,
@@ -441,37 +425,7 @@ private fun RunningIsland(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // 左侧融入圆形 Aura 图标 + 下拉菜单选择器（替代独立悬浮球）
-                if (orbActions.isNotEmpty() && onToggleOrbDropdown != null) {
-                    Row(
-                        Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (orbDropdownExpanded) c.accent.copy(alpha = 0.22f) else c.accentSoft)
-                            .clickable { onToggleOrbDropdown(!orbDropdownExpanded) }
-                            .padding(start = 4.dp, end = 6.dp, top = 3.dp, bottom = 3.dp)
-                            .testTag("global-banner-orb-trigger"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.BottomEnd) {
-                            MikaLogo(size = 20.dp, corner = 10.dp)
-                            Box(
-                                Modifier
-                                    .size(7.dp)
-                                    .alpha(pulse)
-                                    .clip(CircleShape)
-                                    .background(if (quickSteerExpanded) c.warn else c.ok),
-                            )
-                        }
-                        Text(
-                            if (orbDropdownExpanded) "▴" else "▾",
-                            style = MikaType.Caption.copy(fontWeight = FontWeight.Bold),
-                            color = c.accent,
-                        )
-                    }
-                } else {
-                    Box(Modifier.size(8.dp).alpha(pulse).clip(CircleShape).background(if (quickSteerExpanded) c.warn else c.ok))
-                }
+                Box(Modifier.size(8.dp).alpha(pulse).clip(CircleShape).background(if (quickSteerExpanded) c.warn else c.ok))
                 Row(
                     Modifier
                         .weight(1f, fill = false)
@@ -540,65 +494,6 @@ private fun RunningIsland(
                     onOpenAura = { onOpen(banner.conversationId) },
                     onCollapse = { onToggleVirtualPreview?.invoke(false) },
                 )
-            }
-            if (orbDropdownExpanded && orbActions.isNotEmpty() && onToggleOrbDropdown != null) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 220.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(c.fill.copy(alpha = 0.92f))
-                        .verticalScroll(rememberScrollState())
-                        .padding(6.dp)
-                        .testTag("global-banner-orb-dropdown"),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("快捷功能（Aura 悬浮球）", style = MikaType.Caption.copy(fontWeight = FontWeight.SemiBold), color = c.ink3)
-                        Text(
-                            "收起",
-                            Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onToggleOrbDropdown(false) }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            style = MikaType.Caption,
-                            color = c.accent,
-                        )
-                    }
-                    orbActions.forEach { item ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(c.surface.copy(alpha = 0.82f))
-                                .clickable {
-                                    onToggleOrbDropdown(false)
-                                    item.onClick()
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                                .testTag("orb-dropdown-item-${item.id}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(Modifier.size(6.dp).clip(CircleShape).background(c.accent))
-                            Text(
-                                item.label,
-                                Modifier.weight(1f),
-                                style = MikaType.Body.copy(fontWeight = FontWeight.Medium),
-                                color = c.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text("›", style = MikaType.Caption, color = c.ink3)
-                        }
-                    }
-                }
             }
             if (quickSteerExpanded && canQuickSteer) {
                 Row(

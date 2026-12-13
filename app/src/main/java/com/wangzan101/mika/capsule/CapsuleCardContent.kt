@@ -153,10 +153,10 @@ data class CardInputUi(val open: Boolean = false, val draft: String = "", val sc
  * 点开胶囊的卡片,不带状态,只说一件事(挑哪件见 [CapsuleCards.of])。
  * 任务卡片([CardView.Detail])左边是虚拟屏小画面 [preview](只有那件事有画面时才有),右边按状态放步骤、要你做的事和按钮;
  * 对话卡片([CardView.Chat])是那个对话的来回 [thread](还在读时为 null,中间先空着)。
- * 对话卡片固定 [height] 高(看得见的卡片,不含阴影边;不给时按屏幕高度的 [CardDocking.SHARE]),不随内容变;任务卡片
+ * 对话卡片固定 [height] 高(看得见的卡片,不含阴影边;不给时按屏幕高度的 58%),不随内容变;任务卡片
  * 按内容高、最多 [height],下面不留空——任务卡片中间那段取小画面(按画面的宽高比)和右边文字里高的那个。干活中的步骤最多和小画面
  * 一样高(还没有画面时按主屏的宽高比算,画面来了卡片不跳),步骤再多卡片也不变高:最新一步在底下,旧的往上滚着看;别的内容放不下就在里面滚,
- * 要你点的按钮和输入框固定在下面。高度变了(换卡片、内容变了)时一下到位:浮层窗口跟着内容大小,只变一次,不逐帧改窗口;上边不动(见 [CardDocking])。
+ * 要你点的按钮和输入框固定在下面。高度变了(换卡片、内容变了)时一下到位:浮层窗口跟着内容大小,只变一次,不逐帧改窗口;上边不动。
  * 展开、收起的动效在外面套([OverlayMotion])。
  * [onHandle] 报标题栏在窗口里的位置(像素):按着它能拖卡片。
  * [zoomed] 时整张换成放大的画面,点一下回来。[elapsed] 把开始时刻换成用时(每秒更新)。
@@ -180,7 +180,7 @@ fun CapsuleCard(
     val field = CapsuleCards.input(card)
     // 任务还在进行(干活中、Mika 问你、等条件)时,停止和对话页一样放在输入框右边,不另占一个按钮
     val stopKey = CapsuleCards.stopKey(card)
-    val h = if (height == Dp.Unspecified) (LocalConfiguration.current.screenHeightDp * CardDocking.SHARE).dp else height
+    val h = if (height == Dp.Unspecified) (LocalConfiguration.current.screenHeightDp * 0.58f).dp else height
     val report by rememberUpdatedState(onHandle)
     val handle = Modifier.testTag("capsule-header").onGloballyPositioned { c ->
         val b = c.boundsInWindow()

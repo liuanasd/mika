@@ -166,7 +166,7 @@ internal fun QuitCard(actions: CardActions, height: Dp = Dp.Unspecified) {
 
 /**
  * 常用任务的小列表(扇形里点了「常用任务」):和 [QuitCard] 一样替掉卡片内容,按内容高、最高 [height],放不下时列表自己滚。
- * 每行是任务标题,右边写点了会怎样(「直接发」或「先填再发」,见 [CapsuleLauncher.savedAction]),点一行交给 [onPick];
+ * 每行是任务标题,右边写点了会怎样(「直接发」或「先填再发」,见 [savedAction]),点一行交给 [onPick];
  * 一条都没有时说一句,给一个去 Mika 里添加的入口([onManage])。读屏下每行是一个按钮,读标题和右边那句。
  */
 @Composable
@@ -186,7 +186,7 @@ internal fun SavedCard(
         } else Column(Modifier.testTag("capsule-saved").padding(top = 6.dp).weight(1f, fill = false).verticalScroll(rememberScrollState())) {
             tasks.forEachIndexed { i, task ->
                 if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(c.hair))
-                val fill = CapsuleLauncher.savedAction(task) == SavedAction.Fill
+                val fill = savedAction(task) == SavedAction.Fill
                 Row(
                     // clickable 把一行的字合成一个按钮
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(MikaShapes.Chip).clickable(role = Role.Button) { onPick(task) }

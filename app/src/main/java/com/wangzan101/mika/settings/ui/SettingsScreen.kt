@@ -90,7 +90,6 @@ import com.wangzan101.mika.about.ui.AboutCopy
 import com.wangzan101.mika.about.ui.TrailingValue
 import com.wangzan101.mika.backup.ui.BackupScreen
 import com.wangzan101.mika.calls.ui.CallSettingsScreen
-import com.wangzan101.mika.capsule.ui.CapsuleEntriesScreen
 import com.wangzan101.mika.capsule.ui.CapsuleScreen
 import com.wangzan101.mika.capsule.ui.CapsuleSettingsCopy
 import com.wangzan101.mika.chat.ui.AutoArchiveDialog
@@ -240,8 +239,6 @@ fun SettingsScreen(
     var autoArchiveDays by remember { mutableStateOf(flags.autoArchiveDays()) }
     var editingAutoArchive by remember { mutableStateOf(false) }
     val capsuleMode by remember(flags) { flags.capsuleModeChanges() }.collectAsState(flags.capsuleMode())
-    var capsuleIdleOpacity by remember { mutableStateOf(flags.capsuleIdleOpacity()) }
-    var capsuleCardScale by remember { mutableStateOf(flags.capsuleCardScale()) }
     // 换语言时界面会重建,这里每次进来读一次即可
     val language = remember { AppLanguage.current(context) }
     var speed by remember { mutableStateOf(flags.speedFlags()) }
@@ -344,7 +341,6 @@ fun SettingsScreen(
             onOpenWechat = { page = SettingsPage.Wechat },
             onOpenProactive = { page = SettingsPage.Proactive },
             onOpenAppAccess = { page = SettingsPage.AppAccess },
-            onOpenSmsLogin = { page = SettingsPage.SmsLogin },
             onOpenDuringWork = { page = SettingsPage.DuringWork },
             capsuleMode = capsuleMode, onOpenCapsule = { page = SettingsPage.Capsule },
             onOpenNotifications = { page = SettingsPage.Notifications },
@@ -409,7 +405,7 @@ fun SettingsScreen(
             )
         }
         SettingsPage.AppAccess -> AppAccessScreen(onBack = back)
-        SettingsPage.SmsLogin -> SmsLoginSettingsScreen(onBack = back)
+        SettingsPage.SmsLogin -> LaunchedEffect(Unit) { page = SettingsPage.Home }
         SettingsPage.Wechat -> WechatSettingsScreen(wechat, onBack = back)
         SettingsPage.PhoneOps -> PhoneOpsScreen(
             status, androidRelease, onProblem,
@@ -461,13 +457,8 @@ fun SettingsScreen(
                 flags.setCapsuleMode(it)
                 if (CapsuleSetup.needsAccessibility(it, ScreenAccessibility.instance.value != null)) onFix(Fix.OpenAccessibility)
             }, onBack = back,
-            idleOpacity = capsuleIdleOpacity,
-            onIdleOpacity = { flags.setCapsuleIdleOpacity(it); capsuleIdleOpacity = it },
-            cardScale = capsuleCardScale,
-            onCardScale = { flags.setCapsuleCardScale(it); capsuleCardScale = it },
-            onOpenEntries = { page = SettingsPage.CapsuleEntries },
         )
-        SettingsPage.CapsuleEntries -> CapsuleEntriesScreen(onBack = back)
+        SettingsPage.CapsuleEntries -> LaunchedEffect(Unit) { page = SettingsPage.Capsule }
         SettingsPage.Plugins -> PluginsScreen(pluginRegistry, onBack = back)
         SettingsPage.EnvVars -> EnvVarSettingsScreen(remember { com.wangzan101.mika.settings.EnvVarStore.get(context) }, onBack = back)
         SettingsPage.Sandbox -> SandboxScreen(onBack = back)
@@ -811,9 +802,6 @@ internal fun SettingsContent(
                 onClick = onOpenRecommendations,
             ) { RowChevron() }
             ListRow(MikaIcons.Shield, stringResource(R.string.appaccess_title), onClick = onOpenAppAccess) { RowChevron() }
-            if (!com.wangzan101.mika.DevPrivacyFence.enabled) {
-                ListRow(MikaIcons.Shield, stringResource(R.string.sms_login_title), onClick = onOpenSmsLogin) { RowChevron() }
-            }
             val runContext = LocalContext.current
             var keepScreens by remember { mutableStateOf(FeatureFlags.get(runContext).keepRunScreens()) }
             val setKeepScreens: (Boolean) -> Unit = { on ->

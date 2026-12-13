@@ -75,8 +75,7 @@ class CapsuleTileService : TileService() {
         tile.subtitle = tr(when {
             mode == CapsuleMode.Off -> R.string.capsule_mode_off
             quit || !ready -> R.string.capsule_tile_setup
-            mode == CapsuleMode.DuringTasks -> R.string.capsule_mode_tasks
-            else -> R.string.capsule_mode_always
+            else -> R.string.capsule_mode_tasks
         })
         tile.updateTile()
     }

@@ -1,3 +1,4 @@
+// Historical presentation fixture only. No overlay host, service, or production entry point.
 package com.wangzan101.mika.capsule
 
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -65,23 +66,6 @@ import com.wangzan101.mika.ui.theme.MikaShapes
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.animationsOff
 import kotlin.math.ceil
-
-// 胶囊:扇形入口的界面
-/**
- * 扇形那一块窗口里:扇形开着时是一圈入口,正在收起时按钮缩回胶囊,收起后什么都没有(窗口同时显式藏起来,见 [syncWindowVisibility])。
- */
-@Composable
-internal fun CapsuleController.ArcOverlay() {
-    if (!arcOpen) return
-    val frame = arcFrame ?: return
-    val view = LocalView.current
-    MikaTheme(reduceMotion = animationsOff(context)) {
-        ArcContent(
-            arcItems, frame, closing = arcClosing, onItem = ::onArcItem, onClose = { closeArc() }, onClosed = ::arcClosed,
-            onShown = { focusFirstArcEntry(view) },
-        )
-    }
-}
 
 /**
  * 扇形的样子(不碰控制器):[items] 从上到下,第 i 个的按钮中心在 [frame] 的第 i 个位置,标签在按钮靠屏幕里的那一侧、隔 8dp,

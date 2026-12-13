@@ -72,7 +72,7 @@
     <plurals name="settings_count_tasks">
         <item quantity="other">%1$d 個</item>
     </plurals>
-    <string name="capsule_settings_title">浮動膠囊</string>
+    <string name="capsule_settings_title">靈動島</string>
     <string name="capsule_settings_sub">用別的 App 時，在螢幕上看任務進展</string>
     <string name="capsule_settings_foot">膠囊借用 Mika 已開著的無障礙服務畫在螢幕上，不用另外授權；無障礙服務沒開或畫不出來時，照舊用通知提醒你。</string>
     <string name="capsule_settings_background">有的手機會關掉背景的 App；膠囊不見了的話，請在系統設定裡允許 Mika 在背景執行、自動啟動。</string>

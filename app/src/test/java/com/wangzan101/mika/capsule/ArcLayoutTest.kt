@@ -85,7 +85,7 @@ class ArcLayoutTest {
 
     /** 胶囊中心在 ([cx], [cy]) 时它那个一颗大的窗口占的地方(56dp 见方)。 */
     private fun ballAt(cx: Int, cy: Int) = IntRect(cx - ball, cy - ball, cx + ball, cy + ball)
-    private val ball = CapsuleController.BALL_DP * 3 / 2
+    private val ball = LEGACY_BALL_DP * 3 / 2
 
     @Test fun frameMeasuresFromTheOuterEdge() {
         // 扇形窗口外侧那条边离最外的按钮(或胶囊那块,取更靠外的)再留一个阴影边;停右边按离屏幕右边摆,标签最多伸到 [inner]

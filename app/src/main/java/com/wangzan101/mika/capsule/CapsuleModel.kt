@@ -14,12 +14,12 @@ import com.wangzan101.mika.chat.ui.Exchange
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-/** 设置里「悬浮胶囊」的三选一;存成名字,认不出(没设过、旧版本)时是默认的「一直显示」(随时能点开扇形问这一屏)。 */
+/** Stored mode names. The island treats legacy Always as DuringTasks. */
 enum class CapsuleMode {
     Off, DuringTasks, Always;
 
     companion object {
-        val DEFAULT = Always
+        val DEFAULT = DuringTasks
         fun parse(name: String?): CapsuleMode = entries.firstOrNull { it.name == name } ?: DEFAULT
     }
 }

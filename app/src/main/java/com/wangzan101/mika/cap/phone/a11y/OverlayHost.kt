@@ -276,6 +276,14 @@ class OverlayWindow internal constructor(
         private set
 
     /** 窗口此刻的宽高(像素);还没排版时为 0。 */
+    internal val contentAlpha: Float get() = if (visible) frame.alpha * params.alpha else 0f
+    internal val clippedHorizontally: Boolean get() {
+        if (!visible || !isAttachedToSystem()) return false
+        val position = IntArray(2)
+        frame.getLocationOnScreen(position)
+        return position[0] < 0 || position[0] + width > host.area().width
+    }
+
     val width: Int get() = frame.width
     val height: Int get() = frame.height
 

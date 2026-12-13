@@ -1,3 +1,4 @@
+// Historical presentation fixture only. No overlay host, service, or production entry point.
 package com.wangzan101.mika.capsule
 
 import com.wangzan101.mika.i18n.tr
@@ -78,7 +79,6 @@ import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlin.math.ceil
 
 /** 胶囊外面留给阴影的边:浮层窗口按内容大小,阴影画在窗口里面;留得越少,窗口挡住下面 App 的透明边越窄。 */
-internal val CapsuleShadowRoom = 8.dp
 private val CapsuleHeight = 40.dp
 private val BarHeight = 48.dp
 private val LogoSize = 30.dp
@@ -97,25 +97,6 @@ private const val SPIN_MS = 1_200
 private val CapsuleText = TextStyle(fontSize = 13.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium)
 private val BarDetail = TextStyle(fontSize = 11.5.sp, lineHeight = 15.sp)
 private val CountText = TextStyle(fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold)
-
-/** 胶囊上的固定说法。 */
-object CapsuleCopy {
-    val STOP: String get() = tr(R.string.capsule_stop)
-    val EXPAND: String get() = tr(R.string.capsule_expand)
-    val TALK: String get() = tr(R.string.capsule_talk)
-    val SWAP_SIDE: String get() = tr(R.string.capsule_swap_side)
-    const val IDLE = "Mika"
-
-    /** 读屏时一颗图标的说法:在做什么、要不要你处理、结果;好几件时的件数已在 [CapsuleView.Shown.text] 里。 */
-    fun describe(view: CapsuleView.Shown): String = when {
-        view.kind == CapsuleKind.Idle -> IDLE
-        view.kind == CapsuleKind.Notice -> tr(R.string.notice_hint_capsule_desc, view.count)
-        view.kind.needsYou -> tr(R.string.capsule_desc_needs, view.text)
-        view.kind == CapsuleKind.Running -> tr(R.string.capsule_desc_running, view.text)
-        view.kind == CapsuleKind.Held || view.kind == CapsuleKind.Cancelled -> tr(R.string.capsule_desc_other, view.text)
-        else -> "Mika ${view.text}"
-    }
-}
 
 /**
  * 悬浮胶囊,不带状态:平时是一颗 Mika 图标,状态画在外圈和角标上(干活中蓝弧绕着转、等条件灰圈、要你处理整颗变橙、
@@ -455,13 +436,3 @@ private fun TakeoverBar(view: CapsuleView.Shown, onStop: () -> Unit, onHandBack:
 private fun CapsuleLogo() {
     MikaLogo(LogoSize, corner = LogoSize / 2)
 }
-
-/**
- * 浮在别的 App 上的玻璃底:浮层窗口里拿不到下面 App 的画面做模糊,用接近不透明的卡片底、细描边和悬浮阴影;
- * 需要你时叠一层淡橙、描边变橙。
- */
-internal fun Modifier.glass(c: MikaColors, shape: Shape, need: Boolean): Modifier =
-    shadow(8.dp, shape, clip = false, ambientColor = c.floatShadow.copy(alpha = 0.25f), spotColor = c.floatShadow.copy(alpha = 0.3f))
-        .clip(shape)
-        .background(c.surface.copy(alpha = 0.95f))
-        .then(if (need) Modifier.background(c.warnSoft).border(1.dp, c.warnSolid.copy(alpha = 0.5f), shape) else Modifier.border(0.5.dp, c.glassEdge, shape))

@@ -13,7 +13,6 @@ import java.util.concurrent.TimeUnit
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -29,10 +28,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -52,7 +49,6 @@ import com.wangzan101.mika.task.AlertKind
 import com.wangzan101.mika.task.GlobalBannerState
 import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.ui.components.GlobalStatusBanner
-import com.wangzan101.mika.ui.components.IslandOrbAction
 import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,11 +61,6 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 internal object GlobalOverlayLayoutMath {
-    const val MAX_WIDTH_FRACTION = 0.72f
-
-    fun maxIslandWidthDp(screenWidthDp: Float): Float =
-        (screenWidthDp * MAX_WIDTH_FRACTION).coerceAtLeast(180f)
-
     fun clampHorizontalOffset(
         xPx: Int,
         screenWidthPx: Int,
@@ -81,11 +72,18 @@ internal object GlobalOverlayLayoutMath {
         val limit = (halfFree - marginPx).coerceAtLeast(0)
         return xPx.coerceIn(-limit, limit)
     }
+
+    const val MAX_WIDTH_FRACTION = 0.72f
+
+    fun maxIslandWidthDp(screenWidthDp: Float): Float =
+        (screenWidthDp * MAX_WIDTH_FRACTION).coerceAtLeast(180f)
+
+
 }
 
 /**
  * 后台/主屏直控全局悬浮状态条窗口与 AGSL 流光控制器：
- * - 使用 `WRAP_CONTENT` + 最大 72% 屏宽灵动岛式紧凑窗口（支持左右自由拖动），左右两侧完全不拦截触摸；
+ * - 使用 `WRAP_CONTENT` + 最大 72% 屏宽灵动岛式紧凑窗口，左右两侧完全不拦截触摸；
  * - 主屏截图期间通过 [OverlayExclusion.temporaryHideOverlay] 瞬时隐藏顶栏避免遮挡目标屏幕像素；
  * - 任务结束或出错且不在前台时也会弹出横幅并支持「查看 / 重试 / 切到主屏继续」。
  */
@@ -165,6 +163,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
         touchRipple.start()
         OverlayExclusion.temporaryHideOverlay = { hidden ->
             runOnMainSync {
+                app.capsule.setCaptureHidden(hidden)
                 bannerView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
             }
         }
@@ -237,7 +236,6 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
             setContent {
                 val banner by app.taskState.globalBanner.collectAsState()
                 var quickSteerExpanded by remember { mutableStateOf(false) }
-                var orbDropdownExpanded by remember { mutableStateOf(false) }
                 var virtualPreviewExpanded by remember { mutableStateOf(false) }
                 val runningBanner = banner as? GlobalBannerState.Running
                 val runningConvId = runningBanner?.conversationId
@@ -245,7 +243,6 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                     val current = banner
                     if (current !is GlobalBannerState.Running) {
                         if (quickSteerExpanded) quickSteerExpanded = false
-                        if (orbDropdownExpanded) orbDropdownExpanded = false
                         if (virtualPreviewExpanded) virtualPreviewExpanded = false
                     } else if (current.mode != ExecutionMode.VirtualDisplay && virtualPreviewExpanded) {
                         virtualPreviewExpanded = false
@@ -283,31 +280,9 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                     }
                 }
                 val activeMaxDp = when {
-                    quickSteerExpanded || orbDropdownExpanded -> minOf(screenWidthDp * 0.86f, 390f).dp
+                    quickSteerExpanded -> minOf(screenWidthDp * 0.86f, 390f).dp
                     virtualPreviewExpanded -> minOf(screenWidthDp * 0.80f, 350f).dp
                     else -> maxIslandDp
-                }
-                val orbEntries = remember(banner) { app.capsule.dynamicIslandOrbEntries() }
-                val orbActions = remember(orbEntries, runningConvId) {
-                    orbEntries.map { entry ->
-                        IslandOrbAction(
-                            id = entry.id,
-                            label = entry.label,
-                            onClick = {
-                                app.capsule.triggerDynamicIslandOrbEntry(
-                                    item = entry,
-                                    fallbackOpenApp = {
-                                        edgeGlow.hide()
-                                        removeBanner()
-                                        app.startActivity(TaskService.openAppIntent(app, runningConvId))
-                                    },
-                                    fallbackQuickSteer = {
-                                        quickSteerExpanded = true
-                                    },
-                                )
-                            },
-                        )
-                    }
                 }
                 MikaTheme {
                     Box(
@@ -315,21 +290,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                             .wrapContentSize()
                             .statusBarsPadding()
                             .padding(vertical = 6.dp)
-                            .widthIn(max = activeMaxDp)
-                            .pointerInput(manager) {
-                                val marginPx = (8f * app.getResources().displayMetrics.density).roundToInt()
-                                detectHorizontalDragGestures { change, dragAmount ->
-                                    change.consume()
-                                    val metrics = app.getResources().displayMetrics
-                                    params.x = GlobalOverlayLayoutMath.clampHorizontalOffset(
-                                        xPx = params.x + dragAmount.roundToInt(),
-                                        screenWidthPx = metrics.widthPixels,
-                                        viewWidthPx = hostView.width,
-                                        marginPx = marginPx,
-                                    )
-                                    runCatching { manager.updateViewLayout(hostView, params) }
-                                }
-                            },
+                            .widthIn(max = activeMaxDp),
                         contentAlignment = Alignment.TopCenter,
                     ) {
                         GlobalStatusBanner(
@@ -338,7 +299,6 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                             quickSteerExpanded = quickSteerExpanded,
                             onToggleQuickSteer = { expand ->
                                 if (expand) {
-                                    orbDropdownExpanded = false
                                     virtualPreviewExpanded = false
                                 }
                                 quickSteerExpanded = expand
@@ -350,21 +310,10 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                                 quickSteerExpanded = false
                                 TaskService.steerFromOverlay(app, runningConvId, text)
                             },
-                            orbActions = orbActions,
-                            orbDropdownExpanded = orbDropdownExpanded,
-                            onToggleOrbDropdown = { expand ->
-                                if (expand && quickSteerExpanded) {
-                                    quickSteerExpanded = false
-                                    TaskService.resumeAfterOverlaySteer(app, runningConvId)
-                                }
-                                if (expand) virtualPreviewExpanded = false
-                                orbDropdownExpanded = expand
-                            },
                             virtualPreviewFrame = virtualPreviewFrame,
                             virtualPreviewExpanded = virtualPreviewExpanded,
                             onToggleVirtualPreview = { expand ->
                                 if (expand) {
-                                    orbDropdownExpanded = false
                                     if (quickSteerExpanded) {
                                         quickSteerExpanded = false
                                         TaskService.resumeAfterOverlaySteer(app, runningConvId)
@@ -437,7 +386,6 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
             manager.addView(view, params)
             bannerView = view
             bannerOwner = owner
-            app.capsule.setSuppressedByDynamicIsland(true)
         }.onFailure {
             owner.moveTo(Lifecycle.State.DESTROYED)
         }
@@ -448,7 +396,6 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
         bannerView = null
         val owner = bannerOwner
         bannerOwner = null
-        app.capsule.setSuppressedByDynamicIsland(false)
         OverlayExclusion.setBannerBounds(Rect())
         runCatching { wm?.removeViewImmediate(view) }
         owner?.moveTo(Lifecycle.State.DESTROYED)

@@ -4,9 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.wangzan101.mika.capsule.CapsuleCardScale
 import com.wangzan101.mika.capsule.CapsuleDock
-import com.wangzan101.mika.capsule.CardDocking
 import com.wangzan101.mika.capsule.CapsuleIdleOpacity
-import com.wangzan101.mika.capsule.CapsuleLauncher
+import com.wangzan101.mika.capsule.SavedSlotFormat
 import com.wangzan101.mika.capsule.CapsuleMode
 import com.wangzan101.mika.capsule.DockSide
 import com.wangzan101.mika.capsule.LaunchSlot
@@ -410,7 +409,7 @@ class FeatureFlags(private val prefs: SharedPreferences) {
     fun setPersona(on: Boolean) {
         prefs.edit().putBoolean(PERSONA, on).commit()
     }
-    /** 悬浮胶囊:关闭、有任务时显示(默认)、一直显示。 */
+    /** 灵动岛：关闭或者有任务时显示。兼容旧版保存的模式名。 */
     fun capsuleMode(): CapsuleMode = CapsuleMode.parse(prefs.getString(CAPSULE_MODE, null))
 
     fun setCapsuleMode(mode: CapsuleMode) {
@@ -424,8 +423,12 @@ class FeatureFlags(private val prefs: SharedPreferences) {
     /** Quick Settings restores the user's previous non-off mode. */
     fun toggleCapsule() {
         val saved = CapsuleMode.parse(prefs.getString(CAPSULE_RESUME_MODE, null))
-        setCapsuleMode(if (capsuleMode() == CapsuleMode.Off) saved.takeIf { it != CapsuleMode.Off } ?: CapsuleMode.Always else CapsuleMode.Off)
+        setCapsuleMode(if (capsuleMode() == CapsuleMode.Off) saved.takeIf { it != CapsuleMode.Off } ?: CapsuleMode.DuringTasks else CapsuleMode.Off)
     }
+
+    fun islandSummaries() = prefs.getBoolean("island_public_summary", true)
+    fun setIslandSummaries(on: Boolean) { prefs.edit().putBoolean("island_public_summary", on).apply() }
+    fun islandSummaryChanges(): Flow<Boolean> = booleanChanges("island_public_summary", ::islandSummaries)
 
     fun capsuleHideAtEdge(): Boolean = prefs.getBoolean(CAPSULE_HIDE_AT_EDGE, false)
     fun setCapsuleHideAtEdge(on: Boolean) { prefs.edit().putBoolean(CAPSULE_HIDE_AT_EDGE, on).commit() }
@@ -488,10 +491,10 @@ class FeatureFlags(private val prefs: SharedPreferences) {
     }.distinctUntilChanged()
 
     /** 点开胶囊后扇形里能换的那四格,按从上到下的顺序;没存过或存坏了就是默认四个。 */
-    fun capsuleSlots(): List<LaunchSlot> = CapsuleLauncher.parse(prefs.getString(CAPSULE_SLOTS, null))
+    fun capsuleSlots(): List<LaunchSlot> = SavedSlotFormat.parse(prefs.getString(CAPSULE_SLOTS, null))
 
     fun setCapsuleSlots(slots: List<LaunchSlot>) {
-        prefs.edit().putString(CAPSULE_SLOTS, CapsuleLauncher.format(slots)).commit()
+        prefs.edit().putString(CAPSULE_SLOTS, SavedSlotFormat.format(slots)).commit()
     }
 
     fun capsuleSlotsChanges(): Flow<List<LaunchSlot>> = callbackFlow {
@@ -550,10 +553,10 @@ class FeatureFlags(private val prefs: SharedPreferences) {
     }
 
     /**
-     * 展开的卡片停在哪:上边在可摆范围里的比例(见 [com.wangzan101.mika.capsule.CardDocking.release]);没记过时最高的卡片在正中。
+     * 展开的卡片停在哪:上边在可摆范围里的比例;没记过时最高的卡片在正中。
      * 以前按固定高的卡片记的比例正好就是它的上边比例,照样读。
      */
-    fun capsuleCardFraction(): Float = prefs.getFloat(CAPSULE_CARD_HEIGHT, CardDocking.DEFAULT_FRACTION).coerceIn(0f, 1f)
+    fun capsuleCardFraction(): Float = prefs.getFloat(CAPSULE_CARD_HEIGHT, 0.5f).coerceIn(0f, 1f)
 
     fun setCapsuleCardFraction(fraction: Float) {
         prefs.edit().putFloat(CAPSULE_CARD_HEIGHT, fraction.coerceIn(0f, 1f)).apply()

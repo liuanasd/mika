@@ -1,3 +1,4 @@
+// Historical presentation fixture only. No overlay host, service, or production entry point.
 package com.wangzan101.mika.capsule
 
 import androidx.annotation.StringRes
@@ -6,30 +7,6 @@ import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.i18n.trPlural
 import com.wangzan101.mika.settings.RecommendedTask
 import com.wangzan101.mika.settings.TaskTemplate
-
-/** 点开胶囊后扇形里能放进固定四格的入口;[Saved] 是某一条常用任务(编号在 [LaunchSlot.taskId])。 */
-enum class LaunchEntry { AskScreen, Talk, Type, Favorites, NewChat, VoiceCall, Teach, OpenMika, Saved }
-
-/** 点了一条常用任务:[Send] 直接发出,[Fill] 先在卡片里填好待填的空再发。 */
-enum class SavedAction { Send, Fill }
-
-/**
- * 卡片里填一条常用任务的空,规则和对话页的 TaskFillDialog 一样:[fields] 是提示词里的待填项,最多
- * [TaskTemplate.MAX_FIELDS] 个([tooMany] 时一项都不让发);[values] 和 [fields] 一一对应。
- * 每一项都填了(只有空格不算)才有 [text],就是填好的提示词,不会带着 `{{…}}` 发出去;否则为 null,发送键点不了。
- */
-data class SavedFill(val task: RecommendedTask, val values: List<String> = List(shownFields(task).size) { "" }) {
-    val fields: List<String> get() = shownFields(task)
-    val tooMany: Boolean get() = TaskTemplate.fields(task.prompt).size > TaskTemplate.MAX_FIELDS
-    val text: String? get() = TaskTemplate.render(task.prompt, fields.zip(values).toMap())
-
-    fun with(index: Int, value: String): SavedFill = copy(values = values.toMutableList().also { it[index] = value })
-}
-
-private fun shownFields(task: RecommendedTask) = TaskTemplate.fields(task.prompt).take(TaskTemplate.MAX_FIELDS)
-
-/** 固定四格里的一格:[entry] 是 [LaunchEntry.Saved] 时 [taskId] 是那条常用任务的编号,其余为 null。 */
-data class LaunchSlot(val entry: LaunchEntry, val taskId: String? = null)
 
 /** 长按胶囊做什么:[Talk] 按住说话;[Ignore] 什么都不做(关了「长按胶囊直接说话」);[Tap] 照旧当成点了一下(本来就说不了话时)。 */
 enum class CapsuleLongPress { Talk, Ignore, Tap }

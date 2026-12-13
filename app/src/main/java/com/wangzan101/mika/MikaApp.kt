@@ -23,6 +23,7 @@ import com.wangzan101.mika.cap.web.WebOwner
 import com.wangzan101.mika.cap.web.cdp.WebDevtools
 import com.wangzan101.mika.capsule.AppForeground
 import com.wangzan101.mika.capsule.CapsuleController
+import com.wangzan101.mika.capsule.CapsuleMode
 import com.wangzan101.mika.chat.AndroidBranchWorkspace
 import com.wangzan101.mika.chat.AutoArchive
 import com.wangzan101.mika.chat.ConversationDeleter
@@ -495,7 +496,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     internal val automaticUpdates by lazy { com.wangzan101.mika.about.AutomaticUpdates(this, apkUpdater) }
 
     /** 浮在别的 App 上的悬浮胶囊。 */
-    val capsule: CapsuleController by lazy { CapsuleController(this, taskState, foreground, resources.takeoverQueue) }
+    val capsule: CapsuleController by lazy { CapsuleController(this, taskState, foreground) }
 
     /** 物理主屏直控/后台任务期间的顶部灵动岛式状态横幅与屏幕边缘流光。 */
     internal val globalStatusOverlay: com.wangzan101.mika.capsule.GlobalStatusOverlayController by lazy {
@@ -838,9 +839,10 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         phone.shellManager.start()
         // 连接一可用就补上默认打开的几项能力
         phone.recovery.start()
-        // 告诉内置助手:Mika 被杀后要不要把它拉起来(胶囊一直显示或有任务在跑时才要;退出期间都不要)
+        // Legacy Always preferences cannot keep an idle overlay or its process alive.
         com.wangzan101.mika.cap.phone.setup.RestoreWishSync(
-            phone.hub, flags.capsuleModeChanges(), taskState.busy, phone.recoverySettings.consent,
+            phone.hub, flags.capsuleModeChanges().map { if (it == CapsuleMode.Always) CapsuleMode.DuringTasks else it },
+            taskState.busy, phone.recoverySettings.consent,
             phone.recovery.accessibility,
             // 完全退出或暂停了 Mika:都不让助手把 Mika 拉起来
             kotlinx.coroutines.flow.combine(flags.quitChanges(), com.wangzan101.mika.settings.MikaPause.get(this).state) { q, p -> q || p },

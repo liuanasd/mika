@@ -1,3 +1,4 @@
+// Historical presentation fixture only. No overlay host, service, or production entry point.
 package com.wangzan101.mika.capsule
 
 import kotlin.math.ceil

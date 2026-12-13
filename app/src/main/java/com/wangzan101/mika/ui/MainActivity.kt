@@ -832,7 +832,15 @@ private fun MikaRoot(
     // 各页离开组合树时保留列表位置和输入内容:还在返回栈里的页按返回原样恢复,出栈的页丢掉、下次进来从头开始;
     // 对话页和个人助理是来回切的根页面,一直留着
     val screenStates = rememberPageStates(keep = { it == Route.Chat.name || it == Route.Personal.name })
-    val sidebarPage = nav.current in setOf(Route.Chat, Route.Personal, Route.Plans, Route.Memory, Route.Browser)
+    val islandDetail by app.capsule.requestedDetail.collectAsState()
+    LaunchedEffect(islandDetail) {
+        if (islandDetail != null && (nav.current != Route.Chat || viewingConversation)) {
+            viewingConversation = false
+            nav.reset()
+        }
+    }
+    val dashboardVisible = nav.current == Route.Chat && !viewingConversation
+    val sidebarPage = !dashboardVisible && nav.current in setOf(Route.Chat, Route.Personal, Route.Plans, Route.Memory, Route.Browser)
     // 通话页不在最上面时,顶上一条「通话中 · 回到通话」;下面的页面从它下面开始
     val liveCall = voiceCall.liveCall()
     val callBar = liveCall != null && nav.current != Route.VoiceCall
@@ -889,8 +897,6 @@ private fun MikaRoot(
                             onOpenVoicePacks = { nav.push(Route.VoicePacks) },
                         ) else if (!viewingConversation) com.wangzan101.mika.cloud.MikaTaskDashboard(
                             app = app,
-                            onSettings = { nav.push(Route.Settings) },
-                            onMore = openDrawer,
                             onRun = { runId = it; nav.push(Route.Run) },
                         ) else ChatScreen(
                             vm = app.chat,
@@ -1138,7 +1144,7 @@ private fun MikaRoot(
     }
         }
         val permanent = LocalAdaptiveLayout.current.hasNavigation
-        if (nav.current == Route.Chat || nav.current == Route.Personal || (permanent && sidebarPage)) {
+        if (!dashboardVisible && (nav.current == Route.Chat || nav.current == Route.Personal || (permanent && sidebarPage))) {
             fun openFromSidebar(route: Route) {
                 if (permanent && nav.current != Route.Chat && nav.current != Route.Personal) nav.reset()
                 nav.pushFromDrawer(route)
