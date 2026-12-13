@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"database/sql"
-	"encoding/json"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -69,36 +69,11 @@ func (c *controlPlane) liveBurst(ctx context.Context, tx *sql.Tx, t *planV2Trace
 // Do not filter unsuccessful, steered or withdrawn outcomes out before
 // taking the five most recent runs. Each must qualify independently.
 func (c *controlPlane) burstHistory(ctx context.Context, tx *sql.Tx, t *planV2Trace, h trainerHit, signer string) (burstEdge, bool) {
-	var first burstEdge
-	rows, err := tx.QueryContext(ctx, `
- SELECT r.task_id,CASE WHEN p.invalidated=0 AND r.hit=1 AND r.outcome='VERIFIED_DONE' AND r.regression=0 AND r.burst_broken=0
- AND json_extract(p.trace_json,'$.TaskKey')=? AND json_extract(p.trace_json,'$.Revision')=1
- AND json_extract(p.trace_json,'$.Confirmed')=1 AND json_extract(p.trace_json,'$.Guarded')=0
- AND json_extract(p.trace_json,'$.Unresolved')=0 AND coalesce(json_extract(p.trace_json,'$.HadHold'),0)=0
- AND `+trainerPreferenceOn+` AND ((`+trainerAnonymousSource+`) OR
- (COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=0 AND `+trainerLegacyUntouched+` AND EXISTS
- (SELECT 1 FROM control_plan_learning_live d WHERE d.task_id=r.task_id AND d.purpose='distill'
-  AND d.app_signer=r.signing_digest AND d.tenant_id=r.tenant_id AND d.device_id=r.device_id)))
- THEN json_extract(p.trace_json,'$.BurstSample') END
- FROM control_trainer_runs r LEFT JOIN control_plan_v2 p ON p.task_id=r.task_id
- WHERE r.asset_id=? AND r.version=? AND r.kind='knowledge' AND r.package_name=? AND r.rom_family=? AND r.android_api=?
- AND r.app_version=? AND r.tenant_id=? AND r.device_id=? AND r.signing_digest=?
- ORDER BY r.rowid DESC LIMIT 5`, t.TaskKey, h.ID, h.Version, h.Package, h.ROM, h.AndroidAPI, h.AppVersion, t.TenantID, t.DeviceID, signer)
-	if err != nil {
-		return first, false
+	if h.Kind != "knowledge" || h.Signer != signer || h.Tenant != t.TenantID || h.Device != t.DeviceID {
+		return burstEdge{}, false
 	}
-	defer rows.Close()
-	seen := map[string]bool{}
-	for rows.Next() {
-		var id, raw string
-		var e burstEdge
-		if rows.Scan(&id, &raw) != nil || id == t.TaskID || seen[id] || json.Unmarshal([]byte(raw), &e) != nil || e.AfterMAC == "" || e.Index < 0 || (e.Type != "tap" && e.Type != "scroll") || len(seen) > 0 && first != e {
-			return first, false
-		}
-		first = e
-		seen[id] = true
-	}
-	return first, len(seen) == 5 && rows.Err() == nil
+	n, edge := trainerSuffix(ctx, tx, h, t)
+	return edge, n == 5
 }
 
 func (c *controlPlane) burstPage(in *planV2Input) string {

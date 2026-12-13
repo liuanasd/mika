@@ -115,31 +115,7 @@ func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2
 
 // Count a suffix, never a lifetime total. Revoked/expired evidence interrupts it.
 func trainerStreak(ctx context.Context, tx *sql.Tx, h trainerHit) int {
-	rows, e := tx.QueryContext(ctx, `SELECT r.outcome,r.burst_broken,
- (p.invalidated=0 AND r.hit=1 AND `+trainerPreferenceOn+` AND ((`+trainerAnonymousSource+`) OR
- (COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=0 AND `+trainerLegacyUntouched+` AND EXISTS(SELECT 1 FROM control_plan_learning_live l
- WHERE l.task_id=r.task_id AND l.purpose='distill' AND l.app_signer=r.signing_digest
- AND l.app_version=r.app_version AND l.app_package=r.package_name AND l.device_id=r.device_id AND l.tenant_id=r.tenant_id))))
- FROM control_trainer_runs r JOIN control_plan_v2 p ON p.task_id=r.task_id
- WHERE r.asset_id=? AND r.version=? AND r.kind=? AND r.tenant_id=? AND r.device_id=? AND r.signing_digest=? AND r.rom_family=?
- AND r.android_api=? AND r.package_name=? AND r.app_version=? ORDER BY r.rowid DESC LIMIT 5`,
-		h.ID, h.Version, h.Kind, h.Tenant, h.Device, h.Signer, h.ROM, h.AndroidAPI, h.Package, h.AppVersion)
-	if e != nil {
-		return 0
-	}
-	defer rows.Close()
-	n := 0
-	for rows.Next() {
-		var outcome string
-		var broken, live bool
-		if rows.Scan(&outcome, &broken, &live) != nil || !live || broken || outcome != stateVerified {
-			break
-		}
-		n++
-	}
-	if rows.Err() != nil {
-		return 0
-	}
+	n, _ := trainerSuffix(ctx, tx, h, nil)
 	return n
 }
 
