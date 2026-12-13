@@ -17,7 +17,7 @@ ROUTES = {"trajectories": "GET", "metrics": "GET", "knowledge": "POST",
 def load_key(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
-        info = flags.fstat(f.fileno())
+        info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) not in (0o600, 0o640):
             raise ValueError("unsafe mode")
         raw = f.read(71)
