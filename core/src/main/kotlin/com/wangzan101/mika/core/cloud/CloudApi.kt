@@ -453,8 +453,9 @@ class CloudApi private constructor(
 
     /** One device-bound, locally projected observation in, at most one proposal out.
      * No v1 dispatch fallback and no transparent transport retry of an action receipt. */
-    suspend fun planV2(frame: JsonObject, distillHeader: String? = null, reuseHeader: String? = null): JsonObject =
-        planExchange("agent/step", frame, distillHeader, reuseHeader)
+    suspend fun planV2(frame: JsonObject, distillHeader: String? = null, reuseHeader: String? = null,
+                       onProgress: ((PlanProgress) -> Unit)? = null): JsonObject =
+        planExchange("agent/step", frame, distillHeader, reuseHeader, onProgress)
 
     suspend fun cancelPlanV2(taskId: String): JsonObject =
         planExchange("tasks/state", buildJsonObject {
@@ -470,9 +471,11 @@ class CloudApi private constructor(
         })
 
     private suspend fun planExchange(path: String, frame: JsonObject,
-                                     distillHeader: String? = null, reuseHeader: String? = null): JsonObject {
+                                     distillHeader: String? = null, reuseHeader: String? = null,
+                                     onProgress: ((PlanProgress) -> Unit)? = null): JsonObject {
         require(network.origin == DEFAULT_BASE.toHttpUrl())
-        val raw = exchange(path, frame, planV2 = true, distillHeader = distillHeader, reuseHeader = reuseHeader)
+        val raw = exchange(path, frame, planV2 = true, distillHeader = distillHeader, reuseHeader = reuseHeader,
+            onProgress = onProgress)
             ?: throw CloudHttpError(502, "PLAN_EMPTY_REPLY")
         require(raw.length <= 8_192)
         return wire.parseToJsonElement(raw) as JsonObject
@@ -486,7 +489,8 @@ class CloudApi private constructor(
                                  dashboardEntry: Boolean = false, expectedDeviceToken: String? = null,
                                  knowledge: Boolean = false, fence: CloudFenceSession? = null,
                                  stillQueued: (() -> Boolean)? = null, planV2: Boolean = false,
-                                 distillHeader: String? = null, reuseHeader: String? = null): String? {
+                                 distillHeader: String? = null, reuseHeader: String? = null,
+                                 onProgress: ((PlanProgress) -> Unit)? = null): String? {
         requireCurrentSession()
         val url = network.origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
@@ -514,6 +518,9 @@ class CloudApi private constructor(
         if (planV2) {
             require(auth && (path == "agent/step" || path == "tasks/state") && payload != null)
             request.header("X-Mika-Plan", "v2").header("Cache-Control", "no-store")
+            if (path == "agent/step") {
+                request.header("Accept", "text/event-stream").header("Accept-Encoding", "identity")
+            }
             if (distillHeader != null || reuseHeader != null) {
                 require(path == "agent/step" && payload["step"] == JsonPrimitive(1))
                 val format = Regex("""[a-f0-9]{32}\.[a-f0-9]{64}\.[A-Za-z0-9_-]{11,96}""")
@@ -564,7 +571,15 @@ class CloudApi private constructor(
         }
         if (stillQueued != null && (path != "tasks/dispatch" || !stillQueued()))
             throw CloudHttpError(409, "FOLLOW_UP_FENCED")
-        val response = HttpSupport.execute(transport, prepared)
+        val response = if (isStep && planV2) {
+            // Negotiate and consume either representation on the *same* POST. No
+            // replay on an empty, partial, or malformed event stream.
+            planV2Exchange(transport, prepared, checkNotNull(payload)) { update ->
+                requireCurrentSession()
+                if (token() != credential) throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
+                onProgress?.invoke(update)
+            }
+        } else HttpSupport.execute(transport, prepared)
         requireCurrentSession()
         if (auth && token() != credential) {
             throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")

@@ -1,0 +1,115 @@
+package com.wangzan101.mika.cloud
+
+import android.content.Context
+import android.util.AtomicFile
+import com.wangzan101.mika.settings.KeystoreKeyCipher
+import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+@Serializable
+internal data class PlanTimelineStep(
+    val step: Int,
+    val stageLabel: String,
+    val thoughtSummary: String,
+    val action: String = "",
+    val result: String = "",
+)
+
+@Serializable
+internal data class PlanStatus(
+    val taskId: String, val scope: String, val step: Int, val state: String, val message: String,
+    val unresolved: Boolean = false,
+    val goal: String = "",
+    val stageLabel: String = "",
+    val thoughtSummary: String = "",
+    val timeline: List<PlanTimelineStep> = emptyList(),
+    val startedAt: Long = 0L,
+) {
+    val running get() = state == "RUNNING"
+    val paused get() = state == "PAUSED"
+    val held get() = state == "PAUSED_FOR_HUMAN" || paused
+    val canResume get() = held && !unresolved && goal.isNotBlank()
+    override fun toString() = "PlanStatus(taskId=$taskId, step=$step, state=$state)"
+}
+
+/**
+ * Encrypted local replay of user-facing content, never an execution grant.
+ * No screenshots, node trees, input_text arguments, consent headers or upstream
+ * traces. Only finished tasks survive process death. A replay needs a new tap.
+ */
+internal class V2PlanHistory(private val app: Context) {
+    private val key = KeystoreKeyCipher("mika-plan-history-v2")
+    private val mutable = MutableStateFlow<List<PlanStatus>>(emptyList())
+    val entries = mutable.asStateFlow()
+    private val binding = Any()
+    private val disk = Any()
+    @Volatile private var owner: String? = null
+
+    fun unbind() = synchronized(binding) {
+        owner = null
+        mutable.value = emptyList()
+    }
+
+    private fun file(scope: String): AtomicFile {
+        require(Regex("[0-9a-f]{64}").matches(scope))
+        return AtomicFile(File(app.noBackupFilesDir, "mika-plan-history-$scope.bin"))
+    }
+
+    private fun read(scope: String): List<PlanStatus> = runCatching {
+        val encrypted = file(scope).openRead().use {
+            check(it.channel.size() in 1L..MAX_BYTES.toLong())
+            it.readBytes()
+        }
+        Json.decodeFromString<List<PlanStatus>>(key.decrypt(encrypted).decodeToString())
+            .filter { it.scope == scope && !it.running && !it.held && it.timeline.size <= 30 }
+            .distinctBy { it.taskId }.take(LIMIT)
+    }.getOrDefault(emptyList())
+
+    // All disk and Keystore work is on an IO dispatcher, outside the runtime
+    // identity monitor. Retiring the current device never waits for a disk write.
+    fun bind(scope: String, current: () -> Boolean) = synchronized(disk) {
+        if (scope == owner) return
+        val restored = read(scope)
+        synchronized(binding) {
+            if (current()) {
+                owner = scope
+                mutable.value = restored
+            }
+        }
+    }
+
+    fun record(status: PlanStatus, current: () -> Boolean) = synchronized(disk) {
+        val scope = status.scope
+        bind(scope, current)
+        val next = synchronized(binding) {
+            if (!current() || owner != scope) return
+            val entry = status.copy(goal = status.goal.takeIf(PlanPrivacy::validGoal).orEmpty())
+            (listOf(entry) + mutable.value.filterNot { it.taskId == status.taskId })
+                .take(LIMIT).also { mutable.value = it }
+        }
+        // A full disk or locked key cannot change the actual task disposition.
+        runCatching {
+            val data = key.encrypt(Json.encodeToString(next).encodeToByteArray())
+            check(data.size <= MAX_BYTES)
+            val target = file(scope)
+            val out = target.startWrite()
+            try {
+                out.write(data)
+                target.finishWrite(out)
+            } catch (e: Exception) {
+                target.failWrite(out)
+                throw e
+            }
+        }
+        Unit
+    }
+
+    private companion object {
+        const val LIMIT = 20
+        const val MAX_BYTES = 768 * 1024
+    }
+}

@@ -212,6 +212,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 mutable.update { it.copy(device = account, error = null,
                     accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true) }
             }
+            // Do not expose a previous account's wishes before this device's
+            // identity is verified. Keystore IO runs outside the identity lock.
+            if (devicePlanner) CloudReceiptHistory.scopeKey(account.id)?.let(plans::restoreHistory)
         } catch (e: CancellationException) {
             throw e
         } catch (e: CloudHttpError) {

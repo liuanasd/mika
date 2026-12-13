@@ -27,8 +27,10 @@ internal data class RawResponse(val status: Int, val retryAfter: String?, val bo
 
 /** 各适配器共用的 HTTP 执行(enqueue + 协程取消)与 Retry-After 解析。 */
 internal object HttpSupport {
-    suspend fun execute(http: OkHttpClient, req: Request): RawResponse =
-        observe(req) { attempt -> executeRaw(http, req, attempt) }.also(::requireProxyAccepted)
+    /** A protocol-specific reader can consume a bounded stream inside the
+     * same cancellable call; it must not retain the response or its source. */
+    suspend fun execute(http: OkHttpClient, req: Request, reader: ((Response) -> RawResponse)? = null): RawResponse =
+        observe(req) { attempt -> executeRaw(http, req, attempt, reader) }.also(::requireProxyAccepted)
 
     /** HTTP 407 只会是途中的代理要账号密码(或拒了给的),不是服务商的回复。 */
     private fun requireProxyAccepted(raw: RawResponse) {
@@ -59,7 +61,8 @@ internal object HttpSupport {
         }
     }
 
-    private suspend fun executeRaw(http: OkHttpClient, req: Request, attempt: TraceCall.Attempt?): RawResponse {
+    private suspend fun executeRaw(http: OkHttpClient, req: Request, attempt: TraceCall.Attempt?,
+                                   reader: ((Response) -> RawResponse)?): RawResponse {
         countAttempt(req)
         return suspendCancellableCoroutine { cont ->
             val call = http.newCall(req)
@@ -74,11 +77,14 @@ internal object HttpSupport {
                     response.use {
                         attempt?.httpStatus(it.code)
                         try {
-                            val raw = RawResponse(it.code, it.header("retry-after"), it.body?.string().orEmpty())
+                            val raw = reader?.invoke(it)
+                                ?: RawResponse(it.code, it.header("retry-after"), it.body?.string().orEmpty())
                             if (cont.isActive) cont.resume(raw)
                         } catch (e: IOException) {
                             runCatching { http.connectionPool.evictAll() }
                             if (cont.isActive) cont.resumeWithException(ModelError.Network(e))
+                        } catch (e: Exception) {
+                            if (cont.isActive) cont.resumeWithException(e)
                         }
                     }
                 }
