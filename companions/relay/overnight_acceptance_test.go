@@ -272,28 +272,21 @@ func TestTenantL3IsolationAndParentNeedHuman(t *testing.T) {
 func TestGoldenFastHitAndMiss(t *testing.T) {
 	ctx := context.Background()
 	s := demoStore(t)
+	g := newGovSeed(t, s)
 	_ = setControlSetting(ctx, s.db, settingGoldenFast, "1")
-	c := testRuleWF()
-	raw, _ := json.Marshal(map[string]any{
-		"hint": "ok path",
-		"steps": []map[string]any{
-			{"step_index": 2, "page_anchor": qaID, "tool": "phone_observe", "arguments": map[string]any{}},
-		},
-	})
-	now := time.Now().Unix()
-	_, err := s.db.Exec(`INSERT INTO golden_trajectories(id,workflow_id,app_package,page_anchor,version,status,trajectory_json,approved_at,tenant_id)
- VALUES('g1',?,?,?,1,'active',?,?, 'global')`, c.ID, qaPkg, qaID, string(raw), now)
-	if err != nil {
-		t.Fatal(err)
+	// Even a legitimately reviewed active golden must never manufacture a model
+	// tool call: the fast execution channel is permanently disabled by design,
+	// and no setting or environment override may re-enable an unaudited channel.
+	g.goldenTrajectory("g1", "ok path", 1, "active")
+	if goldenFastEnabled(ctx, s.db) {
+		t.Fatal("golden fast channel must stay disabled regardless of settings")
 	}
 	offered := map[string]bool{"phone_observe": true, "phone_tap": true}
-	hit, ok := tryGoldenFastStack(ctx, s.db, c.ID, qaPkg, qaID, 2, offered, "default")
-	if !ok || len(hit.Choices) != 1 || hit.Choices[0].Message.ToolCalls[0].Function.Name != "phone_observe" {
-		t.Fatalf("expected hit %+v %v", hit, ok)
+	if _, ok := tryGoldenFastStack(ctx, s.db, g.wf, g.pkg, g.anchor, 2, offered, g.tenant); ok {
+		t.Fatal("knowledge must never manufacture a model tool call (matching step)")
 	}
-	_, ok = tryGoldenFastStack(ctx, s.db, c.ID, qaPkg, qaID, 9, offered, "default")
-	if ok {
-		t.Fatal("mismatch must fall back")
+	if _, ok := tryGoldenFastStack(ctx, s.db, g.wf, g.pkg, g.anchor, 9, offered, g.tenant); ok {
+		t.Fatal("knowledge must never manufacture a model tool call (mismatched step)")
 	}
 }
 

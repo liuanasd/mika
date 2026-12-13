@@ -228,20 +228,15 @@ func TestDriftGuardDemotionOnly(t *testing.T) {
 	s := demoStore(t)
 	ctx := context.Background()
 	now := time.Unix(1_700_000_300, 0)
-	c := testRuleWF()
-	if _, err := s.db.Exec(`INSERT INTO error_taxonomy
- (id,workflow_id,app_package,page_anchor,error_code,category,fingerprint_json,action_policy,hint_text,version,status,approved_at)
- VALUES('rule_drift',?,?,?,'E_DRIFT','execution','{}','retry_local','漂移规则',1,'active',1)`,
-		c.ID, qaPkg, qaID); err != nil {
-		t.Fatal(err)
-	}
+	g := newGovSeed(t, s)
+	g.errorTaxonomy("rule_drift", "E_DRIFT", "漂移规则", "retry_local", 1, "active")
 	for i := 0; i < 2; i++ {
-		stale, err := recordRuleFailure(ctx, s.db, "error_taxonomy", "rule_drift", c.ID, qaPkg, qaID, 3, now)
+		stale, err := recordRuleFailure(ctx, s.db, "error_taxonomy", "rule_drift", g.wf, g.pkg, g.anchor, 3, now)
 		if err != nil || stale {
 			t.Fatalf("early demotion: stale=%v err=%v", stale, err)
 		}
 	}
-	stale, err := recordRuleFailure(ctx, s.db, "error_taxonomy", "rule_drift", c.ID, qaPkg, qaID, 3, now)
+	stale, err := recordRuleFailure(ctx, s.db, "error_taxonomy", "rule_drift", g.wf, g.pkg, g.anchor, 3, now)
 	if err != nil || !stale {
 		t.Fatalf("threshold demotion expected: stale=%v err=%v", stale, err)
 	}
