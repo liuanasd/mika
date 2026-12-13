@@ -41,62 +41,94 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		allowedAttempts++
 		return true
 	}}
+	routes := c.upstream.gateway.snapshot()
 	spec := modelRequest{
-		Model: defaults3A.Planner, recoveryModel: defaults3A.Fast,
+		routes: routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
 		knowledge: guard, planV2: true,
 	}
 	if err := planV2BuildContext(&spec, in, run); err != nil {
 		return empty, err
 	}
-	cutoff, _ := ctx.Deadline()
-	response, err := c.upstream.chatPhoneStep(ctx, spec, cutoff)
-	// A withdrawn release must not authorize a stale result. If it changed
-	// before a proposal was issued, try one cold decision within the same
-	// deadline. The ordinary live task, stop and owner fences still apply.
-	if run.Pending.ExternalSeedRelease != "" && ctx.Err() == nil && allowedAttempts < 2 && time.Until(cutoff) >= minRetryWindow &&
-		(err == nil || errors.Is(err, errKnowledgeDecisionDenied)) &&
-		c.planV2ExternalSeed(ctx, run.Trace).Release != run.Pending.ExternalSeedRelease {
-		run.Hint, run.Pending.ExternalSeedRelease = "", ""
-		if err := planV2BuildContext(&spec, in, run); err != nil {
-			return empty, err
-		}
-		previous := response.Usage
-		response, err = c.upstream.chat(ctx, spec)
-		response.Usage.Prompt += previous.Prompt
-		response.Usage.Completion += previous.Completion
-		response.Usage.Total += previous.Total
+	cutoff, ok := ctx.Deadline()
+	if !ok || time.Until(cutoff) > planV2InferenceBudget {
+		cutoff = time.Now().Add(planV2InferenceBudget)
 	}
-	// Output corrections, gateway fallback, cold replan and ref correction
-	// all share the same pre-network fence, frame, action ID and deadline.
-	// A valid action is checked below; policy failures never enter this loop.
-	for correction := false; ; {
+	if c.upstream.inCooldown() && !c.upstream.waitPlanV2Retry(ctx, cutoff, 0) {
+		if ctx.Err() != nil {
+			return empty, interruptedPlanV2(ctx)
+		}
+		return empty, planV2Error{429, stepFailureCode(errUpstreamRateLimit)}
+	}
+	// One non-recursive, pre-issue loop. Do not replay a phone action or
+	// spend a second reservation. All calls share the same frozen profiles,
+	// live authority check, frame, action ID, meter and wall-clock deadline.
+	meter := run.Trace.Metrics
+	var replyCorrection, refCorrection, refCorrected bool
+	for round := 0; ; round++ {
+		callUntil := cutoff
+		// Slow models get the full remaining budget except for a small
+		// reserve for each available recovery slot (no old 15s timer).
+		reserve := time.Duration(planV2MaxCalls-1-round) * 4 * time.Second
+		if time.Until(cutoff) > reserve+minRetryWindow {
+			callUntil = cutoff.Add(-reserve)
+		}
+		calls := 0
+		if meter != nil {
+			calls = len(meter.Calls)
+		}
+		response, err := c.upstream.chatPhoneStep(ctx, spec, callUntil)
+		if meter != nil && len(meter.Calls) > calls {
+			if replyCorrection {
+				meter.ReplyCorrections++
+			}
+			if refCorrection {
+				meter.RefCorrections++
+			}
+		}
+		replyCorrection, refCorrection = false, false
+		canRetry := round+1 < planV2MaxCalls && allowedAttempts < planV2MaxCalls && ctx.Err() == nil
+		// A withdrawn release cannot authorize a stale response. Rebuild
+		// cold once, without replaying suggestions or prior model content.
+		if run.Pending.ExternalSeedRelease != "" && (err == nil || errors.Is(err, errKnowledgeDecisionDenied)) &&
+			c.planV2ExternalSeed(ctx, run.Trace).Release != run.Pending.ExternalSeedRelease {
+			if !canRetry || !c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+				if ctx.Err() != nil {
+					return empty, interruptedPlanV2(ctx)
+				}
+				return empty, errPlanV2Stale
+			}
+			run.Hint, run.Pending.ExternalSeedRelease = "", ""
+			if e := planV2BuildContext(&spec, in, run); e != nil {
+				return empty, e
+			}
+			continue
+		}
 		var a planV2Action
 		if err == nil {
 			a, err = decodePlanV2Reply(response)
 		}
-		if (errors.Is(err, errEmptyOutput) || errors.Is(err, errPlanReply)) &&
-			allowedAttempts > 0 && allowedAttempts < planV2MaxCalls && ctx.Err() == nil &&
-			time.Until(cutoff) >= minRetryWindow && !c.upstream.inCooldown() {
-			meter := run.Trace.Metrics
-			calls := 0
-			if meter != nil {
-				calls = len(meter.Calls)
+		if ctx.Err() != nil {
+			return empty, interruptedPlanV2(ctx)
+		}
+		badReply := errors.Is(err, errEmptyOutput) || errors.Is(err, errPlanReply)
+		temporary := retryableUpstream(err) || errors.Is(err, errPlanUnavailable) || errors.Is(err, context.DeadlineExceeded)
+		if canRetry && (badReply || temporary) && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+			// Never switch on denial, exhausted quota, context overflow,
+			// local validation or refusal. No fallback if the observation
+			// won't fit; retry the same route within the same hard bound.
+			if temporary || errors.Is(err, errEmptyOutput) || round > 0 {
+				spec, _ = spec.planV2Alternate()
 			}
-			retry := planV2ReplyCorrection(spec, run, allowedAttempts > 1 || errors.Is(err, errEmptyLength))
-			if allowedAttempts == 1 && retry.Model == spec.Model {
-				// At most two slots left. Reserve time for the configured
-				// alternate on a timeout or a second malformed reply.
-				response, err = c.upstream.planV2Chat(ctx, retry, cutoff)
-			} else {
-				// No nested failover on the final slot.
-				response, err = c.upstream.chat(ctx, retry)
-			}
-			if meter != nil {
-				meter.ReplyCorrections += len(meter.Calls) - calls
+			if badReply {
+				replyCorrection = true
+				spec = planV2ReplyCorrection(spec, run)
 			}
 			continue
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return empty, interruptedPlanV2(ctx)
+			}
 			switch {
 			case errors.Is(err, errKnowledgeDecisionDenied):
 				return empty, errPlanV2Stale
@@ -132,21 +164,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
 		}
 		code := c.checkPlanV2Action(in, run, a)
-		if code == "UNKNOWN_TARGET_REF" && !correction && allowedAttempts < 2 && ctx.Err() == nil &&
-			time.Until(cutoff) >= minRetryWindow && !c.upstream.inCooldown() {
-			if retry, ok := planV2RefCorrection(spec, run); ok {
-				correction = true
-				meter := run.Trace.Metrics
-				calls := 0
-				if meter != nil {
-					calls = len(meter.Calls)
-				}
-				response, err = c.upstream.chat(ctx, retry)
-				if meter != nil && len(meter.Calls) > calls {
-					meter.RefCorrections++
-				}
+		if code == "UNKNOWN_TARGET_REF" && canRetry && !refCorrected {
+			if retry, ok := planV2RefCorrection(spec, run); ok && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+				refCorrection, refCorrected = true, true
+				spec = retry
 				continue
 			}
+		}
+		if ctx.Err() != nil {
+			return empty, interruptedPlanV2(ctx)
 		}
 		run.Pending.Action = a.Type
 		if n, ok := run.Offered.node(a.Ref); ok {
@@ -161,6 +187,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		return a, nil
 	}
+}
+
+// Preserve the checkpoint cause and the public model timeout code; a
+// disconnect is not a STOP or a storage failure.
+func interruptedPlanV2(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return planV2Error{504, "MODEL_UPSTREAM_TIMEOUT"}
+	}
+	return context.Canceled
 }
 
 func decodePlanV2Reply(response modelResponse) (planV2Action, error) {
@@ -182,18 +217,12 @@ func decodePlanV2Reply(response modelResponse) (planV2Action, error) {
 
 // Correct the envelope, not the decision. Never include malformed output
 // in another request. The alternate must fit the original observation.
-func planV2ReplyCorrection(spec modelRequest, run *planV2Run, preferFast bool) modelRequest {
-	if preferFast && spec.recoveryModel == defaults3A.Fast && spec.Model != spec.recoveryModel {
-		window, output := planV2GatewayBudget(spec.recoveryModel)
-		if output >= 128 && planV2InputTokens(spec.Messages) <= window-128 {
-			spec.Model = spec.recoveryModel
-		}
-	}
+func planV2ReplyCorrection(spec modelRequest, run *planV2Run) modelRequest {
 	const fix = "\nCorrection: no action ran. Return exactly one nonempty JSON action object matching the schema above, without markdown, commentary or extra fields."
 	retry := spec
 	retry.Messages = slices.Clone(spec.Messages)
 	retry.Messages[0] = stringMessage("system", planV2Grammar(run.Offered, run.Trace)+fix)
-	window, output := planV2GatewayBudget(retry.Model)
+	window, output := spec.routes.budget(retry.Model)
 	retry.MaxTokens = min(spec.MaxTokens, output, window-planV2InputTokens(retry.Messages))
 	if retry.MaxTokens < 128 {
 		return spec
@@ -210,7 +239,7 @@ func planV2RefCorrection(spec modelRequest, run *planV2Run) (modelRequest, bool)
 	const fix = "\nCorrection: no action ran. The previous target_ref was absent from this screen. Re-evaluate the goal from this same observation. For a targeted action, select a listed valid_target_refs entry for that action and copy its exact target_ref string from the matching control."
 	spec.Messages = slices.Clone(spec.Messages)
 	spec.Messages[0] = stringMessage("system", planV2Grammar(run.Offered, run.Trace)+fix)
-	window, output := planV2GatewayBudget(spec.Model)
+	window, output := spec.routes.budget(spec.Model)
 	spec.MaxTokens = min(spec.MaxTokens, output, window-planV2InputTokens(spec.Messages))
 	return spec, spec.MaxTokens >= 128
 }

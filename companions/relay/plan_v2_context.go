@@ -263,7 +263,7 @@ func planV2View(in *planV2Input, limit int) planV2Input {
 // losing expendable context over reducing the response headroom. The last
 // receipt, goal and denials are never truncated. Limit models to live refs.
 func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) error {
-	window, output := planV2GatewayBudget(spec.Model)
+	window, output := spec.routes.budget(spec.Model)
 	if window <= 0 || output <= 0 {
 		return planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
 	}

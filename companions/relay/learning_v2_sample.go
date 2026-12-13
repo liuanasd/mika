@@ -9,21 +9,9 @@ import (
 	"strings"
 )
 
-// The request thread only coalesces a wake-up. Dispatching and stopping a
-// task do not depend on a running model worker, a knowledge match or a grant.
-// Recovery scans the durable outbox (max 64 open opt-ins), not this channel.
-var planLearningWake = make(chan struct{}, 1)
-
-func planV2Learn(_ context.Context, _ *sql.DB, t planV2Trace) error {
-	if t.LearningAllowed && t.State != stateRunning {
-		select {
-		case planLearningWake <- struct{}{}:
-		default:
-		}
-	}
-	return nil
-}
-
+// The consent transaction queues at most 64 pending jobs in SQLite. Relay
+// only records decisions and receipts; a separate offline consumer must check
+// the live grant again before reading a terminal sample or writing a candidate.
 const planLearningEnabled = `NOT EXISTS(SELECT 1 FROM control_settings
  WHERE key='plan_learning_paused' AND value<>'0')`
 

@@ -24,6 +24,7 @@ type stepUpstream struct {
 	url             string
 	key             string
 	client          *http.Client
+	gateway         *planV2Gateway
 	cooldownMu      sync.Mutex
 	retryAfter      time.Time
 	nextPlanRequest time.Time
@@ -113,6 +114,7 @@ type stepInput struct {
 }
 
 type modelRequest struct {
+	routes     *planV2Routes    // immutable V2 snapshot, pinned for this decision and all its retries
 	planV2     bool             // server-only; native v2 accepts a single structured proposal
 	entryUsage *generalEntryUse // server metadata, never sent to phone or model
 	stepScope  stepScope
@@ -305,7 +307,7 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		defer func() {
 			// Count transport attempts, never local preflight failures.
 			// A missing HTTP response has status 0, not an invented 5xx.
-			recordPlanV2Call(ctx, time.Since(start), status, usage, overflow, spec.Model == defaults3A.Fast && spec.Model != defaults3A.Planner)
+			recordPlanV2Call(ctx, time.Since(start), status, usage, overflow, spec.routes != nil && spec.Model == spec.routes.backup.name)
 		}()
 	}
 	response, err := u.client.Do(req)
@@ -372,13 +374,16 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		usage = n
 	}
 	if len(normalized.Choices) != 1 {
-		// An explicit empty choices array is distinct from a provider error
+		// A null/empty choices field is distinct from a provider error
 		// envelope returned as HTTP 200. Do not rotate on an error object.
-		if spec.planV2 && normalized.Choices != nil && len(normalized.Choices) == 0 {
+		if spec.planV2 && len(normalized.Choices) == 0 {
 			var envelope struct {
-				Error json.RawMessage `json:"error"`
+				Error   json.RawMessage `json:"error"`
+				Choices json.RawMessage `json:"choices"`
+				Refusal json.RawMessage `json:"refusal"`
 			}
-			if json.Unmarshal(wire, &envelope) == nil && len(envelope.Error) == 0 {
+			if json.Unmarshal(wire, &envelope) == nil && len(envelope.Error) == 0 &&
+				len(envelope.Refusal) == 0 && len(envelope.Choices) != 0 {
 				return normalized, errEmptyOutput
 			}
 		}

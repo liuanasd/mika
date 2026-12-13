@@ -24,15 +24,17 @@ var (
 )
 
 // These are local policy ceilings, not claims about an upstream tokenizer or
-// the current size of an account's quota. Only server-owned roles can select
-// a profile. No URL, credentials, prompt or new route can be supplied here.
+// the current size of an account's quota. Only the server selects profiles.
 type planV2Capabilities struct {
+	name           string
 	window, output int
 	jsonObject     bool
 	completionOnly bool
+	reasoning      bool
+	vision         bool
 }
 
-func planV2Profile(model string) (planV2Capabilities, bool) {
+func planV2DefaultProfile(model string) (planV2Capabilities, bool) {
 	var prefix string
 	switch model {
 	case defaults3A.Planner:
@@ -52,7 +54,7 @@ func planV2Profile(model string) (planV2Capabilities, bool) {
 		}
 		return fallback
 	}
-	p := planV2Capabilities{window: number("CONTEXT", 16384), output: number("OUTPUT", 1024)}
+	p := planV2Capabilities{name: model, window: number("CONTEXT", 16384), output: number("OUTPUT", 1024)}
 	if p.window < 1024 || p.window > 65536 || p.output < 128 || p.output > 1024 {
 		return planV2Capabilities{}, false
 	}
@@ -75,9 +77,26 @@ func planV2Profile(model string) (planV2Capabilities, bool) {
 	return p, true
 }
 
-func planV2GatewayBudget(model string) (contextTokens, outputTokens int) {
-	p, _ := planV2Profile(model)
-	return p.window, p.output
+func (s modelRequest) planV2Alternate() (modelRequest, bool) {
+	r := s.routes
+	if r == nil || s.Model != r.primary.name || s.recoveryModel == "" ||
+		s.recoveryModel != r.backup.name || s.recoveryModel == s.Model {
+		return s, false
+	}
+	// Future visual inputs must not be routed to a text-only backup. This
+	// capability is not permission to capture or transmit a screenshot.
+	if !r.backup.vision {
+		for _, m := range s.Messages {
+			if len(m.Content) > 0 && m.Content[0] == '[' && messageHasImage(m.Content) {
+				return s, false
+			}
+		}
+	}
+	if r.backup.output < 128 || planV2InputTokens(s.Messages) > r.backup.window-128 {
+		return s, false
+	}
+	s.Model = r.backup.name
+	return s, true
 }
 
 // Validate again for each physical request, including the alternate model.
@@ -85,7 +104,7 @@ func planV2GatewayBudget(model string) (contextTokens, outputTokens int) {
 // reduce the result grammar to fit a narrower model. V2 supplies a sanitized
 // text observation and one action grammar, not native tools or screenshots.
 func planV2GatewayBody(spec modelRequest) ([]byte, error) {
-	p, ok := planV2Profile(spec.Model)
+	p, ok := spec.routes.profile(spec.Model)
 	if !ok || spec.knowledge == nil || len(spec.Tools) != 0 || len(spec.ToolChoice) != 0 ||
 		len(spec.Messages) != 2 || spec.Messages[0].Role != "system" || spec.Messages[1].Role != "user" {
 		return nil, errPlanCapability
@@ -105,6 +124,7 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 		Tokens     int               `json:"max_tokens,omitempty"`
 		Completion int               `json:"max_completion_tokens,omitempty"`
 		Format     map[string]string `json:"response_format,omitempty"`
+		Reasoning  string            `json:"reasoning_effort,omitempty"`
 	}{Model: spec.Model, Messages: spec.Messages}
 	if p.completionOnly {
 		payload.Completion = cap
@@ -114,48 +134,69 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 	if p.jsonObject {
 		payload.Format = map[string]string{"type": "json_object"}
 	}
+	if p.reasoning {
+		// Explicit operator opt-in for compatible routes; never request or
+		// relay reasoning text. Public progress is generated independently.
+		payload.Reasoning = "low"
+	}
 	return json.Marshal(payload)
 }
 
-// V2 is a single planner with at most one alternate inference, never a
-// sequence of agents. Changing model does not change what can be executed.
+// Exactly one physical attempt. All retries (including a cold-plan or ref
+// correction) share one budget and request fence in proposeV2.
 func (u *stepUpstream) planV2Chat(ctx context.Context, spec modelRequest, cutoff time.Time) (modelResponse, error) {
-	if u == nil || u.url != localModelEndpoint || spec.Model != defaults3A.Planner || !spec.planV2 {
+	if u == nil || u.url != localModelEndpoint || !spec.planV2 || spec.routes == nil {
 		return modelResponse{}, errPlanCapability
 	}
-	if d, ok := ctx.Deadline(); ok && (cutoff.IsZero() || d.Before(cutoff)) {
-		cutoff = d
+	if cutoff.IsZero() || time.Until(cutoff) > planV2InferenceBudget {
+		cutoff = time.Now().Add(planV2InferenceBudget)
 	}
-	if cutoff.IsZero() || time.Until(cutoff) > stepRecoveryBudget {
-		cutoff = time.Now().Add(stepRecoveryBudget)
+	call, cancel := context.WithDeadline(ctx, cutoff)
+	defer cancel()
+	return u.chat(call, spec)
+}
+
+// All models share the same New-API account. Never advance to the alternate
+// until any account-wide Retry-After has elapsed. If it won't fit, return the
+// original transient failure so the unissued reservation can checkpoint.
+func (u *stepUpstream) waitPlanV2Retry(ctx context.Context, cutoff time.Time, retry int) bool {
+	if retry < 0 || retry >= planV2MaxCalls {
+		return false
 	}
-	retry := spec
-	retry.Model = spec.recoveryModel
-	canRetry := retry.Model == defaults3A.Fast && retry.Model != spec.Model
-	if canRetry {
-		// No serialized second payload until an alternate is actually needed.
-		// An undersized fallback must not steal time from a working primary.
-		window, output := planV2GatewayBudget(retry.Model)
-		canRetry = output >= 128 && planV2InputTokens(spec.Messages) <= window-128 &&
-			time.Until(cutoff) > 5*time.Second+minRetryWindow
+	ready := time.Now()
+	if retry > 0 {
+		ready = ready.Add(250 * time.Millisecond << (retry - 1))
 	}
-	firstDeadline := cutoff
-	if canRetry {
-		firstDeadline = cutoff.Add(-5 * time.Second)
+	signalled := false
+	for ctx.Err() == nil {
+		u.cooldownMu.Lock()
+		if u.retryAfter.After(ready) {
+			ready = u.retryAfter
+		}
+		if u.nextPlanRequest.After(ready) {
+			ready = u.nextPlanRequest
+		}
+		u.cooldownMu.Unlock()
+		if cutoff.Sub(ready) < minRetryWindow || time.Until(cutoff) < minRetryWindow {
+			return false
+		}
+		if !signalled {
+			signalPlanV2Retry(ctx)
+			signalled = true
+		}
+		delay := time.Until(ready)
+		if delay <= 0 {
+			return true
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
-	firstCtx, cancel := context.WithDeadline(ctx, firstDeadline)
-	first, err := u.chat(firstCtx, spec)
-	cancel()
-	if !canRetry || ctx.Err() != nil || u.inCooldown() || time.Until(cutoff) < minRetryWindow ||
-		(!errors.Is(err, errUpstreamTimeout) && !errors.Is(err, errPlanUnavailable)) {
-		return first, err
-	}
-	// No rotation on 429, policy, authentication, exhausted quota, invalid
-	// observations or overflow. Empty/malformed content is handled alongside
-	// the action decoder, within the same reservation and physical call cap.
-	lastCtx, stop := context.WithDeadline(ctx, cutoff)
-	defer stop()
-	return u.chat(lastCtx, retry)
+	return false
 }
 
 // Reserve only a short metadata slot. No transaction, STOP or network I/O
@@ -216,12 +257,15 @@ func planV2ProviderError(resp *http.Response) error {
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
 	if err == nil && len(raw) <= 8192 && json.Unmarshal(raw, &envelope) == nil {
+		rateLimit := false
 		for _, class := range []string{envelope.Error.Code, envelope.Error.Type} {
 			switch strings.ToLower(class) {
 			case "insufficient_quota", "insufficient_user_quota", "quota_exhausted", "billing_hard_limit_reached":
 				return errPlanQuota
 			case "rate_limit_exceeded", "rate_limit_error", "too_many_requests":
-				return errUpstreamRateLimit
+				// A generic 429 marker must not override a more specific
+				// denial or exhausted-quota marker in the other field.
+				rateLimit = true
 			case "invalid_api_key", "permission_denied", "authentication_error":
 				return errPlanAccess
 			case "context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded":
@@ -229,6 +273,9 @@ func planV2ProviderError(resp *http.Response) error {
 			case "content_filter", "content_policy_violation", "safety_violation":
 				return errPreEvidenceRefused
 			}
+		}
+		if rateLimit {
+			return errUpstreamRateLimit
 		}
 	}
 	switch resp.StatusCode {

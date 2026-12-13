@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "primary": {
+    "model": "cn:deepseek-v4.1-flash",
+    "context_tokens": 16384,
+    "output_tokens": 1024,
+    "format": "text",
+    "output_field": "max_tokens",
+    "reasoning": false,
+    "vision": false
+  },
+  "backup": {
+    "model": "cn:hy4flash-free",
+    "context_tokens": 16384,
+    "output_tokens": 1024,
+    "format": "text",
+    "output_field": "max_tokens",
+    "reasoning": false,
+    "vision": false
+  }
+}

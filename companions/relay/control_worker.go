@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -29,34 +28,8 @@ type optimizationCandidate struct {
 	Status        string   `json:"status"`
 }
 
-func (c *controlPlane) runWorker(ctx context.Context) {
-	if c.upstream == nil {
-		return
-	}
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for {
-		if err := c.optimizeNext(ctx); err != nil && ctx.Err() == nil {
-			log.Print("control feedback worker iteration failed")
-		}
-		if _, err := c.distillUpload(ctx); err != nil && ctx.Err() == nil {
-			log.Print("control run upload worker iteration failed")
-		}
-		if err := c.optimizePlanV2(ctx); err != nil && ctx.Err() == nil {
-			log.Print("private plan review unavailable")
-		}
-		if err := c.rollbackCanaries(ctx); err != nil && ctx.Err() == nil {
-			log.Print("control canary check failed")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		case <-planLearningWake:
-		}
-	}
-}
-
+// Offline processing primitives only. There is deliberately no ticker,
+// wake channel, HTTP trigger or worker launch in the online binary.
 func (c *controlPlane) optimizeNext(ctx context.Context) error {
 	var raw, taskID, workflowID string
 	var version, attempts int

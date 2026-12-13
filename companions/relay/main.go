@@ -36,6 +36,7 @@ func main() {
 	controlDB := flag.String("control-db", "", "SQLite control plane file; empty disables public beta endpoints")
 	controlKey := flag.String("control-key-file", "", "private encryption key file for the control plane")
 	modelKey := flag.String("model-key-file", "", "private loopback inference token file")
+	planGateway := flag.String("plan-v2-gateway", "", "protected V2 model profiles; default: plan-v2-gateway.json beside -model-key-file")
 	ota := flag.String("ota-dir", "", "directory containing signed APKs and latest.json")
 	initKey := flag.Bool("init-owner-key", false, "create an owner key file and exit; never overwrite")
 	trustProxy := flag.Bool("trust-proxy", false, "take the caller's address from the last X-Forwarded-For entry set by a reverse proxy on a loopback or private address")
@@ -94,8 +95,15 @@ func main() {
 			log.Fatal("cannot open control plane storage: ", err)
 		}
 		defer control.db.Close()
-		g.control = newControlPlane(control, owner, base, *ota, newStepUpstream(strings.TrimSpace(string(upstream))))
-		go g.control.runWorker(ctx)
+		client := newStepUpstream(strings.TrimSpace(string(upstream)))
+		if *planGateway == "" {
+			*planGateway = filepath.Join(filepath.Dir(*modelKey), "plan-v2-gateway.json")
+		}
+		client.gateway = newPlanV2Gateway(*planGateway)
+		g.control = newControlPlane(control, owner, base, *ota, client)
+		// Only the consent-bound SQLite outbox lives in the online service.
+		// No trainer, queue poller, model review or promotion runs in Relay.
+		log.Print("plan_v2 online_learning_worker=off outbox=sqlite")
 	}
 	log.Printf("runtime_budget go_memory_limit_bytes=%d run_active=%d run_waiting=%d feedback_active=%d feedback_waiting=%d run_bytes=%d feedback_bytes=%d", debug.SetMemoryLimit(-1), runActiveSlots, runWaitingSlots, feedbackActiveSlots, feedbackWaitingSlots, runUploadBodyMax, feedbackBodyMax)
 	srv := &http.Server{Addr: *listen, Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
