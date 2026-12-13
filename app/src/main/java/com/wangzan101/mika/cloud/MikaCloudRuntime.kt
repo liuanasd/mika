@@ -282,6 +282,21 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
+    // Verify one fixed registrar protocol; never expose an arbitrary signing oracle.
+    internal fun acceptsEnrollmentTicket(ticket: String): Boolean {
+        val token = deviceToken ?: return false
+        val parts = ticket.split(':')
+        if (parts.size != 5 || parts[0] != "MKE1" || parts[1] != consentScope ||
+            !fingerprints.matches(parts[3]) || !fingerprints.matches(parts[4]) ||
+            (parts[2].toLongOrNull() ?: return false) - System.currentTimeMillis() / 1000 !in 1L..300L) return false
+        val material = planHash(token.toByteArray()) + ":" + planHash(fingerprint.toByteArray())
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(material.toByteArray(), "HmacSHA256"))
+        val expected = mac.doFinal(ticket.substringBeforeLast(':').toByteArray())
+            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 255) }
+        return MessageDigest.isEqual(expected.toByteArray(), parts[4].toByteArray())
+    }
+
     val consentScope: String? get() = if (deviceToken == null) null else
         CloudReceiptHistory.scopeKey(state.value.device?.id)
             ?: prefs.getString("receipt_scope", null)?.takeIf(fingerprints::matches)

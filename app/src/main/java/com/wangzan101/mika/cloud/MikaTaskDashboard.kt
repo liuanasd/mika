@@ -523,6 +523,23 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     }
                 }
                 if (consentScope != null) {
+                    if (Build.VERSION.SDK_INT >= 31 && app.packageName == "com.wangzan101.mika.dev" &&
+                        (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                        item {
+                            var registering by remember { mutableStateOf(false) }
+                            ActionRow(MikaIcons.Doc, "登记学习验证密钥", "需独立登记单和强生物识别。不会启用学习或授权任何任务。") {
+                                val activity = view.context as? Activity
+                                if (activity != null && !registering && !pending && !busy && !planBusy) {
+                                    registering = true
+                                    scope.launch {
+                                        try {
+                                            consentNotice = KnowledgeEnrollment.prepare(activity, app, consentScope)
+                                        } finally { registering = false }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     item {
                         ActionRow(MikaIcons.Doc, "导出诊断日志", "仅导出设备状态、时间、步数和结果类别，不含任务正文") {
                             exportOwner = consentScope
