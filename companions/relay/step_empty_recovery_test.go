@@ -162,6 +162,11 @@ func TestRecoveryReservationQuotaAndReplay(t *testing.T) {
 	run("INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash) VALUES('dev','u',?,?)", digest(fp), digest(tok))
 	run("INSERT INTO control_workflows(id,version,contract) VALUES(?,1,?)", c.ID, sealed)
 	run("INSERT INTO control_tasks(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,claimed_at,claim_id,quota_day) VALUES('qa','dev','r',?, ?,1,'','RUNNING',100,100,'claim-qa','fixture')", digest("r"), c.ID)
+	// v4.4: a directly-seeded RUNNING task still needs the claim receipt the
+	// QUEUED->RUNNING claim transition would create, bound to this exact principal.
+	claimWire, _ := json.Marshal([]any{"control-claim-v1", "default", "u", "dev", 80, false, false,
+		digest(tok), digest(fp), "qa", "claim-qa", int64(100), c.ID, 1, digest("r")})
+	run("INSERT INTO control_v1_claim_receipts(task_id,binding_hash,state_epoch,invalidated) VALUES('qa',?,1,0)", digest(string(claimWire)))
 	u, seen := fixtureCalls(t, blankWire(`,"content":""`, "length", ""), goodText)
 	p := &controlPlane{upstream: u, store: s, now: func() time.Time { return time.Unix(100, 0) }}
 	send := func(step string) *httptest.ResponseRecorder {

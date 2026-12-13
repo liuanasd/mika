@@ -252,20 +252,40 @@ func TestTenantL3IsolationAndParentNeedHuman(t *testing.T) {
 		c1, "step-c1", digest("c1"), []byte(`{"ok":1}`), 1); err != nil {
 		t.Fatal(err)
 	}
+	// The claim epoch's step tally must match the seeded finished step so the
+	// verified prefix is a current, reconciled receipt (not RECONCILE_REQUIRED).
+	if _, err := db.db.Exec(`UPDATE control_tasks SET step_count=1 WHERE id=?`, c1); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.db.Exec(`INSERT INTO control_observed_final_issues(task_id,answer_step_id,target_version,state_epoch) VALUES(?,?,?,?)`,
 		c1, "step-c1", "1.0", c1Epoch); err != nil {
 		t.Fatal(err)
 	}
+	// v4.4 hardening: a verified prefix only checkpoints; a multi-slot parent
+	// must NOT replay the workflow as its next stage without a fresh,
+	// stage-specific authority grant. The parent receipt itself advertises
+	// FRESH_STAGE_AUTHORITY_REQUIRED, so the parent pauses for human review
+	// (hence the test name) instead of auto-advancing slot 1.
+	if parent2["continuation"] != "FRESH_STAGE_AUTHORITY_REQUIRED" {
+		t.Fatalf("multi-slot parent must require fresh stage authority, got %v", parent2["continuation"])
+	}
 	call(http.MethodPost, "/api/v1/telemetry/feedback", tokB, fpB, map[string]any{
 		"task_id": c1, "status": stateVerified, "package_name": "com.android.settings",
-		"target_app_version": "1.0", "checkpoints": []string{"details"},
+		"target_app_version": "1.0", "checkpoints": []string{"details"}, "guard_violations": 0,
 		"nodes": []map[string]string{{"resource_id": resource, "class_name": "TextView"}},
 	}, 202)
 	time.Sleep(20 * time.Millisecond)
-	var next string
-	_ = db.db.QueryRow(`SELECT child_task_id FROM control_parent_children WHERE parent_id=? AND slot_index=1`, parent2["parent_id"]).Scan(&next)
-	if next == "" {
-		t.Fatal("next child was not advanced")
+	var pStatus, disposition, next string
+	if err := db.db.QueryRow(`SELECT status,json_extract(session_vars,'$.checkpoint.disposition') FROM control_parent_tasks WHERE id=?`,
+		parent2["parent_id"]).Scan(&pStatus, &disposition); err != nil {
+		t.Fatal(err)
+	}
+	if pStatus != stateHuman || disposition != "FRESH_STAGE_AUTHORITY_REQUIRED" {
+		t.Fatalf("parent must pause for fresh stage authority: status=%q disposition=%q", pStatus, disposition)
+	}
+	_ = db.db.QueryRow(`SELECT COALESCE(child_task_id,'') FROM control_parent_children WHERE parent_id=? AND slot_index=1`, parent2["parent_id"]).Scan(&next)
+	if next != "" {
+		t.Fatalf("slot 1 advanced without fresh stage authority: %q", next)
 	}
 }
 
