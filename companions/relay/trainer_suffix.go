@@ -129,10 +129,6 @@ func trainerSuffix(ctx context.Context, tx *sql.Tx, h trainerHit, burst *planV2T
 				continue
 			}
 		} else if outcome == stateVerified {
-			if burst == nil && bridge == nil {
-				count++
-				continue
-			}
 			var proof struct {
 				TaskKey  string
 				Eligible int
@@ -142,7 +138,9 @@ func trainerSuffix(ctx context.Context, tx *sql.Tx, h trainerHit, burst *planV2T
 				break
 			}
 			if burst == nil {
-				if proof.Edge == nil || *proof.Edge != *bridge {
+				// A normal promotion needs the same confirmed, unguarded
+				// terminal proof as a burst. Only a bridge needs an edge.
+				if bridge != nil && (proof.Edge == nil || *proof.Edge != *bridge) {
 					break
 				}
 				bridge = nil

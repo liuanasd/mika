@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""One-shot private Trainer digest per public app profile. Dry-run unless --submit."""
+
+import argparse
+from collections import Counter
+import hashlib
+import http.client
+import json
+import re
+import sys
+from urllib.parse import urlencode
+
+from trainer_probe import HOST, exchange, load_key
+
+SUBMITTER = re.compile(rb"mkdr_[0-9a-f]{64}\n?")
+PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}(?:\.[A-Za-z][A-Za-z0-9_]{0,63}){1,11}")
+ROMS = ("OriginOS", "HyperOS", "ColorOS", "HarmonyOS", "OneUI", "AOSP")
+# Recovery hypotheses for independent review. Never reuse a screen, model
+# answer, app-supplied instruction or trajectory identifier as draft content.
+HINTS = {"page_cycle": "backtrack", "no_change": "search_entry"}
+PAGE_LIMIT = 64
+
+
+def pages(request, route, filters):
+    cursor = None
+    for _ in range(PAGE_LIMIT):
+        query = dict(filters)
+        if cursor is not None:
+            query["cursor"] = str(cursor)
+        status, raw = request(route, query="?" + urlencode(query))
+        if status != 200:
+            raise ValueError("read failed")
+        page = json.loads(raw)
+        if not isinstance(page, dict) or not isinstance(page.get(route), list):
+            raise ValueError("invalid page")
+        yield page
+        if "next_cursor" not in page:
+            return
+        value = page["next_cursor"]
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+            raise ValueError("invalid cursor")
+        if cursor is not None and int(value) >= cursor:
+            raise ValueError("stalled scan")
+        cursor = int(value)
+    raise ValueError("incomplete scan")
+
+
+def daily(profile, request, submit=False):
+    filters = {name: profile[name] for name in ("package_name", "rom_family")}
+    result = {"dry_run": not submit, "eligible_knowledge": 0, "regressions": 0,
+              "page_cycle": 0, "no_change": 0, "outcome": "insufficient_evidence"}
+    for page in pages(request, "metrics", dict(filters, kind="knowledge")):
+        eligible = page["eligible_by_kind"].get("knowledge", 0)
+        regressions = [row["regressions"] for row in page["metrics"]]
+        if any(type(n) is not int or n < 0 for n in [eligible, *regressions]) or sum(regressions) > eligible:
+            raise ValueError("invalid counters")
+        result["eligible_knowledge"] += eligible
+        result["regressions"] += sum(regressions)
+
+    # The API has no timestamp or cleartext intent in trajectories. Count
+    # distinct eligible failures, never claim they occurred in the past day.
+    seen = set()
+    counts = Counter()
+    for page in pages(request, "trajectories", dict(filters, status="FAILED", limit=12)):
+        for row in page["trajectories"]:
+            if (row["status"] != "FAILED" or row["rom_family"] != profile["rom_family"]
+                    or row["android_api"] != profile["android_api"]
+                    or row["app_version"] != profile["app_version"]):
+                continue
+            ref, obstacle = row["trajectory_id"], row["obstacle_type"]
+            if not re.fullmatch(r"[a-f0-9]{32}", ref):
+                raise ValueError("invalid trajectory reference")
+            if ref not in seen and obstacle in HINTS:
+                counts[obstacle] += 1
+            seen.add(ref)
+    result.update(counts)
+    obstacle = max(HINTS, key=lambda name: counts[name])
+    if counts[obstacle] < 2:
+        return result
+
+    card = dict(profile, intent="recovery", hint=HINTS[obstacle], version=1, status="pending_review")
+    fingerprint = hashlib.sha256(json.dumps(card, sort_keys=True).encode()).hexdigest()
+    card["asset_id"] = "daily_" + fingerprint[:24]
+    result.update(outcome="draft_ready", hint=card["hint"])
+    if submit:
+        status, raw = request("knowledge", data=card)
+        if status not in (200, 201):
+            raise ValueError("review submission failed")
+        reply = json.loads(raw)
+        if reply["asset_id"] != card["asset_id"] or reply["version"] != card["version"]:
+            raise ValueError("review response mismatch")
+        if status == 201 and reply["status"] == "pending_review" and reply["duplicate"] is False:
+            result["outcome"] = "pending_review"
+        elif status == 200 and reply["duplicate"] is True:
+            result["outcome"] = "already_recorded"
+        else:
+            raise ValueError("unexpected review state")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--host", required=True, help="primary Relay Host on loopback")
+    parser.add_argument("--port", type=int, default=18787)
+    parser.add_argument("--submitter-token-file", required=True)
+    parser.add_argument("--package-name", required=True)
+    parser.add_argument("--rom-family", choices=ROMS, required=True)
+    parser.add_argument("--android-api", type=int, required=True)
+    parser.add_argument("--app-version", required=True)
+    parser.add_argument("--scope", choices=("system", "third_party"), required=True)
+    parser.add_argument("--submit", action="store_true", help="submit at most one pending draft")
+    args = parser.parse_args()
+    if (not HOST.fullmatch(args.host) or not 1 <= args.port <= 65535
+            or not PACKAGE.fullmatch(args.package_name) or len(args.package_name) > 160
+            or args.package_name in ("com.wangzan101.mika", "com.wangzan101.mika.dev")
+            or not 23 <= args.android_api <= 100 or not re.fullmatch(r"[1-9][0-9]{0,18}", args.app_version)):
+        parser.error("invalid endpoint or app profile")
+    profile = {name: getattr(args, name) for name in
+               ("package_name", "rom_family", "android_api", "app_version", "scope")}
+    key = load_key(args.submitter_token_file, SUBMITTER)
+
+    def request(route, **kwargs):
+        return exchange(args.host, args.port, route, key, **kwargs)
+
+    print(json.dumps(daily(profile, request, args.submit), sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException):
+        print("daily_review_incomplete; reconcile pending queue before retry", file=sys.stderr)
+        sys.exit(2)

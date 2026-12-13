@@ -4,14 +4,78 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestV36ResearchSharesTwoInferenceSlots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var calls, live, peak atomic.Int32
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	up := &stepUpstream{url: localModelEndpoint, client: &http.Client{Transport: v33ReplyTransport(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		n := live.Add(1)
+		defer live.Add(-1)
+		for previous := peak.Load(); n > previous && !peak.CompareAndSwap(previous, n); previous = peak.Load() {
+		}
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`))}, nil
+	})}}
+	done := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := up.chat(ctx, modelRequest{Model: "main"})
+			done <- err
+		}()
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("two inferences did not enter the shared transport")
+		}
+	}
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fence := &stepKnowledgeFence{db: db, current: func(context.Context, *sql.Tx) bool { return true }}
+	parent := modelRequest{Model: "main", knowledge: fence, routes: &planV2Routes{primary: planV2Capabilities{name: "main", window: 8192, output: 1024}}}
+	query := planV2TechQuery{topic: "storage"}
+	req := researchRequest(parent, planV2WebEvidence{Topic: query.topic}, []publicCheck{{q: query}})
+	_, err = up.chatPhoneStep(ctx, req, time.Now().Add(100*time.Millisecond))
+	if !errors.Is(err, context.DeadlineExceeded) || calls.Load() != 2 {
+		t.Fatalf("research escaped busy inference lanes: calls=%d err=%v", calls.Load(), err)
+	}
+	close(release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := up.chatPhoneStep(ctx, req, time.Now().Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 || peak.Load() != 2 || live.Load() != 0 {
+		t.Fatalf("calls=%d peak=%d live=%d", calls.Load(), peak.Load(), live.Load())
+	}
+	t.Logf("isolated transport calls=%d peak=%d live=%d", calls.Load(), peak.Load(), live.Load())
+}
 
 func responseV36(t *testing.T, content string) modelResponse {
 	t.Helper()

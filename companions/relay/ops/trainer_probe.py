@@ -14,18 +14,18 @@ HOST = re.compile(r"[a-z0-9][a-z0-9.:-]{0,252}", re.I)
 ROUTES = {"trajectories": "GET", "metrics": "GET", "knowledge": "POST",
           "strategies": "POST", "evaluations": "POST"}
 
-def load_key(path):
+def load_key(path, pattern=KEY):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) not in (0o600, 0o640):
             raise ValueError("unsafe mode")
         raw = f.read(71)
-    if not KEY.fullmatch(raw):
+    if not pattern.fullmatch(raw):
         raise ValueError("invalid format")
     return raw.rstrip(b"\n").decode("ascii")
 
-def call(host, port, name, key=None, data=None, query=""):
+def exchange(host, port, name, key=None, data=None, query=""):
     head = {"Host": host, "Connection": "close"}
     body = None
     if key is not None:
@@ -38,12 +38,16 @@ def call(host, port, name, key=None, data=None, query=""):
         conn.request(ROUTES[name], "/api/v1/trainer/" + name + query, body, head)
         response = conn.getresponse()
         status = response.status
-        size = len(response.read(64 * 1024 + 1))
-        if size > 64 * 1024:
+        raw = response.read(64 * 1024 + 1)
+        if len(raw) > 64 * 1024:
             raise ValueError("unbounded probe response")
-        return status
+        return status, raw
     finally:
         conn.close()
+
+def call(host, port, name, key=None, data=None, query=""):
+    status, _ = exchange(host, port, name, key, data, query)
+    return status
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

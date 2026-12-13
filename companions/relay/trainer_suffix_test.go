@@ -78,4 +78,17 @@ func TestV33PortableNeutralSupplierSuffix(t *testing.T) {
 		add(i, stateFailed, nil)
 	}
 	check(0, false)
+	for i, invalidate := range []func(*planV2Trace){
+		func(s *planV2Trace) { s.Confirmed = false },
+		func(s *planV2Trace) { s.Guarded = true },
+		func(s *planV2Trace) { s.HadHold = true },
+		func(s *planV2Trace) { s.Unresolved = 1 },
+		func(s *planV2Trace) { s.Revision = 2 },
+	} {
+		add(26+2*i, stateVerified, invalidate)
+		add(27+2*i, stateVerified, nil)
+		check(1, false)
+	}
+	add(36, stateVerified, func(s *planV2Trace) { s.BurstSample = nil })
+	check(2, false)
 }

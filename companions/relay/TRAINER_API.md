@@ -24,6 +24,19 @@ Only direct loopback requests without proxy forwarding headers, using the exact 
 - Human operator **or** independent reviewer: POST evaluations with exactly `{"asset_id":"qa_daily","version":1,"operation":"approve"}` or `"operation":"reject"`. Approval starts a fresh canary at 60, not active. Rejection tombstones the version. Competing decisions, stale approval, attempts to adjust/merge a draft or submit a successor before review return 409. Reposting an identical latest version reconciles the status without duplicate events. Decisions append a versioned event atomically. A queued draft does not retire an existing trial, affect live recall, or count as a successful observation.
 - There is **no** cron worker or AI review daemon in Relay. The external producer and optional reviewer run separately. Use pending-review list and metrics for a digest; only authenticated real device outcomes drive promotion (≥2) and regression rollback.
 
+#### External daily producer
+
+`ops/mika_teacher_cron.py` runs once with Python 3 on the private host. Keep `ops/trainer_probe.py` alongside it for the loopback client. Supply the public package, release and platform scope explicitly. This example reads eligible records and prints a count-only digest with an optional public hint.
+
+```sh
+python3 ops/mika_teacher_cron.py --host relay.example \
+  --submitter-token-file /run/secrets/mika-submit-only \
+  --package-name org.example.reader --rom-family OriginOS \
+  --android-api 36 --app-version 123 --scope third_party
+```
+
+The worker accepts only a protected submitter credential. It follows up to 64 pages per read, including empty windows. The metrics counters cover the package and ROM. Failure evidence additionally matches the API and app version. These are current eligible records across retained history, since the trajectory contract provides no date filter. At least two distinct failures with the same navigation obstacle yield one recovery hypothesis. Only an explicit `--submit` can send it to `knowledge` as `pending_review`. The deterministic ID reconciles retries and preserves rejected decisions. An incomplete scan stops before submission. An interrupted submission requires checking the private review queue before retry. Scheduling and reviewer decisions remain external.
+
 ### Device preference (V2 anonymous experience)
 
 The authenticated device negotiates `X-Mika-Experience: v1-on` or `v1-off` on V2 steps and state calls. Omitted header preserves the older protocol. An eligible current client starts on by default. `GET /api/v1/auth/device` returns `experience_enabled`; authenticated `POST /api/v1/telemetry/feedback` with `X-Mika-Experience-Policy: v1` accepts only `{"enabled":boolean}`. No per-task or revision signature is required for this lane. The preference is device/tenant bound, not shared between devices.
