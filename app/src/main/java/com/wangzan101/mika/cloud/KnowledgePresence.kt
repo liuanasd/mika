@@ -183,26 +183,44 @@ internal class KnowledgePresence private constructor(
             digest == binding.signingDigest
         }.getOrDefault(false)
 
-        fun open(activity: Activity, scope: String): KnowledgePresence? = runCatching {
-            check(Build.VERSION.SDK_INT >= 31 && ready(activity) && Regex("[0-9a-f]{64}").matches(scope))
+        fun open(activity: Activity, scope: String, diagnostic: ((String) -> Unit)? = null): KnowledgePresence? = runCatching {
+            fun requireProperty(value: Boolean, name: String) {
+                if (!value) diagnostic?.invoke(name)
+                check(value)
+            }
+            requireProperty(Build.VERSION.SDK_INT >= 31, "ANDROID_API")
+            requireProperty(ready(activity), "BIOMETRIC_OR_FOREGROUND")
+            requireProperty(Regex("[0-9a-f]{64}").matches(scope), "SCOPE_FORMAT")
             val alias = ALIAS_PREFIX + scope
             val store = KeyStore.getInstance(STORE).apply { load(null) }
-            val privateKey = store.getKey(alias, null) as? PrivateKey ?: return null
-            val publicKey = store.getCertificate(alias)?.publicKey as? ECPublicKey ?: return null
-            check(privateKey.algorithm == KeyProperties.KEY_ALGORITHM_EC)
+            val privateKey = store.getKey(alias, null) as? PrivateKey ?: run {
+                diagnostic?.invoke("PRIVATE_KEY_UNAVAILABLE")
+                return null
+            }
+            val publicKey = store.getCertificate(alias)?.publicKey as? ECPublicKey ?: run {
+                diagnostic?.invoke("PUBLIC_KEY_UNAVAILABLE")
+                return null
+            }
+            requireProperty(privateKey.algorithm == KeyProperties.KEY_ALGORITHM_EC, "ALGORITHM")
             val info = KeyFactory.getInstance(privateKey.algorithm, STORE).getKeySpec(privateKey, KeyInfo::class.java)
-            check(info.keystoreAlias == alias && info.origin == KeyProperties.ORIGIN_GENERATED &&
-                info.keySize == 256 && info.purposes == KeyProperties.PURPOSE_SIGN &&
-                info.digests.singleOrNull() == KeyProperties.DIGEST_SHA256 &&
-                info.securityLevel in setOf(KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT, KeyProperties.SECURITY_LEVEL_STRONGBOX) &&
-                info.isUserAuthenticationRequired && info.isUserAuthenticationRequirementEnforcedBySecureHardware &&
-                info.isInvalidatedByBiometricEnrollment && info.userAuthenticationValidityDurationSeconds == -1 &&
-                info.userAuthenticationType == KeyProperties.AUTH_BIOMETRIC_STRONG)
+            requireProperty(info.keystoreAlias == alias, "ALIAS")
+            requireProperty(info.origin == KeyProperties.ORIGIN_GENERATED, "ORIGIN")
+            requireProperty(info.keySize == 256, "KEY_SIZE")
+            requireProperty(info.purposes == KeyProperties.PURPOSE_SIGN, "PURPOSE")
+            requireProperty(info.digests.singleOrNull() == KeyProperties.DIGEST_SHA256, "DIGEST")
+            requireProperty(info.securityLevel in setOf(KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                KeyProperties.SECURITY_LEVEL_STRONGBOX), "SECURITY_LEVEL")
+            requireProperty(info.isUserAuthenticationRequired, "AUTH_REQUIRED")
+            requireProperty(info.isUserAuthenticationRequirementEnforcedBySecureHardware, "HARDWARE_AUTH")
+            requireProperty(info.isInvalidatedByBiometricEnrollment, "BIOMETRIC_INVALIDATION")
+            requireProperty(info.userAuthenticationValidityDurationSeconds == -1,
+                if (info.userAuthenticationValidityDurationSeconds == 0) "AUTH_DURATION_ZERO" else "AUTH_DURATION")
+            requireProperty(info.userAuthenticationType == KeyProperties.AUTH_BIOMETRIC_STRONG, "AUTH_TYPE")
             val expected = AlgorithmParameters.getInstance("EC").apply { init(ECGenParameterSpec("secp256r1")) }
                 .getParameterSpec(ECParameterSpec::class.java)
             val actual = publicKey.params
-            check(actual.curve == expected.curve && actual.generator == expected.generator &&
-                actual.order == expected.order && actual.cofactor == expected.cofactor)
+            requireProperty(actual.curve == expected.curve && actual.generator == expected.generator &&
+                actual.order == expected.order && actual.cofactor == expected.cofactor, "CURVE")
             val id = MessageDigest.getInstance("SHA-256").digest(publicKey.encoded)
                 .joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 255) }
             KnowledgePresence(id, privateKey, publicKey)

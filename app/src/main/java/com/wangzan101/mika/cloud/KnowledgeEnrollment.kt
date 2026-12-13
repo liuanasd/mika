@@ -131,7 +131,7 @@ internal object KnowledgeEnrollment {
                 generated = true
                 diagnostic(checkpoint, "OK")
                 checkpoint = Diagnostic.HARDWARE_PROPERTIES
-                check(KnowledgePresence.open(activity, scope) != null)
+                check(KnowledgePresence.open(activity, scope) { diagnostic(checkpoint, it) } != null)
                 diagnostic(checkpoint, "OK")
                 checkpoint = Diagnostic.SIGN_INIT
                 Signature.getInstance("SHA256withECDSA").apply { initSign(pair.private) }
