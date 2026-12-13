@@ -212,10 +212,14 @@ internal object PlanPrivacy {
             navigationId.containsMatchIn(leaf(item.actionLabel.substringBefore(' ')))
     }
 
-    // Unlike a native control, an OCR line has no edit or accessibility
-    // privileges. A model may pick the line but cannot specify another point.
+    // Neither an OCR label nor a locally recognized symbol has edit or accessibility
+    // privileges. The model's point can select only an authenticated, re-read region.
     fun guardVisual(goal: String, item: PlanControl, type: String): Boolean {
-        planRequire(item.role == "OcrText" && item.bounds1000.size == 4 && !item.editable &&
+        val label = item.role == "OcrText" && item.text.isNotBlank() && item.glyph == null
+        val shape = item.glyph?.shape
+        val icon = item.role == V36Glyphs.ROLE && shape != null && item.text.isEmpty() &&
+            item.actionLabel == shape.guardWords && item.clickable && item.scrollable
+        planRequire((label || icon) && item.bounds1000.size == 4 && !item.editable &&
             item.checked == null && !item.protectedParent && item.resource.isEmpty() &&
             safeLabel(item.text, 160) && !protected(item.text),
             "PROTECTED_TARGET", "该目标不能由屏幕手势操作。")
@@ -225,7 +229,8 @@ internal object PlanPrivacy {
             "swipe" -> listOf("滑动", "滑屏", "滚动", "swipe", "scroll")
             else -> throw PlanHalt("NO_ACTION_SUPPORT", "不支持这项屏幕操作。")
         }
-        if (verbs.any { prohibits(goal, it) }) throw PlanHalt("USER_PROHIBITION", "本次指令禁止该手势。", "HELD")
+        if (verbs.any { prohibits(goal, it) } || shape?.guardWords?.split(' ')?.any { prohibits(goal, it) } == true)
+            throw PlanHalt("USER_PROHIBITION", "本次指令禁止该手势。", "HELD")
         val effect = guard(goal, item, null)
         // A drag or a context menu is not permission to confirm a side effect.
         if (effect && type != "tap") throw PlanHalt("NO_ACTION_SUPPORT", "该手势不能作用于提交或修改控件。")

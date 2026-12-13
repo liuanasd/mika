@@ -52,6 +52,9 @@ internal data class PlanControl(
     val navigationOwner: String = "",
     val navigationProbe: String = "",
     val bounds1000: List<Int> = emptyList(),
+    // Local-only. Structural equality binds the entire masked canvas, glyph class and exact
+    // source bounds, even if a drawing change emitted no accessibility event.
+    val glyph: V36Glyphs.Mark? = null,
 ) {
     // checked is projected only from a real checkable node, its labelled row or a
     // single verified selection container. No package or resource-name test.
@@ -728,7 +731,8 @@ internal class V2PlanScreen(
             }
             planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
             val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
-                wantImage = wantImage, leaseValid = ::sameLease, audit = devPerception, baseGeneration = native.generation)
+                wantImage = wantImage, leaseValid = ::sameLease, audit = devPerception, baseGeneration = native.generation,
+                rebindIcons = rebind && frame.items.any { it.glyph != null })
             var retained = false
             try {
                 currentCoroutineContext().ensureActive()

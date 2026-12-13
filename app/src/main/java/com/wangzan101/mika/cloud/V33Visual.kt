@@ -33,7 +33,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Local projection. No network, clipboard, cache, screen-content logs or media storage. */
 internal object V33Visual {
-    class Line internal constructor(val text:String, bounds:Rect) {
+    // A glyph remains an opaque visual box on the wire. Its proof never leaves this device.
+    class Line internal constructor(val text:String, bounds:Rect, val glyph:V36Glyphs.Mark?=null) {
         private val original = Rect(bounds)
         val bounds:Rect get() = Rect(original)
     }
@@ -46,6 +47,7 @@ internal object V33Visual {
         val appVersion:Long?
         val windowId:Int?
         val region:Rect?
+        val loadingHint:Boolean
         val lines:List<Line>
         /** One owned *redacted* transient JPEG, valid until close(). Never a full-screen original. */
         val image:ByteArray?
@@ -61,6 +63,7 @@ internal object V33Visual {
         override val width:Int=0, override val height:Int=0,
         val minted:Long=SystemClock.elapsedRealtime(),
         override val detail:CaptureDetail?=null,
+        override val loadingHint:Boolean=false,
     ):Result {
         private val open=AtomicBoolean(true)
         @Volatile var bound:V33VisualWindow.Bound? = source
@@ -127,7 +130,7 @@ internal object V33Visual {
             val second=newer.bound ?: return null
             if(newer.status!="OK" || !old.valid() || !newer.valid() || !b.same(second,checkGeneration=false) ||
                 old.width!=newer.width || old.height!=newer.height || old.lines.size!=newer.lines.size) return null
-            if(!old.lines.zip(newer.lines).all { (a,c) -> a.text==c.text && a.bounds==c.bounds }) return null
+            if(!old.lines.zip(newer.lines).all { (a,c) -> a.text==c.text && a.bounds==c.bounds && a.glyph==c.glyph }) return null
             val a=old.image
             val c=newer.image
             if((a==null)!=(c==null) || a!=null && c!=null && !MessageDigest.isEqual(a,c)) return null
@@ -139,7 +142,8 @@ internal object V33Visual {
 
     suspend fun capture(service:ScreenAccessibility,expectedPackage:String?=null,expectedWindow:Int?=null,
                         crop:Rect?=null,wantImage:Boolean=false,leaseValid:()->Boolean={true},
-                        audit:V33DevPerception?=null,baseGeneration:Long?=null):Result {
+                        audit:V33DevPerception?=null,baseGeneration:Long?=null,
+                        rebindIcons:Boolean=false):Result {
         // Preserve the public status. The Dev log is a fixed enum, never a platform
         // message, identifier, view property, recognized string, coordinate or bitmap.
         var stage=V33DevPerception.Stage.INSPECT_RECHECK
@@ -173,7 +177,7 @@ internal object V33Visual {
                     val shot=native(service,b,dims,leaseValid)
                     val frame=shot.bitmap ?: return@withContext Issued(diagnostic(shot.status,shot.detail),detail=shot.detail)
                     try {
-                        if(uniform(frame)) return@withContext Issued(uncertain(CaptureDetail.UNIFORM_BITMAP))
+                        if(uniform(frame)) return@withContext Issued(uncertain(CaptureDetail.UNIFORM_BITMAP),detail=CaptureDetail.UNIFORM_BITMAP)
                         val recognized = try {
                             // PhoneOcr takes sole ownership of this copy until both bundled native models finish.
                             withTimeoutOrNull(7_000L) {
@@ -188,7 +192,7 @@ internal object V33Visual {
                         } catch(e:CancellationException){ throw e }
                         catch(_:Exception){ return@withContext Issued("OCR_UNAVAILABLE") }
                         val refs=ArrayList<Line>()
-                        val keep=ArrayList<Rect>()
+                        val keep=ArrayList<Pair<Rect,String>>()
                         if(recognized.size>320) return@withContext Issued(uncertain(CaptureDetail.OCR_INPUT_LIMIT))
                         // Native Chinese and Latin recognizers finish independently. Deterministic reading
                         // order makes action references and explicit fresh-preview comparison repeatable.
@@ -215,21 +219,48 @@ internal object V33Visual {
                             if(refs.any { V33VisualPolicy.folded(it.text)==V33VisualPolicy.folded(txt) &&
                                         overlap(actual,it.bounds)>0.7 }) continue
                             refs.add(Line(txt,actual))
-                            // Real pixels are stricter than text: only exact OCR regions carrying independent
-                            // native or generic public evidence; no original background, faces, avatars or media.
-                            if(V33VisualPolicy.publicToken(txt) || same && txt.length<=40) keep.add(local)
+                            // Re-typeset only independently accepted labels; never crop pixels from
+                            // behind a glyph, where an avatar or other private image may be present.
+                            if(V33VisualPolicy.publicToken(txt) || same && txt.length<=40) keep.add(local to txt)
                             if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued(uncertain(CaptureDetail.OCR_OUTPUT_LIMIT))
                         }
+                        // Only per-window captures can prove a non-secure icon canvas. A gesture
+                        // rebind re-runs the same local test but does not encode or send a JPEG.
+                        val glyphs=if(Build.VERSION.SDK_INT>=34 && (wantImage || rebindIcons)) {
+                            V36Glyphs.detect(frame.width,frame.height) { y,row ->
+                                frame.getPixels(row,0,frame.width,0,y,frame.width,1)
+                            }.filter { glyph ->
+                                val (x,y,w,h)=glyph.box
+                                val actual=position(Rect(x,y,x+w,y+h),b.area,frame.width,frame.height)
+                                if(!b.area.contains(actual) || b.masks.any { Rect.intersects(it,actual) } ||
+                                    refs.any { Rect.intersects(it.bounds,actual) } ||
+                                    refs.size>=V33VisualPolicy.MAX_LINES) false
+                                else {
+                                    // Always append after OCR so dropping icon-only refs for a
+                                    // text retry cannot renumber the original observation.
+                                    refs.add(Line("",actual,glyph))
+                                    true
+                                }
+                            }
+                        } else emptyList()
                         stage=V33DevPerception.Stage.POST_OCR
                         val recovered=V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid,
                             audit=audit,baseGeneration=b.generation)
                         b.compare(recovered)?.let { detail ->
                             return@withContext Issued(diagnostic("WINDOW_CHANGED",detail),detail=detail)
                         }
+                        // A loading percentage is not a control. Keep just the local boolean;
+                        // neither private labels nor the original pixels are made more permissive.
+                        val loading = recognized.any { V36Loading.isProgress(it.text) }
                         if(refs.isEmpty()) return@withContext Issued(diagnostic("OCR_EMPTY",
-                            if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES))
-                        val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && keep.isNotEmpty()) project(frame,keep) else null
-                        val result=Issued("OK",b,refs,jpeg,frame.width,frame.height)
+                            if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES),
+                            loadingHint=loading)
+                        val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && (keep.isNotEmpty() || glyphs.isNotEmpty()))
+                            project(frame.width,frame.height,keep,glyphs) else null
+                        // No image means no icon authority (except the gesture's local rebind).
+                        if(jpeg==null && !rebindIcons) refs.removeAll { it.glyph!=null }
+                        if(refs.isEmpty()) return@withContext Issued("OCR_EMPTY",loadingHint=loading)
+                        val result=Issued("OK",b,refs,jpeg,frame.width,frame.height,loadingHint=loading)
                         // Mark close ownership on cancellation while Dispatchers.Default returns the result.
                         pending=result
                         return@withContext result
@@ -345,20 +376,51 @@ internal object V33Visual {
         kotlin.math.ceil((r.bottom-base.top).toDouble()*h/base.height()).toInt())
     private fun uniform(b:Bitmap):Boolean {
         var lo=255; var hi=0
-        for(i in 1..32) for(j in 1..32) {
-            val col=b.getPixel((b.width-1)*i/33,(b.height-1)*j/33)
-            val lum=(Color.red(col)*3+Color.green(col)*6+Color.blue(col))/10
-            lo=min(lo,lum); hi=max(hi,lum)
-        }
-        return hi-lo<10
+        // A sparse icon can lie entirely between the old 32x32 sample points.
+        val row=IntArray(b.width)
+        try {
+            for(y in 0 until b.height step 4) {
+                b.getPixels(row,0,b.width,0,y,b.width,1)
+                for(x in row.indices step 4) {
+                    val col=row[x]
+                    val lum=(Color.red(col)*3+Color.green(col)*6+Color.blue(col))/10
+                    lo=min(lo,lum); hi=max(hi,lum)
+                    if(hi-lo>=10) return false
+                }
+            }
+            return true
+        } finally { row.fill(0) }
     }
-    private fun project(src:Bitmap,tiles:List<Rect>):ByteArray? {
-        val out=Bitmap.createBitmap(src.width,src.height,Bitmap.Config.ARGB_8888)
+    // A source Bitmap is deliberately not an argument. Only spatial layout, vetted text and
+    // known line art can reach this sink. The local frame seal is never painted or encoded.
+    private fun project(width:Int,height:Int,tiles:List<Pair<Rect,String>>,glyphs:List<V36Glyphs.Mark>):ByteArray? {
+        val out=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
         try {
             val c=Canvas(out)
-            c.drawColor(Color.BLACK)
-            val p=Paint().apply { isFilterBitmap=false; isAntiAlias=false }
-            for(tile in tiles) c.drawBitmap(src,tile,tile,p)
+            c.drawColor(Color.WHITE)
+            val p=Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color=Color.BLACK
+                textAlign=Paint.Align.CENTER
+                strokeCap=Paint.Cap.ROUND
+            }
+            for((tile,label) in tiles) {
+                p.textSize=tile.height().toFloat()
+                val measured=p.measureText(label)
+                if(measured>tile.width()) p.textSize*=tile.width()/measured
+                c.save()
+                c.clipRect(tile)
+                c.drawText(label,tile.exactCenterX(),tile.exactCenterY()-(p.ascent()+p.descent())/2,p)
+                c.restore()
+            }
+            for(mark in glyphs) {
+                val (x,y,w,h)=mark.box
+                p.strokeWidth=max(2f,minOf(w,h)*.12f)
+                c.save()
+                c.clipRect(x,y,x+w,y+h)
+                for(line in V36Glyphs.strokes(mark.shape,w,h,p.strokeWidth/2))
+                    c.drawLine(x+line.x,y+line.y,x+line.endX,y+line.endY,p)
+                c.restore()
+            }
             for(q in listOf(76,60,42,28)) {
                 val stream=ByteArrayOutputStream()
                 if(out.compress(Bitmap.CompressFormat.JPEG,q,stream) && stream.size() in 1..V33VisualPolicy.MAX_BYTES)

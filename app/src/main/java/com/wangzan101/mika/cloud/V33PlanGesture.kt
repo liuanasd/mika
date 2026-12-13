@@ -12,8 +12,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
-/** The model names only a current ref and, for a swipe, a closed direction.
- * Screen pixels are derived here from a fresh local OCR box and image crop. */
+/** The relay binds the model's normalized L2 point to one exact L2 region; L3 can only
+ * select an OCR ref. Only the center of its freshly revalidated local crop box can be hit.
+ * Neither the model nor a stored observation can inject device pixels into a gesture. */
 internal object V33PlanGesture {
     private fun rect(item: PlanControl, region: Rect): Rect {
         val b = item.bounds1000

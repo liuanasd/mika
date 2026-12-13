@@ -38,6 +38,20 @@ internal object V33PlanProjection {
         return out.takeIf { it[0] < it[2] && it[1] < it[3] }
     }
 
+    /** A text-only retry may reference the same OCR prefix, never the unknown icons.
+     * Keep the frame id/receipt identical; do not re-number any target. */
+    fun textOnly(frame: PlanFrame): PlanFrame {
+        if (frame.items.none { it.glyph != null }) return frame
+        val retained = frame.items.takeWhile { it.glyph == null }
+        if (frame.region == null || retained.isEmpty() ||
+            retained.any { it.role != "OcrText" || it.text.isBlank() } ||
+            frame.items.drop(retained.size).any { it.role != V36Glyphs.ROLE || it.glyph == null })
+            throw PlanHalt("NO_SAFE_SURFACE", "当前图片通道不可用，屏幕上没有可复核的文字目标。", "HELD")
+        return PlanFrame(frame.pkg, frame.version, frame.stamp, frame.window, frame.generation,
+            retained, frame.id, frame.foreground, frame.nodeCount, frame.visualGate, frame.region,
+            frame.nativeSource, frame.localTitleDigest)
+    }
+
     fun project(native: PlanFrame, result: V33Visual.Result): PlanFrame? {
         val crop = result.region?.takeUnless { it.isEmpty } ?: return null
         if (!native.visualEligible || native.obscured || native.region != null ||
@@ -47,15 +61,17 @@ internal object V33PlanProjection {
         var bytes = 0
         for (line in result.lines) {
             val text = line.text.trim()
-            if (text.isEmpty()) continue
+            val glyph = line.glyph
+            if (text.isEmpty() != (glyph != null)) return null
             // Do not silently drop sensitive rows and then upload their pixels.
             planRequire(!PlanPrivacy.protected(text), "STOP_PRIVATE_SURFACE", "页面涉及隐私，请亲自处理。")
             if (!PlanPrivacy.safeLabel(text, 160)) return null
             val box = line.bounds
             val normalized = normalized(box, crop) ?: return null
             val ref = "e" + (controls.size + 1)
-            val item = PlanControl(ref, "", text, "OcrText", true, false, true, "", null,
-                false, "", false, "", bounds1000 = normalized)
+            val role = if (glyph == null) "OcrText" else V36Glyphs.ROLE
+            val item = PlanControl(ref, "", text, role, true, false, true, "", null,
+                false, "", false, glyph?.shape?.guardWords.orEmpty(), bounds1000 = normalized, glyph = glyph)
             proof += UiElement(ref, item.role, text, box.centerX(), box.centerY(),
                 listOf(box.left, box.top, box.right, box.bottom), null, true, false, true)
             val size = item.projected().toString().toByteArray().size + 1

@@ -273,6 +273,7 @@ internal class V2PlanEngine(
 
     private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?, jpeg: String? = null) = buildJsonObject {
         require(jpeg == null || frame?.region != null)
+        require(jpeg != null || frame?.items.orEmpty().none { it.role == V36Glyphs.ROLE || it.glyph != null })
         if (frame != null) {
             put("perception_level", if (jpeg != null) "L2" else if (frame.region != null) "L3" else "L1")
             if (jpeg != null) put("image_base64", jpeg)
@@ -343,8 +344,9 @@ internal class V2PlanEngine(
                     recovery.note.isEmpty() && proof.isEmpty()
             })
         observation.use {
-            val frame = it.frame
-            val image = proof.isEmpty() && visionAvailable && it.hasImage && lastVisual?.same(frame) != true
+            val captured = it.frame
+            val image = proof.isEmpty() && visionAvailable && it.hasImage && lastVisual?.same(captured) != true
+            var frame = if (image) captured else V33PlanProjection.textOnly(captured)
             requireCurrent()
             currentCoroutineContext().ensureActive()
             if (frame.region != null && proof.isEmpty()) {
@@ -373,6 +375,7 @@ internal class V2PlanEngine(
                     devPerception?.level(V33DevPerception.Level.DOWNGRADE_L3)
                     if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
                         "task_id=$taskId step=$index level=L3 downgrade=OCR_NEEDED")
+                    frame = V33PlanProjection.textOnly(frame)
                     live.planV2(body(frame, index, pendingReceipt), onProgress = ::streamed)
                 }
             }
