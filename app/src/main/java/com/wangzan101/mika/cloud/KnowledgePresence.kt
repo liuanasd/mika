@@ -213,8 +213,11 @@ internal class KnowledgePresence private constructor(
             requireProperty(info.isUserAuthenticationRequired, "AUTH_REQUIRED")
             requireProperty(info.isUserAuthenticationRequirementEnforcedBySecureHardware, "HARDWARE_AUTH")
             requireProperty(info.isInvalidatedByBiometricEnrollment, "BIOMETRIC_INVALIDATION")
-            requireProperty(info.userAuthenticationValidityDurationSeconds == -1,
-                if (info.userAuthenticationValidityDurationSeconds == 0) "AUTH_DURATION_ZERO" else "AUTH_DURATION")
+            // Keystore2 in Android 16 projects absent AUTH_TIMEOUT as 0; older
+            // KeyInfo reports -1. Reject any positive authorization window.
+            // The independent registrar still requires attestation without tag 505.
+            val authWindow = info.userAuthenticationValidityDurationSeconds
+            requireProperty(authWindow == -1 || authWindow == 0, "AUTH_DURATION")
             requireProperty(info.userAuthenticationType == KeyProperties.AUTH_BIOMETRIC_STRONG, "AUTH_TYPE")
             val expected = AlgorithmParameters.getInstance("EC").apply { init(ECGenParameterSpec("secp256r1")) }
                 .getParameterSpec(ECParameterSpec::class.java)
