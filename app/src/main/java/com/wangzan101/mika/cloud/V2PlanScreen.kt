@@ -516,17 +516,25 @@ internal class V2PlanScreen(
         var next = live
         if (clickableRow(target, target)) {
             accepted = issueNative(target, live, "node")
+            if (proposal.inBurst) return accepted
             next = unchangedAfterAttempt(accepted) ?: return accepted
         }
         val freshTarget = next.taps[proposal.targetRef] ?: return accepted
         val parent = clickableParent(freshTarget)
         if (parent != null) {
-            PlanPrivacy.guard(goal, control.copy(actionLabel = listOf(control.actionLabel,
-                parent.node.viewIdResourceName.orEmpty(), parent.labels.joinToString(" ")).joinToString(" ")), null)
+            val actual = control.copy(actionLabel = listOf(control.actionLabel,
+                parent.node.viewIdResourceName.orEmpty(), parent.labels.joinToString(" ")).joinToString(" "))
+            val mutating = PlanPrivacy.guard(goal, actual, null)
+            if (proposal.inBurst) {
+                planRequire(!mutating && PlanPrivacy.navigationTap(actual), "NO_ACTION_SUPPORT", "导航控件已改变。")
+                return issueNative(parent, next, "parent")
+            }
             val parentAck = issueNative(parent, next, "parent")
             accepted = accepted || parentAck
             next = unchangedAfterAttempt(parentAck) ?: return accepted
         }
+        // Never escalate a learned navigation step to a coordinate gesture.
+        planRequire(!proposal.inBurst, "NO_ACTION_SUPPORT", "未找到可确定执行的导航控件。")
         val fresh = next
         val exact = fresh.taps[proposal.targetRef] ?: return accepted
         val touch = withContext(Dispatchers.Main.immediate) {
