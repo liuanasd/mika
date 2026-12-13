@@ -119,12 +119,11 @@ class UiAndOverlayEnhancementsTest {
     }
 
     @Test
-    fun launchVerificationRecognizesVivoOriginOsAndRejectsLauncherBounce() {
-        assertTrue(LaunchVerification.isVivoFamily("vivo", "iQOO"))
-        assertTrue(LaunchVerification.vivoBackgroundPopupHint("vivo", "iQOO").contains("允许后台弹出界面"))
-        assertFalse(LaunchVerification.verifyForeground("com.demo", "com.demo", "com.bbk.launcher2", "com.wangzan101.mika"))
-        assertFalse(LaunchVerification.verifyForeground("com.demo", "com.demo", "com.wangzan101.mika", "com.wangzan101.mika"))
-        assertTrue(LaunchVerification.verifyForeground("com.demo", "com.demo", "com.android.permissioncontroller", "com.wangzan101.mika"))
+    fun launchVerificationUsesDiscoveredHomeAndRejectsLauncherBounce() {
+        val homes = setOf("com.example.home")
+        assertFalse(LaunchVerification.verifyForeground("com.demo", "com.demo", "com.example.home", "com.wangzan101.mika", homes))
+        assertFalse(LaunchVerification.verifyForeground("com.demo", "com.demo", "com.wangzan101.mika", "com.wangzan101.mika", homes))
+        assertTrue(LaunchVerification.verifyForeground("com.demo", "com.demo", "com.android.permissioncontroller", "com.wangzan101.mika", homes))
     }
 
     @Test

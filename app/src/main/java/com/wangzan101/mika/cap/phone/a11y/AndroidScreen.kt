@@ -752,7 +752,7 @@ class AndroidScreen(
             val expectedParts = chooserPackage?.let { systemPickers + it } ?: systemPickers
             nowPkg?.takeIf {
                 it != beforePackage &&
-                    !LaunchVerification.isLauncherOrSelf(beforePackage, a11y.packageName) &&
+                    !LaunchVerification.isLauncherOrSelf(beforePackage, a11y.packageName, LaunchVerification.homePackages(a11y.packageManager)) &&
                     it != a11y.packageName &&
                     it != settingsPackage &&
                     it !in expectedParts

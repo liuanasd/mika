@@ -1,7 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import android.content.Intent
-import android.os.Build
+import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -18,42 +18,21 @@ import kotlinx.coroutines.withContext
 internal object LaunchVerification {
     private const val POST_SETTLE_VERIFY_MS = 280L
 
-    private val LAUNCHER_PACKAGES = setOf(
-        "com.bbk.launcher",
-        "com.bbk.launcher2",
-        "com.vivo.launcher",
-        "com.android.launcher",
-        "com.android.launcher2",
-        "com.android.launcher3",
-        "com.google.android.apps.nexuslauncher",
-        "com.miui.home",
-        "com.oppo.launcher",
-        "com.coloros.launcher",
-        "com.huawei.android.launcher",
-        "com.hihonor.android.launcher",
-        "com.sec.android.app.launcher",
-        "com.oneplus.launcher",
-    )
-
     fun postSettleVerifyDelayMs(mainScreenMode: Boolean): Long =
         if (mainScreenMode) POST_SETTLE_VERIFY_MS else 0L
 
-    fun isVivoFamily(manufacturer: String = Build.MANUFACTURER, brand: String = Build.BRAND): Boolean {
-        val combined = "$manufacturer $brand".lowercase()
-        return "vivo" in combined || "iqoo" in combined
-    }
+    fun homePackages(pm: PackageManager): Set<String> = runCatching {
+        pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+            .mapNotNull { it.activityInfo?.packageName }.toSet()
+    }.getOrDefault(emptySet())
 
-    fun vivoBackgroundPopupHint(
-        manufacturer: String = Build.MANUFACTURER,
-        brand: String = Build.BRAND,
-    ): String = if (isVivoFamily(manufacturer, brand)) {
-        " 在 vivo / iQOO（OriginOS）机型上，请到「设置 › 应用与权限 › 权限管理 › 后台弹出界面 / 悬浮窗」为 Aura（Mika）及 Shell 助手开启「允许后台弹出界面」。"
-    } else ""
+    const val BACKGROUND_LAUNCH_HINT =
+        "若系统阻止了后台启动，请在 Mika 的系统应用信息中核对后台启动与弹出权限。"
 
-    fun isLauncherOrSelf(pkg: String?, selfPackage: String): Boolean {
+    fun isLauncherOrSelf(pkg: String?, selfPackage: String, homes: Set<String>): Boolean {
         if (pkg.isNullOrBlank()) return false
         if (pkg == selfPackage) return true
-        return pkg in LAUNCHER_PACKAGES || pkg.endsWith(".launcher") || pkg.endsWith(".launcher2") || pkg.endsWith(".launcher3")
+        return pkg in homes || pkg.endsWith(".launcher") || pkg.endsWith(".launcher2") || pkg.endsWith(".launcher3")
     }
 
     /**
@@ -66,10 +45,11 @@ internal object LaunchVerification {
         fgTaskPackage: String?,
         topWindowPackage: String?,
         selfPackage: String,
+        homes: Set<String>,
     ): Boolean {
         if (fgTaskPackage != null) {
             if (fgTaskPackage != targetPackage) return false
-            if (topWindowPackage != null && topWindowPackage != targetPackage && isLauncherOrSelf(topWindowPackage, selfPackage)) {
+            if (topWindowPackage != null && topWindowPackage != targetPackage && isLauncherOrSelf(topWindowPackage, selfPackage, homes)) {
                 return false
             }
             return true
@@ -81,12 +61,10 @@ internal object LaunchVerification {
         targetPackage: String,
         currentPackage: String?,
         copySuffix: String = "",
-        manufacturer: String = Build.MANUFACTURER,
-        brand: String = Build.BRAND,
     ): String {
         val base = currentPackage?.let { "In the foreground now: $it$copySuffix." }
             ?: "Nothing came to the foreground for $targetPackage."
-        return base + vivoBackgroundPopupHint(manufacturer, brand)
+        return "$base $BACKGROUND_LAUNCH_HINT"
     }
 }
 
@@ -95,6 +73,8 @@ internal object LaunchVerification {
  * 共享 [AndroidScreen] 的字段与方法经 [screen] 后向引用访问。
  */
 internal class AppOpening(private val screen: AndroidScreen) {
+
+    private val homes: Set<String> get() = LaunchVerification.homePackages(screen.a11y.packageManager)
 
     suspend fun openApp(packageName: String, cold: Boolean): ActionResult = open(packageName, null, cold)
 
@@ -187,7 +167,7 @@ internal class AppOpening(private val screen: AndroidScreen) {
             ShellService.START_NOT_FOUND -> return ActionResult.Failed("app_not_found")
             else -> return ActionResult.Failed(
                 "launch_failed",
-                hint = LaunchVerification.vivoBackgroundPopupHint().trim().takeIf { it.isNotEmpty() },
+                hint = LaunchVerification.BACKGROUND_LAUNCH_HINT,
             )
         }
         return awaitOpened(packageName, before, hint = null, sharing = false, user = null, launchedAt = 0L)
@@ -306,7 +286,7 @@ internal class AppOpening(private val screen: AndroidScreen) {
             val fg = screen.foregroundTaskPackage()
             val topWin = ScreenReader.topPackage(screen.windows())
             val userOk = user == null || screen.userOf(runCatching { screen.shell.topTaskId(screen.displayId) }.getOrDefault(-1)).let { it < 0 || it == user }
-            return userOk && LaunchVerification.verifyForeground(packageName, fg, topWin, screen.a11y.packageName)
+            return userOk && LaunchVerification.verifyForeground(packageName, fg, topWin, screen.a11y.packageName, homes)
         }
         fun picker(): String? = if (sharing) screen.systemPickerOf(packageName, before) else null
         val deadline = SystemClock.uptimeMillis() + AndroidScreen.LAUNCH_WAIT_MS
@@ -342,7 +322,7 @@ internal class AppOpening(private val screen: AndroidScreen) {
         // 没打开就照实说,并说清此刻最上面的是什么,不报成功
         if (!onTop) {
             clearGuardIfUnchanged()
-            val now = ScreenReader.topPackage(screen.windows())?.takeIf { LaunchVerification.isLauncherOrSelf(it, screen.a11y.packageName) }
+            val now = ScreenReader.topPackage(screen.windows())?.takeIf { LaunchVerification.isLauncherOrSelf(it, screen.a11y.packageName, homes) }
                 ?: screen.foregroundTaskPackage()
                 ?: ScreenReader.topPackage(screen.windows())
             // 要的是另一份,最上面却是这个 App 的别的那份
