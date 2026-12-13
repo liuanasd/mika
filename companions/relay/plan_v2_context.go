@@ -141,7 +141,7 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, hint string) planV2Con
 	data := planV2ContextData{
 		Web:  t.planV2WebMemory(),
 		Goal: in.Goal, Restrictions: forbidden, Package: in.Package, Step: in.Step,
-		Left: t.stepLimit() - in.Step + 1, Capabilities: in.Capabilities,
+		Left: t.trainerPlanningLimit(hint) - in.Step + 1, Capabilities: in.Capabilities,
 		Apps: make([]planV2ContextApp, 0, len(in.Apps)), Controls: make([]planV2ContextControl, 0, len(in.Controls)),
 		ValidRefs: make(map[string][]string),
 		Older:     make(map[string]int),

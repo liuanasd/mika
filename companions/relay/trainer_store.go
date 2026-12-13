@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS control_trainer_events (
  related_version INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS trainer_event_log ON control_trainer_events(asset_id,version,id DESC);
-`
+` + trainerCapSchema
 
 type trainerAsset struct {
 	ID         string `json:"asset_id"`
@@ -55,6 +55,8 @@ type trainerAsset struct {
 	Intent     string `json:"intent"`
 	Hint       string `json:"hint"`
 	Route      string `json:"route,omitempty"`
+	MaxSteps   *int   `json:"max_steps,omitempty"`
+	ScopeTask  string `json:"scope_task_id,omitempty"`
 }
 type trainerEval struct {
 	ID          string `json:"asset_id"`
@@ -77,6 +79,12 @@ func (a trainerAsset) valid(kind string) bool {
 		!packagePattern.MatchString(a.Package) || len(a.Package) > 160 || planV2Dashboard(a.Package) ||
 		(a.Scope != "system" && a.Scope != "third_party") || len(trainerVocabulary[a.Intent]) == 0 || trainerHints[a.Hint] == "" {
 		return false
+	}
+	if a.MaxSteps != nil || a.ScopeTask != "" {
+		if a.MaxSteps == nil || *a.MaxSteps < 1 || *a.MaxSteps > trainerCapMax || !planV2TaskID.MatchString(a.ScopeTask) ||
+			kind != "strategies" || a.Scope != "third_party" {
+			return false
+		}
 	}
 	return kind == "knowledge" && a.Route == "" || kind == "strategies" && slices.Contains([]string{"primary", "backup", "adaptive"}, a.Route)
 }
@@ -115,7 +123,11 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 			return bad, 400
 		}
 	} else {
-		if !trainerRead(raw, map[string]any{"asset_id": &a.ID, "version": &a.Version, "package_name": &a.Package, "rom_family": &a.ROM, "android_api": &a.AndroidAPI, "app_version": &a.AppVersion, "scope": &a.Scope, "intent": &a.Intent, "hint": &a.Hint, "route": &a.Route}) || !a.valid(kind) {
+		fields := map[string]any{"asset_id": &a.ID, "version": &a.Version, "package_name": &a.Package, "rom_family": &a.ROM, "android_api": &a.AndroidAPI, "app_version": &a.AppVersion, "scope": &a.Scope, "intent": &a.Intent, "hint": &a.Hint, "route": &a.Route}
+		if kind == "strategies" {
+			fields["max_steps"], fields["scope_task_id"] = &a.MaxSteps, &a.ScopeTask
+		}
+		if !trainerRead(raw, fields) || !a.valid(kind) {
 			return bad, 400
 		}
 	}
@@ -149,7 +161,10 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 			e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a JOIN control_trainer_assets b
  ON a.kind=b.kind AND a.package_name=b.package_name AND a.android_api=b.android_api AND a.app_version=b.app_version
  AND a.scope=b.scope AND a.rom_family=b.rom_family AND a.intent=b.intent
- WHERE a.asset_id=? AND a.version=? AND b.asset_id=? AND b.version=? AND b.status='active')`, id, vers, v.Into, v.IntoVersion).Scan(&compatible)
+ LEFT JOIN control_trainer_strategy_limits ca ON ca.asset_id=a.asset_id AND ca.version=a.version
+ LEFT JOIN control_trainer_strategy_limits cb ON cb.asset_id=b.asset_id AND cb.version=b.version
+ WHERE a.asset_id=? AND a.version=? AND b.asset_id=? AND b.version=? AND b.status='active'
+ AND COALESCE(ca.scope_mac,'')=COALESCE(cb.scope_mac,'') AND COALESCE(ca.max_steps,0)=COALESCE(cb.max_steps,0))`, id, vers, v.Into, v.IntoVersion).Scan(&compatible)
 			if e != nil {
 				return unavailable, 503
 			}
@@ -170,6 +185,15 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 		}
 	} else {
 		id, vers, operation, next, score = a.ID, a.Version, "publish", "canary", 60
+		limit, binding := 0, ""
+		if a.MaxSteps != nil {
+			limit = *a.MaxSteps
+			if binding, e = c.trainerScopeFromWitness(ctx, tx, a); errors.Is(e, sql.ErrNoRows) {
+				return conflict, 409
+			} else if e != nil {
+				return unavailable, 503
+			}
+		}
 		var version int
 		var compatible, identical bool
 		e = tx.QueryRowContext(ctx, `SELECT version,kind=? AND package_name=? AND rom_family=? AND android_api=? AND scope=? AND intent=?,
@@ -179,15 +203,36 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 			return unavailable, 503
 		}
 		if version > 0 && compatible && identical && vers == version {
+			var same bool
+			if e = tx.QueryRowContext(ctx, `SELECT COALESCE(l.max_steps,0)=? AND COALESCE(l.scope_mac,'')=?
+ FROM control_trainer_assets a LEFT JOIN control_trainer_strategy_limits l USING(asset_id,version)
+ WHERE a.asset_id=? AND a.version=?`, limit, binding, id, vers).Scan(&same); e != nil {
+				return unavailable, 503
+			} else if !same {
+				return conflict, 409
+			}
 			return trainerMutationReply(id, vers, prev, score, true), 200
 		}
 		if vers != version+1 || version > 0 && !compatible {
 			return conflict, 409
 		}
+		// A measured trial must have a stable, uncapped fallback for the
+		// identical asset and installed app version. It cannot replace it.
+		if limit > 0 {
+			var baseline bool
+			if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a LEFT JOIN control_trainer_strategy_limits l USING(asset_id,version)
+ WHERE a.asset_id=? AND a.app_version=? AND a.status='active' AND a.confidence>=40 AND l.scope_mac IS NULL)`, id, a.AppVersion).Scan(&baseline); e != nil {
+				return unavailable, 503
+			}
+			if !baseline {
+				return conflict, 409
+			}
+		}
 		var duplicate bool
-		e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets WHERE package_name=? AND android_api=? AND app_version=?
- AND scope=? AND (rom_family=? OR scope='third_party') AND intent=? AND kind=? AND hint=? AND route=? AND status IN ('active','canary'))`,
-			a.Package, a.AndroidAPI, a.AppVersion, a.Scope, a.ROM, a.Intent, kind, a.Hint, a.Route).Scan(&duplicate)
+		e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a LEFT JOIN control_trainer_strategy_limits l USING(asset_id,version) WHERE package_name=? AND android_api=? AND app_version=?
+ AND scope=? AND (rom_family=? OR scope='third_party') AND intent=? AND kind=? AND hint=? AND route=? AND status IN ('active','canary')
+ AND COALESCE(l.scope_mac,'')=? AND COALESCE(l.max_steps,0)=?)`,
+			a.Package, a.AndroidAPI, a.AppVersion, a.Scope, a.ROM, a.Intent, kind, a.Hint, a.Route, binding, limit).Scan(&duplicate)
 		if e != nil {
 			return unavailable, 503
 		}
@@ -196,7 +241,8 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 		}
 		// A superseded trial must not outlive a new version. Active snapshots
 		// remain immutable fallbacks until explicitly revoked or degraded.
-		if _, e = tx.ExecContext(ctx, `UPDATE control_trainer_assets SET status='superseded' WHERE asset_id=? AND app_version=? AND status='canary'`, id, a.AppVersion); e != nil {
+		if _, e = tx.ExecContext(ctx, `UPDATE control_trainer_assets SET status='superseded' WHERE asset_id=? AND app_version=? AND status='canary'
+ AND COALESCE((SELECT l.scope_mac FROM control_trainer_strategy_limits l WHERE l.asset_id=control_trainer_assets.asset_id AND l.version=control_trainer_assets.version),'')=?`, id, a.AppVersion, binding); e != nil {
 			return unavailable, 503
 		}
 		score = 60
@@ -204,6 +250,11 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, vers, kind, a.Package, a.ROM, a.AndroidAPI, a.AppVersion, a.Scope, a.Intent, a.Hint, a.Route, now)
 		if e != nil {
 			return unavailable, 503
+		}
+		if limit > 0 {
+			if _, e = tx.ExecContext(ctx, `INSERT INTO control_trainer_strategy_limits(asset_id,version,scope_mac,max_steps) VALUES(?,?,?,?)`, id, vers, binding, limit); e != nil {
+				return unavailable, 503
+			}
 		}
 	}
 	if trainerEvent(ctx, tx, id, vers, operation, prev, next, score, now, related, relatedVersion) != nil || tx.Commit() != nil {

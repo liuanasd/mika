@@ -44,9 +44,12 @@ func (c *controlPlane) trainerWrite(ctx context.Context, tx *sql.Tx, t *planV2Tr
 			}
 		}
 		hit := h.ID != ""
+		if h.Kind == "strategies" {
+			h.capBinding = c.trainerScopeBinding(t, h.ROM, h.AndroidAPI)
+		}
 		// A person's stop is not evidence against the experience. Replanning
 		// still records an interrupted burst but never penalizes that choice.
-		regression := hit && t.State != stateCancelled &&
+		regression := hit && t.State != stateCancelled && (t.TrainerLimitStop == "" || (kind == "strategies" && t.TrainerLimitStop == h.ID && h.MaxSteps > 0)) &&
 			(kind == "knowledge" && broken || t.State == stateFailed && (t.FailureCode == "UNVERIFIED" || t.FailureCode == "STEP_LIMIT"))
 		_, e := tx.ExecContext(ctx, `INSERT INTO control_trainer_runs(task_id,asset_id,version,kind,package_name,rom_family,android_api,app_version,hit,
  outcome,burst_executed,burst_broken,regression,tenant_id,device_id,signing_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,

@@ -305,6 +305,10 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	} else if run.Step >= t.stepLimit() {
 		state = stateFailed
 		code = "STEP_LIMIT"
+	} else if x := c.trainerCapReached(ctx, tx, in, run); x != "" {
+		// The real prior receipt is appended/committed below before any
+		// subsequent step reservation. Never invent an action or success.
+		state, code, t.TrainerLimitStop = stateFailed, "STEP_LIMIT", x
 	}
 	// An unconfirmed launch or navigation cannot be a successful result,
 	// but neither is it an unresolved native write. A missing receipt after

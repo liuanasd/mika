@@ -54,6 +54,8 @@ type trainerContext struct {
 	AndroidAPI int
 }
 type trainerHit struct {
+	MaxSteps                                  int    `json:",omitempty"` // immutable actor-scoped strategy only
+	capBinding                                string // rederived from live trace, never persisted/wired
 	ID                                        string
 	Version                                   int
 	Kind, Intent, Hint, Route, Status         string
@@ -83,8 +85,9 @@ const trainerRuntimeScope = `a.package_name=? AND a.app_version=? AND a.scope=? 
 
 // A different installation version/system platform must not supersede a
 // compatible snapshot. Retiring a newer card restores its eligible fallback.
-const trainerLatestActive = `NOT EXISTS(SELECT 1 FROM control_trainer_assets b
+const trainerLatestActive = `NOT EXISTS(SELECT 1 FROM control_trainer_assets b LEFT JOIN control_trainer_strategy_limits bl USING(asset_id,version)
  WHERE b.asset_id=a.asset_id AND b.version>a.version AND b.status='active' AND b.confidence>=40
+ AND (bl.scope_mac IS NULL OR bl.scope_mac=?)
  AND b.kind=a.kind AND b.package_name=a.package_name AND b.app_version=a.app_version
  AND b.scope=a.scope AND b.intent=a.intent
  AND (a.scope='third_party' OR (b.rom_family=a.rom_family AND b.android_api=a.android_api)))`
@@ -121,11 +124,12 @@ func trainerStreak(ctx context.Context, tx *sql.Tx, h trainerHit) int {
 
 func trainerLive(ctx context.Context, tx *sql.Tx, h trainerHit) bool {
 	var live bool
-	return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a WHERE asset_id=? AND version=? AND kind=?
+	return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a LEFT JOIN control_trainer_strategy_limits l USING(asset_id,version)
+ WHERE a.asset_id=? AND a.version=? AND kind=? AND COALESCE(l.max_steps,0)=? AND (l.scope_mac IS NULL OR l.scope_mac=?)
  AND `+trainerRuntimeScope+`
  AND intent=? AND hint=? AND route=? AND status=? AND status IN ('active','canary') AND confidence>=40 AND `+planLearningEnabled+`
  AND `+trainerLatestActive+`)`,
-		h.ID, h.Version, h.Kind, h.Package, h.AppVersion, h.Scope, h.ROM, h.AndroidAPI, h.Intent, h.Hint, h.Route, h.Status).Scan(&live) == nil && live
+		h.ID, h.Version, h.Kind, h.MaxSteps, h.capBinding, h.Package, h.AppVersion, h.Scope, h.ROM, h.AndroidAPI, h.Intent, h.Hint, h.Route, h.Status, h.capBinding).Scan(&live) == nil && live
 }
 func (c *controlPlane) trainerBurstValid(ctx context.Context, tx *sql.Tx, h trainerHit) bool {
 	rom, _ := trainerDevicePlatform(h.ROM, h.AndroidAPI)
@@ -138,6 +142,10 @@ func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV
 	}
 	hints := []string{}
 	for _, h := range t.TrainerHits {
+		h.capBinding = ""
+		if h.Kind == "strategies" && c.trainerConsent(ctx, tx, t, "distill") {
+			h.capBinding = c.trainerScopeBinding(t, h.ROM, h.AndroidAPI)
+		}
 		if h.Tenant != t.TenantID || h.Device != t.DeviceID || h.Package != t.EntryPackage || h.Signer != t.EntrySigningDigest || h.AppVersion != t.EntryVersion ||
 			!trainerLive(ctx, tx, h) || h.Status == "canary" && (h.ROM == "" || !c.trainerConsent(ctx, tx, t, "distill")) || trainerHints[h.Hint] == "" {
 			return ""
@@ -250,11 +258,15 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 	}
 	for _, kind := range []string{"knowledge", "strategies"} {
 		h := trainerHit{Kind: kind, Intent: intent, Package: app.Package, ROM: rom, AndroidAPI: api, AppVersion: app.Version, Scope: scope, Signer: app.Signer, Tenant: t.TenantID, Device: t.DeviceID}
-		e = tx.QueryRowContext(ctx, `SELECT asset_id,version,hint,route,status FROM control_trainer_assets a WHERE `+trainerRuntimeScope+`
+		if kind == "strategies" && distill {
+			h.capBinding = c.trainerScopeBinding(t, rom, api)
+		}
+		e = tx.QueryRowContext(ctx, `SELECT a.asset_id,a.version,hint,route,status,COALESCE(l.max_steps,0) FROM control_trainer_assets a LEFT JOIN control_trainer_strategy_limits l USING(asset_id,version) WHERE `+trainerRuntimeScope+`
+ AND (l.scope_mac IS NULL OR l.scope_mac=?)
  AND intent=? AND kind=? AND confidence>=40 AND (status='active' OR (? AND status='canary'))
  AND `+trainerLatestActive+`
- ORDER BY (status='canary') DESC,confidence DESC,version DESC,asset_id LIMIT 1`, h.Package, h.AppVersion, h.Scope, h.ROM, h.AndroidAPI, h.Intent, h.Kind, distill).
-			Scan(&h.ID, &h.Version, &h.Hint, &h.Route, &h.Status)
+ ORDER BY (l.scope_mac IS NOT NULL) DESC,(status='canary') DESC,confidence DESC,a.version DESC,a.asset_id LIMIT 1`, h.Package, h.AppVersion, h.Scope, h.ROM, h.AndroidAPI, h.capBinding, h.Intent, h.Kind, distill, h.capBinding).
+			Scan(&h.ID, &h.Version, &h.Hint, &h.Route, &h.Status, &h.MaxSteps)
 		if e != nil || trainerHints[h.Hint] == "" {
 			continue
 		}
