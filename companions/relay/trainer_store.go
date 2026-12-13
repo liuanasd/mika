@@ -43,6 +43,12 @@ CREATE TABLE IF NOT EXISTS control_trainer_events (
  related_version INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS trainer_event_log ON control_trainer_events(asset_id,version,id DESC);
+CREATE TABLE IF NOT EXISTS control_learning_jobs (
+ job_id TEXT PRIMARY KEY, window_from_ts INTEGER NOT NULL, window_to_ts INTEGER NOT NULL,
+ status TEXT NOT NULL DEFAULT 'PENDING', stats_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(stats_json)),
+ created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS learning_job_window ON control_learning_jobs(window_from_ts,window_to_ts);
 ` + trainerCapSchema
 
 type trainerAsset struct {

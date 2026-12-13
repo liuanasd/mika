@@ -9,6 +9,7 @@ import sys
 from urllib.parse import urlencode
 
 from mika_teacher_cron import HINTS, PACKAGE, PAGE_LIMIT, ROMS, pages, proposal
+from open_seed_importer import verify_approval_digest, evaluate_canary_health
 from trainer_probe import HOST, exchange, load_key
 
 REVIEWER = re.compile(rb"mkrv_[0-9a-f]{64}\n?")
@@ -129,6 +130,14 @@ def decide(request, ticket, operation, apply=False):
             raise ValueError("decision response mismatch")
         return dict(result, outcome=want)
     return {"ticket": ticket, "dry_run": not apply, "outcome": "not_pending"}
+
+
+def canary_review_gate(candidate_sha256, approved_sha256, score, sample_count):
+    """v4.4 C10-2: bind the review to the exact candidate content digest (anti-TOCTOU),
+    then decide canary promotion / <40 auto-rollback from real verification samples."""
+    if not verify_approval_digest(candidate_sha256, approved_sha256):
+        return "DIGEST_MISMATCH"
+    return evaluate_canary_health(score, sample_count)
 
 
 def main():

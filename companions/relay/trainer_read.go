@@ -63,11 +63,46 @@ func validTrainerRead(kind string, q url.Values) bool {
 			if kind != "metrics" || !trainerAssetFilter.MatchString(v) {
 				return false
 			}
+		case "from_ts", "to_ts":
+			// v4.4 C10-1: incremental daily window query (trajectories only).
+			if kind != "trajectories" {
+				return false
+			}
+			n, e := strconv.ParseInt(v, 10, 64)
+			if e != nil || n <= 0 || strconv.FormatInt(n, 10) != v {
+				return false
+			}
 		default:
 			return false
 		}
 	}
+	// v4.4 C10-1: reject inverted windows; never fall back to a full scan.
+	if fs, ts := q.Get("from_ts"), q.Get("to_ts"); fs != "" && ts != "" {
+		f, _ := strconv.ParseInt(fs, 10, 64)
+		t, _ := strconv.ParseInt(ts, 10, 64)
+		if f > t {
+			return false
+		}
+	}
 	return true
+}
+
+// classifyFailureCause is a deterministic failure attributor for daily learning.
+func classifyFailureCause(obstacle, rebindErr string, verifiedCount int) string {
+	switch {
+	case rebindErr == "APP_SIGNING_MISMATCH":
+		return "signing_drift"
+	case rebindErr == "AMBIGUOUS_TARGET_REBIND" || rebindErr == "TARGET_NOT_FOUND":
+		return "dynamic_list_shift"
+	case obstacle == "page_cycle":
+		return "navigation_cycle"
+	case obstacle == "no_change":
+		return "action_no_effect"
+	case verifiedCount == 0:
+		return "unverified_terminal"
+	default:
+		return "other_obstacle"
+	}
 }
 
 type trainerAction struct {
