@@ -188,9 +188,9 @@ internal object V33Visual {
                                     throw V33VisualWindow.Refusal("OCR_UNAVAILABLE")
                                 }
                                 PhoneOcr.read(input,onReleased={ocrBusy.set(false)})
-                            } ?: return@withContext Issued("OCR_UNAVAILABLE")
+                            } ?: emptyList()
                         } catch(e:CancellationException){ throw e }
-                        catch(_:Exception){ return@withContext Issued("OCR_UNAVAILABLE") }
+                        catch(_:Exception){ emptyList() }  // v4.4 C08-1: OCR is optional, never a vision prerequisite
                         val refs=ArrayList<Line>()
                         val keep=ArrayList<Pair<Rect,String>>()
                         if(recognized.size>320) return@withContext Issued(uncertain(CaptureDetail.OCR_INPUT_LIMIT))
@@ -255,14 +255,20 @@ internal object V33Visual {
                         // A loading percentage is not a control. Keep just the local boolean;
                         // neither private labels nor the original pixels are made more permissive.
                         val loading = recognized.any { V36Loading.isProgress(it.text) }
-                        if(refs.isEmpty()) return@withContext Issued(diagnostic("OCR_EMPTY",
+                        // v4.4 C08-1: OCR empty/unavailable no longer blocks multimodal vision. A
+                        // non-private surface still gets a bounded (<=80 KiB) privacy-safe frame
+                        // (white re-typeset canvas, never raw private pixels) for the cloud model.
+                        val route = decideVisionRoute(isSecureOrPrivate = false,
+                            ocrSucceeded = recognized.isNotEmpty(), ocrLineCount = recognized.size)
+                        val safeFrameAllowed = route.action == VisionRouteAction.ALLOW_MULTIMODAL_SAFE_FRAME && !rebindIcons
+                        val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && (keep.isNotEmpty() || glyphs.isNotEmpty() || safeFrameAllowed))
+                            project(frame.width,frame.height,keep,glyphs,audit,route.maxBytes) else null
+                        if(refs.isEmpty() && jpeg==null) return@withContext Issued(diagnostic("OCR_EMPTY",
                             if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES),
                             loadingHint=loading)
-                        val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && (keep.isNotEmpty() || glyphs.isNotEmpty()))
-                            project(frame.width,frame.height,keep,glyphs,audit) else null
                         // No image means no icon authority (except the gesture's local rebind).
                         if(jpeg==null && !rebindIcons) refs.removeAll { it.glyph!=null }
-                        if(refs.isEmpty()) return@withContext Issued("OCR_EMPTY",loadingHint=loading)
+                        if(refs.isEmpty() && jpeg==null) return@withContext Issued("OCR_EMPTY",loadingHint=loading)
                         val result=Issued("OK",b,refs,jpeg,frame.width,frame.height,loadingHint=loading)
                         // Mark close ownership on cancellation while Dispatchers.Default returns the result.
                         pending=result
@@ -397,7 +403,7 @@ internal object V33Visual {
     // A source Bitmap is deliberately not an argument. Only spatial layout, vetted text and
     // known line art can reach this sink. The local frame seal is never painted or encoded.
     private fun project(width:Int,height:Int,tiles:List<Pair<Rect,String>>,glyphs:List<V36Glyphs.Mark>,
-                        audit:V33DevPerception?):ByteArray? {
+                        audit:V33DevPerception?,maxBytes:Int=V33VisualPolicy.MAX_BYTES):ByteArray? {
         val out=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
         try {
             val c=Canvas(out)
@@ -425,22 +431,35 @@ internal object V33Visual {
                     c.drawLine(x+line.x,y+line.y,x+line.endX,y+line.endY,p)
                 c.restore()
             }
-            val stream = object : ByteArrayOutputStream() {
-                fun scrub() { buf.fill(0); reset() }
-            }
-            for (quality in listOf(76, 60, 42, 28)) {
-                try {
-                    if (!out.compress(Bitmap.CompressFormat.JPEG, quality, stream)) continue
-                    val encoded = stream.toByteArray()
-                    try {
-                        val length = VisualJpeg.stripMetadata(encoded) ?: return null
-                        if (length > V33VisualPolicy.MAX_BYTES) continue
-                        audit?.projection(width, height, length, encoded.size - length)
-                        return encoded.copyOf(length)
-                    } finally { encoded.fill(0) }
-                } finally { stream.scrub() }
-            }
-            return null
+            val encoded = VisualJpeg.encodeBounded(out, maxBytes) ?: return null
+            audit?.projection(width, height, encoded.size, 0)
+            return encoded
         } finally { out.recycle() }
     }
+}
+
+/** v4.4 C08-1: OCR is an optional collaborator, never a prerequisite for multimodal
+ * vision. Only a secure/private surface blocks; OCR failure or zero lines still
+ * admits a bounded privacy-safe frame for the cloud multimodal model. */
+internal enum class VisionRouteAction { ALLOW_MULTIMODAL_SAFE_FRAME, BLOCK_PRIVATE_SURFACE }
+
+internal data class VisionRouteDecision(
+    val action: VisionRouteAction,
+    val ocrAttached: Boolean,
+    val maxBytes: Int = 81_920,
+)
+
+internal fun decideVisionRoute(
+    isSecureOrPrivate: Boolean,
+    ocrSucceeded: Boolean,
+    ocrLineCount: Int,
+): VisionRouteDecision {
+    if (isSecureOrPrivate) {
+        return VisionRouteDecision(VisionRouteAction.BLOCK_PRIVATE_SURFACE, ocrAttached = false)
+    }
+    return VisionRouteDecision(
+        action = VisionRouteAction.ALLOW_MULTIMODAL_SAFE_FRAME,
+        ocrAttached = ocrSucceeded && ocrLineCount > 0,
+        maxBytes = 81_920,
+    )
 }

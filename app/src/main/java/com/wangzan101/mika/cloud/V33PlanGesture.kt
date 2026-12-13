@@ -95,3 +95,18 @@ internal object V33PlanGesture {
         } ?: false
     }
 }
+
+/** v4.4 C08-2: inverse-map a validated vision_region_v1 normalized [0,1000] box to
+ * the target display's physical pixel centre using the real crop rect. Never dispatch
+ * raw model pixels; the box must first pass relay validateVisionRegionV1. */
+internal fun mapNormalizedRegionToDisplayPx(
+    xMin: Int, yMin: Int, xMax: Int, yMax: Int,
+    cropLeft: Int, cropTop: Int, cropWidth: Int, cropHeight: Int,
+): Pair<Float, Float> {
+    require(xMin in 0..999 && xMax in (xMin + 1)..1000) { "INVALID_X_REGION" }
+    require(yMin in 0..999 && yMax in (yMin + 1)..1000) { "INVALID_Y_REGION" }
+    require(cropWidth > 0 && cropHeight > 0) { "INVALID_CROP" }
+    val cx = cropLeft + ((xMin + xMax) / 2000f) * cropWidth
+    val cy = cropTop + ((yMin + yMax) / 2000f) * cropHeight
+    return cx to cy
+}

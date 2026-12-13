@@ -174,3 +174,28 @@ func visionRecoverable(err error) bool {
 func signalOCR(ctx context.Context) {
 	planV2Signal{"识别屏幕", "正在使用当前屏幕上已识别的文字继续。", ""}.emit(ctx)
 }
+
+// v4.4 C08-2: vision_region_v1 normalized [0,1000] box from the multimodal model.
+// Raw model pixels are never dispatched; the box is validated here and inverse-
+// mapped to physical display pixels on-device (cropRect + rotation aware).
+type VisionRegionV1 struct {
+	DisplayID  int     `json:"display_id"`
+	XMin       int     `json:"x_min"`
+	YMin       int     `json:"y_min"`
+	XMax       int     `json:"x_max"`
+	YMax       int     `json:"y_max"`
+	Confidence float64 `json:"confidence"`
+}
+
+func validateVisionRegionV1(r VisionRegionV1) error {
+	if r.DisplayID < 0 {
+		return errors.New("INVALID_DISPLAY_ID")
+	}
+	if r.XMin < 0 || r.YMin < 0 || r.XMax > 1000 || r.YMax > 1000 || r.XMin >= r.XMax || r.YMin >= r.YMax {
+		return errors.New("VISION_REGION_OUT_OF_BOUNDS")
+	}
+	if r.Confidence < 0.35 || r.Confidence > 1.0 {
+		return errors.New("VISION_CONFIDENCE_LOW")
+	}
+	return nil
+}

@@ -1,5 +1,8 @@
 package com.wangzan101.mika.cloud
 
+import android.graphics.Bitmap
+import java.io.ByteArrayOutputStream
+
 /** Only for the single, locally rendered baseline JPEG from Bitmap.compress.
  * Android encoders may append APP segments (e.g. ICC profiles). The Relay
  * rejects metadata. Strip it on the phone without retaining a second frame. */
@@ -50,4 +53,39 @@ internal object VisualJpeg {
         }
         return null
     }
+
+    /** v4.4 C08-1: encode a privacy-safe frame to a baseline JPEG bounded by maxBytes
+     * (default 80 KiB). Scales down and lowers quality until it fits; every temporary
+     * Bitmap copy is recycled in finally so native memory never leaks. The caller
+     * retains ownership of [source]; it is never recycled or mutated here. */
+    fun encodeBounded(source: Bitmap, maxBytes: Int = 81_920): ByteArray? {
+        var scale = 1.0f
+        while (scale >= 0.2f) {
+            val w = max(1, (source.width * scale).toInt())
+            val h = max(1, (source.height * scale).toInt())
+            val scaled = if (scale == 1.0f) source else Bitmap.createScaledBitmap(source, w, h, true)
+            val owned = scaled !== source
+            try {
+                val stream = object : ByteArrayOutputStream() {
+                    fun scrub() { buf.fill(0); reset() }
+                }
+                for (quality in listOf(76, 60, 42, 28)) {
+                    try {
+                        if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, stream)) continue
+                        val encoded = stream.toByteArray()
+                        try {
+                            val length = stripMetadata(encoded) ?: return null
+                            if (length > maxBytes) continue
+                            return encoded.copyOf(length)
+                        } finally { encoded.fill(0) }
+                    } finally { stream.scrub() }
+                }
+            } finally {
+                if (owned && !scaled.isRecycled) scaled.recycle()
+            }
+            scale *= 0.75f
+        }
+        return null
+    }
+
 }
