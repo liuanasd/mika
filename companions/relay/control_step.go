@@ -152,7 +152,10 @@ type modelRequest struct {
 }
 
 type modelResponse struct {
-	Choices []struct {
+	// Server-only bounded usage. Never retain model reasoning or infer this
+	// number from completion tokens when the provider didn't report it.
+	planReasoning *int
+	Choices       []struct {
 		Message modelMessage `json:"message"`
 		Finish  string       `json:"finish_reason"`
 	} `json:"choices"`
@@ -395,6 +398,7 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 			overflow = errors.Is(e, errPlanContext)
 			return normalized, e
 		}
+		normalized.planReasoning = detail.Reasoning
 	}
 	if len(normalized.Choices) != 1 {
 		// A null/empty choices field is distinct from a provider error

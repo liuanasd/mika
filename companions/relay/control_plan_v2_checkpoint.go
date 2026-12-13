@@ -22,12 +22,13 @@ type planV2Checkpoint struct {
 }
 
 type planV2Call struct {
-	SummaryAdmission string `json:"summary_admission,omitempty"` // fixed class on validated native decisions only
-	SystemBytes      int    `json:"system_json_bytes,omitempty"`
-	ContextBytes     int    `json:"context_json_bytes,omitempty"`
-	WebContextBytes  int    `json:"web_context_bytes,omitempty"`
-	ReasoningEffort  string `json:"reasoning_effort,omitempty"`
-	Prompt           *int   `json:"prompt_tokens,omitempty"`
+	DecisionAdmission string `json:"decision_admission,omitempty"` // closed class, never model text
+	SummaryAdmission  string `json:"summary_admission,omitempty"`  // fixed class on validated native decisions only
+	SystemBytes       int    `json:"system_json_bytes,omitempty"`
+	ContextBytes      int    `json:"context_json_bytes,omitempty"`
+	WebContextBytes   int    `json:"web_context_bytes,omitempty"`
+	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
+	Prompt            *int   `json:"prompt_tokens,omitempty"`
 
 	Step       int    `json:"step,omitempty"`
 	Route      string `json:"route,omitempty"`

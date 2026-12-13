@@ -103,6 +103,14 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			vision = vision[1:]
 		}
 		response, err := c.upstream.chatPhoneStep(ctx, physical, callUntil)
+		// An HTTP 200 with visible content is not evidence of a usable
+		// decision. Classify only the freshly measured call, without
+		// storing the provider's payload, reasoning or proposed values.
+		markDecision := func(class string) {
+			if meter != nil && !meter.Incomplete && len(meter.Calls) == calls+1 && meter.Calls[calls].Step == in.Step {
+				meter.Calls[calls].DecisionAdmission = class
+			}
+		}
 		if usingImage && err == nil {
 			// If an image route requested a tool, do not replay the same screenshot
 			// on a subsequent model call. Re-use the already validated live OCR.
@@ -136,6 +144,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		if err == nil && canRetry && run.Trace.webOffered {
 			if topic, requested := planV2WebRequest(response); requested {
+				markDecision("web_lookup")
 				run.Trace.webOffered = false
 				// Separate read-only fence: do not charge help requests as model
 				// calls, or hold the SQLite transaction during external I/O.
@@ -158,6 +167,22 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if err == nil {
 			a, err = decodePlanV2Reply(response)
 		}
+		switch {
+		case errors.Is(err, errEmptyLength):
+			markDecision("blank_at_length")
+		case errors.Is(err, errEmptyOutput):
+			markDecision("blank")
+		case errors.Is(err, errNoPlanDecision):
+			markDecision("missing_action")
+		case errors.Is(err, errPlanReply):
+			if len(response.Choices) == 1 && response.Choices[0].Finish == "length" {
+				markDecision("partial_at_length")
+			} else {
+				markDecision("invalid_format")
+			}
+		case err == nil:
+			markDecision("parsed")
+		}
 		if ctx.Err() != nil {
 			return empty, interruptedPlanV2(ctx)
 		}
@@ -171,27 +196,19 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		badReply := errors.Is(err, errEmptyOutput) || errors.Is(err, errPlanReply)
 		temporary := retryableUpstream(err) || errors.Is(err, errPlanUnavailable) || errors.Is(err, context.DeadlineExceeded)
 		if canRetry && (badReply || temporary) && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
-			if errors.Is(err, errEmptyOutput) {
-				// Compact before checking alternate fit. A cap lift requires
-				// evidence from this specific empty attempt, never an outage.
+			if badReply {
+				// Apply the same bounded recovery to unusable visible JSON,
+				// not just an empty transport body. Nothing was issued.
 				last := round+2 >= planV2MaxCalls || allowedAttempts+1 >= planV2MaxCalls
 				spec = spec.planV2EmptyRetry(run, response, err, last)
 				replyCorrection = true
 				continue
 			}
-			if temporary {
-				spec.outputTier = 0
-			}
+			spec.outputTier = 0 // an outage alone is never output-budget evidence
 			// Never switch on denial, exhausted quota, context overflow,
 			// local validation or refusal. No fallback if the observation
 			// won't fit; retry the same route within the same hard bound.
-			if temporary || round > 0 {
-				spec, _ = spec.planV2Alternate()
-			}
-			if badReply {
-				replyCorrection = true
-				spec = planV2ReplyCorrection(spec, run)
-			}
+			spec, _ = spec.planV2Alternate()
 			continue
 		}
 		if err != nil {
@@ -230,10 +247,17 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			}
 		}
 		if !slices.Contains(in.Capabilities, a.Type) {
+			markDecision("capability_rejected")
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
 		}
 		code := c.checkPlanV2Action(in, run, a)
-		if (code == "UNKNOWN_TARGET_REF" || code == "NOT_CLICKABLE" || code == "INVALID_SCROLL") && canRetry && !refCorrected {
+		badRef := code == "UNKNOWN_TARGET_REF" || code == "NOT_CLICKABLE" || code == "INVALID_SCROLL"
+		if badRef {
+			markDecision("invalid_target")
+		} else if code != "" {
+			markDecision("action_rejected")
+		}
+		if badRef && canRetry && !refCorrected {
 			if retry, ok := planV2RefCorrection(spec, run); ok && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
 				refCorrection, refCorrected = true, true
 				spec = retry
@@ -254,6 +278,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if code != "" {
 			return empty, planV2Error{422, code}
 		}
+		markDecision("validated_proposal")
 		var admission string
 		a.summary, admission = classifyPlanV2Summary(a.summary, a.Text, spec.Messages)
 		for _, option := range a.alternates {
@@ -309,6 +334,9 @@ func decodePlanV2Reply(response modelResponse) (planV2Action, error) {
 	}
 	action, err := parsePlanV2Action(raw)
 	if err != nil {
+		if emptyDecisionObject(raw) {
+			return planV2Action{}, errNoPlanDecision
+		}
 		return planV2Action{}, errPlanReply
 	}
 	return action, nil

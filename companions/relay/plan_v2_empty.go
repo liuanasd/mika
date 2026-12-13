@@ -4,8 +4,42 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"strings"
 )
+
+var errNoPlanDecision = fmt.Errorf("response did not specify an action: %w", errPlanReply)
+
+// Optional prose alone is not a decision. Distinguish this from an
+// unknown/duplicate action or a malformed envelope; never execute any of them.
+func emptyDecisionObject(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "```json\n") && strings.HasSuffix(raw, "```") {
+		raw = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(raw, "```json\n"), "```"))
+	}
+	if raw == "null" || raw == `""` {
+		return true
+	}
+	if !objectJSON([]byte(raw), 2048) {
+		return false
+	}
+	d := json.NewDecoder(strings.NewReader(raw))
+	err := readRunObject(d, func(key string) error {
+		switch key {
+		case "thought_summary":
+			var discard json.RawMessage
+			return d.Decode(&discard)
+		case "action_type":
+			var action string
+			if d.Decode(&action) == nil && strings.TrimSpace(action) == "" {
+				return nil
+			}
+		}
+		return errPlanReply
+	})
+	return err == nil && d.Decode(new(any)) == io.EOF
+}
 
 // The normal route remains at its original cap. A larger ceiling is an
 // operator opt-in per profile, not permission from a model or handset.
@@ -133,6 +167,18 @@ func (m *planV2Call) observePlanReply(wire []byte, res modelResponse) error {
 	return nil
 }
 
+// A gateway may report finish=stop while spending almost all its completion
+// on reasoning and leaving a visible, unusable stub. Only measured token
+// counts on a rejected response can justify additional recovery headroom.
+func reasoningCrowded(res modelResponse, cap int) bool {
+	n := res.Usage.Completion
+	if res.planReasoning == nil || n < 128 || n > cap {
+		return false
+	}
+	r := *res.planReasoning
+	return r <= n && r >= n-n/4 && n-r <= 64
+}
+
 // Recover only from the exact JSON view that was actually sent. Never
 // expand it from a stale screen, put a failed response into a new prompt,
 // or alter the native observation, ledger, references, or task facts.
@@ -146,7 +192,9 @@ func (s modelRequest) planV2EmptyRetry(run *planV2Run, res modelResponse, cause 
 	normal.emptyRetry = true
 	cap := s.planV2OutputLimit(p)
 	atLimit := errors.Is(cause, errEmptyLength) ||
-		(cap > 0 && res.Usage.Completion >= cap && res.Usage.Completion <= p.window)
+		(errors.Is(cause, errPlanReply) && len(res.Choices) == 1 && res.Choices[0].Finish == "length") ||
+		(cap > 0 && res.Usage.Completion >= cap && res.Usage.Completion <= p.window) ||
+		reasoningCrowded(res, cap)
 	if atLimit {
 		normal.outputTier = min(2, s.outputTier+1)
 	}
@@ -162,7 +210,15 @@ func (s modelRequest) planV2EmptyRetry(run *planV2Run, res modelResponse, cause 
 	// Try an explicitly supported lower effort once before changing route.
 	// Unverified routes retain the previous first-retry alternate behavior.
 	lowFirst := !s.emptyRetry && normal.planV2Effort(p) != "" && normal.planV2Effort(p) != s.planV2Effort(p)
-	return normal.planV2Compact(run, last, !lowFirst)
+	// Keep one compact same-route correction for an invalid but visible
+	// schema unless we have already corrected it. Each physical route
+	// applies its OWN effort/output policy, including the alternate.
+	schemaFirst := !s.emptyRetry && errors.Is(cause, errPlanReply)
+	retry := normal.planV2Compact(run, last, !(lowFirst || schemaFirst))
+	if errors.Is(cause, errPlanReply) && len(retry.Messages) == 2 && run.Offered != nil {
+		retry = planV2ReplyCorrection(retry, run)
+	}
+	return retry
 }
 
 func (s modelRequest) planV2RetryGrammar(run *planV2Run) string {
