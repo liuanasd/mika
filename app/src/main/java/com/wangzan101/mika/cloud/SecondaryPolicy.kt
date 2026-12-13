@@ -6,13 +6,30 @@ internal object SecondaryPolicy {
                   paused: Boolean, rooted: Boolean, uid: Int?, unlocked: Boolean): Boolean =
         enabled && sdk >= 34 && hasIsland && pairedOrShizuku && !paused && !rooted && uid == 2000 && unlocked
 
-    // The display producer still has a consumer while folded. This is a presentation budget,
-    // not a claim about panel refresh rate or that the virtualized app itself goes to sleep.
-    fun presentationMs(expanded: Boolean, recentAction: Boolean, constrained: Boolean): Long? = when {
-        !expanded -> null
-        constrained -> 200L
-        recentAction -> 34L
-        else -> 125L
+    // This is a budget for the local preview, not an assertion about panel speed.
+    fun previewHz(expanded: Boolean, recentAction: Boolean, constrained: Boolean): Int = when {
+        !expanded -> 0
+        constrained -> 5
+        recentAction -> 30
+        else -> 8
+    }
+
+    /** Driven exclusively by actual producer callbacks. Keep the original phase rather than
+     * rounding 33.33 ms up on each callback (34 ms can select only every third 60 Hz frame).
+     * Drop missed slots after a stall; never schedule a timer or a catch-up burst. */
+    class PreviewCadence {
+        private var current = 0
+        private var nextNs = 0L
+        fun reset() { current = 0; nextNs = 0L }
+        fun due(nowNs: Long, hz: Int): Boolean {
+            if (hz <= 0) { reset(); return false }
+            val periodNs = 1_000_000_000L / hz
+            if (hz == current && nowNs < nextNs - 500_000L) return false
+            nextNs = if (current != hz || nowNs - nextNs >= periodNs / 2)
+                nowNs + periodNs else nextNs + periodNs
+            current = hz
+            return true
+        }
     }
 
     /** Serialized by the output's monitor. A content change invalidates a frame, but

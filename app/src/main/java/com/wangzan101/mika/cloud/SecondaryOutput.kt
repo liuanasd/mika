@@ -41,7 +41,31 @@ internal class SecondaryOutput(
     private var view: Surface? = null
     private var opened = 0L
     @Volatile private var lastInput = 0L
-    private var nextAt = 0L
+    private val cadence = SecondaryPolicy.PreviewCadence()
+    private var requestedHz = 0
+    private var mapped = 0L
+    private var foldedAt = SystemClock.elapsedRealtime()
+    private var foldedMapped = 0L
+    private var foldedPosts = 0L
+
+    /** Called under the monitor only for the presentation Surface, never the input reader.
+     * A vote is not a throttle. Unsupported displays still use the event-driven budget. */
+    private fun vote(target: Surface, hz: Int) {
+        if (requestedHz == hz) return
+        requestedHz = hz
+        if (android.os.Build.VERSION.SDK_INT >= 31 && target.isValid) runCatching {
+            target.setFrameRate(hz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+        }
+    }
+
+    private fun noteFoldedInterval() {
+        if (view == null && com.wangzan101.mika.DevPrivacyFence.enabled) {
+            android.util.Log.i("MikaSideDisplay", "folded_maps=" + (mapped - foldedMapped) +
+                " folded_posts=" + (posted - foldedPosts) + " duration_ms=" +
+                (SystemClock.elapsedRealtime() - foldedAt))
+        }
+    }
 
     init { reader.setOnImageAvailableListener(::receive, handler) }
 
@@ -49,8 +73,11 @@ internal class SecondaryOutput(
      * Old surfaces, reader references and frames cannot move between preview sessions. */
     @Synchronized fun attach(target: Surface, install: (Surface) -> Boolean) {
         if (closed || stopped || !target.isValid) return
+        noteFoldedInterval()
+        view?.let { vote(it, 0) }
         clear()
         posted = 0
+        mapped = 0
         sinceMs = SystemClock.elapsedRealtime()
         view = target
         val ticket = preview.begin()
@@ -68,7 +95,7 @@ internal class SecondaryOutput(
             val old = reader
             reader = candidate
             old.close()
-            nextAt = 0L
+            cadence.reset()
             synchronized(this) {
                 if (!stopped && !closed) {
                     reader.setOnImageAvailableListener(::receive, handler)
@@ -80,12 +107,17 @@ internal class SecondaryOutput(
 
     @Synchronized fun detach(target: Surface? = null) {
         if (target != null && view !== target) return
+        val current = view ?: return
         preview.detach()
-        if (view != null && com.wangzan101.mika.DevPrivacyFence.enabled)
-            android.util.Log.i("MikaSideDisplay", "preview_detached posts=$posted duration_ms=" +
+        vote(current, 0)
+        if (com.wangzan101.mika.DevPrivacyFence.enabled)
+            android.util.Log.i("MikaSideDisplay", "preview_detached maps=$mapped posts=$posted duration_ms=" +
                 (SystemClock.elapsedRealtime() - sinceMs))
         clear()
         view = null
+        foldedAt = SystemClock.elapsedRealtime()
+        foldedMapped = mapped
+        foldedPosts = posted
     }
 
     @Synchronized fun clear() {
@@ -101,6 +133,7 @@ internal class SecondaryOutput(
 
     @Synchronized fun stop() {
         if (stopped) return
+        noteFoldedInterval()
         stopped = true
         detach()
         // Do not acquire further buffers while a protected task is handed back to the owner.
@@ -117,15 +150,17 @@ internal class SecondaryOutput(
             }
             latest?.use { image ->
                 val ticket = synchronized(this) { preview.frame } ?: return
-                val now = SystemClock.elapsedRealtime()
-                if (now < nextAt) return
-                nextAt = now + (SecondaryPolicy.presentationMs(true, now-lastInput <= 850, constrained()) ?: return)
+                val input = lastInput
+                val active = input > 0 && SystemClock.elapsedRealtime() - input in 0L..850L
+                val hz = SecondaryPolicy.previewHz(true, active, constrained())
+                if (!cadence.due(SystemClock.elapsedRealtimeNanos(), hz)) return
                 val before = verify()
                 val frame = synchronized(this) {
                     // Verification can block on Binder. Recheck the lease before touching
                     // the hardware buffer, even when the old tree was safe.
                     if (preview.frame !== ticket || view?.isValid != true) return
                     if (before?.admissible() != true || image.timestamp < opened) { clear(); return }
+                    mapped++
                     image.hardwareBuffer?.use { Bitmap.wrapHardwareBuffer(it, null) } ?: return
                 }
                 try {
@@ -137,6 +172,7 @@ internal class SecondaryOutput(
                             clear()
                             return
                         }
+                        vote(s, hz)
                         val canvas = s.lockHardwareCanvas()
                         try {
                             canvas.drawColor(Color.BLACK)

@@ -24,10 +24,34 @@ class SecondaryPolicyTest {
 
     @Test fun closedIsNotThrottledRendering() {
         for (power in listOf(true, false)) for (action in listOf(true, false))
-            assertNull(SecondaryPolicy.presentationMs(false, action, power))
-        assertTrue(SecondaryPolicy.presentationMs(true, true, false)!! in 34L..41L)
-        assertTrue(SecondaryPolicy.presentationMs(true, false, false)!! in 100L..200L)
-        assertTrue(SecondaryPolicy.presentationMs(true, true, true)!! >= 100L)
+            assertEquals(0, SecondaryPolicy.previewHz(false, action, power))
+        assertEquals(30, SecondaryPolicy.previewHz(true, true, false))
+        assertEquals(8, SecondaryPolicy.previewHz(true, false, false))
+        assertEquals(5, SecondaryPolicy.previewHz(true, true, true))
+    }
+
+    @Test fun producerCadenceDoesNotRoundThirtyFpsDownToTwentyOrGenerateFrames() {
+        for (producer in listOf(60, 90, 120, 144)) {
+            for (rate in listOf(30, 8, 5, 0)) {
+                val cadence = SecondaryPolicy.PreviewCadence()
+                val accepted = (0 until producer * 10).count { i ->
+                    cadence.due(i * 1_000_000_000L / producer, rate)
+                }
+                assertEquals("producer=$producer preview=$rate", rate * 10, accepted)
+            }
+        }
+    }
+
+    @Test fun stallsSkipMissedSlotsAndClosingCancelsTheCadence() {
+        val cadence = SecondaryPolicy.PreviewCadence()
+        assertTrue(cadence.due(0, 30))
+        assertTrue(cadence.due(1_000_000_000L, 30))
+        assertFalse(cadence.due(1_001_000_000L, 30))
+        assertTrue(cadence.due(1_005_000_000L, 5))
+        assertFalse(cadence.due(1_060_000_000L, 5))
+        assertFalse(cadence.due(2_000_000_000L, 0))
+        assertTrue(cadence.due(2_000_000_001L, 30))
+        assertFalse(cadence.due(2_000_000_002L, 30))
     }
 
     @Test fun delayedSurfaceInstallCannotReopenAFoldedOrReplacedPreview() {

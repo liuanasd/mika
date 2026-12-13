@@ -1,5 +1,6 @@
 package com.wangzan101.mika.capsule
 
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.animation.animateContentSize
@@ -19,12 +20,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.inset
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.wangzan101.mika.cloud.SecondarySession
+import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlin.math.abs
 
 @Composable
@@ -38,45 +41,78 @@ internal fun SecondaryIndicator(motion: State<Float>?) {
     }
 }
 
+/** A fold revokes the binding in the input callback itself, rather than waiting
+ * for the end of a size animation or a delayed SurfaceDestroyed callback. */
+private class PreviewBinding : SurfaceHolder.Callback {
+    private var active = true
+    private var bound: Surface? = null
+    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (!active) return
+        val next = holder.surface
+        if (width <= 0 || height <= 0 || !next.isValid) {
+            detach()
+            return
+        }
+        if (bound !== next) detach()
+        bound = next
+        SecondarySession.bindPreview(next)
+    }
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (bound === holder.surface) detach()
+    }
+    fun close() {
+        active = false
+        detach()
+    }
+    private fun detach() {
+        bound?.let { SecondarySession.unbindPreview(it) }
+        bound = null
+    }
+}
+
 /** Never attach a view by default. Leaving the expanded island removes the secure surface. */
 @Composable
 internal fun SecondaryPreviewPanel(motion: State<Float>?) {
     val active by SecondarySession.active.collectAsState()
     if (!active) return
-    var open by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().animateContentSize(spring(.86f, 450f))) {
-        if (open) {
+    var binding by remember { mutableStateOf<PreviewBinding?>(null) }
+    val preview = binding
+    val reduced = MikaTheme.reduceMotion
+    val container = Modifier.fillMaxWidth()
+    Column(if (reduced) container else container.animateContentSize(spring(.91f, 780f))) {
+        if (preview != null) {
+            DisposableEffect(preview) { onDispose { preview.close() } }
             val shape = RoundedCornerShape(14.dp)
             Box(Modifier.fillMaxWidth().height(180.dp).clip(shape).drawWithContent {
                 drawContent()
-                val x = (motion?.value ?: .5f) * size.width
+                val x = (if (reduced) .5f else motion?.value ?: .5f) * size.width
                 val line = Brush.linearGradient(listOf(IslandInk.cyan.copy(.38f), Color.White.copy(.76f),
                     IslandInk.cyan.copy(.38f)), Offset(x - size.width, 0f), Offset(x + size.width, size.height))
-                drawRoundRect(line, cornerRadius = CornerRadius(14.dp.toPx()), style = Stroke(1.25.dp.toPx()))
+                val stroke = 1.25.dp.toPx()
+                inset(stroke / 2) {
+                    val radius = 14.dp.toPx() - stroke / 2
+                    drawRoundRect(line, cornerRadius = CornerRadius(radius), style = Stroke(stroke))
+                }
             }) {
                 AndroidView(factory = { ctx ->
                     SurfaceView(ctx).apply {
                         setSecure(true)
                         isFocusable = false
                         isClickable = false
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) = Unit
-                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                                if (width > 0 && height > 0) SecondarySession.bindPreview(holder.surface)
-                            }
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                SecondarySession.unbindPreview(holder.surface)
-                            }
-                        })
+                        holder.addCallback(preview)
                     }
                 }, modifier = Modifier.fillMaxSize())
             }
         }
         Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (open) "仅显示已核验页面" else "副屏运行中", Modifier.weight(1f),
+            Text(if (preview != null) "仅显示已核验页面" else "副屏运行中", Modifier.weight(1f),
                 color = IslandInk.faint, fontSize = 12.sp)
-            Text(if (open) "收起" else "实时看副屏",
-                Modifier.clickable { open = !open }.padding(horizontal = 9.dp, vertical = 9.dp),
+            Text(if (preview != null) "收起" else "实时看副屏",
+                Modifier.clickable {
+                    if (preview == null) binding = PreviewBinding()
+                    else { preview.close(); binding = null }
+                }.padding(horizontal = 9.dp, vertical = 9.dp),
                 color = IslandInk.cyan, fontSize = 13.sp)
             Text("切主屏", Modifier.clickable { SecondarySession.requestPrimary() }
                 .padding(horizontal = 9.dp, vertical = 9.dp), color = IslandInk.white, fontSize = 13.sp)
