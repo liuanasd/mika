@@ -73,15 +73,36 @@ internal data class PlanControl(
     }
 }
 
+/** Internal Dev diagnostics only. Never serialize these local admission decisions. */
+internal enum class VisualGate {
+    ELIGIBLE, DASHBOARD, OBSCURED, API_LEVEL, TREE_INCOMPLETE, EMPTY_NATIVE,
+    PRIVATE_APP, SHARE_DENIED, PASSWORD, EDITABLE, BLOCKED_ROW, CHECKABLE,
+    INPUT_TYPE, PROTECTED_NODE, PRIVATE_TITLE,
+}
+
 internal class PlanFrame(
     val pkg: String, val version: String, val stamp: String, val window: Int, val generation: Long,
     val items: List<PlanControl>, val id: String = newPlanId(),
     val foreground: PlanApp? = null, val nodeCount: Int = 0,
-    val visualEligible: Boolean = false,
+    val visualGate: VisualGate = VisualGate.DASHBOARD,
     val region: Rect? = null,
     val nativeSource: PlanFrame? = null,
 ) {
+    val visualEligible: Boolean get() = visualGate == VisualGate.ELIGIBLE
+    val nativeReady: Boolean get() = items.size > 2 && items.any { it.clickable || it.scrollable }
     val obscured: Boolean get() = stamp.startsWith("obscured:")
+
+    // A wait is not evidence of useful progress. Do not let an incidental clock,
+    // animation or layout-only change starve the OCR trigger. This comparison
+    // never replaces same(), a visual rebind or the final pre-dispatch lease.
+    fun sameObservationSurface(prior: PlanFrame): Boolean {
+        if (!visualEligible || !prior.visualEligible || pkg != prior.pkg ||
+            window != prior.window || version != prior.version || foreground != prior.foreground) return false
+        val before = prior.nativeSource ?: prior
+        val after = nativeSource ?: this
+        return after.stamp == before.stamp || after.items == before.items
+    }
+
     val caps = buildList {
         add("open_app")
         if (items.isNotEmpty()) {
@@ -236,7 +257,7 @@ internal class V2PlanScreen(
         return win
     }
 
-    /** Reject secure controls and web surfaces before inspecting labels. Never use screenshots, OCR, SMS or IME text. */
+    /** Native traversal never uses screenshots/OCR, embedded surfaces, SMS or IME text. */
     private fun rows(root: AccessibilityNodeInfo, pkg: String, wid: Int): List<Row> {
         val result = ArrayList<Row>()
         fun visit(node: AccessibilityNodeInfo, path: String, parent: Row?) {
@@ -270,6 +291,27 @@ internal class V2PlanScreen(
     private fun remember(source: PlanApp?, entry: String? = null) {
         handoff = source?.let { Handoff(it, entry, SystemClock.elapsedRealtime() + 7_500L) }
     }
+    private fun visualGate(pkg: String, complete: Boolean, entries: List<Row>): VisualGate {
+        if (Build.VERSION.SDK_INT < 30) return VisualGate.API_LEVEL
+        if (!complete) return VisualGate.TREE_INCOMPLETE
+        if (entries.isEmpty()) return VisualGate.EMPTY_NATIVE
+        if (com.wangzan101.mika.DevPrivacyFence.privateApp(pkg)) return VisualGate.PRIVATE_APP
+        if (!app.appAccess.current().canShare(pkg)) return VisualGate.SHARE_DENIED
+        for (row in entries) {
+            val n = row.node
+            when {
+                n.isPassword -> return VisualGate.PASSWORD
+                n.isEditable -> return VisualGate.EDITABLE
+                row.directlyBlocked -> return VisualGate.BLOCKED_ROW
+                n.isCheckable -> return VisualGate.CHECKABLE
+                n.inputType != InputType.TYPE_NULL -> return VisualGate.INPUT_TYPE
+                com.wangzan101.mika.DevPrivacyFence.protectedNode(n) -> return VisualGate.PROTECTED_NODE
+                PlanPrivacy.protected(n.paneTitle?.take(321)?.toString().orEmpty()) -> return VisualGate.PRIVATE_TITLE
+            }
+        }
+        return VisualGate.ELIGIBLE
+    }
+
     private fun inspect(launched: String? = null): Live {
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
@@ -298,7 +340,7 @@ internal class V2PlanScreen(
             // its identity or treat it as evidence; only re-open an existing task entry.
             val local = "obscured:" + planHash(pkg.toByteArray())
             return Live(PlanFrame(app.packageName, BuildConfig.VERSION_CODE.toString(), local, win.id,
-                generation, emptyList()), emptyMap())
+                generation, emptyList(), visualGate = VisualGate.OBSCURED), emptyMap())
         }
         if (direct != null) planRequire(PlanApplications.bind(app, pkg, direct.label) == direct,
             "APP_CHANGED", "目标应用的签名或版本已变化。")
@@ -391,15 +433,8 @@ internal class V2PlanScreen(
         // An eligible native app alone never proves that its pixels are public.
         // V33Visual independently checks window provenance, private surfaces, secure
         // capture failures, masks and text. Unknown/opaque surfaces stay out.
-        val visualEligible = Build.VERSION.SDK_INT >= 30 && complete && entries.isNotEmpty() &&
-            !com.wangzan101.mika.DevPrivacyFence.privateApp(pkg) && app.appAccess.current().canShare(pkg) &&
-            entries.none { row ->
-                val n = row.node
-                n.isEditable || n.isPassword || row.directlyBlocked || n.isCheckable || n.inputType != InputType.TYPE_NULL ||
-                    com.wangzan101.mika.DevPrivacyFence.protectedNode(n) ||
-                    PlanPrivacy.protected(n.paneTitle?.take(321)?.toString().orEmpty())
-            }
-        planRequire(meaningful || visualEligible, "NO_SAFE_SURFACE", "当前窗口暂无可核验的公开内容。")
+        val gate = visualGate(pkg, complete, entries)
+        planRequire(meaningful || gate == VisualGate.ELIGIBLE, "NO_SAFE_SURFACE", "当前窗口暂无可核验的公开内容。")
         val live = linkedMapOf<String, AccessibilityNodeInfo>()
         val taps = linkedMapOf<String, Row>()
         val items = ArrayList<PlanControl>()
@@ -523,7 +558,7 @@ internal class V2PlanScreen(
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         return Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
-            foreground = child, nodeCount = entries.size, visualEligible = visualEligible), live, taps,
+            foreground = child, nodeCount = entries.size, visualGate = gate), live, taps,
             entries.filter { it.directlyBlocked }.map { Rect().also(it.node::getBoundsInScreen) })
     }
 
@@ -546,7 +581,7 @@ internal class V2PlanScreen(
     ): V33Observation {
         val expected = frame.nativeSource ?: frame
         if (!expected.visualEligible || expected.obscured || expected.pkg == app.packageName ||
-            !force && expected.items.size > 2 && expected.items.any { it.clickable || it.scrollable }) {
+            !force && expected.nativeReady) {
             planRequire(!rebind, "STALE_FRAME", "屏幕内容已失效。")
             return V33Observation(expected)
         }
@@ -582,6 +617,7 @@ internal class V2PlanScreen(
                     retained = true
                     return V33Observation(projected, visual)
                 }
+                captureAudit("PROJECTION_REJECTED")
             }
             if (rebind) throw PlanHalt("STALE_FRAME", "无法再次确认原来的屏幕目标。")
             if (native.items.isEmpty()) throw PlanHalt("NO_SAFE_SURFACE", "没有可核验的屏幕内容，请接管后继续。", "HELD")

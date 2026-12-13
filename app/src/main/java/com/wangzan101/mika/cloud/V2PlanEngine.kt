@@ -170,7 +170,8 @@ internal class V2PlanEngine(
         if (!app.packageName.endsWith(".dev")) return
         val code = when (status) {
             "PROTECTED_SCREEN", "SECURE_WINDOW", "STOP_PRIVATE_SURFACE", "WINDOW_CHANGED",
-            "CAPTURE_UNCERTAIN", "CAPTURE_UNAVAILABLE", "OCR_EMPTY", "OCR_UNAVAILABLE", "OK" -> status
+            "CAPTURE_UNCERTAIN", "CAPTURE_UNAVAILABLE", "OCR_EMPTY", "OCR_UNAVAILABLE", "OK",
+            "PROJECTION_REJECTED" -> status
             else -> "UNAVAILABLE"
         }
         Log.i("MikaPerception", "task_id=$taskId step=$step capture_status=$code")
@@ -317,6 +318,20 @@ internal class V2PlanEngine(
      * lost response still goes through the checkpoint protocol, never replay. */
     private suspend fun plan(live: CloudApi, source: PlanFrame, index: Int): Pair<PlanFrame, JsonObject> {
         val force = noChange == "NO_EFFECT" || waitingOnPage >= 2 || source.region != null
+        if (app.packageName.endsWith(".dev")) {
+            val native = source.nativeSource ?: source
+            val trigger = when {
+                proof.isNotEmpty() -> "PROOF"
+                !native.visualEligible -> "L1_GATE"
+                source.region != null -> "REFRESH"
+                noChange == "NO_EFFECT" -> "NO_EFFECT"
+                waitingOnPage >= 2 -> "STAGNANT"
+                native.nativeReady -> "L1_READY"
+                else -> "SPARSE"
+            }
+            Log.i("MikaPerception", "task_id=$taskId step=$index route=$trigger gate=${native.visualGate.name}" +
+                " controls=" + native.items.size + " waits=" + waitingOnPage)
+        }
         val observation = if (proof.isNotEmpty()) V33Observation(source)
             else screen.observe(source, force, visionAvailable)
         observation.use {
@@ -600,7 +615,7 @@ internal class V2PlanEngine(
                         stage = "GUARD"
                         frame = apply(live, observed, action, deadline)
                         waitingOnPage = if (action.type in setOf("wait", "observe") &&
-                            frame.stamp == observed.stamp && frame.pkg == observed.pkg) waitingOnPage + 1 else 0
+                            frame.sameObservationSurface(observed)) minOf(2, waitingOnPage + 1) else 0
                         pendingReceipt = PlanReceipt(action.id, when {
                             proof.isNotBlank() -> "VERIFIED"
                             noChange.isNotEmpty() -> "NO_CHANGE"

@@ -68,6 +68,6 @@ internal object V33PlanProjection {
             ScreenSnapshot("visual", native.pkg, proof, crop.right, crop.bottom)),
             "STOP_PRIVATE_SURFACE", "当前页面无法安全识别，请亲自处理。")
         return PlanFrame(native.pkg, native.version, native.stamp, native.window, native.generation,
-            controls, newPlanId(), native.foreground, native.nodeCount, true, Rect(crop), native)
+            controls, newPlanId(), native.foreground, native.nodeCount, native.visualGate, Rect(crop), native)
     }
 }
