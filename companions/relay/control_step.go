@@ -116,7 +116,9 @@ type stepInput struct {
 
 type modelRequest struct {
 	planStep            int
-	compact, outputTier uint8            // server-only, not a client or provider override
+	compact, outputTier uint8 // server-only, not a client or provider override
+	emptyRetry          bool
+	webContextBytes     int
 	routes              *planV2Routes    // immutable V2 snapshot, pinned for this decision and all its retries
 	planV2              bool             // server-only; native v2 accepts a single structured proposal
 	entryUsage          *generalEntryUse // server metadata, never sent to phone or model

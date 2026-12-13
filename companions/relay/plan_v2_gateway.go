@@ -28,7 +28,8 @@ var (
 type planV2Capabilities struct {
 	name             string
 	window, output   int
-	emptyRetryOutput int // optional per-route ceiling; zero keeps ordinary output
+	emptyRetryOutput int    // optional per-route ceiling; zero keeps ordinary output
+	emptyRetryEffort string // explicitly checked route support; empty preserves legacy policy
 	jsonObject       bool
 	completionOnly   bool
 	reasoning        bool
@@ -135,11 +136,7 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 	if p.jsonObject {
 		payload.Format = map[string]string{"type": "json_object"}
 	}
-	if p.reasoning {
-		// Explicit operator opt-in for compatible routes; never request or
-		// relay reasoning text. Public progress is generated independently.
-		payload.Reasoning = "low"
-	}
+	payload.Reasoning = spec.planV2Effort(p)
 	return json.Marshal(payload)
 }
 

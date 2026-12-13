@@ -140,6 +140,12 @@ func decodePlanV2Profile(d *json.Decoder, p *planV2Capabilities) error {
 	err := readRunObject(d, func(key string) error {
 		// This field is optional, but never inherited or implicitly enabled.
 		// Reading a positive integer also rejects null and non-integers.
+		if key == "empty_retry_reasoning_effort" {
+			if d.Decode(&p.emptyRetryEffort) != nil || (p.emptyRetryEffort != "low" && p.emptyRetryEffort != "minimal") {
+				return errPlanCapability
+			}
+			return nil
+		}
 		if key == "empty_retry_output_tokens" {
 			if d.Decode(&p.emptyRetryOutput) != nil || p.emptyRetryOutput < 128 || p.emptyRetryOutput > 2048 {
 				return errPlanCapability
