@@ -207,10 +207,10 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
 
     private fun attachedInsets(): WindowInsets? = windows.asReversed().firstNotNullOfOrNull { it.rootInsets() }
 
-    fun topCutout(): Rect? = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+    fun topCutout(safeTop: Int): Rect? = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         runCatching { wm().currentWindowMetrics.windowInsets }.getOrNull() ?: attachedInsets()
     } else attachedInsets())?.displayCutout?.boundingRects?.singleOrNull {
-        it.top <= 0 && it.bottom > 0
+        it.top < safeTop && it.bottom > 0
     }
 
     @Suppress("DEPRECATION")

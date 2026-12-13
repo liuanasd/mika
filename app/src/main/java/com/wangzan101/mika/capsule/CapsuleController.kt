@@ -218,7 +218,7 @@ class CapsuleController(
         val area = service.overlays().area()
         val density = service.resources.displayMetrics.density.coerceAtLeast(1f)
         val center = (area.width + area.insetLeft - area.insetRight) / 2
-        val cutout = service.overlays().topCutout()?.takeIf { it.top < area.insetTop }
+        val cutout = service.overlays().topCutout(area.insetTop)
         // Keep the two header lanes clear of a center camera. A wide, unknown or off-center
         // notch gets the entire safe top inset instead; avoid the side cutout in landscape.
         val available = ((area.width - area.insetLeft - area.insetRight) / density - 12).coerceAtLeast(1f)
