@@ -103,7 +103,6 @@ jobs:
       # The public Caddy route is pinned to a fixed filename, so we overwrite that file in
       # place and refresh latest.json; no Caddy/443/Funnel change. Also refresh the relay OTA dir.
       - name: Publish to VPS OTA
-        if: ${{ secrets.MIKA_VPS_PASS != '' }}
         env:
           VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
           VPS_USER: ${{ secrets.MIKA_VPS_USER }}
