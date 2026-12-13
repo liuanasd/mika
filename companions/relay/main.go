@@ -100,6 +100,9 @@ func main() {
 			*planGateway = filepath.Join(filepath.Dir(*modelKey), "plan-v2-gateway.json")
 		}
 		client.gateway = newPlanV2Gateway(*planGateway)
+		if path, e := filepath.Abs(filepath.Join(filepath.Dir(*modelKey), "plan-v2-web.json")); e == nil {
+			client.web = &planV2WebSource{path: path}
+		}
 		g.control = newControlPlane(control, owner, base, *ota, client)
 		// Only the consent-bound SQLite outbox lives in the online service.
 		// No trainer, queue poller, model review or promotion runs in Relay.

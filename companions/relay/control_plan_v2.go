@@ -121,6 +121,9 @@ type planV2Output struct {
 // This is also the learning boundary. No prompts, free text, model prose,
 // widget labels, input values, account, frame contents or app inventory.
 type planV2Trace struct {
+	Web        []planV2WebEvidence `json:",omitempty"`
+	webOffered bool                // request-local; never restore tool availability from disk
+
 	StepLimit                                                   int               `json:",omitempty"`
 	PageMAC                                                     string            `json:",omitempty"`
 	Unchanged                                                   bool              `json:",omitempty"`

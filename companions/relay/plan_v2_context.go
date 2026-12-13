@@ -21,6 +21,9 @@ For any target_ref, FIRST choose a control on this CURRENT screen by meaning. CO
 func planV2Grammar(in *planV2Input, t planV2Trace) string {
 	var out strings.Builder
 	out.WriteString(planV2Instruction)
+	if t.webOffered {
+		out.WriteString(planV2WebGrammar)
+	}
 	var tap, edit, scroll, proof, launch bool
 	for _, n := range in.Controls {
 		tap = tap || n.Clickable
@@ -92,6 +95,7 @@ type planV2ContextControl struct {
 }
 
 type planV2ContextData struct {
+	Web          []string               `json:"public_web_facts,omitempty"`
 	ValidRefs    map[string][]string    `json:"valid_target_refs,omitempty"`
 	Notice       string                 `json:"navigation_feedback,omitempty"`
 	Goal         string                 `json:"goal"`
@@ -110,6 +114,7 @@ type planV2ContextData struct {
 func planV2ProjectContext(in *planV2Input, t planV2Trace, hint string) planV2ContextData {
 	_, forbidden := explicitGeneralDenials(normalizeAlias(in.Goal))
 	data := planV2ContextData{
+		Web:  t.planV2WebMemory(),
 		Goal: in.Goal, Restrictions: forbidden, Package: in.Package, Step: in.Step,
 		Left: t.stepLimit() - in.Step + 1, Capabilities: in.Capabilities,
 		Apps: make([]planV2ContextApp, 0, len(in.Apps)), Controls: make([]planV2ContextControl, 0, len(in.Controls)),
@@ -276,6 +281,10 @@ func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) err
 		return planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
 	}
 	view := planV2View(in, 80)
+	// In a durable session this is the merged wish, including revisions.
+	if run.Trace.webOffered && planV2NoWeb.MatchString(view.Goal) {
+		run.Trace.webOffered = false
+	}
 	system := stringMessage("system", planV2Grammar(&view, run.Trace))
 	data := planV2ProjectContext(&view, run.Trace, run.Hint)
 	for {
@@ -293,6 +302,11 @@ func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) err
 		// and frame permit. A cap is not a measurement of tokens consumed.
 		target := min(output, 1024)
 		switch {
+		case remaining < target && run.Trace.webOffered:
+			run.Trace.webOffered = false
+			system = stringMessage("system", planV2Grammar(&view, run.Trace))
+		case remaining < target && len(data.Web) > 0:
+			data.Web = data.Web[1:]
 		case remaining < target && data.Advice != "":
 			data.Advice = ""
 		case remaining < target && len(data.Recent) > 1:

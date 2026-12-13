@@ -25,6 +25,7 @@ type stepUpstream struct {
 	key             string
 	client          *http.Client
 	gateway         *planV2Gateway
+	web             *planV2WebSource
 	cooldownMu      sync.Mutex
 	retryAfter      time.Time
 	nextPlanRequest time.Time

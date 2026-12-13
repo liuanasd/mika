@@ -1,0 +1,219 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"html"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	planV2HelpHost     = "support.google.com"
+	planV2HelpOrigin   = "https://" + planV2HelpHost
+	planV2HelpMaxBytes = 3 << 20 // decoded, streamed through a 32 KiB reader
+)
+
+// IPv4 only. In addition to RFC1918, exclude special-purpose/reserved
+// blocks that IsGlobalUnicast alone accepts, including fake-IP DNS pools.
+var planV2NonPublic = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+func planV2HelpDial(ctx context.Context, address string) (net.Conn, error) {
+	if address != planV2HelpHost+":443" {
+		return nil, errInvalidRunJSON
+	}
+	hosts, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", planV2HelpHost)
+	if err != nil || len(hosts) == 0 {
+		return nil, errInvalidRunJSON
+	}
+	for _, h := range hosts {
+		h = h.Unmap()
+		if !h.Is4() || !h.IsGlobalUnicast() || h.IsPrivate() || h.IsLoopback() || h.IsLinkLocalUnicast() {
+			return nil, errInvalidRunJSON
+		}
+		for _, reserved := range planV2NonPublic {
+			if reserved.Contains(h) {
+				return nil, errInvalidRunJSON
+			}
+		}
+	}
+	// Pin a checked address: no second DNS lookup. HTTPS still verifies
+	// the original hostname. No environment proxy, cookies or model key.
+	return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(hosts[0].Unmap().String(), "443"))
+}
+
+var planV2HelpArticle = regexp.MustCompile(`^/(android|accessibility/android|files)/answer/[1-9][0-9]{3,11}$`)
+
+func (d planV2HelpTopic) article(path string) bool {
+	section, _, _ := strings.Cut(d.section, "/topic/")
+	section = strings.TrimSuffix(section, "/")
+	return strings.HasPrefix(path, "/"+section+"/answer/") && planV2HelpArticle.MatchString(path)
+}
+
+func (d planV2HelpTopic) accepts(u *url.URL, index bool) bool {
+	if u == nil || u.Scheme != "https" || u.Host != planV2HelpHost || u.User != nil || u.Opaque != "" ||
+		u.RawQuery != "hl=en" || u.Fragment != "" || u.RawPath != "" {
+		return false
+	}
+	if index {
+		return u.Path == "/"+d.section
+	}
+	return d.article(u.Path)
+}
+
+func (s *planV2WebSource) document(ctx context.Context, fence *stepKnowledgeFence, address string, def planV2HelpTopic, index bool) (planV2HelpDocument, time.Duration) {
+	var empty planV2HelpDocument
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil || !def.accepts(req.URL, index) || !s.enabled() || !fence.beforeNetwork(ctx) {
+		return empty, 0
+	}
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("User-Agent", "Mika-Android-Help/1.0")
+	client := &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 32 << 10,
+			ResponseHeaderTimeout:  3 * time.Second,
+			TLSHandshakeTimeout:    2 * time.Second,
+			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+				return planV2HelpDial(ctx, addr)
+			},
+		},
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			// No new destination, even if the publisher asks for consent
+			// or a different article. Re-check policy before every dial.
+			if len(via) > 1 || !def.accepts(next.URL, index) || next.URL.Path != req.URL.Path ||
+				!s.enabled() || !fence.beforeNetwork(ctx) {
+				return http.ErrUseLastResponse
+			}
+			next.Header.Del("Referer")
+			return nil
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return empty, 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 429 || resp.StatusCode == 503 {
+		delay := time.Minute
+		h := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		if at, err := http.ParseTime(h); err == nil {
+			delay = max(delay, time.Until(at))
+		} else if sec, err := strconv.ParseUint(h, 10, 32); err == nil {
+			delay = max(delay, time.Duration(sec)*time.Second)
+		}
+		return empty, delay
+	}
+	mimeType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || resp.StatusCode != 200 || mimeType != "text/html" || resp.ContentLength > planV2HelpMaxBytes {
+		return empty, 0
+	}
+	return planV2ReadHelp(resp.Body, def, index), 0
+}
+
+type planV2HelpDocument struct {
+	sha, path string
+	labels    []string
+}
+
+// Only re-render symbols from this closed vocabulary. Never pass HTML,
+// arbitrary page text, action suggestions, URLs or markup to the planner.
+var planV2HelpLabels = func() map[string]string {
+	labels := strings.Split("Settings|System|System update|About phone|Android version|Display|Display & touch|Auto-rotate screen|Auto-rotate|Screen rotation|Dark theme|Dark mode|Schedule|Color inversion|Color correction|Display size and text|Font size|Display size|Accessibility|Magnification|One-handed mode|Touch & hold delay|Live Caption|Caption preferences|Accessibility shortcuts|Short|Medium|Long|Quick Settings|Edit|Volume|Sound|Sound & vibration|Vibration & haptics|Battery|Battery Saver|Battery usage|Adaptive Battery|Storage|SD card|Files|Free up space|Storage manager|Apps|See all apps|App info|App battery usage|Notifications|App notifications|Notification history|Do Not Disturb|Modes|Digital Wellbeing & parental controls|Dashboard|Screen time|Network & internet|Internet|Wi-Fi|Hotspot & tethering|Wi-Fi hotspot|Bluetooth|Connected devices|Connection preferences|Pair new device|Quick Share|Airplane mode|Permissions|Permission manager|Security & privacy|Privacy|Languages|App languages|Gestures|Navigation mode|System navigation|Gesture navigation|3-button navigation|Screenshot|Power|Volume down|Recent|Recents|Browse|Search|Sort by|Sort|Name|Date|File size|Size|Internal storage|Categories|Downloads|Images|Videos|Documents|More|More options|Move to|Copy to|New folder", "|")
+	out := make(map[string]string, len(labels))
+	for _, v := range labels {
+		out[strings.ToLower(v)] = v
+	}
+	return out
+}()
+
+var planV2HelpHref = regexp.MustCompile(`(?i)\shref=["'](?:https://support\.google\.com)?(/[a-z/]+/answer/[0-9]+)[?"'#]`)
+
+// Only simple anchors on the publisher's live index and emphasized public
+// labels inside the resulting article are supported. Unfamiliar markup is
+// a miss. A complete bounded body digest binds the evidence to its source.
+// Large embedded scripts/styles never become whole Go strings or a DOM.
+func planV2ReadHelp(body io.Reader, def planV2HelpTopic, index bool) planV2HelpDocument {
+	var out planV2HelpDocument
+	h := sha256.New()
+	limit := &io.LimitedReader{R: body, N: planV2HelpMaxBytes + 1}
+	scan := bufio.NewReaderSize(io.TeeReader(limit, h), 32<<10)
+	var link string
+	var inArticle, titleMatches, overflow bool
+	for {
+		part, err := scan.ReadSlice('>')
+		if err == io.EOF {
+			break
+		}
+		if err == bufio.ErrBufferFull {
+			overflow = true
+			link = ""
+			continue
+		}
+		if err != nil {
+			return planV2HelpDocument{}
+		}
+		n := bytes.LastIndexByte(part, '<')
+		if n < 0 || overflow || n > 1024 || len(part)-n > 2048 {
+			overflow = false
+			link = ""
+			continue
+		}
+		tag := part[n : len(part)-1]
+		if index {
+			if out.path != "" {
+				continue
+			}
+			if bytes.Equal(tag, []byte("</a")) && link != "" && strings.Contains(planV2HelpText(part[:n]), def.title) {
+				out.path = link
+			}
+			link = ""
+			if bytes.HasPrefix(tag, []byte("<a ")) {
+				if m := planV2HelpHref.FindSubmatch(tag); m != nil && def.article(string(m[1])) {
+					link = string(m[1])
+				}
+			}
+			continue
+		}
+		switch {
+		case bytes.HasPrefix(tag, []byte("<article ")) || bytes.Equal(tag, []byte("<article")):
+			inArticle = true
+		case bytes.Equal(tag, []byte("</article")):
+			inArticle = false
+		case inArticle && bytes.Equal(tag, []byte("</h1")):
+			titleMatches = strings.Contains(planV2HelpText(part[:n]), def.title)
+		case inArticle && titleMatches && len(out.labels) < 10 && (bytes.Equal(tag, []byte("</b")) || bytes.Equal(tag, []byte("</strong"))):
+			if label, ok := planV2HelpLabels[planV2HelpText(part[:n])]; ok && !slices.Contains(out.labels, label) {
+				out.labels = append(out.labels, label)
+			}
+		}
+	}
+	if limit.N <= 0 {
+		return planV2HelpDocument{}
+	}
+	out.sha = hex.EncodeToString(h.Sum(nil))
+	return out
+}
+
+func planV2HelpText(b []byte) string {
+	return strings.ToLower(strings.Join(strings.Fields(html.UnescapeString(string(b))), " "))
+}

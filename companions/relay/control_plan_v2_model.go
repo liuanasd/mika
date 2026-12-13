@@ -42,6 +42,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		return true
 	}}
 	routes := c.upstream.gateway.snapshot()
+	run.Trace.webOffered = len(run.Trace.Web) < planV2WebLimit && c.upstream.web.enabled()
 	spec := modelRequest{
 		routes: routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
 		knowledge: guard, planV2: true,
@@ -65,6 +66,13 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	meter := run.Trace.Metrics
 	var replyCorrection, refCorrection, refCorrected bool
 	for round := 0; ; round++ {
+		// A web lookup needs one subsequent planning call on the same frame.
+		if run.Trace.webOffered && (round+1 >= planV2MaxCalls || allowedAttempts+1 >= planV2MaxCalls) {
+			run.Trace.webOffered = false
+			if e := planV2BuildContext(&spec, in, run); e != nil {
+				return empty, e
+			}
+		}
 		callUntil := cutoff
 		// Slow models get the full remaining budget except for a small
 		// reserve for each available recovery slot (no old 15s timer).
@@ -102,6 +110,21 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				return empty, e
 			}
 			continue
+		}
+		if err == nil && canRetry && run.Trace.webOffered {
+			if topic, requested := planV2WebRequest(response); requested {
+				run.Trace.webOffered = false
+				// Separate read-only fence: do not charge help requests as model
+				// calls, or hold the SQLite transaction during external I/O.
+				fence := &stepKnowledgeFence{db: c.store.db, current: func(q context.Context, tx *sql.Tx) bool {
+					return c.currentPlanV2(q, tx, r, id, in, run)
+				}}
+				c.upstream.web.lookup(ctx, cutoff, fence, &run.Trace, in.Step, topic)
+				if e := planV2BuildContext(&spec, in, run); e != nil {
+					return empty, e
+				}
+				continue
+			}
 		}
 		var a planV2Action
 		if err == nil {
