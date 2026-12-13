@@ -18,6 +18,7 @@ import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cloud.V33DevPerception.Root
 import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
 import com.wangzan101.mika.cloud.V33SystemOverlap.Edge
+import com.wangzan101.mika.cloud.V33SystemOverlap.Strip
 import com.wangzan101.mika.cloud.V33SystemOverlap.Trust
 import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
 import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
@@ -48,7 +49,7 @@ internal object V33VisualWindow {
     class Refusal(val code:String, val detail:CaptureDetail?=null) : Exception(code)
     class PublicControl(val label:String,val rect:Rect)
     data class LayerProof(val id:Int, val appLayer:Int, val layer:Int, val bounds:Rect, val decision:Decision,
-                          val barBottom:Int?, val edge:Edge, val role:BarRole)
+                          val barBottom:Int?, val edge:Edge, val role:BarRole, val candidate:Strip?)
     class Bound(
         val service:ScreenAccessibility, val pkg:String, val version:Long, val id:Int,
         val display:Rect, val win:Rect, val area:Rect, val masks:List<Rect>,
@@ -124,6 +125,7 @@ internal object V33VisualWindow {
             !other.isInPictureInPictureMode && other.id>=0 && other.layer>=0 &&
             other.displayId==Display.DEFAULT_DISPLAY && other.childCount==0
         val touchRegion=Region().also(other::getRegionInScreen)
+        val rectangle=touchRegion.isRect && touchRegion.bounds==bounds
         val touch=when {
             touchRegion.isEmpty -> Touch.EMPTY
             touchRegion.op(clipped,Region.Op.INTERSECT) -> Touch.INTERSECTS
@@ -138,6 +140,7 @@ internal object V33VisualWindow {
         var role=BarRole.UNKNOWN
         var trustedStatus=false
         var trustedGesture=false
+        var candidate:Strip?=null
         var rootProof=false
         var rootFlag=Root.UNCHECKED
         var heightProof=false
@@ -193,6 +196,10 @@ internal object V33VisualWindow {
                             trustedStatus=V33SystemOverlap.trustedStatus(trust,role,stripShape,rootProof,heightProof)
                             if(trustedStatus) barBottom=strip.bottom
                             trustedGesture=V33SystemOverlap.trustedGesture(trust,role,shape,rootProof)
+                            candidate=Strip.verified(other.id,pkg,trust,role,rootProof,rectangle,
+                                display.width(),display.height(),(app as android.content.Context).resources.displayMetrics.density,
+                                bounds.left-display.left,bounds.top-display.top,
+                                bounds.right-display.left,bounds.bottom-display.top)
                         }
                         Owner.OTHER
                     }
@@ -204,15 +211,15 @@ internal object V33VisualWindow {
             } finally { node.recycle() }
         }
         val decision=V33SystemOverlap.decide(Build.VERSION.SDK_INT>=34 && !voice,
-            exclusive,passive,layer,touch,covered,owner,trustedStatus,trustedGesture)
-        audit?.overlap(shape,layer,owner,touch,exclusive,passive,covered,trust,role,rootFlag,heightProof,decision)
+            exclusive,passive,layer,touch,covered,owner,trustedStatus,trustedGesture,candidate)
+        audit?.overlap(shape,layer,owner,touch,exclusive,passive,covered,trust,role,rootFlag,heightProof,rectangle,decision)
         if(com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
             android.util.Log.i("MikaPerception","overlap=SYSTEM layer=$layer owner=$owner touch=$touch " +
                 "exclusive=$exclusive passive=$passive covered=$covered decision=$decision " +
                 "edge=" + shape.edge + " span=" + shape.span + " depth=" + shape.depth +
                 " authority=$trust role=$role rootProof=$rootProof heightProof=$heightProof")
         if(decision==Decision.REFUSE) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-        return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision,barBottom,shape.edge,role)
+        return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision,barBottom,shape.edge,role,candidate)
     }
 
     private val unsafeSurface = Regex("""(?i)(?:chat_body|message_(?:preview|text|body)|conversation_body|sender_name|account_name|email_address|mail_body|private[_-]?key|auth[_-]?code|pay[_-]?code|contact_name|address_book)""")
@@ -300,16 +307,6 @@ internal object V33VisualWindow {
                         val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice,display,
                             metrics.windowInsets,audit)
                         layerProofs.add(proof)
-                        if(proof.decision==Decision.CROP_STATUS || proof.decision==Decision.CROP_GESTURE) {
-                            if(!edges.add(proof.edge)) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                            when(proof.edge) {
-                                Edge.TOP -> interiorBars.top=proof.barBottom ?: uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                                Edge.BOTTOM -> interiorBars.bottom=bounds.top
-                                Edge.LEFT -> interiorBars.left=bounds.right
-                                Edge.RIGHT -> interiorBars.right=bounds.left
-                                else -> uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                            }
-                        }
                         if(proof.decision==Decision.MASK_BANNER) masks.add(clipped)
                         continue
                     }
@@ -322,6 +319,29 @@ internal object V33VisualWindow {
                     if(other.isFocused) uncertain(CaptureDetail.FOCUSED_OVERLAY)
                     if(other.isActive && !(allowOwnForVoice && w.isFocused)) uncertain(CaptureDetail.ACTIVE_OVERLAY)
                     masks.add(clipped)
+                }
+                if(layerProofs.any { it.decision==Decision.PENDING_TRIPLET }) {
+                    // Unknown titles must never participate in an individual grant.
+                    val strips=layerProofs.filter { it.decision!=Decision.CROP_STATUS }.map { it.candidate }
+                    val result=V33SystemOverlap.triplet(display.width(),display.height(),strips)
+                    audit?.triplet(result)
+                    if(result!=V33SystemOverlap.Triplet.CROP) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                    for(i in layerProofs.indices) {
+                        val prior=layerProofs[i]
+                        if(prior.decision==Decision.PENDING_TRIPLET)
+                            layerProofs[i]=prior.copy(decision=Decision.CROP_GESTURE)
+                    }
+                }
+                for(proof in layerProofs) {
+                    if(proof.decision!=Decision.CROP_STATUS && proof.decision!=Decision.CROP_GESTURE) continue
+                    if(!edges.add(proof.edge)) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                    when(proof.edge) {
+                        Edge.TOP -> interiorBars.top=proof.barBottom ?: uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                        Edge.BOTTOM -> interiorBars.bottom=proof.bounds.top
+                        Edge.LEFT -> interiorBars.left=proof.bounds.right
+                        Edge.RIGHT -> interiorBars.right=proof.bounds.left
+                        else -> uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                    }
                 }
                 // Exclude the whole bar before hardware-buffer cropping or local OCR.
                 // Recheck the ORIGINAL request on every generation; reusing the reduced

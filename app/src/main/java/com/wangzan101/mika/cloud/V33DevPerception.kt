@@ -37,15 +37,16 @@ internal class V33DevPerception private constructor(private val app: Context) {
         record("capture_status=$key")
     }
 
+    fun triplet(result: V33SystemOverlap.Triplet) = record("triplet=$result")
     fun detail(detail: CaptureDetail) = record("capture_detail=$detail")
     fun level(level: Level) = record("level=$level")
     fun overlap(shape: V33SystemOverlap.Shape, layer: V33SystemOverlap.Layer, owner: V33SystemOverlap.Owner,
                 touch: V33SystemOverlap.Touch, exclusive: Boolean, passive: Boolean, covered: Boolean,
                 trust: V33SystemOverlap.Trust, role: V33SystemOverlap.BarRole, root: Root,
-                height: Boolean, decision: V33SystemOverlap.Decision) =
+                height: Boolean, rectangle: Boolean, decision: V33SystemOverlap.Decision) =
         record("layer=$layer owner=$owner touch=$touch exclusive=$exclusive passive=$passive covered=$covered " +
             "edge=" + shape.edge + " span=" + shape.span + " depth=" + shape.depth +
-            " authority=$trust role=$role root=$root heightProof=$height decision=$decision")
+            " authority=$trust role=$role root=$root heightProof=$height rectangle=$rectangle decision=$decision")
 
     private fun record(event: String) = synchronized(Companion) {
         if (latest !== this) return@synchronized

@@ -6,7 +6,7 @@ internal object V33SystemOverlap {
     enum class Layer { BELOW, SAME, ABOVE }
     enum class Owner { UNREAD, UNKNOWN, OTHER, SELF_UNBOUND, SELF_BANNER }
     enum class Touch { EMPTY, DISJOINT, INTERSECTS }
-    enum class Decision { REFUSE, BEHIND_TARGET, MASK_BANNER, CROP_STATUS, CROP_GESTURE }
+    enum class Decision { REFUSE, BEHIND_TARGET, MASK_BANNER, CROP_STATUS, CROP_GESTURE, PENDING_TRIPLET }
     enum class Edge { TOP, BOTTOM, LEFT, RIGHT, INTERIOR, OUTSIDE }
     enum class Span { FULL, PARTIAL }
     enum class Depth { THIN, MEDIUM, LARGE, INVALID }
@@ -83,10 +83,53 @@ internal object V33SystemOverlap {
                 else -> false
             }
 
+    enum class Triplet { COUNT, SOURCE, DUPLICATE, SHAPE, SEAM, AREA, CROP }
+
+    // The public accessibility API does not expose the original WMS window
+    // type. An unidentified title alone is NEVER sufficient to exclude a bar.
+    // This evidence is minted only after each window passed the owner, platform
+    // signature, system UID, privilege, exact-window and passive-root checks.
+    @ConsistentCopyVisibility
+    data class Strip private constructor(val id:Int, val edge:Edge, val left:Int,
+                                         val top:Int, val right:Int, val bottom:Int) {
+        companion object {
+            fun verified(id:Int, pkg:String, trust:Trust, role:BarRole, root:Boolean, rectangle:Boolean,
+                         width:Int, height:Int, density:Float, left:Int, top:Int, right:Int, bottom:Int):Strip? {
+                if(id<0 || pkg!=GESTURE_UI || trust!=Trust.VERIFIED || !root || !rectangle) return null
+                val shape=shape(width,height,left,top,right,bottom,density)
+                if(shape.span!=Span.FULL || shape.depth!=Depth.THIN ||
+                    (shape.edge!=Edge.LEFT && shape.edge!=Edge.RIGHT && shape.edge!=Edge.BOTTOM)) return null
+                if(role!=BarRole.OTHER && !trustedGesture(trust,role,shape,root)) return null
+                return Strip(id,shape.edge,left,top,right,bottom)
+            }
+        }
+    }
+
+    // Null represents ANY extra overlapping system window except the separately
+    // verified top status strip. Test the complete set, never a matching subset.
+    fun triplet(width:Int, height:Int, all:List<Strip?>):Triplet {
+        if(all.size!=3) return Triplet.COUNT
+        val bars=all.filterNotNull()
+        if(bars.size!=all.size) return Triplet.SOURCE
+        if(bars.map { it.id }.distinct().size!=3) return Triplet.DUPLICATE
+        val l=bars.singleOrNull { it.edge==Edge.LEFT } ?: return Triplet.SHAPE
+        val r=bars.singleOrNull { it.edge==Edge.RIGHT } ?: return Triplet.SHAPE
+        val b=bars.singleOrNull { it.edge==Edge.BOTTOM } ?: return Triplet.SHAPE
+        if(width<=0 || height<=0 || l.left!=0 || r.right!=width || b.bottom!=height ||
+           b.left!=0 || b.right!=width || l.right>=r.left) return Triplet.SHAPE
+        if(l.right!=width-r.left || l.top!=r.top || l.bottom!=b.top || r.bottom!=b.top)
+            return Triplet.SEAM
+        // Count the FULL-height excluded side columns, including both corners.
+        val total=width.toLong()*height
+        val kept=(r.left-l.right).toLong()*b.top
+        if(total-kept>total/5) return Triplet.AREA
+        return Triplet.CROP
+    }
+
     fun decide(
         exactWindow: Boolean, targetExclusive: Boolean, passive: Boolean, layer: Layer,
         touch: Touch, targetCoversOverlap: Boolean, owner: Owner, trustedStatus: Boolean = false,
-        trustedGesture: Boolean = false,
+        trustedGesture: Boolean = false, strip: Strip? = null,
     ): Decision {
         if (!exactWindow || !targetExclusive || !passive || touch == Touch.EMPTY) return Decision.REFUSE
         return when {
@@ -96,6 +139,8 @@ internal object V33SystemOverlap {
                 Decision.CROP_STATUS
             layer == Layer.ABOVE && owner == Owner.OTHER && trustedGesture && touch == Touch.INTERSECTS ->
                 Decision.CROP_GESTURE
+            layer == Layer.ABOVE && owner == Owner.OTHER && strip!=null && touch == Touch.INTERSECTS ->
+                Decision.PENDING_TRIPLET
             else -> Decision.REFUSE
         }
     }

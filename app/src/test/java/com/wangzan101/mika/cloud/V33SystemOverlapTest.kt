@@ -2,6 +2,8 @@ package com.wangzan101.mika.cloud
 
 import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
 import com.wangzan101.mika.cloud.V33SystemOverlap.Trust
+import com.wangzan101.mika.cloud.V33SystemOverlap.Strip
+import com.wangzan101.mika.cloud.V33SystemOverlap.Triplet
 import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
 import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
 import com.wangzan101.mika.cloud.V33SystemOverlap.Owner
@@ -120,5 +122,49 @@ class V33SystemOverlapTest {
         assertEquals(Decision.REFUSE,decide(exclusive=false))
         assertEquals(Decision.REFUSE,decide(passive=false))
         assertEquals(Decision.REFUSE,decide(touch=Touch.DISJOINT))
+    }
+
+    private fun strip(id:Int,l:Int,t:Int,r:Int,b:Int,owner:String=V33SystemOverlap.GESTURE_UI,
+                      authority:Trust=Trust.VERIFIED,role:BarRole=BarRole.OTHER,
+                      root:Boolean=true,rectangle:Boolean=true) =
+        Strip.verified(id,owner,authority,role,root,rectangle,1440,3200,4f,l,t,r,b)
+    private val left=strip(1,0,144,96,3128)
+    private val right=strip(2,1344,144,1440,3128)
+    private val bottom=strip(3,0,3128,1440,3200)
+    private fun triplet(vararg bars:Strip?) = V33SystemOverlap.triplet(1440,3200,bars.toList())
+
+    @Test fun unknownTitleCannotBecomeAnIndividualWindowGrant() {
+        fun decide(bar:Strip?,exclusive:Boolean=true,passive:Boolean=true,exact:Boolean=true) =
+            V33SystemOverlap.decide(exact,exclusive,passive,Layer.ABOVE,Touch.INTERSECTS,true,Owner.OTHER,strip=bar)
+        assertEquals(Decision.PENDING_TRIPLET,decide(bottom))
+        assertEquals(Decision.REFUSE,decide(bottom,exclusive=false))
+        assertEquals(Decision.REFUSE,decide(bottom,passive=false))
+        assertEquals(Decision.REFUSE,decide(bottom,exact=false))
+        assertEquals(Decision.REFUSE,decide(strip(3,0,3128,1440,3200,owner=V33SystemOverlap.SYSTEM_UI)))
+        assertEquals(Decision.REFUSE,decide(strip(3,0,3128,1440,3200,owner="com.example.fake")))
+        assertEquals(Decision.REFUSE,decide(strip(3,0,3128,1440,3200,role=BarRole.GESTURE_LEFT)))
+        assertEquals(Decision.REFUSE,decide(strip(3,0,3128,1440,3200,root=false)))
+        assertEquals(Decision.REFUSE,decide(strip(3,0,3128,1440,3200,rectangle=false)))
+        for(t in Trust.entries) if (t!=Trust.VERIFIED)
+            assertEquals(Decision.REFUSE,decide(strip(3,0,3128,1440,3200,authority=t)))
+    }
+
+    @Test fun requireExactlyThreeIndependentVerifiedWindows() {
+        assertEquals(Triplet.CROP,triplet(bottom,right,left))
+        assertEquals(Triplet.COUNT,triplet(bottom))
+        assertEquals(Triplet.COUNT,triplet(left,right))
+        assertEquals(Triplet.COUNT,triplet(left,right,bottom,null))
+        assertEquals(Triplet.SOURCE,triplet(left,right,null))
+        assertEquals(Triplet.DUPLICATE,triplet(left,right,strip(2,0,3128,1440,3200)))
+        assertEquals(Triplet.SHAPE,triplet(left,bottom,strip(2,0,144,96,3128)))
+    }
+
+    @Test fun refuseBrokenJoinsUnequalWidthsAndExcessiveCombinedArea() {
+        assertEquals(Triplet.SEAM,triplet(left,right,strip(3,0,3127,1440,3200)))
+        assertEquals(Triplet.SEAM,triplet(left,right,strip(3,0,3129,1440,3200)))
+        assertEquals(Triplet.SEAM,triplet(left,strip(2,1344,145,1440,3128),bottom))
+        assertEquals(Triplet.SEAM,triplet(strip(1,0,144,95,3128),right,bottom))
+        assertEquals(Triplet.AREA,triplet(strip(1,0,144,120,2980),strip(2,1320,144,1440,2980),
+            strip(3,0,2980,1440,3200)))
     }
 }
