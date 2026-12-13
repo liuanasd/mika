@@ -72,13 +72,14 @@ func (p planV2Pending) requiresPreflight() bool {
 }
 
 type planV2Run struct {
-	Session *planV2Session
-	Trace   planV2Trace
-	Pending planV2Pending
-	Step    int
-	Created int64
-	Hint    string
-	Offered *planV2Input // transient model projection; never stored or reused
+	ordinaryRoutes *planV2Routes // request-local, only when a trainer strategy reordered routes
+	Session        *planV2Session
+	Trace          planV2Trace
+	Pending        planV2Pending
+	Step           int
+	Created        int64
+	Hint           string
+	Offered        *planV2Input // transient model projection; never stored or reused
 }
 
 var errPlanV2Stale = planV2Error{http.StatusConflict, "PLAN_CHANGED_OR_EXPIRED"}

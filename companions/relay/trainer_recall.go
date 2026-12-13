@@ -47,6 +47,9 @@ func trainerIntent(goal string) string {
 }
 
 type trainerContext struct {
+	// Only a checked, advised proposal with a device receipt counts. A
+	// selection alone is not credit. Live burst qualification is separate.
+	Advised    bool `json:",omitempty"`
 	ROM, Scope string
 	AndroidAPI int
 }
@@ -162,7 +165,7 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 	}
 	distill := c.trainerConsent(ctx, tx, t, "distill")
 	if distill {
-		t.TrainerContext = &trainerContext{in.ROMFamily, scope, in.AndroidAPI}
+		t.TrainerContext = &trainerContext{ROM: in.ROMFamily, Scope: scope, AndroidAPI: in.AndroidAPI}
 	}
 	intent := trainerIntent(in.Goal)
 	if intent == "" || !c.trainerConsent(ctx, tx, t, "private_reuse") {

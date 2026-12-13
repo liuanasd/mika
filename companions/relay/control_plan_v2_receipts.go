@@ -228,6 +228,9 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	reason, reasonSource := planV2Reason(r)
 	p := run.Pending
 	t := &run.Trace
+	if t.TrainerContext != nil && len(t.TrainerHits) > 0 && p.AdviceMAC != "" && p.Checked && !in.negative() {
+		t.TrainerContext.Advised = true
+	}
 	if r.Result == "HELD" && p.Action == "fail" && p.CycleStop && r.Reason == "NO_PROGRESS" {
 		reason, reasonSource = "NO_PROGRESS", "device_reported"
 		if t.Metrics != nil {

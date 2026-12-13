@@ -292,6 +292,28 @@ func planV2View(in *planV2Input, limit int) planV2Input {
 // losing expendable context over reducing the response headroom. The last
 // receipt, goal and denials are never truncated. Limit models to live refs.
 func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) error {
+	offeredWeb := run.Trace.webOffered
+	err := planV2BuildRoutedContext(spec, in, run)
+	if run.ordinaryRoutes != nil && (run.Hint == "" || err != nil) {
+		// A strategy may select a narrower profile. Re-budget from the same
+		// frozen ordinary routes without restoring an omitted hint or stale web.
+		spec.restoreOrdinaryRoutes(run.ordinaryRoutes)
+		run.ordinaryRoutes = nil
+		run.Trace.webOffered = offeredWeb
+		run.Hint = ""
+		return planV2BuildRoutedContext(spec, in, run)
+	}
+	return err
+}
+
+func (s *modelRequest) restoreOrdinaryRoutes(routes *planV2Routes) {
+	s.routes = routes
+	s.Model = routes.primary.name
+	s.recoveryModel = routes.backup.name
+	s.outputTier = 0
+}
+
+func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Run) error {
 	// The request is fresh per reservation. A lookup rebuild in that
 	// reservation must not undo a measured empty-output recovery.
 	window, output := spec.routes.budget(spec.Model)

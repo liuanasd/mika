@@ -38,7 +38,7 @@ func (c *controlPlane) trainerWrite(ctx context.Context, tx *sql.Tx, t *planV2Tr
 	for _, kind := range []string{"knowledge", "strategies"} {
 		var h trainerHit
 		for _, x := range t.TrainerHits {
-			if x.Kind == kind {
+			if x.Kind == kind && (m.Advised || kind == "knowledge" && x.Burst && (burst || broken)) {
 				h = x
 				break
 			}

@@ -38,8 +38,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	allowedAttempts := 0
 	guard := &stepKnowledgeFence{db: c.store.db, current: func(bounded context.Context, tx *sql.Tx) bool {
 		if allowedAttempts >= planV2MaxCalls || !c.currentPlanV2(bounded, tx, r, id, in, run) ||
-			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) ||
-			(len(run.Trace.TrainerHits) > 0 && c.trainerLiveHint(bounded, tx, &run.Trace) == "") {
+			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) {
 			return false
 		}
 		allowedAttempts++
@@ -48,6 +47,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	routes := c.upstream.gateway.snapshot()
 	for _, h := range run.Trace.TrainerHits {
 		if h.Kind == "strategies" && routes.backup.name != "" && (h.Route == "backup" || h.Route == "adaptive" && (run.Trace.Unchanged || run.Trace.PagePeriod > 0)) {
+			run.ordinaryRoutes = routes
 			routes = &planV2Routes{primary: routes.backup, backup: routes.primary}
 		}
 	}

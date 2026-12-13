@@ -203,7 +203,11 @@ func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelR
 	}
 	// The old uncompressed prompt is not the fallback eligibility test.
 	// Only a configured, compatible route that fits the compact view wins.
-	if alternate {
+	if run.ordinaryRoutes != nil {
+		// A compact retry strips advice. Drop trainer route influence as well.
+		// Keep the original request intact if the compact version does not fit.
+		retry.restoreOrdinaryRoutes(run.ordinaryRoutes)
+	} else if alternate {
 		retry, _ = retry.planV2Alternate()
 	}
 	next, ok := retry.routes.profile(retry.Model)
@@ -214,6 +218,7 @@ func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelR
 	if retry.MaxTokens < 128 {
 		return normal
 	}
+	run.ordinaryRoutes = nil
 	run.Trace.webOffered = view.Trace.webOffered
 	run.Hint, run.Pending.ExternalSeedRelease = "", ""
 	return retry
