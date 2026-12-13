@@ -181,6 +181,18 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = ensureColumn(ctx, db, "control_tasks", "terminal_at", "INTEGER CHECK(terminal_at > 0)"); err != nil {
 		return fail(err)
 	}
+	// M01 (v4.4): device lock generation + per-step side-effect state. Pure additive
+	// columns with defaults so an old Relay binary keeps working after the upgrade.
+	if err = ensureColumn(ctx, db, "control_tasks", "lock_epoch", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return fail(err)
+	}
+	if err = ensureColumn(ctx, db, "control_tasks", "side_effect_state", "TEXT NOT NULL DEFAULT 'NOT_ISSUED'"); err != nil {
+		return fail(err)
+	}
+	if _, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_control_tasks_device_active
+ ON control_tasks(device_id, tenant_id, status)`); err != nil {
+		return fail(err)
+	}
 	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
 		return fail(err)
 	}

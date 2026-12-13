@@ -366,23 +366,69 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 	}
 	// An app that was killed has lost its task ID. Name only this device's own
 	// lock holder, so the phone can end it; never another device's task or a list.
-	// A read failure leaves the field out, which the phone reads as "unknown".
-	if task, status, err := deviceActiveTask(r.Context(), c.store.db, identity); err == nil {
-		projection["active_task"] = map[string]string{"task_id": task, "status": status}
+	// X-Mika-Lock: v1 (C03-1) projects FREE/BUSY/UNKNOWN with the lock generation;
+	// a real DB failure must never be reported as "free" (503 instead).
+	lockV1 := r.Header.Get("X-Mika-Lock") == "v1"
+	if lockV1 {
+		w.Header().Set("X-Mika-Lock", "v1")
+	}
+	task, status, lockGen, sideEffect, err := deviceActiveTask(r.Context(), c.store.db, identity)
+	switch {
+	case err == nil:
+		if lockV1 {
+			projection["lock_state"] = "BUSY"
+			projection["lock_epoch"] = lockGen
+			projection["active_task"] = map[string]any{
+				"task_id": task, "status": status, "side_effect_state": sideEffect,
+			}
+		} else {
+			projection["active_task"] = map[string]string{"task_id": task, "status": status}
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		if lockV1 {
+			epoch, epochErr := deviceLockEpoch(r.Context(), c.store.db, identity)
+			if epochErr != nil {
+				controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
+				return
+			}
+			projection["lock_state"] = "FREE"
+			projection["lock_epoch"] = epoch
+			projection["active_task"] = nil
+		}
+	default:
+		if lockV1 {
+			projection["lock_state"] = "UNKNOWN"
+		}
+		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
+		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, projection)
 }
 
 // The partial unique index allows one active task per device.
-func deviceActiveTask(ctx context.Context, db *sql.DB, id controlIdentity) (string, string, error) {
+func deviceActiveTask(ctx context.Context, db *sql.DB, id controlIdentity) (string, string, int64, string, error) {
 	if db == nil || id.id == "" {
-		return "", "", sql.ErrNoRows
+		return "", "", 0, "", sql.ErrNoRows
 	}
-	var task, status string
-	err := db.QueryRowContext(ctx, `SELECT id,status FROM control_tasks
- WHERE device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, id.id, id.tenant).Scan(&task, &status)
-	return task, status, err
+	var task, status, sideEffect string
+	var lockGen int64
+	err := db.QueryRowContext(ctx, `SELECT id, status, lock_epoch, side_effect_state FROM control_tasks
+ WHERE device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, id.id, id.tenant).
+		Scan(&task, &status, &lockGen, &sideEffect)
+	return task, status, lockGen, sideEffect, err
+}
+
+// deviceLockEpoch reports the device's latest lock generation even while free, so a
+// cancel idempotency check can never confuse a new task with an older generation.
+func deviceLockEpoch(ctx context.Context, db *sql.DB, id controlIdentity) (int64, error) {
+	if db == nil || id.id == "" {
+		return 1, nil
+	}
+	var epoch int64
+	err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(lock_epoch),1) FROM control_tasks
+ WHERE device_id=? AND tenant_id=?`, id.id, id.tenant).Scan(&epoch)
+	return epoch, err
 }
 
 // tuningInt reads a bounded integer from the Relay environment; an unset or invalid
