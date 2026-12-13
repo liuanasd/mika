@@ -1,6 +1,8 @@
 package com.wangzan101.mika.cloud
 
 import android.app.KeyguardManager
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.graphics.Region
 import android.os.Build
@@ -13,6 +15,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
+import com.wangzan101.mika.cloud.V33SystemOverlap.Trust
 import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
 import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
 import com.wangzan101.mika.cloud.V33SystemOverlap.Owner
@@ -41,13 +45,14 @@ internal enum class CaptureDetail {
 internal object V33VisualWindow {
     class Refusal(val code:String, val detail:CaptureDetail?=null) : Exception(code)
     class PublicControl(val label:String,val rect:Rect)
-    data class LayerProof(val id:Int, val appLayer:Int, val layer:Int, val bounds:Rect, val decision:Decision)
+    data class LayerProof(val id:Int, val appLayer:Int, val layer:Int, val bounds:Rect, val decision:Decision,
+                          val barBottom:Int?)
     class Bound(
         val service:ScreenAccessibility, val pkg:String, val version:Long, val id:Int,
         val display:Rect, val win:Rect, val area:Rect, val masks:List<Rect>,
         val controls:List<PublicControl>, val generation:Long, val epoch:Pair<Boolean,Long>,
         val stamp:Int, val identity:Any?, val policyRevision:Long, val connection:Any, val knownPublicPage:Boolean,
-        val layerProofs:List<LayerProof>,
+        val layerProofs:List<LayerProof>, val requestedCrop:Rect?,
     ) {
         fun same(other:Bound,checkGeneration:Boolean=true) =
             service === other.service && pkg == other.pkg && version == other.version && id == other.id &&
@@ -55,6 +60,7 @@ internal object V33VisualWindow {
             masks == other.masks && epoch == other.epoch && stamp == other.stamp &&
             identity === other.identity && connection===other.connection && policyRevision==other.policyRevision &&
             knownPublicPage==other.knownPublicPage && layerProofs==other.layerProofs &&
+            requestedCrop==other.requestedCrop &&
             (!checkGeneration || generation == other.generation)
     }
     private fun refuse(s:String):Nothing = throw Refusal(s)
@@ -79,11 +85,28 @@ internal object V33VisualWindow {
         }
         uncertain(if(empty) CaptureDetail.INACTIVE_EXTRA_EMPTY else CaptureDetail.INACTIVE_EXTRA_DISJOINT)
     }
+    // The canonical SystemUI name is an additional restriction, not an identity
+    // proof. Fail closed on absent package visibility, signing or role authority.
+    private fun statusAuthority(pm:PackageManager, owner:String):Trust {
+        if(owner!="com.android.systemui") return Trust.OTHER
+        return try {
+            val info=pm.getApplicationInfo(owner,0)
+            when {
+                !info.enabled || (info.flags and (ApplicationInfo.FLAG_SYSTEM or
+                    ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))==0 -> Trust.NON_SYSTEM
+                pm.checkSignatures("android",owner)!=PackageManager.SIGNATURE_MATCH -> Trust.SIGNATURE
+                pm.checkPermission("android.permission.STATUS_BAR_SERVICE",owner)!=PackageManager.PERMISSION_GRANTED ->
+                    Trust.NO_PERMISSION
+                else -> Trust.VERIFIED
+            }
+        } catch(_:Exception) { Trust.UNKNOWN }
+    }
+
     // API 34+ takes exactly the requested window, never the display. Reading an
     // underlying layer or guessing an upper bar from screen position is forbidden.
     private fun systemOverlap(
         app:MikaApp, target:AccessibilityWindowInfo, other:AccessibilityWindowInfo,
-        bounds:Rect, clipped:Rect, banner:Rect, voice:Boolean,
+        bounds:Rect, clipped:Rect, banner:Rect, voice:Boolean, display:Rect, insets:WindowInsets,
     ):LayerProof {
         if (Build.VERSION.SDK_INT < 34 || voice) uncertain(CaptureDetail.SYSTEM_OVERLAP)
         val layer=when {
@@ -104,14 +127,51 @@ internal object V33VisualWindow {
         }
         val targetRegion=Region().also(target::getRegionInScreen)
         val covered=!targetRegion.isEmpty && !Region(clipped).op(targetRegion,Region.Op.DIFFERENCE)
-        // Inspect at most one root's ownership on an upper passive window. No text,
-        // title, descendants, IDs supplied by an app, or OEM-specific package allowlist.
+        val shape=V33SystemOverlap.shape(display.width(),display.height(),bounds.left-display.left,
+            bounds.top-display.top,bounds.right-display.left,bounds.bottom-display.top,
+            app.resources.displayMetrics.density)
+        var trust=Trust.UNCHECKED
+        var role=BarRole.UNKNOWN
+        var trustedStatus=false
+        var rootProof=false
+        var heightProof=false
+        var barBottom:Int?=null
+        // No content traversal. Only after system+signature+privilege proof,
+        // compare the OS window role to one closed value; never retain its title.
         val owner=if(layer!=Layer.ABOVE || !exclusive || !passive) Owner.UNREAD else {
             val node=other.getRoot(0)
             if(node==null) Owner.UNKNOWN else try {
                 when {
                     node.windowId!=other.id || node.packageName.isNullOrBlank() -> Owner.UNKNOWN
-                    node.packageName.toString()!=app.packageName -> Owner.OTHER
+                    node.packageName.toString()!=app.packageName -> {
+                        trust=statusAuthority(app.packageManager,node.packageName.toString())
+                        if(trust==Trust.VERIFIED) {
+                            role=when {
+                                android.text.TextUtils.equals(other.title,"StatusBar") -> BarRole.STATUS
+                                other.title.isNullOrEmpty() -> BarRole.UNNAMED
+                                else -> BarRole.OTHER
+                            }
+                            val rootBounds=Rect().also(node::getBoundsInScreen)
+                            val declared=insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+                            val height=if(declared>0) declared else runCatching {
+                                val id=app.resources.getIdentifier("status_bar_height","dimen","android")
+                                if(id>0) app.resources.getDimensionPixelSize(id) else 0
+                            }.getOrDefault(0)
+                            val mandatory=insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures()).top
+                            val band=V33SystemOverlap.statusBand(height,mandatory)
+                            heightProof=height>0 && bounds.height() in height..band
+                            val strip=Rect(bounds).apply { bottom=maxOf(bottom,display.top+band) }
+                            val stripShape=V33SystemOverlap.shape(display.width(),display.height(),
+                                strip.left-display.left,strip.top-display.top,strip.right-display.left,
+                                strip.bottom-display.top,app.resources.displayMetrics.density)
+                            rootProof=node.isVisibleToUser && !node.isFocused && !node.isEditable &&
+                                !node.isPassword && !node.isAccessibilityDataSensitive &&
+                                !rootBounds.isEmpty && strip.contains(rootBounds)
+                            trustedStatus=V33SystemOverlap.trustedStatus(trust,role,stripShape,rootProof,heightProof)
+                            if(trustedStatus) barBottom=strip.bottom
+                        }
+                        Owner.OTHER
+                    }
                     node.isVisibleToUser && !node.isFocused && !node.isEditable && !node.isPassword &&
                         !node.isAccessibilityDataSensitive && !banner.isEmpty && bounds==banner &&
                         Rect().also(node::getBoundsInScreen).contains(bounds) -> Owner.SELF_BANNER
@@ -120,12 +180,14 @@ internal object V33VisualWindow {
             } finally { node.recycle() }
         }
         val decision=V33SystemOverlap.decide(Build.VERSION.SDK_INT>=34 && !voice,
-            exclusive,passive,layer,touch,covered,owner)
+            exclusive,passive,layer,touch,covered,owner,trustedStatus)
         if(com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
             android.util.Log.i("MikaPerception","overlap=SYSTEM layer=$layer owner=$owner touch=$touch " +
-                "exclusive=$exclusive passive=$passive covered=$covered decision=$decision")
+                "exclusive=$exclusive passive=$passive covered=$covered decision=$decision " +
+                "edge=" + shape.edge + " span=" + shape.span + " depth=" + shape.depth +
+                " authority=$trust role=$role rootProof=$rootProof heightProof=$heightProof")
         if(decision==Decision.REFUSE) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-        return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision)
+        return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision,barBottom)
     }
 
     private val unsafeSurface = Regex("""(?i)(?:chat_body|message_(?:preview|text|body)|conversation_body|sender_name|account_name|email_address|mail_body|private[_-]?key|auth[_-]?code|pay[_-]?code|contact_name|address_book)""")
@@ -195,6 +257,7 @@ internal object V33VisualWindow {
                 val masks=ArrayList<Rect>()
                 val layerProofs=ArrayList<LayerProof>()
                 val island=OverlayExclusion.currentRect()
+                var statusBottom:Int?=null
                 for (other in windows) {
                     if(other.id==w.id) continue
                     val bounds=Rect().also(other::getBoundsInScreen)
@@ -206,8 +269,13 @@ internal object V33VisualWindow {
                     val clipped=Rect(bounds)
                     if (!clipped.intersect(area)) continue
                     if (other.type==AccessibilityWindowInfo.TYPE_SYSTEM) {
-                        val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice)
+                        val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice,display,
+                            metrics.windowInsets)
                         layerProofs.add(proof)
+                        if(proof.decision==Decision.CROP_STATUS) {
+                            if(statusBottom!=null) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                            statusBottom=proof.barBottom ?: uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                        }
                         if(proof.decision==Decision.MASK_BANNER) masks.add(clipped)
                         continue
                     }
@@ -220,6 +288,14 @@ internal object V33VisualWindow {
                     if(other.isFocused) uncertain(CaptureDetail.FOCUSED_OVERLAY)
                     if(other.isActive && !(allowOwnForVoice && w.isFocused)) uncertain(CaptureDetail.ACTIVE_OVERLAY)
                     masks.add(clipped)
+                }
+                // Exclude the whole bar before hardware-buffer cropping or local OCR.
+                // Recheck the ORIGINAL request on every generation; reusing the reduced
+                // area would skip this window on the second inspection.
+                statusBottom?.let { bottom ->
+                    area.top=maxOf(area.top,bottom)
+                    if(V33VisualPolicy.size(area.width(),area.height())==null) uncertain(CaptureDetail.INVALID_AREA)
+                    masks.removeAll { !it.intersect(area) }
                 }
                 if(island.intersect(area) && island !in masks) masks.add(island)
                 val controls=ArrayList<PublicControl>()
@@ -277,7 +353,7 @@ internal object V33VisualWindow {
                     refuse("WINDOW_CHANGED")
                 ensureLive(service,app,lease)
                 return Bound(service,pkg,version,w.id,display,win,area,masks,controls,gen,startEpoch,stamp,identity,
-                    policy.revision,connection,publicAnchor,layerProofs)
+                    policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect))
             } finally { root.recycle() }
         } finally { windows.forEach { it.recycle() } }
     }

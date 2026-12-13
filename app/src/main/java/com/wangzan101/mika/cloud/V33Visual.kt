@@ -108,7 +108,7 @@ internal object V33Visual {
         val original=result as? Issued ?: return false
         val b=original.bound ?: return false
         if(!original.valid() || original.status!="OK" || b.service!==service) return false
-        return try { b.same(V33VisualWindow.inspect(service,b.pkg,b.id,b.area,leaseValid)) }
+        return try { b.same(V33VisualWindow.inspect(service,b.pkg,b.id,b.requestedCrop,leaseValid)) }
         catch (_:Exception) { false }
     }
     fun fresh(app:Context,result:Result):Boolean {
@@ -124,10 +124,10 @@ internal object V33Visual {
         val old=reviewed as? Issued ?: return null
         val b=old.bound ?: return null
         if(old.status!="OK" || !old.valid() || service!==b.service) return null
-        val initial=try { V33VisualWindow.inspect(service,b.pkg,b.id,b.area,leaseValid) }
+        val initial=try { V33VisualWindow.inspect(service,b.pkg,b.id,b.requestedCrop,leaseValid) }
             catch(_:Exception){return null}
         if(!b.same(initial,checkGeneration=false)) return null
-        val again=capture(service,b.pkg,b.id,b.area,old.image!=null,leaseValid)
+        val again=capture(service,b.pkg,b.id,b.requestedCrop,old.image!=null,leaseValid)
         var handed=false
         try {
             val newer=again as? Issued ?: return null
@@ -249,7 +249,7 @@ internal object V33Visual {
                     val out=try {
                         snap.hardwareBuffer.use { buf ->
                             // Stop stale callbacks before converting any pixels; the hardware buffer is closed even then.
-                            if(!live() || !b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.area,lease)) || !live())
+                            if(!live() || !b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.requestedCrop,lease)) || !live())
                                 return@use Shot("WINDOW_CHANGED")
                             val hw=Bitmap.wrapHardwareBuffer(buf,snap.colorSpace) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_UNSUPPORTED)
                             try {
