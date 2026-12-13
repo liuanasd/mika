@@ -319,22 +319,56 @@ func migrateControlTasksDeviceCancel(ctx context.Context, db *sql.DB) error {
  WHERE type='table' AND name='control_tasks'`).Scan(&schema); err != nil {
 		return err
 	}
+	// An interrupted pre-v4.4 rebuild can leave triggers on OTHER tables pointing
+	// at the temporary rename target. Drop them by name; the idempotent schema
+	// blocks later in openControlStore recreate them with correct bodies.
+	staleRows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master
+ WHERE type='trigger' AND sql LIKE '%control_tasks_v43_pre_cancel%'`)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for staleRows.Next() {
+		var n string
+		if err := staleRows.Scan(&n); err != nil {
+			staleRows.Close()
+			return err
+		}
+		stale = append(stale, n)
+	}
+	staleRows.Close()
+	if err := staleRows.Err(); err != nil {
+		return err
+	}
+	for _, n := range stale {
+		if _, err := db.ExecContext(ctx, `DROP TRIGGER IF EXISTS "`+n+`"`); err != nil {
+			return err
+		}
+	}
 	if schema == "" || strings.Contains(schema, "'device_cancel'") || !strings.Contains(schema, "terminal_source") {
 		return nil
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+	// Pin one connection: foreign_keys is per-connection and a no-op inside a
+	// transaction, so it must be set before BeginTx on the very same conn.
+	conn, err := db.Conn(ctx)
+	if err != nil {
 		return err
 	}
-	defer func() { _, _ = db.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`) }()
-	tx, err := db.BeginTx(ctx, nil)
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`) }()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `ALTER TABLE control_tasks RENAME TO control_tasks_v43_pre_cancel`); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE control_tasks (
+	// Build the widened table under a temporary name, copy, drop the old table
+	// (its attached triggers/indexes go with it; schema blocks recreate them),
+	// then rename the temp into place. Renaming a table nothing references yet
+	// avoids SQLite's mid-rename trigger revalidation entirely.
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE control_tasks_v44_new (
 	id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES control_devices(id), request_id TEXT NOT NULL,
 	request_hash TEXT NOT NULL, workflow_id TEXT NOT NULL, workflow_version INTEGER NOT NULL,
 	input TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, claimed_at INTEGER, claim_id TEXT,
@@ -348,11 +382,11 @@ func migrateControlTasksDeviceCancel(ctx context.Context, db *sql.DB) error {
 )`); err != nil {
 		return err
 	}
-	oldCols, err := columnsOf(ctx, tx, "control_tasks_v43_pre_cancel")
+	oldCols, err := columnsOf(ctx, tx, "control_tasks")
 	if err != nil {
 		return err
 	}
-	newCols, err := columnsOf(ctx, tx, "control_tasks")
+	newCols, err := columnsOf(ctx, tx, "control_tasks_v44_new")
 	if err != nil {
 		return err
 	}
@@ -367,10 +401,13 @@ func migrateControlTasksDeviceCancel(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	joined := strings.Join(common, ",")
-	if _, err := tx.ExecContext(ctx, `INSERT INTO control_tasks (`+joined+`) SELECT `+joined+` FROM control_tasks_v43_pre_cancel`); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO control_tasks_v44_new (`+joined+`) SELECT `+joined+` FROM control_tasks`); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DROP TABLE control_tasks_v43_pre_cancel`); err != nil {
+	if _, err := tx.ExecContext(ctx, `DROP TABLE control_tasks`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE control_tasks_v44_new RENAME TO control_tasks`); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS control_device_task_mutex ON control_tasks(device_id)
