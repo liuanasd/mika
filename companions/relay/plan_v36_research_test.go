@@ -128,6 +128,22 @@ func TestV36TypedWebAndChatOnly(t *testing.T) {
 	}
 }
 
+func TestV36ResearchDeadlines(t *testing.T) {
+	now := time.Unix(42, 0)
+	for _, tc := range []struct{ left, rank, check time.Duration }{
+		{35 * time.Second, 10 * time.Second, 25 * time.Second},
+		{22 * time.Second, 8 * time.Second, 12 * time.Second},
+		{15500 * time.Millisecond, 1500 * time.Millisecond, 5500 * time.Millisecond},
+		{13 * time.Second, -time.Second, 3 * time.Second},
+	} {
+		end := now.Add(tc.left)
+		rank, check := researchDeadlines(now, end)
+		if rank.Sub(now) != tc.rank || check.Sub(now) != tc.check || check.Sub(rank) < 4*time.Second || end.Sub(check) != 10*time.Second {
+			t.Fatalf("remaining %v: rank=%v check=%v", tc.left, rank.Sub(now), check.Sub(now))
+		}
+	}
+}
+
 func TestV36ResearchMeterAndProgress(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -155,7 +171,11 @@ func TestV36ResearchMeterAndProgress(t *testing.T) {
 	req := httptest.NewRequest("POST", "/", nil)
 	req.Header.Set("Accept", "text/event-stream")
 	stream := newPlanV2ReplyWriter(w, req, 7)
-	lookup := func(c publicCheck, _ time.Time) bool {
+	end := time.Now().Add(25 * time.Second)
+	lookup := func(c publicCheck, until time.Time) bool {
+		if len(trace.Web) > 0 && !until.Equal(end.Add(-10*time.Second)) {
+			t.Fatal("secondary lookup ate into the executor reserve")
+		}
 		host := "android.stackexchange.com"
 		if c.publisher {
 			host = "support.google.com"
@@ -164,7 +184,7 @@ func TestV36ResearchMeterAndProgress(t *testing.T) {
 		return true
 	}
 	_, _ = stream.withProgress(ctx, cancel, &trace, func(call context.Context) (planV2Action, error) {
-		if !up.researchGroup(call, time.Now().Add(25*time.Second), &trace, topic, parent, true, false, lookup) {
+		if !up.researchGroup(call, end, &trace, topic, parent, true, false, lookup) {
 			t.Error("research skipped")
 		}
 		return planV2Action{}, nil
@@ -197,6 +217,10 @@ func TestV36ResearchMeterAndProgress(t *testing.T) {
 	trace.Web = nil
 	if up.researchGroup(ctx, time.Now().Add(25*time.Second), &trace, topic, parent, false, true, lookup) || modelCalls != 1 {
 		t.Fatal("spent last executor slot")
+	}
+	trace.Web = nil
+	if up.researchGroup(ctx, time.Now().Add(15*time.Second), &trace, topic, parent, true, true, lookup) || modelCalls != 1 || len(trace.Web) != 1 || trace.Web[0].Research != nil {
+		t.Fatal("started researcher with no time to verify and execute")
 	}
 	trace.Web = nil
 	blocked := func(publicCheck, time.Time) bool { return false }

@@ -357,8 +357,9 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 			return
 		}
 	}
-	// Reserve time for the required native decision on this same frame.
-	deadline := cutoff.Add(-3 * time.Second)
+	// The caller has reserved the final decision window (and, for
+	// cross-checks, the same hard stop applies to every selected lookup).
+	deadline := cutoff
 	if maxEnd := time.Now().Add(7 * time.Second); deadline.After(maxEnd) {
 		deadline = maxEnd
 	}
