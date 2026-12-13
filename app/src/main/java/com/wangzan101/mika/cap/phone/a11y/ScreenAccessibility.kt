@@ -100,7 +100,19 @@ open class ScreenAccessibility : AccessibilityService() {
         }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) windowChanges.tryEmit(Unit)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            windowGeneration.incrementAndGet()
+            val kind = when {
+                event.isPassword -> VisualWindowEvents.Kind.STRUCTURAL
+                event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
+                    event.windowChanges == AccessibilityEvent.WINDOWS_CHANGE_TITLE ->
+                    VisualWindowEvents.Kind.TITLE_ONLY
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    event.packageName?.toString() == packageName && event.contentChangeTypes == 0 ->
+                    VisualWindowEvents.Kind.OWN_STATE
+                else -> VisualWindowEvents.Kind.STRUCTURAL
+            }
+            synchronized(visualWindowEvents) {
+                visualWindowEvents.record(windowGeneration.incrementAndGet(), event.windowId, kind)
+            }
         }
         val eventDisplayId = displayOf(event)
         if (event.eventType != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
@@ -374,7 +386,11 @@ open class ScreenAccessibility : AccessibilityService() {
         private val lastEventUptimeByDisplay = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
         /** 窗口每加上、拿掉、换页一次就加一(任何屏上的都算);只用来判断「窗口自上次以来变没变」,值本身没有含义。 */
+        private val visualWindowEvents = VisualWindowEvents()
+
         fun windowGeneration(): Long = windowGeneration.get()
+        internal fun visualWindowChange(from: Long, to: Long, own: Set<Int>, bars: Set<Int>) =
+            synchronized(visualWindowEvents) { visualWindowEvents.check(from, to, own, bars) }
 
         /** 指定屏幕上最近一次无障碍界面事件的 uptimeMillis；尚未记录过返回 0L。 */
         fun lastEventUptimeMs(displayId: Int): Long = lastEventUptimeByDisplay[displayId] ?: 0L

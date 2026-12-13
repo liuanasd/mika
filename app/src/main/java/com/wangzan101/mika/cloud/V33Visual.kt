@@ -139,7 +139,7 @@ internal object V33Visual {
 
     suspend fun capture(service:ScreenAccessibility,expectedPackage:String?=null,expectedWindow:Int?=null,
                         crop:Rect?=null,wantImage:Boolean=false,leaseValid:()->Boolean={true},
-                        audit:V33DevPerception?=null):Result {
+                        audit:V33DevPerception?=null,baseGeneration:Long?=null):Result {
         // Preserve the public status. The Dev log is a fixed enum, never a platform
         // message, identifier, view property, recognized string, coordinate or bitmap.
         var stage=V33DevPerception.Stage.INSPECT_RECHECK
@@ -161,7 +161,7 @@ internal object V33Visual {
                 try {
                     val wait = V33VisualPolicy.INTERVAL_MS-(SystemClock.elapsedRealtime()-lastRequest)
                     if(wait>0) delay(wait)
-                    val b=V33VisualWindow.inspect(service,expectedPackage,expectedWindow,requested,leaseValid,audit=audit)
+                    val b=V33VisualWindow.inspect(service,expectedPackage,expectedWindow,requested,leaseValid,audit=audit,baseGeneration=baseGeneration)
                     if(ocrBusy.get()) return@withContext Issued("OCR_UNAVAILABLE")
                     // Older callbacks do not report secure *window* status. Never export their pixels;
                     // for OCR require independent visible app metadata and reject uniform or ambiguous captures.

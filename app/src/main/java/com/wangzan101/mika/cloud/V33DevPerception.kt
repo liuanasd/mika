@@ -41,6 +41,8 @@ internal class V33DevPerception private constructor(private val app: Context) {
     fun stage(stage: Stage) = record("capture_stage=$stage")
     fun bottom(result: V33SystemOverlap.Bottom) = record("bottom=$result")
     fun triplet(result: V33SystemOverlap.Triplet) = record("triplet=$result")
+    fun eventCheck(check: com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents.Check) =
+        record("window_events=$check")
     fun detail(detail: CaptureDetail) = record("capture_detail=$detail")
     fun level(level: Level) = record("level=$level")
     fun overlap(shape: V33SystemOverlap.Shape, layer: V33SystemOverlap.Layer, owner: V33SystemOverlap.Owner,

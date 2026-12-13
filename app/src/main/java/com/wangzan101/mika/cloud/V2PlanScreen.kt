@@ -608,8 +608,7 @@ internal class V2PlanScreen(
 
     private fun visualLease(frame: PlanFrame) = current() && service === ScreenAccessibility.instance.value &&
         !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
-        app.appAccess.current().canShare(frame.pkg) &&
-        frame.generation == ScreenAccessibility.windowGeneration()
+        app.appAccess.current().canShare(frame.pkg)
 
     fun requireVisualCurrent(observation: V33Observation) {
         checkLease()
@@ -648,14 +647,6 @@ internal class V2PlanScreen(
                 fence.matches(app.cloud.screenIdentity(), service.cloudConnection,
                     GuardedMainDisplay.guardedEpoch(), app.appAccess.current().revision, native.localTitleDigest)
             fun sameLease() = visualLease(native) && (!retrying || principalMatches())
-            fun captureLease(): Boolean {
-                if (sameLease()) return true
-                if (current() && service === ScreenAccessibility.instance.value && !app.appAccess.sensitiveUi &&
-                    !app.phone.smsLogin.privateLoginActive && app.appAccess.current().canShare(native.pkg) &&
-                    native.generation != ScreenAccessibility.windowGeneration())
-                    throw V33VisualWindow.Refusal("WINDOW_CHANGED", CaptureDetail.GENERATION_CHANGED)
-                return false
-            }
             suspend fun validate() {
                 val now = withNodes { inspect().frame }
                 planRequire(sameLease() && now.same(native) &&
@@ -663,7 +654,7 @@ internal class V2PlanScreen(
             }
             planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
             val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
-                wantImage = wantImage, leaseValid = ::captureLease, audit = devPerception)
+                wantImage = wantImage, leaseValid = ::sameLease, audit = devPerception, baseGeneration = native.generation)
             var retained = false
             try {
                 currentCoroutineContext().ensureActive()

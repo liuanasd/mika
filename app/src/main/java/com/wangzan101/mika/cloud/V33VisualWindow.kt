@@ -27,6 +27,7 @@ import com.wangzan101.mika.cloud.V33SystemOverlap.Touch
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.cap.phone.a11y.OverlayExclusion
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents
 
 /** Closed local codes. Never include names, packages, bounds, model data or exception text. */
 internal enum class CaptureDetail {
@@ -52,12 +53,15 @@ internal object V33VisualWindow {
     class PublicControl(val label:String,val rect:Rect)
     data class LayerProof(val id:Int, val appLayer:Int, val layer:Int, val bounds:Rect, val decision:Decision,
                           val barBottom:Int?, val edge:Edge, val role:BarRole, val candidate:Strip?)
+    private fun stableEvent(check: VisualWindowEvents.Check) =
+        check == VisualWindowEvents.Check.CLEAN || check == VisualWindowEvents.Check.MASKED_CHROME
+
     class Bound(
         val service:ScreenAccessibility, val pkg:String, val version:Long, val id:Int,
         val display:Rect, val win:Rect, val area:Rect, val masks:List<Rect>,
         val controls:List<PublicControl>, val generation:Long, val epoch:Pair<Boolean,Long>,
         val stamp:Int, val identity:Any?, val policyRevision:Long, val connection:Any, val knownPublicPage:Boolean,
-        val layerProofs:List<LayerProof>, val requestedCrop:Rect?,
+        val layerProofs:List<LayerProof>, val requestedCrop:Rect?, val ownMasks:Map<Int,Rect>,
     ) {
         fun same(other:Bound,checkGeneration:Boolean=true) =
             service === other.service && pkg == other.pkg && version == other.version && id == other.id &&
@@ -65,9 +69,14 @@ internal object V33VisualWindow {
             masks == other.masks && epoch == other.epoch && stamp == other.stamp &&
             identity === other.identity && connection===other.connection && policyRevision==other.policyRevision &&
             knownPublicPage==other.knownPublicPage && layerProofs==other.layerProofs &&
-            requestedCrop==other.requestedCrop &&
-            (!checkGeneration || generation == other.generation)
+            requestedCrop==other.requestedCrop && ownMasks==other.ownMasks &&
+            (!checkGeneration || stableEvent(ScreenAccessibility.visualWindowChange(generation,other.generation,
+                ownMasks.keys, croppedBars(layerProofs))))
     }
+    private fun croppedBars(proofs:List<LayerProof>) = proofs.asSequence()
+        .filter { it.decision==Decision.CROP_STATUS || it.decision==Decision.CROP_GESTURE }
+        .map { it.id }.toSet()
+
     private fun refuse(s:String):Nothing = throw Refusal(s)
     private fun changed(detail:CaptureDetail):Nothing = throw Refusal("WINDOW_CHANGED",detail)
     private fun uncertain(detail:CaptureDetail):Nothing = throw Refusal("CAPTURE_UNCERTAIN", detail)
@@ -243,7 +252,8 @@ internal object V33VisualWindow {
     }
 
     fun inspect(service:ScreenAccessibility, expected:String?, window:Int?, crop:Rect?, lease:()->Boolean,
-                allowOwnForVoice:Boolean=false,audit:V33DevPerception?=null):Bound {
+                allowOwnForVoice:Boolean=false,audit:V33DevPerception?=null,
+                baseGeneration:Long?=null):Bound {
         if (Build.VERSION.SDK_INT < 30) refuse("CAPTURE_UNAVAILABLE")
         val app = service.applicationContext as? MikaApp ?: refuse("CAPTURE_UNAVAILABLE")
         ensureLive(service,app,lease)
@@ -292,6 +302,7 @@ internal object V33VisualWindow {
                 if (V33VisualPolicy.size(area.width(),area.height())==null) uncertain(CaptureDetail.INVALID_AREA)
                 val masks=ArrayList<Rect>()
                 val layerProofs=ArrayList<LayerProof>()
+                val ownMasks=linkedMapOf<Int,Rect>()
                 val island=OverlayExclusion.currentRect()
                 // Validate against the original region before applying any crop. A
                 // trusted edge must not hide a second, unauthorized overlay.
@@ -323,6 +334,8 @@ internal object V33VisualWindow {
                     if(other.isFocused) uncertain(CaptureDetail.FOCUSED_OVERLAY)
                     if(other.isActive && !(allowOwnForVoice && w.isFocused)) uncertain(CaptureDetail.ACTIVE_OVERLAY)
                     masks.add(clipped)
+                    // Only the known Mika island, not another same-package window.
+                    if(island?.contains(clipped)==true) ownMasks[other.id]=Rect(clipped)
                 }
                 if(layerProofs.any { it.decision==Decision.PENDING_TRIPLET }) {
                     // No individual overlap can authorize itself. Resolve only
@@ -422,10 +435,14 @@ internal object V33VisualWindow {
                 if(app.cloud.screenIdentity() !== identity) changed(CaptureDetail.IDENTITY_CHANGED)
                 if(service.cloudConnection!==connection) changed(CaptureDetail.CONNECTION_CHANGED)
                 if(app.appAccess.current().revision!=policy.revision) changed(CaptureDetail.POLICY_CHANGED)
-                if(gen!=ScreenAccessibility.windowGeneration()) changed(CaptureDetail.GENERATION_CHANGED)
+                val last=ScreenAccessibility.windowGeneration()
+                val verdict=ScreenAccessibility.visualWindowChange(minOf(gen,baseGeneration ?: gen),
+                    last,ownMasks.keys,croppedBars(layerProofs))
+                if(verdict!=VisualWindowEvents.Check.CLEAN) audit?.eventCheck(verdict)
+                if(!stableEvent(verdict)) changed(CaptureDetail.GENERATION_CHANGED)
                 ensureLive(service,app,lease)
-                return Bound(service,pkg,version,w.id,display,win,area,masks,controls,gen,startEpoch,stamp,identity,
-                    policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect))
+                return Bound(service,pkg,version,w.id,display,win,area,masks,controls,last,startEpoch,stamp,identity,
+                    policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect),ownMasks)
             } finally { root.recycle() }
         } finally { windows.forEach { it.recycle() } }
     }
