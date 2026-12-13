@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.view.Gravity
-import android.view.WindowManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -150,7 +149,7 @@ class CapsuleController(
         source = service
         position()
         val host = service.overlays()
-        val attached = host.open(geometry.placement, onOutside = { if (!editing) collapse() }, secure = true) {
+        val attached = host.open(geometry.placement, onOutside = { if (!editing) collapse() }, secure = true, onInsetsChanged = ::position) {
             val state = current
             if (state != null && state.scope == app.cloud.consentScope) {
                 MikaTheme(reduceMotion = animationsOff(app)) {
@@ -219,22 +218,21 @@ class CapsuleController(
         val area = service.overlays().area()
         val density = service.resources.displayMetrics.density.coerceAtLeast(1f)
         val center = (area.width + area.insetLeft - area.insetRight) / 2
-        val cutout = if (Build.VERSION.SDK_INT >= 30) runCatching {
-            service.getSystemService(WindowManager::class.java).currentWindowMetrics.windowInsets
-                .displayCutout?.boundingRects?.singleOrNull { it.top < area.insetTop && it.bottom > 0 }
-        }.getOrNull() else null
+        val cutout = service.overlays().topCutout()?.takeIf { it.top < area.insetTop }
         // Keep the two header lanes clear of a center camera. A wide, unknown or off-center
         // notch gets the entire safe top inset instead; avoid the side cutout in landscape.
         val available = ((area.width - area.insetLeft - area.insetRight) / density - 12).coerceAtLeast(1f)
         val gap = cutout?.let { 2 * maxOf(abs(center - it.left), abs(it.right - center)) / density + 12 }
             ?.takeIf { it < 72f && available - it >= 200 && (cutout?.bottom ?: Int.MAX_VALUE) <= 44 * density }
         val top = if (gap == null) area.insetTop + (3 * density).roundToInt() else (2 * density).roundToInt()
-        geometry = IslandGeometry(
+        val updated = IslandGeometry(
             placement = OverlayPlacement(Gravity.TOP or Gravity.CENTER_HORIZONTAL, center - area.width / 2, top),
             available = available, cameraGap = gap ?: 0f,
             maxHeight = ((area.height - area.insetBottom - top) / density - 8).coerceAtLeast(72f),
         )
-        window?.place(geometry.placement)
+        if (updated == geometry) return
+        geometry = updated
+        window?.place(updated.placement)
     }
 
     private fun collapse() {

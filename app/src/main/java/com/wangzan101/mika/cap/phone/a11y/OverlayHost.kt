@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
 import android.util.Log
+import android.util.DisplayMetrics
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -144,6 +145,7 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         touchable: Boolean = true,
         secure: Boolean = false,
         allowOffscreen: Boolean = false,
+        onInsetsChanged: (() -> Unit)? = null,
         content: @Composable () -> Unit,
     ): OverlayWindow? {
         val owners = OverlayOwners()
@@ -156,6 +158,10 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
                 FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
             )
             this.onOutside = onOutside
+            if (onInsetsChanged != null) setOnApplyWindowInsetsListener { view, insets ->
+                view.post { if (view.isAttachedToWindow) onInsetsChanged() }
+                insets
+            }
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -199,10 +205,30 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         OverlayArea(m.bounds.width(), m.bounds.height(), i.left, i.top, i.right, i.bottom, gestureBottom = g)
     }.getOrElse { fallbackArea() }
 
+    private fun attachedInsets(): WindowInsets? = windows.asReversed().firstNotNullOfOrNull { it.rootInsets() }
+
+    fun topCutout(): Rect? = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        runCatching { wm().currentWindowMetrics.windowInsets }.getOrNull() ?: attachedInsets()
+    } else attachedInsets())?.displayCutout?.boundingRects?.singleOrNull {
+        it.top <= 0 && it.bottom > 0
+    }
+
+    @Suppress("DEPRECATION")
     private fun fallbackArea(): OverlayArea {
-        val d = service.resources.displayMetrics
-        val bar = (FALLBACK_INSET_DP * d.density).toInt()
-        return OverlayArea(d.widthPixels, d.heightPixels, insetTop = bar, insetBottom = bar)
+        val d = DisplayMetrics()
+        runCatching { wm().defaultDisplay.getRealMetrics(d) }
+        val fallback = service.resources.displayMetrics
+        val i = attachedInsets()
+        val cutout = i?.displayCutout
+        return OverlayArea(
+            d.widthPixels.takeIf { it > 0 } ?: fallback.widthPixels,
+            d.heightPixels.takeIf { it > 0 } ?: fallback.heightPixels,
+            insetLeft = maxOf(i?.stableInsetLeft ?: 0, cutout?.safeInsetLeft ?: 0),
+            insetTop = maxOf(i?.stableInsetTop ?: 0, cutout?.safeInsetTop ?: 0),
+            insetRight = maxOf(i?.stableInsetRight ?: 0, cutout?.safeInsetRight ?: 0),
+            insetBottom = maxOf(i?.stableInsetBottom ?: 0, cutout?.safeInsetBottom ?: 0),
+            gestureBottom = i?.mandatorySystemGestureInsets?.bottom ?: 0,
+        )
     }
 
     /**
@@ -258,7 +284,6 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
 
     private companion object {
         const val TAG = "MikaOverlay"
-        const val FALLBACK_INSET_DP = 24
     }
 }
 
@@ -271,6 +296,7 @@ class OverlayWindow internal constructor(
     private var touchable: Boolean,
 ) {
     internal fun isAttachedToSystem(): Boolean = frame.isAttachedToWindow
+    internal fun rootInsets(): WindowInsets? = frame.rootWindowInsets
 
     var isOpen = true
         private set
