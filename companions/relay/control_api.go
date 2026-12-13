@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -350,6 +351,12 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 		if enabled, _, err := experiencePreference(r.Context(), c.store.db, identity.tenant, identity.id); err == nil {
 			projection["experience_enabled"] = enabled
 		}
+		// Lightweight client tuning, delivered per device so P0-2 navigation rules can be
+		// adjusted from the Relay environment without rebuilding the app. Defaults match
+		// the shipped client; bounds keep a misconfiguration from disabling safety limits.
+		projection["privacy_back_limit"] = tuningInt("MIKA_PRIVACY_BACK_LIMIT", 3, 0, 10)
+		projection["rebind_enabled"] = tuningBool("MIKA_REBIND_ENABLED", true)
+		projection["rebind_limit"] = tuningInt("MIKA_REBIND_LIMIT", 1, 1, 4)
 	}
 	if c.knowledgeCapable(r, identity) {
 		projection["knowledge_capability"] = true
@@ -376,6 +383,27 @@ func deviceActiveTask(ctx context.Context, db *sql.DB, id controlIdentity) (stri
 	err := db.QueryRowContext(ctx, `SELECT id,status FROM control_tasks
  WHERE device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, id.id, id.tenant).Scan(&task, &status)
 	return task, status, err
+}
+
+// tuningInt reads a bounded integer from the Relay environment; an unset or invalid
+// value falls back to the shipped default so a typo never removes a safety limit.
+func tuningInt(key string, def, lo, hi int) int {
+	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key)))
+	if err != nil || v < lo || v > hi {
+		return def
+	}
+	return v
+}
+
+func tuningBool(key string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
 }
 
 // Device management is strictly owner-only (see serve). Old daily_quota

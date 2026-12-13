@@ -1191,16 +1191,31 @@ internal class V2PlanScreen(
                 frame.items.singleOrNull { it.ref == proposal.targetRef }?.let {
                     V2Burst.exactRow(frame, it, goal)
                 } == true
-            val live = if (!exactRead) inspect(visualRead = frame.region != null) else settleNavigationRead(expires,
+            var live = if (!exactRead) inspect(visualRead = frame.region != null) else settleNavigationRead(expires,
                 now = SystemClock::elapsedRealtime, pause = { delay(it) }) { recheck ->
                 currentCoroutineContext().ensureActive()
                 checkLease()
                 inspect(read = NavigationRead(frame, proposal.targetRef, recheck))
             }
-            val frameDrift = !native.same(live.frame)
-            val rebound = frameDrift && proposal.type == "tap" && frame.region == null &&
-                live.frame.pkg == native.pkg && live.frame.window == native.window &&
-                reboundTarget(native, live.frame, proposal)
+            // High-churn lists: rebind the planned target by stable identity on a fresh frame
+            // instead of dropping the step. Cloud-tunable switch and bounded retry count.
+            val rebindOn = app.cloud.state.value.device?.rebindEnabled ?: true
+            val rebindTries = (app.cloud.state.value.device?.rebindLimit ?: 1).coerceIn(1, 4)
+            var frameDrift = !native.same(live.frame)
+            var rebound = false
+            if (frameDrift && rebindOn && !exactRead && proposal.type == "tap" && frame.region == null) {
+                var attempt = 0
+                while (frameDrift && attempt < rebindTries) {
+                    attempt++
+                    if (live.frame.pkg == native.pkg && live.frame.window == native.window &&
+                        reboundTarget(native, live.frame, proposal)) {
+                        rebound = true; frameDrift = false
+                    } else if (attempt < rebindTries) {
+                        live = inspect(visualRead = false)
+                        frameDrift = !native.same(live.frame)
+                    }
+                }
+            }
             if (rebound && BuildConfig.APPLICATION_ID.endsWith(".dev"))
                 android.util.Log.i("MikaPlanV2", "stale_rebind=OK")
             planRequire(!frameDrift || rebound, "STALE_FRAME", "规划时页面已变化，本次动作未执行。")

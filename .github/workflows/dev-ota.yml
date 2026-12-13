@@ -1,0 +1,158 @@
+name: Mika Dev OTA
+
+# Fast owner-branch dev build with a fixed signing key, auto-incrementing versionCode,
+# and automatic publication to the VPS OTA channel. Kotlin-only changes reuse the Gradle
+# build cache and the cached SDK/NDK, so a warm run finishes in a couple of minutes.
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Override versionCode (default: 83 + run number, starts at 84)"
+        required: false
+        default: ""
+      release_notes:
+        description: "OTA release notes"
+        required: false
+        default: "P0-1 residual-lock unlock; P0-2 S1/S2-only hold with BACK-continue."
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mika-dev-ota-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-publish:
+    name: Build dev APK and publish OTA
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Cache the Android SDK/NDK so the ~600MB NDK is not re-downloaded every run.
+      - name: Cache Android SDK/NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk
+          key: android-sdk-${{ runner.os }}-sdk36-bt35-ndk28c-v1
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358"
+
+      # Gradle dependency + build cache and wrapper distribution.
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      # Fixed development signing key. The same key every run => seamless OTA overwrite
+      # after the first one-time reinstall. Never commit the keystore; it lives in Secrets.
+      - name: Install fixed dev keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.MIKA_DEV_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64}" ]; then
+            echo "::error::MIKA_DEV_KEYSTORE_B64 secret is required for a stable OTA signer."
+            exit 1
+          fi
+          mkdir -p "${HOME}/.android"
+          printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
+          chmod 600 "${HOME}/.android/debug.keystore"
+
+      - name: Resolve auto-incremented versionCode
+        id: ver
+        run: |
+          set -euo pipefail
+          INPUT="${{ github.event.inputs.version_code }}"
+          if [ -n "${INPUT}" ]; then VC="${INPUT}"; else VC=$(( 83 + GITHUB_RUN_NUMBER )); fi
+          if [ "${VC}" -lt 84 ]; then echo "::error::versionCode must be >= 84 (frozen 83 baseline)."; exit 1; fi
+          sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1${VC}/" app/build.gradle.kts
+          grep -nE "versionCode = ${VC}" app/build.gradle.kts
+          echo "code=${VC}" >> "$GITHUB_OUTPUT"
+
+      - name: Build dev APK
+        env:
+          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
+        run: ./gradlew :app:assembleDebug -PdevInstall --stacktrace --console=plain
+
+      - name: Package and checksum
+        id: pkg
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          SHA="${GITHUB_SHA::7}"
+          NAME="Mika-Dev-${SHA}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${NAME}"
+          SIZE=$(stat -c%s "dist/${NAME}")
+          SUM=$(sha256sum "dist/${NAME}" | cut -d' ' -f1)
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "size=${SIZE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SUM}" >> "$GITHUB_OUTPUT"
+          echo "Built ${NAME} versionCode=${{ steps.ver.outputs.code }} size=${SIZE} sha256=${SUM}"
+
+      # Publish to the VPS OTA channel the .dev app checks (DEFAULT_BASE/api/v1/app/latest).
+      # The public Caddy route is pinned to a fixed filename, so we overwrite that file in
+      # place and refresh latest.json; no Caddy/443/Funnel change. Also refresh the relay OTA dir.
+      - name: Publish to VPS OTA
+        if: ${{ secrets.MIKA_VPS_PASS != '' }}
+        env:
+          VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
+          VPS_USER: ${{ secrets.MIKA_VPS_USER }}
+          VPS_PASS: ${{ secrets.MIKA_VPS_PASS }}
+          VC: ${{ steps.ver.outputs.code }}
+          SIZE: ${{ steps.pkg.outputs.size }}
+          SUM: ${{ steps.pkg.outputs.sha256 }}
+          NAME: ${{ steps.pkg.outputs.name }}
+          NOTES: ${{ github.event.inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass >/dev/null
+          HOST="${VPS_HOST:-152.32.201.122}"; USER="${VPS_USER:-root}"
+          export SSHPASS="${VPS_PASS}"
+          SSH="sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${USER}@${HOST}"
+          SCP="sshpass -e scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+          PIN_DIR="/srv/mika-public-ota/releases/41a7dfff23d299b41d8efc3b93f38bec9a0855fc3ddcf507a11f55efa0ba1998"
+          PIN_NAME="Mika-v0.6.0-arm64-p-41a7dfff23d2.apk"
+          URL="https://mika.152.32.201.122.sslip.io:8091/api/v1/app/apk/${PIN_NAME}"
+          # Public pinned channel (what the .dev phone fetches).
+          ${SCP} "dist/${NAME}" "${USER}@${HOST}:${PIN_DIR}/${PIN_NAME}"
+          ${SSH} "cat > ${PIN_DIR}/latest.json" <<JSON
+          {"apk_download_url":"${URL}","min_supported_versionCode":80,"release_notes":"${NOTES}","sha256":"${SUM}","size":${SIZE},"versionCode":${VC},"versionName":"0.6.4"}
+          JSON
+          ${SSH} "chmod 644 ${PIN_DIR}/${PIN_NAME} ${PIN_DIR}/latest.json"
+          # Relay dynamic OTA dir (Funnel channel), keyed by filename.
+          ${SCP} "dist/${NAME}" "${USER}@${HOST}:/mika-relay/ota/${NAME}"
+          ${SSH} "cat > /mika-relay/ota/latest.json" <<JSON
+          {"filename":"${NAME}","versionName":"0.6.4","sha256":"${SUM}","versionCode":${VC},"min_supported_versionCode":80,"size":${SIZE},"release_notes":"${NOTES}"}
+          JSON
+          ${SSH} "chown root:mika-relay /mika-relay/ota/${NAME} /mika-relay/ota/latest.json; chmod 640 /mika-relay/ota/${NAME} /mika-relay/ota/latest.json"
+          echo "Published versionCode=${VC} sha256=${SUM} to VPS OTA."
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Mika-Dev-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Step summary
+        run: |
+          {
+            echo "## Mika Dev OTA"
+            echo "- versionCode: ${{ steps.ver.outputs.code }}"
+            echo "- versionName: 0.6.4"
+            echo "- sha256: ${{ steps.pkg.outputs.sha256 }}"
+            echo "- size: ${{ steps.pkg.outputs.size }}"
+            echo "- package: com.wangzan101.mika.dev"
+          } >> "$GITHUB_STEP_SUMMARY"

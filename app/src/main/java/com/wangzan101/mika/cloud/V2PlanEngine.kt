@@ -196,7 +196,8 @@ internal class V2PlanEngine(
      * planning round, then the original whole-task human hold applies. S1/S2 never reach here. */
     private suspend fun backPastProtected(e: PlanHalt): Boolean {
         if (e.privacy != "OTHER" || e.reason !in setOf("STOP_PRIVATE_SURFACE", "PROTECTED_SCREEN")) return false
-        if (privacyBacks >= 3 || !running()) return false
+        val limit = (app.cloud.state.value.device?.privacyBackLimit ?: 3).coerceIn(0, 10)
+        if (privacyBacks >= limit || !running()) return false
         privacyBacks++
         if (app.packageName.endsWith(".dev"))
             Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_back=$privacyBacks rule=${e.reason} class=OTHER")

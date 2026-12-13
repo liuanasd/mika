@@ -41,6 +41,11 @@ data class CloudDevice(
     @SerialName("experience_enabled") val experienceEnabled: Boolean? = null,
     @SerialName("vision_available") val visionAvailable: Boolean = false,
     @SerialName("active_task") val activeTask: CloudActiveTask? = null,
+    // Relay-delivered P0-2 navigation tuning; null keeps the shipped default so an older
+    // Relay (or a missing field) never changes behaviour. Adjusted cloud-side, no rebuild.
+    @SerialName("privacy_back_limit") val privacyBackLimit: Int? = null,
+    @SerialName("rebind_enabled") val rebindEnabled: Boolean? = null,
+    @SerialName("rebind_limit") val rebindLimit: Int? = null,
 )
 
 data class CloudConversationTurn(val role: String, val text: String)
