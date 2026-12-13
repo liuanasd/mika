@@ -19,6 +19,8 @@ internal class DeviceExperience(private val prefs: SharedPreferences) {
         val supported: Boolean,
         val pending: Boolean,
         val saved: Boolean = true,
+        // ON selected while OFF is still pending must send OFF first, even after restart.
+        val postEnabled: Boolean = enabled,
     ) {
         val active get() = enabled && supported && !pending && saved
     }
@@ -36,14 +38,16 @@ internal class DeviceExperience(private val prefs: SharedPreferences) {
         val local = try { prefs.getString(scope, null) } catch (_: Exception) { OFF }
         val enabled = when (local) {
             null -> remote ?: true
-            PENDING_ON -> true
+            PENDING_ON, OFF_THEN_ON -> true
             else -> false
         }
         val supported = remote != null
-        val pending = local == PENDING_ON || local == PENDING_OFF || !enabled && remote == true
+        val pending = local == PENDING_ON || local == PENDING_OFF || local == OFF_THEN_ON ||
+            !enabled && remote == true
+        val postEnabled = enabled && local != OFF_THEN_ON
         if (current?.scope == scope && current.enabled == enabled && current.supported == supported &&
-            current.pending == pending) return
-        mutable.value = Setting(scope, enabled, supported, pending)
+            current.pending == pending && current.postEnabled == postEnabled) return
+        mutable.value = Setting(scope, enabled, supported, pending, postEnabled = postEnabled)
     }
 
     @Synchronized fun choose(scope: String, enabled: Boolean) {
@@ -51,9 +55,14 @@ internal class DeviceExperience(private val prefs: SharedPreferences) {
         if (current.enabled == enabled && current.saved) return
         // Fence the live engine before any I/O. Never publish an ON request to
         // the writer before the user's explicit choice is durably recorded.
-        val next = Setting(scope, enabled, current.supported, pending = true)
+        val choice = when {
+            !enabled -> PENDING_OFF
+            current.pending || !current.saved -> OFF_THEN_ON
+            else -> PENDING_ON
+        }
+        val next = Setting(scope, enabled, current.supported, pending = true, postEnabled = choice == PENDING_ON)
         if (!enabled) mutable.value = next
-        if (save(scope, if (enabled) PENDING_ON else PENDING_OFF)) {
+        if (save(scope, choice)) {
             mutable.value = next
         } else {
             mutable.value = Setting(scope, false, current.supported, pending = true, saved = false)
@@ -66,8 +75,16 @@ internal class DeviceExperience(private val prefs: SharedPreferences) {
 
     @Synchronized private fun acknowledge(sent: Setting) {
         if (mutable.value !== sent) return
-        val saved = save(sent.scope, if (sent.enabled) null else OFF)
-        mutable.value = Setting(sent.scope, sent.enabled && saved, sent.supported, pending = false, saved = saved)
+        // An OFF barrier closes the old server epoch, including when the user
+        // selected ON before we could send OFF. Do not coalesce those writes.
+        val enableNext = sent.enabled && !sent.postEnabled
+        val saved = save(sent.scope, when {
+            enableNext -> PENDING_ON
+            sent.enabled -> null
+            else -> OFF
+        })
+        mutable.value = Setting(sent.scope, sent.enabled && saved, sent.supported,
+            pending = enableNext && saved, saved = saved)
     }
 
     /** One bounded authenticated writer; a new choice supersedes pending retry, not an in-flight POST. */
@@ -93,6 +110,7 @@ internal class DeviceExperience(private val prefs: SharedPreferences) {
     private companion object {
         const val PENDING_OFF = "pending_off"
         const val PENDING_ON = "pending_on"
+        const val OFF_THEN_ON = "off_then_on"
         const val OFF = "off"
     }
 }

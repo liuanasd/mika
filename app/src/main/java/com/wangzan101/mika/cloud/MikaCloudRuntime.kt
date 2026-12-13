@@ -166,7 +166,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     ClaimIdentity(device.id, identityEpoch, checkNotNull(deviceToken))
                 }
                 identityApi(origin).restrictedTo { experienceSetting.value === choice }
-                    .setExperience(choice.enabled, origin.credential)
+                    .setExperience(choice.postEnabled, origin.credential)
             }
         }
         app.appScope.launch(Dispatchers.IO) {

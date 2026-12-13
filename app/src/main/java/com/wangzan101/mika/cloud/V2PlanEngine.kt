@@ -236,8 +236,10 @@ internal class V2PlanEngine(
         revise { it.copy(result = text) }
     }
 
-    private fun experienceActive(): Boolean =
-        app.cloud.experienceSetting.value?.let { it.scope == scope && it.active } == true
+    // A subsequent ON is for future tasks. Even a rapid OFF → ON permanently
+    // retires this session's pending hints, matching the Relay epoch fence.
+    private val experienceSession = app.cloud.experienceSetting.value?.takeIf { it.scope == scope && it.active }
+    private fun experienceActive() = experienceSession != null && app.cloud.experienceSetting.value === experienceSession
 
     private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?) = buildJsonObject {
         val experience = frame != null && experienceActive()
