@@ -135,6 +135,7 @@ internal class V2PlanScreen(
     private val goal: String,
     private val current: () -> Boolean,
     private val captureAudit: (String) -> Unit,
+    private val devPerception: V33DevPerception? = null,
 ) {
     private val rid = Regex("""[A-Za-z][A-Za-z0-9_.]*:id/[a-zA-Z_][a-zA-Z_0-9.]{0,78}""")
     private val role = Regex("""[a-zA-Z0-9_.$-]{1,96}""")
@@ -596,7 +597,7 @@ internal class V2PlanScreen(
         }
         planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
         val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
-            wantImage = wantImage, leaseValid = ::sameLease)
+            wantImage = wantImage, leaseValid = ::sameLease, audit = devPerception)
         var retained = false
         try {
             currentCoroutineContext().ensureActive()

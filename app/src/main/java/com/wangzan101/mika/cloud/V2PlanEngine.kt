@@ -131,7 +131,8 @@ internal class V2PlanEngine(
     private val render: (PlanStatus) -> Unit,
 ) {
     private var goal = original
-    private var screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit)
+    private val devPerception = V33DevPerception.start(app)
+    private var screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception)
     private val expires = SystemClock.elapsedRealtime() + 8 * 60 * 60_000L
     private val recovery = V2PlanRecovery(taskId)
     private var pendingStep = 0
@@ -174,6 +175,7 @@ internal class V2PlanEngine(
             "PROJECTION_REJECTED" -> status
             else -> "UNAVAILABLE"
         }
+        devPerception?.capture(code)
         Log.i("MikaPerception", "task_id=$taskId step=$step capture_status=$code")
     }
 
@@ -329,6 +331,7 @@ internal class V2PlanEngine(
                 native.nativeReady -> "L1_READY"
                 else -> "SPARSE"
             }
+            devPerception?.route(index, trigger, native.visualGate, native.items.size, waitingOnPage)
             Log.i("MikaPerception", "task_id=$taskId step=$index route=$trigger gate=${native.visualGate.name}" +
                 " controls=" + native.items.size + " waits=" + waitingOnPage)
         }
@@ -343,6 +346,11 @@ internal class V2PlanEngine(
                 screen.requireVisualCurrent(it)
                 if (image) lastVisual = frame
             }
+            devPerception?.level(when {
+                frame.region == null -> V33DevPerception.Level.L1
+                image -> V33DevPerception.Level.L2
+                else -> V33DevPerception.Level.L3
+            })
             if (app.packageName.endsWith(".dev") && frame.region != null) Log.i("MikaPerception",
                 "task_id=$taskId step=$index level=" + (if (image) "L2" else "L3") +
                     " boxes=" + frame.items.size + " image=" + image)
@@ -357,6 +365,7 @@ internal class V2PlanEngine(
                 currentCoroutineContext().ensureActive()
                 screen.observe(frame, force = true, wantImage = false, rebind = true).use { rechecked ->
                     screen.requireVisualCurrent(rechecked)
+                    devPerception?.level(V33DevPerception.Level.DOWNGRADE_L3)
                     if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
                         "task_id=$taskId step=$index level=L3 downgrade=OCR_NEEDED")
                     live.planV2(body(frame, index, pendingReceipt), onProgress = ::streamed)
@@ -458,7 +467,7 @@ internal class V2PlanEngine(
                 PlanPrivacy.prohibits(goal, next.pkg)
         }
         apps = (apps + more).take(8)
-        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit)
+        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception)
         expanded = true
     }
 

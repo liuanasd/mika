@@ -33,15 +33,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Local projection. No network, clipboard, cache, screen-content logs or media storage. */
 internal object V33Visual {
-    // Preserve the public status. The Dev log is a fixed enum, never a platform
-    // message, identifier, view property, recognized string, coordinate or bitmap.
-    private fun diagnostic(status:String, detail:CaptureDetail?):String {
-        if(detail!=null && com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
-            android.util.Log.i("MikaPerception", "capture_detail=" + detail.name)
-        return status
-    }
-    private fun uncertain(detail:CaptureDetail) = diagnostic("CAPTURE_UNCERTAIN", detail)
-
     class Line internal constructor(val text:String, bounds:Rect) {
         private val original = Rect(bounds)
         val bounds:Rect get() = Rect(original)
@@ -145,7 +136,18 @@ internal object V33Visual {
     }
 
     suspend fun capture(service:ScreenAccessibility,expectedPackage:String?=null,expectedWindow:Int?=null,
-                        crop:Rect?=null,wantImage:Boolean=false,leaseValid:()->Boolean={true}):Result {
+                        crop:Rect?=null,wantImage:Boolean=false,leaseValid:()->Boolean={true},
+                        audit:V33DevPerception?=null):Result {
+        // Preserve the public status. The Dev log is a fixed enum, never a platform
+        // message, identifier, view property, recognized string, coordinate or bitmap.
+        fun diagnostic(status:String, detail:CaptureDetail?):String {
+            if(detail!=null) audit?.detail(detail)
+            if(detail!=null && com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
+                android.util.Log.i("MikaPerception", "capture_detail=" + detail.name)
+            return status
+        }
+        fun uncertain(detail:CaptureDetail) = diagnostic("CAPTURE_UNCERTAIN", detail)
+
         val requested = crop?.let(::Rect)
         return serial.withLock {
             // Stay in the caller's structured job. Never start a detached screen read.
@@ -155,7 +157,7 @@ internal object V33Visual {
                 try {
                     val wait = V33VisualPolicy.INTERVAL_MS-(SystemClock.elapsedRealtime()-lastRequest)
                     if(wait>0) delay(wait)
-                    val b=V33VisualWindow.inspect(service,expectedPackage,expectedWindow,requested,leaseValid)
+                    val b=V33VisualWindow.inspect(service,expectedPackage,expectedWindow,requested,leaseValid,audit=audit)
                     if(ocrBusy.get()) return@withContext Issued("OCR_UNAVAILABLE")
                     // Older callbacks do not report secure *window* status. Never export their pixels;
                     // for OCR require independent visible app metadata and reject uniform or ambiguous captures.
@@ -213,7 +215,7 @@ internal object V33Visual {
                             if(V33VisualPolicy.publicToken(txt) || same && txt.length<=40) keep.add(local)
                             if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued(uncertain(CaptureDetail.OCR_OUTPUT_LIMIT))
                         }
-                        if(!b.same(V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid))) {
+                        if(!b.same(V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid,audit=audit))) {
                             return@withContext Issued("WINDOW_CHANGED")
                         }
                         if(refs.isEmpty()) return@withContext Issued(diagnostic("OCR_EMPTY",

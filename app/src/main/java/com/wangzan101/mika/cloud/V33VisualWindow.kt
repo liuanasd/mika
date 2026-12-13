@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cloud.V33DevPerception.Root
 import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
 import com.wangzan101.mika.cloud.V33SystemOverlap.Trust
 import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
@@ -107,6 +108,7 @@ internal object V33VisualWindow {
     private fun systemOverlap(
         app:MikaApp, target:AccessibilityWindowInfo, other:AccessibilityWindowInfo,
         bounds:Rect, clipped:Rect, banner:Rect, voice:Boolean, display:Rect, insets:WindowInsets,
+        audit:V33DevPerception?,
     ):LayerProof {
         if (Build.VERSION.SDK_INT < 34 || voice) uncertain(CaptureDetail.SYSTEM_OVERLAP)
         val layer=when {
@@ -134,15 +136,22 @@ internal object V33VisualWindow {
         var role=BarRole.UNKNOWN
         var trustedStatus=false
         var rootProof=false
+        var rootFlag=Root.UNCHECKED
         var heightProof=false
         var barBottom:Int?=null
         // No content traversal. Only after system+signature+privilege proof,
         // compare the OS window role to one closed value; never retain its title.
         val owner=if(layer!=Layer.ABOVE || !exclusive || !passive) Owner.UNREAD else {
             val node=other.getRoot(0)
-            if(node==null) Owner.UNKNOWN else try {
+            if(node==null) {
+                rootFlag=Root.MISSING
+                Owner.UNKNOWN
+            } else try {
                 when {
-                    node.windowId!=other.id || node.packageName.isNullOrBlank() -> Owner.UNKNOWN
+                    node.windowId!=other.id || node.packageName.isNullOrBlank() -> {
+                        rootFlag=Root.MISMATCH
+                        Owner.UNKNOWN
+                    }
                     node.packageName.toString()!=app.packageName -> {
                         trust=statusAuthority(app.packageManager,node.packageName.toString())
                         if(trust==Trust.VERIFIED) {
@@ -164,9 +173,16 @@ internal object V33VisualWindow {
                             val stripShape=V33SystemOverlap.shape(display.width(),display.height(),
                                 strip.left-display.left,strip.top-display.top,strip.right-display.left,
                                 strip.bottom-display.top,(app as android.content.Context).resources.displayMetrics.density)
-                            rootProof=node.isVisibleToUser && !node.isFocused && !node.isEditable &&
-                                !node.isPassword && !node.isAccessibilityDataSensitive &&
-                                !rootBounds.isEmpty && strip.contains(rootBounds)
+                            rootFlag=when {
+                                !node.isVisibleToUser -> Root.HIDDEN
+                                node.isFocused -> Root.FOCUSED
+                                node.isEditable -> Root.EDITABLE
+                                node.isPassword || node.isAccessibilityDataSensitive -> Root.PRIVATE
+                                rootBounds.isEmpty -> Root.EMPTY
+                                !strip.contains(rootBounds) -> Root.OUTSIDE
+                                else -> Root.OK
+                            }
+                            rootProof=rootFlag==Root.OK
                             trustedStatus=V33SystemOverlap.trustedStatus(trust,role,stripShape,rootProof,heightProof)
                             if(trustedStatus) barBottom=strip.bottom
                         }
@@ -181,6 +197,7 @@ internal object V33VisualWindow {
         }
         val decision=V33SystemOverlap.decide(Build.VERSION.SDK_INT>=34 && !voice,
             exclusive,passive,layer,touch,covered,owner,trustedStatus)
+        audit?.overlap(shape,layer,owner,touch,exclusive,passive,covered,trust,role,rootFlag,heightProof,decision)
         if(com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
             android.util.Log.i("MikaPerception","overlap=SYSTEM layer=$layer owner=$owner touch=$touch " +
                 "exclusive=$exclusive passive=$passive covered=$covered decision=$decision " +
@@ -207,7 +224,7 @@ internal object V33VisualWindow {
     }
 
     fun inspect(service:ScreenAccessibility, expected:String?, window:Int?, crop:Rect?, lease:()->Boolean,
-                allowOwnForVoice:Boolean=false):Bound {
+                allowOwnForVoice:Boolean=false,audit:V33DevPerception?=null):Bound {
         if (Build.VERSION.SDK_INT < 30) refuse("CAPTURE_UNAVAILABLE")
         val app = service.applicationContext as? MikaApp ?: refuse("CAPTURE_UNAVAILABLE")
         ensureLive(service,app,lease)
@@ -270,7 +287,7 @@ internal object V33VisualWindow {
                     if (!clipped.intersect(area)) continue
                     if (other.type==AccessibilityWindowInfo.TYPE_SYSTEM) {
                         val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice,display,
-                            metrics.windowInsets)
+                            metrics.windowInsets,audit)
                         layerProofs.add(proof)
                         if(proof.decision==Decision.CROP_STATUS) {
                             if(statusBottom!=null) uncertain(CaptureDetail.SYSTEM_OVERLAP)
