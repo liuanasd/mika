@@ -28,12 +28,14 @@ internal fun planRequire(ok: Boolean, reason: String, message: String) {
 
 internal data class PlanApp(
     val pkg: String, val label: String, val version: String, val signer: String, val component: ComponentName,
+    val systemApp: Boolean = false,
 ) {
     fun publicInfo() = buildJsonObject {
         put("package_name", pkg)
         put("label", label)
         put("version_code", version)
         put("signing_digest", signer)
+        put("is_system", systemApp)
     }
 
     /** Construct a fresh, pinned launcher Intent. No data, extras, URIs or component names from a model. */
@@ -46,6 +48,10 @@ internal data class PlanApp(
 internal object PlanApplications {
     private val packagePattern = Regex("""[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+""")
     private val excluded = Regex("(^|[._])(bank|wallet|alipay|pay|credential|authenticator|keychain|password|crypto|permissioncontroller|packageinstaller|securitycenter|keyguard)", RegexOption.IGNORE_CASE)
+    private fun isSystem(info: android.content.pm.ApplicationInfo): Boolean =
+        (info.flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
+            android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+
     private fun eligible(app: MikaApp, pkg: String, label: String): Boolean {
         val policy = app.appAccess.current()
         return pkg.length in 3..128 && packagePattern.matches(pkg) && pkg != app.packageName &&
@@ -92,7 +98,7 @@ internal object PlanApplications {
         val label = ai.loadLabel(pm).toString().trim()
         if (!ai.enabled || !eligible(app, pkg, label) || PlanPrivacy.prohibits(goal, label) ||
             PlanPrivacy.prohibits(goal, pkg)) return null
-        val identity = PlanApp(pkg, label, info.longVersionCode.toString(), signer, ComponentName(pkg, ""))
+        val identity = PlanApp(pkg, label, info.longVersionCode.toString(), signer, ComponentName(pkg, ""), isSystem(ai))
         if (prior != null) return identity.takeIf { prior == it }
         val key = folded(label)
         val named = goal.contains(pkg) || (key.length >= 2 && folded(goal).contains(key))
@@ -122,7 +128,7 @@ internal object PlanApplications {
             activity.applicationInfo.enabled &&
             (activity.loadLabel(pm).toString().trim() == label || activity.applicationInfo.loadLabel(pm).toString().trim() == label),
             "APP_IDENTITY_UNKNOWN", "无法核验应用启动入口、名称或签名。")
-        return PlanApp(pkg, label, info.longVersionCode.toString(), planHash(requireNotNull(cert).toByteArray()), requireNotNull(launcher))
+        return PlanApp(pkg, label, info.longVersionCode.toString(), planHash(requireNotNull(cert).toByteArray()), requireNotNull(launcher), isSystem(activity.applicationInfo))
     }
 
     fun folded(text: String) = Normalizer.normalize(text, Normalizer.Form.NFKC)

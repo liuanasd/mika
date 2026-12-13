@@ -45,7 +45,7 @@ CREATE TRIGGER IF NOT EXISTS control_plan_v2_task_fence
   OR OLD.workflow_version IS NOT NEW.workflow_version OR OLD.claim_id IS NOT NEW.claim_id
   OR OLD.claimed_at IS NOT NEW.claimed_at
  BEGIN UPDATE control_plan_v2 SET invalidated=1 WHERE task_id=OLD.id; END;
-` + planV2SessionSchema
+` + planV2SessionSchema + trainerSchema
 
 // The prior screenshot/tree is not retained. A keyed digest of the app/UI
 // object and value is sufficient to check the next independent device read.
@@ -377,6 +377,10 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	}
 	if (duplicate || slices.Contains(run.Pending.RetiredFrames, c.planV2MAC("frame", in.TaskID, in.FrameID))) && !in.negative() {
 		return run, planV2Error{409, "FRAME_REPLAYED"}
+	}
+	if m := run.Trace.TrainerContext; m != nil && !in.negative() && (in.ROMFamily != m.ROM || in.AndroidAPI != m.AndroidAPI) {
+		run.Trace.TrainerContext = nil
+		run.Trace.TrainerHits = nil
 	}
 	if in.Receipt != nil {
 		if err = c.receivePlanV2(ctx, tx, in, &run); err != nil {

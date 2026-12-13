@@ -246,6 +246,12 @@ internal class V2PlanEngine(
             if (frame != null && recovery.note.isNotEmpty()) put("revision_note", recovery.note)
             if (frame != null && resumeHeld) put("resume_held", true)
         }
+        if (frame != null && (consent.learn || consent.reuse)) {
+            V2RomFamily.current?.let {
+                put("rom_family", it)
+                put("android_api", android.os.Build.VERSION.SDK_INT)
+            }
+        }
         put("app_package", frame?.pkg.orEmpty())
         put("app_version", frame?.version.orEmpty())
         frame?.foreground?.let { put("foreground_app", it.publicInfo()) }

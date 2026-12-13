@@ -214,7 +214,10 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		}
 	}
 	run.Pending = planV2Pending{}
-	return savePlanV2(ctx, tx, run)
+	if err := savePlanV2(ctx, tx, run); err != nil {
+		return err
+	}
+	return c.trainerRecord(ctx, tx, t, source)
 }
 
 func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2Input, run *planV2Run) error {

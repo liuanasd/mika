@@ -52,6 +52,7 @@ func (t planV2Trace) stepLimit() int {
 }
 
 type planV2App struct {
+	System  *bool  `json:"is_system,omitempty"`
 	Package string `json:"package_name"`
 	Label   string `json:"label"`
 	Signer  string `json:"signing_digest"`
@@ -79,6 +80,8 @@ type planV2Receipt struct {
 }
 
 type planV2Input struct {
+	ROMFamily    string             `json:"rom_family,omitempty"`
+	AndroidAPI   int                `json:"android_api,omitempty"`
 	CheckpointID string             `json:"checkpoint_id,omitempty"`
 	GoalRevision int                `json:"goal_revision_id,omitempty"`
 	RevisionNote string             `json:"revision_note,omitempty"`
@@ -131,10 +134,12 @@ type planV2Output struct {
 // This is also the learning boundary. No prompts, free text, model prose,
 // widget labels, input values, account, frame contents or app inventory.
 type planV2Trace struct {
-	Web        []planV2WebEvidence `json:",omitempty"`
-	webOffered bool                // request-local; never restore tool availability from disk
-	reusedWeb  bool                // exact same-revision public lookup, not a new fetch
-	webConfig  planV2WebConfig
+	TrainerHits    []trainerHit        `json:",omitempty"`
+	TrainerContext *trainerContext     `json:",omitempty"`
+	Web            []planV2WebEvidence `json:",omitempty"`
+	webOffered     bool                // request-local; never restore tool availability from disk
+	reusedWeb      bool                // exact same-revision public lookup, not a new fetch
+	webConfig      planV2WebConfig
 
 	StepLimit                                                   int               `json:",omitempty"`
 	PageMAC                                                     string            `json:",omitempty"`

@@ -27,7 +27,10 @@ func (c *controlPlane) planV2Advice(ctx context.Context, t planV2Trace) string {
 
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
 	var empty planV2Action
-	run.Hint = c.planV2Advice(ctx, run.Trace)
+	run.Hint = c.trainerRecall(ctx, in, run)
+	if run.Hint == "" {
+		run.Hint = c.planV2Advice(ctx, run.Trace)
+	}
 	if run.Trace.ExternalSeedEligible {
 		seed := c.planV2ExternalSeed(ctx, run.Trace)
 		run.Hint, run.Pending.ExternalSeedRelease = seed.Text, seed.Release
@@ -35,13 +38,19 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	allowedAttempts := 0
 	guard := &stepKnowledgeFence{db: c.store.db, current: func(bounded context.Context, tx *sql.Tx) bool {
 		if allowedAttempts >= planV2MaxCalls || !c.currentPlanV2(bounded, tx, r, id, in, run) ||
-			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) {
+			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) ||
+			(len(run.Trace.TrainerHits) > 0 && c.trainerLiveHint(bounded, tx, &run.Trace) == "") {
 			return false
 		}
 		allowedAttempts++
 		return true
 	}}
 	routes := c.upstream.gateway.snapshot()
+	for _, h := range run.Trace.TrainerHits {
+		if h.Kind == "strategies" && routes.backup.name != "" && (h.Route == "backup" || h.Route == "adaptive" && (run.Trace.Unchanged || run.Trace.PagePeriod > 0)) {
+			routes = &planV2Routes{primary: routes.backup, backup: routes.primary}
+		}
+	}
 	run.Trace.webConfig = c.upstream.web.config()
 	run.Trace.webOffered = len(run.Trace.Web) < planV2WebLimit && run.Trace.webConfig.backend != ""
 	spec := modelRequest{

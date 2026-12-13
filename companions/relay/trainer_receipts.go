@@ -1,0 +1,86 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+)
+
+// Called after saving the authenticated terminal trace, within the same tx.
+// Optional telemetry failures must not turn a completed task into a retry.
+func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2Trace, source string) error {
+	if t.TrainerContext == nil || !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision != 1 ||
+		(t.State != stateVerified && t.State != stateFailed && t.State != stateCancelled) || !c.trainerConsent(ctx, tx, t, "distill") {
+		return nil
+	}
+	if t.State == stateVerified && (!t.Confirmed || source != "device_terminal_feedback" || len(t.Steps) == 0 ||
+		t.Steps[len(t.Steps)-1].Result != "VERIFIED" || t.AppPackage != t.EntryPackage || t.AppVersion != t.EntryVersion || t.SigningDigest != t.EntrySigningDigest) {
+		return nil
+	}
+	if _, e := tx.ExecContext(ctx, "SAVEPOINT trainer_receipt"); e != nil {
+		return nil
+	}
+	if e := c.trainerWrite(ctx, tx, t); e != nil {
+		if _, e = tx.ExecContext(ctx, "ROLLBACK TO trainer_receipt"); e != nil {
+			return e
+		}
+	}
+	_, e := tx.ExecContext(ctx, "RELEASE trainer_receipt")
+	return e
+}
+
+func (c *controlPlane) trainerWrite(ctx context.Context, tx *sql.Tx, t *planV2Trace) error {
+	var burst, broken bool
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(json_extract(trace_json,'$.BurstExecuted'),0),
+ COALESCE(json_extract(trace_json,'$.BurstBroken'),0) FROM control_plan_v2 WHERE task_id=?`, t.TaskID).Scan(&burst, &broken); err != nil {
+		return err
+	}
+	m := t.TrainerContext
+	for _, kind := range []string{"knowledge", "strategies"} {
+		var h trainerHit
+		for _, x := range t.TrainerHits {
+			if x.Kind == kind {
+				h = x
+				break
+			}
+		}
+		hit := h.ID != ""
+		regression := hit && (broken || t.State == stateFailed && (t.FailureCode == "UNVERIFIED" || t.FailureCode == "STEP_LIMIT"))
+		_, e := tx.ExecContext(ctx, `INSERT INTO control_trainer_runs(task_id,asset_id,version,kind,package_name,rom_family,android_api,app_version,hit,
+ outcome,burst_executed,burst_broken,regression,tenant_id,device_id,signing_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.TaskID, h.ID, h.Version, kind, t.EntryPackage, m.ROM, m.AndroidAPI, t.EntryVersion, hit, t.State, burst, broken, regression, t.TenantID, t.DeviceID, t.EntrySigningDigest)
+		if e != nil {
+			return e
+		}
+		if !hit || !trainerLive(ctx, tx, h) || !c.trainerConsent(ctx, tx, t, "private_reuse") || (!regression && t.State != stateVerified) {
+			continue
+		}
+		var score int
+		if e = tx.QueryRowContext(ctx, `SELECT confidence FROM control_trainer_assets WHERE asset_id=? AND version=?`, h.ID, h.Version).Scan(&score); e != nil {
+			return e
+		}
+		op, status := "verified", h.Status
+		if regression {
+			score = max(0, score-25)
+			op = "regression"
+			if score < 40 {
+				status = "degraded"
+				op = "rollback"
+			}
+		} else {
+			score = min(100, score+5)
+			if h.Status == "canary" && trainerStreak(ctx, tx, h) >= 2 {
+				status = "active"
+				op = "promote"
+			}
+		}
+		// Prior active versions are retained; selection excludes older versions
+		// only while a newer compatible active snapshot exists. Tombstones stay dead.
+		if _, e = tx.ExecContext(ctx, `UPDATE control_trainer_assets SET status=?,confidence=? WHERE asset_id=? AND version=? AND status=?`, status, score, h.ID, h.Version, h.Status); e != nil {
+			return e
+		}
+		if e = trainerEvent(ctx, tx, h.ID, h.Version, op, h.Status, status, score, c.now().Unix(), "", 0); e != nil {
+			return e
+		}
+	}
+	return nil
+}

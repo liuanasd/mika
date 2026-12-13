@@ -1,0 +1,195 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"time"
+)
+
+// Semantic tags are retrieval keys, not task types or workflow branches.
+var trainerVocabulary = map[string][]string{
+	"storage":    {"存储空间", "储存空间", "可用容量", "可用空间", "剩余空间", "存储", "storage", "free space", "disk space"},
+	"display":    {"显示", "屏幕", "亮度", "主题", "深色", "浅色", "旋转", "display", "theme", "brightness"},
+	"network":    {"网络", "无线", "联网", "wifi", "wlan", "network"},
+	"files":      {"文件", "目录", "文档", "file", "folder", "document"},
+	"search":     {"搜索", "查找", "查询", "search", "find"},
+	"compare":    {"对比", "比较", "汇总", "compare"},
+	"recovery":   {"报错", "故障", "异常", "修复", "troubleshoot", "error"},
+	"popup":      {"弹窗", "弹框", "提醒", "popup", "dialog"},
+	"navigation": {"打开", "进入", "查找", "open", "locate"},
+}
+var trainerHints = map[string]string{
+	"search_entry":     "可先查看当前应用内的搜索入口，核对返回项含义。",
+	"row_title":        "同类控件请结合所在行标题与当前选中状态判断。",
+	"verify_detail":    "以详情页当前值核对目标，不把列表入口当作结果。",
+	"backtrack":        "如入口无效，回到最近分叉点并排除已试路径。",
+	"public_help":      "遇陌生入口可查公开技术帮助，再对照当前界面。",
+	"dismiss_optional": "区分可选提示与必要操作；非必要弹窗优先稍后处理。",
+	"compare_facts":    "切换应用前保留已核实事实，按相同单位和口径对照。",
+}
+
+func trainerIntent(goal string) string {
+	goal = strings.ToLower(goal)
+	best, score := "", 0
+	for tag, terms := range trainerVocabulary {
+		n := 0
+		for _, term := range terms {
+			if strings.Contains(goal, term) {
+				n += 1 + min(len([]rune(term)), 8)
+			}
+		}
+		if n > score || n == score && n > 0 && tag < best {
+			score, best = n, tag
+		}
+	}
+	return best
+}
+
+type trainerContext struct {
+	ROM, Scope string
+	AndroidAPI int
+}
+type trainerHit struct {
+	ID                                        string
+	Version                                   int
+	Kind, Intent, Hint, Route, Status         string
+	Streak                                    int
+	Burst                                     bool
+	Package, ROM                              string
+	AndroidAPI                                int
+	AppVersion, Scope, Signer, Tenant, Device string
+}
+
+func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2Trace, purpose string) bool {
+	if t == nil || t.LearningEpoch <= 0 || t.Revision != 1 || !(purpose == "distill" && t.LearningAllowed || purpose == "private_reuse" && t.ReuseAllowed) {
+		return false
+	}
+	var live bool
+	return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_plan_learning_live WHERE task_id=? AND purpose=?
+ AND tenant_id=? AND device_id=? AND app_signer=? AND app_package=? AND app_version=? AND learning_epoch=? AND `+planLearningEnabled+`)`,
+		t.TaskID, purpose, t.TenantID, t.DeviceID, t.EntrySigningDigest, t.EntryPackage, t.EntryVersion, t.LearningEpoch).Scan(&live) == nil && live
+}
+
+// Count a suffix, never a lifetime total. Revoked/expired evidence interrupts it.
+func trainerStreak(ctx context.Context, tx *sql.Tx, h trainerHit) int {
+	rows, e := tx.QueryContext(ctx, `SELECT r.outcome,r.burst_broken,EXISTS(SELECT 1 FROM control_plan_learning_live l
+ WHERE l.task_id=r.task_id AND l.purpose='distill' AND l.app_signer=r.signing_digest AND l.app_version=r.app_version AND l.app_package=r.package_name)
+ FROM control_trainer_runs r WHERE asset_id=? AND version=? AND kind=? AND tenant_id=? AND device_id=? AND signing_digest=? AND rom_family=?
+ AND android_api=? AND package_name=? AND app_version=? AND hit=1 ORDER BY r.rowid DESC LIMIT 5`,
+		h.ID, h.Version, h.Kind, h.Tenant, h.Device, h.Signer, h.ROM, h.AndroidAPI, h.Package, h.AppVersion)
+	if e != nil {
+		return 0
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var outcome string
+		var broken, live bool
+		if rows.Scan(&outcome, &broken, &live) != nil || !live || broken || outcome != stateVerified {
+			break
+		}
+		n++
+	}
+	if rows.Err() != nil {
+		return 0
+	}
+	return n
+}
+
+func trainerLive(ctx context.Context, tx *sql.Tx, h trainerHit) bool {
+	var live bool
+	return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a WHERE asset_id=? AND version=? AND kind=?
+ AND package_name=? AND android_api=? AND app_version=? AND scope=? AND (scope='third_party' OR rom_family=?)
+ AND intent=? AND hint=? AND route=? AND status=? AND status IN ('active','canary') AND confidence>=40 AND `+planLearningEnabled+`
+ AND NOT EXISTS(SELECT 1 FROM control_trainer_assets b WHERE b.asset_id=a.asset_id AND b.app_version=a.app_version AND b.version>a.version AND b.status='active'))`,
+		h.ID, h.Version, h.Kind, h.Package, h.AndroidAPI, h.AppVersion, h.Scope, h.ROM, h.Intent, h.Hint, h.Route, h.Status).Scan(&live) == nil && live
+}
+func (c *controlPlane) trainerBurstValid(ctx context.Context, tx *sql.Tx, h trainerHit) bool {
+	return h.Burst && h.Kind == "knowledge" && h.Status == "active" && h.Streak >= 5 && trainerLive(ctx, tx, h) && trainerStreak(ctx, tx, h) >= 5
+}
+
+func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV2Trace) string {
+	if t.Guarded || t.HadHold || t.Unresolved != 0 || t.State != stateRunning || !c.trainerConsent(ctx, tx, t, "private_reuse") {
+		return ""
+	}
+	hints := []string{}
+	for _, h := range t.TrainerHits {
+		if h.Tenant != t.TenantID || h.Device != t.DeviceID || h.Package != t.EntryPackage || h.Signer != t.EntrySigningDigest || h.AppVersion != t.EntryVersion ||
+			!trainerLive(ctx, tx, h) || h.Status == "canary" && !c.trainerConsent(ctx, tx, t, "distill") || trainerHints[h.Hint] == "" {
+			return ""
+		}
+		hints = append(hints, trainerHints[h.Hint])
+	}
+	return strings.Join(hints, " ")
+}
+
+func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *planV2Run) string {
+	t := &run.Trace
+	if !t.ReuseAllowed && !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision != 1 || t.ExternalSeedEligible ||
+		!trainerROM(in.ROMFamily) || in.AndroidAPI < 23 || in.AndroidAPI > 100 || !trainerVersion.MatchString(t.EntryVersion) {
+		t.TrainerHits = nil
+		t.TrainerContext = nil
+		return ""
+	}
+	app, ok := in.app(t.EntryPackage)
+	if !ok || app.System == nil || app.Signer != t.EntrySigningDigest || app.Version != t.EntryVersion {
+		t.TrainerHits = nil
+		t.TrainerContext = nil
+		return ""
+	}
+	scope := "third_party"
+	if *app.System {
+		scope = "system"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	tx, e := c.store.db.BeginTx(ctx, nil)
+	if e != nil {
+		t.TrainerHits = nil
+		return ""
+	}
+	defer tx.Rollback()
+	if run.Step != 1 {
+		if len(t.TrainerHits) == 0 {
+			return ""
+		}
+		if s := c.trainerLiveHint(ctx, tx, t); s != "" {
+			return s
+		}
+		t.TrainerHits = nil
+		return ""
+	}
+	distill := c.trainerConsent(ctx, tx, t, "distill")
+	if distill {
+		t.TrainerContext = &trainerContext{in.ROMFamily, scope, in.AndroidAPI}
+	}
+	intent := trainerIntent(in.Goal)
+	if intent == "" || !c.trainerConsent(ctx, tx, t, "private_reuse") {
+		return ""
+	}
+	for _, kind := range []string{"knowledge", "strategies"} {
+		h := trainerHit{Kind: kind, Intent: intent, Package: app.Package, ROM: in.ROMFamily, AndroidAPI: in.AndroidAPI, AppVersion: app.Version, Scope: scope, Signer: app.Signer, Tenant: t.TenantID, Device: t.DeviceID}
+		e = tx.QueryRowContext(ctx, `SELECT asset_id,version,hint,route,status FROM control_trainer_assets a WHERE package_name=? AND android_api=? AND app_version=? AND scope=?
+ AND intent=? AND kind=? AND (scope='third_party' OR rom_family=?) AND confidence>=40 AND (status='active' OR (? AND status='canary'))
+ AND NOT EXISTS(SELECT 1 FROM control_trainer_assets b WHERE b.asset_id=a.asset_id AND b.app_version=a.app_version AND b.version>a.version AND b.status='active')
+ ORDER BY (status='canary') DESC,confidence DESC,version DESC,asset_id LIMIT 1`, h.Package, h.AndroidAPI, h.AppVersion, h.Scope, h.Intent, h.Kind, h.ROM, distill).
+			Scan(&h.ID, &h.Version, &h.Hint, &h.Route, &h.Status)
+		if e != nil || trainerHints[h.Hint] == "" {
+			continue
+		}
+		if kind == "knowledge" && distill && h.Status == "active" {
+			h.Streak = trainerStreak(ctx, tx, h)
+			h.Burst = h.Streak >= 5
+		}
+		t.TrainerHits = append(t.TrainerHits, h)
+	}
+	if len(t.TrainerHits) == 0 {
+		return ""
+	}
+	s := c.trainerLiveHint(ctx, tx, t)
+	if s == "" {
+		t.TrainerHits = nil
+	}
+	return s
+}
