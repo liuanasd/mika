@@ -185,6 +185,10 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if code != "" {
 			return empty, planV2Error{422, code}
 		}
+		a.summary = planV2PublicSummary(a.summary, a.Text, spec.Messages)
+		if a.summary != "" && run.Trace.Metrics != nil {
+			run.Trace.Metrics.PublicSummaryAccepted++
+		}
 		return a, nil
 	}
 }
@@ -257,6 +261,16 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	err := readRunObject(dec, func(k string) error {
+		if k == "thought_summary" {
+			// Bad optional presentation data must not turn a good Android
+			// action into a retry. Other keys still obey the strict grammar.
+			var item json.RawMessage
+			if err := dec.Decode(&item); err != nil {
+				return err
+			}
+			_ = json.Unmarshal(item, &a.summary)
+			return nil
+		}
 		val, err := dec.Token()
 		s, ok := val.(string)
 		if err != nil || !ok || s == "" {

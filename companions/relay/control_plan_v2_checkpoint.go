@@ -30,6 +30,8 @@ type planV2Call struct {
 }
 
 type planV2Metrics struct {
+	PageCycleHints              int `json:",omitempty"` // observations with a repeated two/three-page suffix
+	PublicSummaryAccepted       int `json:",omitempty"` // presentation admission, not a delivery receipt
 	RefCorrections              int `json:",omitempty"` // actual outbound correction calls, not model text
 	ReplyCorrections            int `json:",omitempty"` // format / empty-output recovery calls
 	Version, Attempts, Settled  int
@@ -84,8 +86,36 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 	}
 	slices.Sort(nodes)
 	current := c.planV2MAC("page-v2", in.TaskID, in.Package, in.Version, nodes)
-	t.Unchanged = in.Receipt != nil && current == t.PageMAC
+	history := t.PageHistory
+	if in.Step == 1 || planV2RevisionBoundary(t, in.Step) {
+		// An intentional change of direction isn't a failed navigation.
+		history = nil
+	} else if len(history) == 0 && t.PageMAC != "" {
+		history = []string{t.PageMAC} // pre-window checkpoint
+	}
+	// Include this observation in the six-screen suffix. Retries of the
+	// same reservation do not call markPlanV2Progress and cannot add visits.
+	if len(history) >= 6 {
+		history = history[len(history)-5:]
+	}
+	t.Unchanged = len(history) != 0 && history[len(history)-1] == current
+	t.PageHistory = append(history, current)
 	t.PageMAC = current
+	t.PagePeriod = 0
+	if !t.Unchanged {
+		// ABAB and ABCABC are different from a single unchanged frame.
+		// Evidence of a loop guides planning; it cannot block a comparison.
+		n := len(t.PageHistory)
+		for width := 2; width*2 <= n; width++ {
+			if slices.Equal(t.PageHistory[n-width*2:n-width], t.PageHistory[n-width:]) {
+				t.PagePeriod = width
+				if t.Metrics != nil {
+					t.Metrics.PageCycleHints++
+				}
+				break
+			}
+		}
+	}
 }
 
 func (c *controlPlane) beginPlanV2Observation(in *planV2Input, run *planV2Run) {

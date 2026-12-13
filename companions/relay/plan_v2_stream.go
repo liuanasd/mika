@@ -77,8 +77,14 @@ func (p planV2ReplyWriter) progress(label, summary string) error {
 // Only disclose the current phase and observed UI/transport feedback, never
 // provider deltas, private reasoning, screen text or an unissued action.
 func (p planV2ReplyWriter) describe(t *planV2Trace) error {
+	if planV2RevisionBoundary(t, p.step) {
+		return p.progress("目标已更新", "已更新目标，保留之前的发现和当前页面。")
+	}
 	if len(t.Steps) == 0 {
 		return p.progress("理解目标", "正在理解你的目标，结合当前画面寻找入口。")
+	}
+	if t.PagePeriod != 0 {
+		return p.progress("检查重复路径", "最近几个页面反复出现，正在核对是否有新发现。")
 	}
 	if t.Unchanged {
 		return p.progress("尝试其他路径", "页面没有明显变化，正在寻找其他办法。")
@@ -114,28 +120,41 @@ func (p planV2ReplyWriter) withProgress(ctx context.Context, disconnect context.
 	// A single writer owns the response for the duration of inference. The
 	// gateway never waits on socket I/O. Join before the issue transaction:
 	// a broken stream can abandon an inference, never re-arm a native action.
-	retries := make(chan struct{}, planV2MaxCalls)
-	ctx = context.WithValue(ctx, planV2ProgressKey{}, func() {
-		select {
-		case retries <- struct{}{}:
-		default:
-		}
-	})
-	live, stop := context.WithCancel(ctx)
+	updates := make(chan planV2Signal, 5*planV2MaxCalls)
+	ctx = context.WithValue(ctx, planV2ProgressKey{}, updates)
+	finished := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		beats := time.NewTicker(4 * time.Second)
 		defer beats.Stop()
+		forward := func(update planV2Signal) error {
+			if update.web == "" {
+				return p.progress(update.stage, update.summary)
+			}
+			return p.send("progress", map[string]any{
+				"step_index": p.step, "stage_label": update.stage,
+				"thought_summary": update.summary, "web_search_status": update.web,
+			})
+		}
 		for {
 			var err error
 			select {
-			case <-live.Done():
+			case <-ctx.Done():
+				return
+			case <-finished:
+				// Don't drop the last tool status if the next answer is fast.
+				for ctx.Err() == nil && len(updates) != 0 {
+					if forward(<-updates) != nil {
+						disconnect()
+						break
+					}
+				}
 				return
 			case <-beats.C:
 				err = p.send("", nil)
-			case <-retries:
-				err = p.progress("重新规划", "正在重新思考，仍在处理这一步。")
+			case update := <-updates:
+				err = forward(update)
 			}
 			if err != nil {
 				disconnect()
@@ -144,7 +163,7 @@ func (p planV2ReplyWriter) withProgress(ctx context.Context, disconnect context.
 		}
 	}()
 	defer func() {
-		stop()
+		close(finished)
 		<-done
 	}()
 	return plan(ctx)
@@ -198,6 +217,16 @@ func (p planV2ReplyWriter) result(result any, state, action string) {
 	}
 	if action != "" {
 		event["action"] = action
+	}
+	if out, ok := result.(planV2Output); ok && out.summary != "" {
+		// Only the checked proposal that survived the issue fence gets a
+		// public status. Its display sentence is never executable or proof.
+		if err := p.send("progress", map[string]any{
+			"step_index": p.step, "stage_label": label,
+			"thought_summary": out.summary, "summary_source": "model",
+		}); err != nil {
+			return
+		}
 	}
 	_ = p.send("result", event)
 }

@@ -96,6 +96,8 @@ type planV2Input struct {
 }
 
 type planV2Action struct {
+	// Ephemeral public display copy; not part of the executable envelope.
+	summary   string
 	Type      string `json:"action_type"`
 	Ref       string `json:"target_ref,omitempty"`
 	Package   string `json:"package_name,omitempty"`
@@ -122,6 +124,8 @@ type planV2Trace struct {
 	StepLimit                                                   int               `json:",omitempty"`
 	PageMAC                                                     string            `json:",omitempty"`
 	Unchanged                                                   bool              `json:",omitempty"`
+	PageHistory                                                 []string          `json:",omitempty"`
+	PagePeriod                                                  int               `json:",omitempty"`
 	LinkedPins                                                  map[string]string `json:",omitempty"`
 	TaskID, TenantID, DeviceID, TaskKey                         string
 	EntryPackage, EntryAnchor, EntryVersion, EntrySigningDigest string
