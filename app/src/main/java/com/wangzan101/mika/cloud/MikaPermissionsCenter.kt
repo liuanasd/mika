@@ -6,6 +6,7 @@ import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -17,6 +18,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -211,6 +213,7 @@ internal fun MikaPermissionsCenter(
                     Text("仅停止当前设备上仍处于等待接管的旧任务，不会重试已执行步骤。", color = Muted)
                     OutlinedTextField(value = stopInput, onValueChange = { stopInput = it.take(37); stopNotice = "" },
                         label = { Text("任务 ID") }, enabled = !stopping, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
                         modifier = Modifier.fillMaxWidth())
                     Button(onClick = { stopConfirm = true },
                         enabled = !stopping && Regex("task_[0-9a-f]{32}").matches(stopInput.trim())) { Text("核对并停止") }

@@ -476,14 +476,19 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 // cannot assert the disposition of an operation already handed to Android.
 func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id controlIdentity) {
 	var in struct {
-		TaskID   string `json:"task_id"`
-		State    string `json:"state"`
-		ActionID string `json:"action_id,omitempty"`
+		TaskID        string `json:"task_id"`
+		State         string `json:"state"`
+		ActionID      string `json:"action_id,omitempty"`
+		ExpectedState string `json:"expected_state,omitempty"`
 	}
 	if !decodeControl(w, r, 1024, &in) {
 		return
 	}
 	if !planV2TaskID.MatchString(in.TaskID) || (in.State != "STATUS" && in.State != stateCancelled) || (in.ActionID != "" && (in.State != "STATUS" || !planV2ActionID.MatchString(in.ActionID))) {
+		controlError(w, 400, "INVALID_PLAN_STATE")
+		return
+	}
+	if in.ExpectedState != "" && (in.ExpectedState != stateHuman || in.State != stateCancelled) {
 		controlError(w, 400, "INVALID_PLAN_STATE")
 		return
 	}
@@ -507,6 +512,10 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 	}
 	var run planV2Run
 	_, err = c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
+	if in.ExpectedState != "" && (errors.Is(err, sql.ErrNoRows) || err == nil && run.Trace.State != in.ExpectedState) {
+		controlError(w, 409, "PLAN_STATE_CHANGED")
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		if in.State != stateCancelled {
 			controlError(w, 404, "TASK_NOT_FOUND")

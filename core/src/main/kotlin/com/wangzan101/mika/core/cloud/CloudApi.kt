@@ -530,6 +530,12 @@ class CloudApi private constructor(
             put("state", "CANCELLED")
         })
 
+    suspend fun cancelHeldPlanV33(taskId: String): JsonObject =
+        planExchange("tasks/state", buildJsonObject {
+            put("task_id", taskId)
+            put("state", "CANCELLED")
+            put("expected_state", "PAUSED_FOR_HUMAN")
+        })
     suspend fun planStatusV2(taskId: String, actionId: String? = null): JsonObject =
         planExchange("tasks/state", buildJsonObject {
             put("task_id", taskId)

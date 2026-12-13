@@ -417,7 +417,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             if (current == "CANCELLED") return@withContext "该任务已经停止。"
             if (current != "PAUSED_FOR_HUMAN")
                 return@withContext "该任务不处于等待接管，未发送停止。"
-            val ended = planState(bound.cancelPlanV2(taskId), taskId)
+            val ended = planState(bound.cancelHeldPlanV33(taskId), taskId)
             if (ended == "CANCELLED") "云端已确认该任务停止。"
             else "未收到停止确认，请刷新后核对。"
         } catch (cancel: CancellationException) {
