@@ -136,7 +136,21 @@ def main():
     a = p.parse_args()
     global sqlite3
     if a.sqlite_wheel_dir:
-        private_dir(a.sqlite_wheel_dir)
+        wheel = a.sqlite_wheel_dir
+        wstat = wheel.lstat()
+        need(wheel.is_absolute() and wheel.resolve(strict=True) == wheel
+             and stat.S_ISDIR(wstat.st_mode), 'SQLITE_MODULE_PATH')
+        if wstat.st_uid == 0:
+            # Operator tooling installed from a pinned wheel: keep it immutable
+            # to the service account, and refuse symlink or writable descendants.
+            entries = list(wheel.rglob('*'))
+            need(len(entries) <= 128, 'SQLITE_MODULE_PATH')
+            for x in [wheel, *entries]:
+                xs = x.lstat()
+                need(xs.st_uid == 0 and not (xs.st_mode & 0o022)
+                     and (stat.S_ISDIR(xs.st_mode) or stat.S_ISREG(xs.st_mode)), 'SQLITE_MODULE_PATH')
+        else:
+            private_dir(wheel)
         sys.path.insert(0,str(a.sqlite_wheel_dir))
         import pysqlite3 as sqlite3
         need(Path(sqlite3.__file__).resolve().is_relative_to(a.sqlite_wheel_dir), 'SQLITE_MODULE')
