@@ -21,7 +21,6 @@ import com.wangzan101.mika.core.cloud.CloudStatusRead
 import com.wangzan101.mika.core.cloud.CloudOta
 import com.wangzan101.mika.core.cloud.CloudOutcome
 import com.wangzan101.mika.core.cloud.CloudUserRating
-import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.net.NetProxy
 import com.wangzan101.mika.record.RunUploader
 import com.wangzan101.mika.core.run.ExecutionMode
@@ -75,12 +74,13 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private val history = CloudReceiptHistory({ receiptPrefs.getString(it, null) },
         { owner, value -> receiptPrefs.edit().putString(owner, value).apply() })
     val receipts = history.entries
-    // Excludes the claimant only during an explicitly requested data-use review. Neither
-    // emergency stop nor receipt/status refresh takes this lock. No authorization is
-    // inferred from the dashboard submit button, device registration or historical data.
+    // Serializes legacy withdrawal and submissions with claims; never blocks STOP.
     private val reviewLane = Mutex()
     internal val consentBook = KnowledgeConsentBook(app)
-    internal val plans = V2PlanController(app, consentBook)
+    internal val plans = V2PlanController(app)
+    private val experience = DeviceExperience(app.getSharedPreferences("device-experience-v1", Context.MODE_PRIVATE))
+    val experienceSetting = experience.state
+    fun setExperience(scope: String, enabled: Boolean) = experience.choose(scope, enabled)
     internal val devicePlanner = app.packageName == "com.wangzan101.mika.dev"
     private val review = MutableStateFlow<KnowledgeTaskReview?>(null)
     val knowledgeReview = review.asStateFlow()
@@ -152,9 +152,23 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             .also { check(fingerprints.matches(it)) }
     }
     @Volatile private var deviceToken: String? = null
-    internal val api by lazy { CloudApi(fingerprint, BuildConfig.VERSION_CODE, { deviceToken }, http = NetProxy.shared.client()) }
+    internal val api by lazy {
+        CloudApi(fingerprint, BuildConfig.VERSION_CODE, { deviceToken }, http = NetProxy.shared.client(),
+            experienceEnabled = { experienceSetting.value?.active == true })
+    }
 
     init {
+        app.appScope.launch(Dispatchers.IO) {
+            experience.synchronize { choice ->
+                val origin = synchronized(this@MikaCloudRuntime) {
+                    val device = checkNotNull(state.value.device)
+                    check(experienceSetting.value === choice && choice.scope == CloudReceiptHistory.scopeKey(device.id))
+                    ClaimIdentity(device.id, identityEpoch, checkNotNull(deviceToken))
+                }
+                identityApi(origin).restrictedTo { experienceSetting.value === choice }
+                    .setExperience(choice.enabled, origin.credential)
+            }
+        }
         app.appScope.launch(Dispatchers.IO) {
             val restored = restoreToken()
             synchronized(this@MikaCloudRuntime) {
@@ -199,6 +213,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             identityEpoch to (deviceToken ?: return)
         }
         try {
+            val beforeRead = experienceSetting.value
             val account = api.device(credential)
             synchronized(this) {
                 if (identityEpoch !== epoch) return
@@ -207,6 +222,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 else setClaimOwner(account.id)
                 history.bind(account.id)
                 val scope = CloudReceiptHistory.scopeKey(account.id)
+                experience.bind(scope, account.experienceEnabled, beforeRead)
                 if (prefs.getString("receipt_scope", null) != scope) prefs.edit().putString("receipt_scope", scope).apply()
                 // The handset needs an authenticated account, not a catalog, to submit a natural-language goal.
                 mutable.update { it.copy(device = account, error = null,
@@ -351,7 +367,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     /** Only a live tap on the trusted dashboard creates this device grant. A background poll,
      * a plugin, history recovery, or Relay cannot manufacture a replacement submission. */
-    internal suspend fun submitDevicePlan(input: String, offerReview: Boolean): String? = withContext(Dispatchers.IO) {
+    internal suspend fun submitDevicePlan(input: String): String? = withContext(Dispatchers.IO) {
         if (!devicePlanner) return@withContext "DEVICE_NOT_READY"
         val goal = input.trim()
         if (!CloudApi.validIntent(goal)) return@withContext "INVALID_GOAL"
@@ -375,8 +391,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 val ticket = TaskService.reserveStart() ?: return@withLock "DEVICE_BUSY"
                 var transferred = false
                 try {
-                    val error = plans.start(goal, owner, link.service, identityApi(origin),
-                        offerReview && state.value.device?.knowledgeCapability == true, ticket) {
+                    val error = plans.start(goal, owner, link.service, identityApi(origin), ticket) {
                         synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) && linkCurrent(link) } &&
                             canClaim() && !app.phone.smsLogin.privateLoginActive &&
                             !(app.teachReady && app.teach.blocksTasks()) && !app.taskState.busy.value &&
@@ -396,14 +411,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     suspend fun submitIntent(input: String, dashboardEntry: Boolean = false): String? =
-        if (devicePlanner) "PLAN_USE_HOME" else dispatchIntent(input, dashboardEntry, false)
-
-    suspend fun submitWithDataReview(input: String): String? {
-        if (devicePlanner) return "PLAN_USE_HOME"
-        // Wait for any in-flight poll, then re-check admission before dispatch.
-        return try { reviewLane.withLock { dispatchIntent(input, true, true) } }
-        finally { wake.trySend(Unit) }
-    }
+        if (devicePlanner) "PLAN_USE_HOME" else dispatchIntent(input, dashboardEntry)
 
     /** Independent of the rolling dashboard history: an old task remains withdrawable. */
     suspend fun manageKnowledge(taskId: String, expectedScope: String): Boolean = withContext(Dispatchers.IO) {
@@ -418,32 +426,24 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                         deviceToken?.let { ClaimIdentity(owner, identityEpoch, it) }
                     }
                 }
-                showKnowledgeReview(taskId, false, expectedScope, origin)
+                showKnowledgeWithdrawal(taskId, expectedScope, origin)
             }
         } finally { wake.trySend(Unit) }
     }
 
-    private suspend fun showKnowledgeReview(
-        taskId: String, newTask: Boolean, ownerScope: String, origin: ClaimIdentity?,
+    private suspend fun showKnowledgeWithdrawal(
+        taskId: String, ownerScope: String, origin: ClaimIdentity?,
     ): Boolean {
-        if (newTask && (origin == null || state.value.device?.knowledgeCapability != true ||
-                android.os.Build.VERSION.SDK_INT < 31)) return false
         val epoch = synchronized(this) { identityEpoch }
         fun current() = synchronized(this@MikaCloudRuntime) {
             identityEpoch === epoch && (origin == null || matchesIdentity(origin)) && ownerScope == consentScope &&
                 !plans.busy && active == null && pending.isEmpty() && !app.taskState.busy.value &&
-                !app.phone.smsLogin.privateLoginActive &&
-                (!newTask || (taskId !in locallyStopped && !stopFence.blocks(taskId) &&
-                    receipts.value.any { it.taskId == taskId && it.status == "QUEUED" && !it.refreshUnavailable }))
+                !app.phone.smsLogin.privateLoginActive
         }
         if (!current() || app.appAccess.sensitiveUi) return false
-        val access = app.appAccess.current().revision
         fun eligible() = current() && origin != null && state.value.device?.knowledgeCapability == true &&
-            state.value.accountReachable == true && (!newTask || canClaim() && app.appAccess.current().let {
-                it.available && it.revision == access && it.denial(GeneralExploreBoundary.SETTINGS) == null
-            })
-        if (newTask && !eligible()) return false
-        val draft = KnowledgeTaskReview(taskId, ownerScope, newTask, consentBook,
+            state.value.accountReachable == true
+        val draft = KnowledgeTaskReview(taskId, ownerScope, false, consentBook,
             origin?.let { identityApi(it) }, ::current, ::eligible)
         val protection = app.appAccess.protectUi()
         try {
@@ -460,7 +460,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     /** No first-catalog fallback. On an ambiguous retry, reuse the exact idempotency key, never re-route on the phone. */
-    private suspend fun dispatchIntent(input: String, dashboardEntry: Boolean, offerReview: Boolean,
+    private suspend fun dispatchIntent(input: String, dashboardEntry: Boolean,
                                        expectedEpoch: Any? = null): String? =
         withContext(Dispatchers.IO) {
         if (devicePlanner) return@withContext "PLAN_USE_HOME"
@@ -509,16 +509,6 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     }
                 }
                 if (!witnessed) return@withContext if (stopFence.ready) "TASK_FENCED" else "E_STORAGE_UNAVAILABLE"
-                if (offerReview && receipt.status == "QUEUED") {
-                    // Already accepted. Permission UI is optional and can never turn this
-                    // receipt into an ambiguous submission or cause a duplicate dispatch.
-                    try {
-                        CloudReceiptHistory.scopeKey(owner)?.let {
-                            showKnowledgeReview(receipt.taskId, true, it, origin)
-                        }
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { /* no implicit permission on failure */ }
-                }
             }
             wake.trySend(Unit)
             app.appScope.launch(Dispatchers.IO) { refresh() }
@@ -659,7 +649,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     internal suspend fun handOffQueued(goal: String, expectedEpoch: Any): String? {
-        return try { reviewLane.withLock { dispatchIntent(goal, false, false, expectedEpoch) } }
+        return try { reviewLane.withLock { dispatchIntent(goal, false, expectedEpoch) } }
         finally { wake.trySend(Unit) }
     }
 
@@ -681,6 +671,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     private fun retireClaimIdentity() {
+        experience.unbind()
         plans.retire()
         identityEpoch = Any()
         app.conversations.pluginStops.retire()

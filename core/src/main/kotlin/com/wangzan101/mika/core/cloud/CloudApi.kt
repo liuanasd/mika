@@ -29,6 +29,8 @@ data class CloudDevice(
     @SerialName("device_id") val id: String,
     @SerialName("knowledge_capability") val knowledgeCapability: Boolean = false,
     @SerialName("stop_capability") val stopCapability: Boolean = false,
+    // Absence identifies a legacy Relay, not permission to send learning metadata.
+    @SerialName("experience_enabled") val experienceEnabled: Boolean? = null,
 )
 
 @Serializable
@@ -135,6 +137,7 @@ class CloudApi private constructor(
     private val clientVersion: Int,
     private val token: () -> String?,
     private val network: Network,
+    private val experienceEnabled: () -> Boolean,
     private val sessionCurrent: () -> Boolean,
 ) {
     constructor(
@@ -143,7 +146,8 @@ class CloudApi private constructor(
         token: () -> String?,
         base: String = DEFAULT_BASE,
         http: OkHttpClient = OkHttpClient(),
-    ) : this(fingerprint, clientVersion, token, Network(base, http), { true })
+        experienceEnabled: () -> Boolean = { false },
+    ) : this(fingerprint, clientVersion, token, Network(base, http), experienceEnabled, { true })
 
     private class Network(base: String, http: OkHttpClient) {
         val origin = base.toHttpUrl().also { require(it.isHttps && it.encodedPath == "/") }
@@ -177,7 +181,7 @@ class CloudApi private constructor(
 
     /** Narrow the parent session for a caller. Predicates compose; a child cannot replace the credential. */
     fun restrictedTo(stillCurrent: () -> Boolean): CloudApi =
-        CloudApi(fingerprint, clientVersion, token, network) { sessionCurrent() && stillCurrent() }
+        CloudApi(fingerprint, clientVersion, token, network, experienceEnabled) { sessionCurrent() && stillCurrent() }
 
     private fun requireCurrentSession() {
         if (!sessionCurrent()) throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
@@ -197,6 +201,16 @@ class CloudApi private constructor(
 
     suspend fun device(expectedDeviceToken: String?): CloudDevice =
         read("auth/device", expectedDeviceToken = expectedDeviceToken)
+
+    /** Device preference, not a task grant. Only accept an exact, authenticated echo of this change. */
+    suspend fun setExperience(enabled: Boolean, expectedDeviceToken: String) {
+        require(network.origin == DEFAULT_BASE.toHttpUrl() && clientVersion >= SCOPED_MIN_VERSION)
+        val body = checkNotNull(exchange("telemetry/feedback", buildJsonObject { put("enabled", enabled) },
+            expectedDeviceToken = expectedDeviceToken, experiencePolicy = true))
+        val receipt = wire.parseToJsonElement(body) as JsonObject
+        check(receipt.toString() == body.trimEnd('\r', '\n') && receipt.keys == setOf("experience_enabled") &&
+            receipt["experience_enabled"] == JsonPrimitive(enabled))
+    }
 
     suspend fun latest(): CloudOta = read("app/latest", auth = false)
 
@@ -488,6 +502,7 @@ class CloudApi private constructor(
     private suspend fun exchange(path: String, payload: JsonObject?, auth: Boolean = true, taskId: String? = null,
                                  dashboardEntry: Boolean = false, expectedDeviceToken: String? = null,
                                  knowledge: Boolean = false, fence: CloudFenceSession? = null,
+                                 experiencePolicy: Boolean = false,
                                  stillQueued: (() -> Boolean)? = null, planV2: Boolean = false,
                                  distillHeader: String? = null, reuseHeader: String? = null,
                                  onProgress: ((PlanProgress) -> Unit)? = null): String? {
@@ -515,9 +530,16 @@ class CloudApi private constructor(
         if (dashboardEntry && auth && path == "tasks/dispatch" && clientVersion >= 83) {
             request.header("X-Mika-Entry", "dashboard_v1")
         }
+        if (experiencePolicy) {
+            require(auth && expectedDeviceToken != null && path == "telemetry/feedback" &&
+                !knowledge && !planV2 && fence == null && payload?.keys == setOf("enabled"))
+            request.header("X-Mika-Experience-Policy", "v1").header("Cache-Control", "no-store")
+        }
+        val experience = planV2 && experienceEnabled()
         if (planV2) {
             require(auth && (path == "agent/step" || path == "tasks/state") && payload != null)
             request.header("X-Mika-Plan", "v2").header("Cache-Control", "no-store")
+                .header("X-Mika-Experience", if (experience) "v1-on" else "v1-off")
             if (path == "agent/step") {
                 request.header("Accept", "text/event-stream").header("Accept-Encoding", "identity")
             }
@@ -552,7 +574,10 @@ class CloudApi private constructor(
                 .header("X-Mika-Stop-Key", fence.keyId)
         }
         if (payload != null) {
-            val encoded = wire.encodeToString(payload)
+            // A user may opt out while the screen is being projected. Retain the normal
+            // task/receipt fields but never send a stale learning projection on an OFF step.
+            val content = if (planV2 && !experience) JsonObject(payload - EXPERIENCE_FIELDS) else payload
+            val encoded = wire.encodeToString(content)
             if (planV2) require(encoded.toByteArray(Charsets.UTF_8).size <= 49_152)
             if (knowledge || fence != null) require(encoded.toByteArray(Charsets.UTF_8).size <= 2_048)
             request.post(encoded.toRequestBody(JSON))
@@ -566,7 +591,7 @@ class CloudApi private constructor(
             isStep && planV2 -> network.planTransport
             isStep -> network.stepTransport
             path == "tasks/status" -> network.statusTransport
-            knowledge || negotiate || path == "tasks/state" -> network.decisionTransport
+            knowledge || experiencePolicy || negotiate || path == "tasks/state" -> network.decisionTransport
             else -> network.transport
         }
         if (stillQueued != null && (path != "tasks/dispatch" || !stillQueued()))
@@ -587,7 +612,7 @@ class CloudApi private constructor(
         requireCurrentSession()
         if (response.status in 200..299 && when (path) {
                 "tasks/state", "tasks/status" -> response.status != 200
-                "telemetry/feedback" -> response.status != 200 && (knowledge || response.status != 202)
+                "telemetry/feedback" -> response.status != 200 && (knowledge || experiencePolicy || response.status != 202)
                 "auth/device" -> response.status != 200
                 else -> false
             }) throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
@@ -615,6 +640,7 @@ class CloudApi private constructor(
             !input.contains('\u0000')
         const val DEFAULT_BASE = "https://mika.152.32.201.122.sslip.io:8091"
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        private val EXPERIENCE_FIELDS = setOf("rom_family", "android_api", "burst")
         private val ERROR = Regex("[A-Z0-9_]{1,60}")
         fun newRequestId(): String = UUID.randomUUID().toString()
     }

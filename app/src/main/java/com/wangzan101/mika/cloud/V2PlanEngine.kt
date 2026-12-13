@@ -117,7 +117,6 @@ internal class V2PlanEngine(
     private var apps: List<PlanApp>,
     private val client: CloudApi,
     private val journal: PlanJournal,
-    private var consent: V2Consent,
     private val valid: () -> Boolean,
     private val render: (PlanStatus) -> Unit,
 ) {
@@ -237,32 +236,19 @@ internal class V2PlanEngine(
         revise { it.copy(result = text) }
     }
 
-    private suspend fun renewalProof(): JsonObject? {
-        val controller = app.cloud.plans
-        if (!controller.reviewForeground || android.os.Build.VERSION.SDK_INT < 31 ||
-            recovery.note.isEmpty() || recovery.checkpoint.isEmpty() || apps.size != 1 ||
-            !consent.learn && !consent.reuse || step > 30 || resumeHeld || !running()) return null
-        val panel = V2ConsentRenewal(app, scope, taskId, apps.single(), revision + 1,
-            recovery.checkpoint, original, recovery.note, consent, ::running)
-        if (!controller.renewal.compareAndSet(null, panel)) return null
-        val proofs = try { panel.await() } finally {
-            panel.close()
-            controller.renewal.compareAndSet(panel, null)
-        }
-        repeat(20) { if (app.appAccess.sensitiveUi) delay(50) }
-        requireCurrent()
-        return proofs
-    }
+    private fun experienceActive(): Boolean =
+        app.cloud.experienceSetting.value?.let { it.scope == scope && it.active } == true
 
-    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?, renewal: JsonObject? = null) = buildJsonObject {
-        renewal?.forEach { (name, proof) -> put(name, proof) }
+    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?) = buildJsonObject {
+        val experience = frame != null && experienceActive()
+        if (!experience) burst.clear()
         put("task_id", taskId)
         put("step", index)
         put("goal", if (frame == null) "" else original)
         put("frame_id", frame?.id ?: newPlanId())
         put("goal_revision_id", recovery.revision)
         if (frame != null && index <= 3 && recovery.revision == 1 && recovery.note.isEmpty() &&
-            !resumeHeld && consent.learn && consent.reuse) {
+            !resumeHeld && experience) {
             put("burst", burst.observe(frame, goal, index, receipt?.result == "APPLIED"))
         }
         if (recovery.checkpoint.isNotEmpty()) {
@@ -270,7 +256,7 @@ internal class V2PlanEngine(
             if (frame != null && recovery.note.isNotEmpty()) put("revision_note", recovery.note)
             if (frame != null && resumeHeld) put("resume_held", true)
         }
-        if (frame != null && (consent.learn || consent.reuse)) {
+        if (experience) {
             V2RomFamily.current?.let {
                 put("rom_family", it)
                 put("android_api", android.os.Build.VERSION.SDK_INT)
@@ -282,9 +268,11 @@ internal class V2PlanEngine(
         put("apps", JsonArray(if (frame == null) emptyList() else apps.map(PlanApp::publicInfo)))
         put("controls", JsonArray(frame?.items.orEmpty().map(PlanControl::projected)))
         put("capabilities", JsonArray(frame?.caps.orEmpty().map { JsonPrimitive(it) }))
-        put("learning_allowed", consent.learn)
-        put("learning_epoch", consent.epoch)
-        put("reuse_allowed", consent.reuse)
+        // Do not impersonate a legacy signed private grant. The device-wide, sanitized
+        // experience lane is negotiated independently on every V2 request, including revisions.
+        put("learning_allowed", false)
+        put("learning_epoch", 0)
+        put("reuse_allowed", false)
         receipt?.let { put("receipt", it.wire()) }
     }
 
@@ -428,7 +416,6 @@ internal class V2PlanEngine(
                         return reportHalt(live, pending, "上次操作的结果需要你核实，未重复操作。")
                     }
                     expandForNote()
-                    val renewal = renewalProof()
                     val observed = frame ?: screen.stable()
                     if (recovery.checkpoint.isEmpty()) {
                         planRequire(!observed.obscured && observed.pkg == app.packageName,
@@ -456,10 +443,8 @@ internal class V2PlanEngine(
                     attempted = true
                     stage = "PLAN"
                     tool = "none"
-                    val first = index == 1 && recovery.checkpoint.isEmpty()
                     val started = SystemClock.elapsedRealtime()
-                    val response = live.planV2(body(observed, index, pendingReceipt, renewal),
-                        consent.distillHeader.takeIf { first }, consent.reuseHeader.takeIf { first }, ::streamed)
+                    val response = live.planV2(body(observed, index, pendingReceipt), onProgress = ::streamed)
                     val received = SystemClock.elapsedRealtime()
                     requireCurrent()
                     currentCoroutineContext().ensureActive()
@@ -483,7 +468,7 @@ internal class V2PlanEngine(
                     val action = PlanProposal(response, taskId, observed, index)
                     val revised = recovery.accept(response, index, steering)
                     if (revised || steering) burst.clear()
-                    burst.accept(response, action, index)
+                    if (experienceActive()) burst.accept(response, action, index) else burst.clear()
                     if (revised) {
                         expanded = false
                         traceCheckpoint("REVISED")
@@ -497,7 +482,6 @@ internal class V2PlanEngine(
                     beforeFrame = null
                     pendingStep = index
                     called = false
-                    consent = consent.accepted(response)
                     if (recovery.note.isNotEmpty()) {
                         // The first request was still being bound when the user amended.
                         // Retire this unspent proposal; never execute it under the old goal.
@@ -686,6 +670,9 @@ internal class V2PlanEngine(
         try {
             stage = "BEFORE_HANDOFF"
             val acknowledged = try {
+                // A preference change may race a streamed offer or its preflight.
+                // Reuse the existing stale-frame path to replan without a native tap.
+                if (!experienceActive()) burst.clear()
                 burst.beforeHandoff(frame, goal, a, revision)
                 screen.act(frame, a, deadline, reserve = {
                     requireCurrent()
@@ -696,6 +683,7 @@ internal class V2PlanEngine(
                     }
                 }, handoff = {
                     requireCurrent()
+                    planRequire(!a.inBurst || experienceActive(), "STALE_FRAME", "已关闭经验复用，重新识别当前页面。")
                     if (effectKey != null) {
                         issued = true
                         touched = true

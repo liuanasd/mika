@@ -92,9 +92,9 @@ class CapsuleController(
             service?.takeUnless { mode == CapsuleMode.Off || quit || inApp || locked }
         }
         observation = scope.launch {
-            combine(availability, plans.progress, app.cloud.state, plans.review, flags.islandSummaryChanges()) {
-                service, status, _, review, showSummary ->
-                Snapshot(service.takeIf { review == null }, status?.takeIf { it.scope == app.cloud.consentScope }, showSummary)
+            combine(availability, plans.progress, app.cloud.state, flags.islandSummaryChanges()) {
+                service, status, _, showSummary ->
+                Snapshot(service, status?.takeIf { it.scope == app.cloud.consentScope }, showSummary)
             }.collect { snapshot ->
                 allowedService = snapshot.service
                 summaries = snapshot.summaries

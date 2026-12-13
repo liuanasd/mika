@@ -3,7 +3,6 @@ package com.wangzan101.mika.cloud
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
@@ -34,17 +33,13 @@ class V2StopReceiver : BroadcastReceiver() {
     companion object { const val ACTION = "com.wangzan101.mika.STOP_PLAN_V2" }
 }
 
-internal class V2PlanController(private val app: MikaApp, private val book: KnowledgeConsentBook) {
+internal class V2PlanController(private val app: MikaApp) {
     private val journal = PlanJournal(app)
     private val mutable = MutableStateFlow<PlanStatus?>(null)
     val progress = mutable.asStateFlow()
     private val archive = V2PlanHistory(app)
     val history = archive.entries
     fun restoreHistory(scope: String) = archive.bind(scope) { scope == app.cloud.consentScope }
-    private val consent = MutableStateFlow<V2KnowledgeReview?>(null)
-    val review = consent.asStateFlow()
-    val renewal = MutableStateFlow<V2ConsentRenewal?>(null)
-    @Volatile var reviewForeground = false
     private class Session(val scope: String, val goal: String) {
         val id = "task_" + newPlanId()
         val started = System.currentTimeMillis()
@@ -71,7 +66,7 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
     /** One device lease, one task and one engine across all revisions. The user's
      * steering gesture fences the old call before the editor receives input. */
     suspend fun start(goal: String, scope: String, source: ScreenAccessibility, api: CloudApi,
-                      reviewRequested: Boolean, ticket: String, bindingCurrent: () -> Boolean): String? {
+                      ticket: String, bindingCurrent: () -> Boolean): String? {
         val run = Session(scope, goal)
         if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
         app.appScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
@@ -81,7 +76,7 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
                 V2PlanService.attach(app, run.id)
                 lease = GuardedMainDisplay.acquire()
                 do {
-                    val next = executeOne(run, source, api, reviewRequested && !run.resuming, bindingCurrent)
+                    val next = executeOne(run, source, api, bindingCurrent)
                 } while (next && !run.stopped.get())
             } catch (_: CancellationException) {
                 run.stopped.set(true)
@@ -99,7 +94,7 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
     }
 
     private suspend fun executeOne(run: Session, source: ScreenAccessibility, api: CloudApi,
-                                   reviewRequested: Boolean, bindingCurrent: () -> Boolean): Boolean = supervisorScope {
+                                   bindingCurrent: () -> Boolean): Boolean = supervisorScope {
         fun bound() = active.get() === run && !run.stopped.get() && !run.retired && bindingCurrent()
         fun valid() = !run.paused && bound()
         val work = async(start = CoroutineStart.LAZY) {
@@ -112,25 +107,9 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
             val apps = PlanApplications.resolve(app, run.goal)
             planRequire(apps.isNotEmpty(), "APP_UNAVAILABLE", "没有找到可核验的应用入口。")
             planRequire(valid(), "TASK_CHANGED", "设备或任务已变化。")
-            val decision = if (reviewRequested && apps.size == 1 && Build.VERSION.SDK_INT >= 31) {
-                val item = apps.single()
-                val panel = V2KnowledgeReview(run.id, run.scope, item.pkg, item.version, item.signer,
-                    planHash(run.goal.toByteArray()), book, api, ::valid)
-                val protect = app.appAccess.protectUi()
-                try {
-                    consent.value = panel
-                    panel.awaitConsent()
-                } finally {
-                    panel.close()
-                    consent.compareAndSet(panel, null)
-                    protect.close()
-                }
-            } else V2Consent()
-            if (decision.cancelled) throw CancellationException("USER_STOP")
-            repeat(20) { if (app.appAccess.sensitiveUi) delay(50) }
             planRequire(valid() && !app.appAccess.sensitiveUi, "TASK_CHANGED", "任务权限或设备状态有变化。")
             val runner = V2PlanEngine(app, source, run.scope, run.id, run.goal, apps, api,
-                journal, decision, ::valid) { show(run, it) }
+                journal, ::valid) { show(run, it) }
             run.engine = runner
             val note = run.note
             run.note = ""
@@ -264,7 +243,6 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
             if (active.get() !== run || !run.stopped.compareAndSet(false, true)) return
             run.nextNote = null
             V2PlanService.release(id)
-            consent.value?.takeIf { it.taskId == id }?.stop()
             val state = mutable.value?.takeIf { it.taskId == id && (it.running || it.held) }
             if (state != null && !run.retired) mutable.value = state.copy(state = "STOPPING",
                 stageLabel = "正在停止", message = "已停止后续操作，正在核对回执。", thoughtSummary = "")

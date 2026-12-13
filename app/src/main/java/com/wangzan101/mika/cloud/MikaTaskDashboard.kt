@@ -111,20 +111,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val device = state.device
     val review by app.cloud.knowledgeReview.collectAsState()
     review?.let { key(it) { KnowledgeConsentPanel(app, it) } }
-    // Requesting a review is not consent. Never remember this choice across tasks,
-    // edits, screen recreation or account changes. A plain submit stays a single tap.
-    var askPurposes by remember(device?.id, device?.knowledgeCapability, draft) { mutableStateOf(false) }
+    val experience by app.cloud.experienceSetting.collectAsState()
     val devicePlanner = app.cloud.devicePlanner
     val controller = app.cloud.plans
-    LifecycleStartEffect(controller) {
-        controller.reviewForeground = true
-        onStopOrDispose {
-            controller.reviewForeground = false
-            controller.renewal.value?.close()
-        }
-    }
-    val renewal by controller.renewal.collectAsState()
-    renewal?.let { key(it) { V2RenewalPanel(it) } }
     val phase by controller.progress.collectAsState()
     val plan = phase?.takeIf { devicePlanner && it.scope == consentScope }
     val planBusy = plan?.let { it.running || it.held || it.state == "STOPPING" } == true
@@ -191,8 +180,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             }
         }
     }
-    val planReview by controller.review.collectAsState()
-    planReview?.let { key(it) { V2ConsentPanel(it) } }
     val consentChange by app.cloud.consentBook.revision.collectAsState()
     var consentNotice by remember(consentScope, section) { mutableStateOf<String?>(null) }
     val consents by produceState<List<KnowledgeConsentBook.Row>?>(emptyList(), section, consentScope, consentChange) {
@@ -234,13 +221,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         replayId = null
         section = Section.Home
         keyboard?.hide()
-        val showReview = again == null && askPurposes
-        askPurposes = false
         pending = true
         scope.launch {
             try {
-                val result = if (devicePlanner) app.cloud.submitDevicePlan(sent, showReview)
-                    else if (showReview) app.cloud.submitWithDataReview(sent)
+                val result = if (devicePlanner) app.cloud.submitDevicePlan(sent)
                     else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
                     if (again == null && draft == sent) draft = ""
@@ -411,13 +395,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                                 }
                             }
                         }
-                        if (Build.VERSION.SDK_INT >= 31 && device?.knowledgeCapability == true &&
-                            state.accountReachable == true && !busy && !planBusy && liveId == null && draft.isNotBlank()) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(askPurposes, { askPurposes = it }, enabled = canSend)
-                                Text("执行前查看本次数据用途（可选，默认不授权）", color = Muted, fontSize = 12.sp)
-                            }
-                        }
                         if (draft.codePointCount(0, draft.length) > CloudApi.MAX_INTENT) Text("要求超过 ${CloudApi.MAX_INTENT} 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
                         val message = if (state.stopStorageUnavailable) cloudError("E_STORAGE_UNAVAILABLE")
                             else if (state.stopIdentityUnavailable) cloudError("E_STOP_IDENTITY_UNAVAILABLE")
@@ -532,18 +509,20 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     }
                 }
                 if (consentScope != null) {
-                    if (Build.VERSION.SDK_INT >= 31 && app.packageName == "com.wangzan101.mika.dev" &&
-                        (app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    experience?.takeIf { it.scope == consentScope }?.let { choice ->
                         item {
-                            var registering by remember { mutableStateOf(false) }
-                            ActionRow(MikaIcons.Doc, "登记学习验证密钥", "需独立登记单和强生物识别。不会启用学习或授权任何任务。") {
-                                val activity = view.context as? Activity
-                                if (activity != null && !registering && !pending && !busy && !planBusy) {
-                                    registering = true
-                                    scope.launch {
-                                        try {
-                                            consentNotice = KnowledgeEnrollment.prepare(activity, app, consentScope)
-                                        } finally { registering = false }
+                            Panel {
+                                Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                                    val hint = when {
+                                        !choice.saved -> "本机未能保存偏好，已暂停经验收集与复用。"
+                                        !choice.supported -> "当前云端不支持，暂不收集或复用经验。"
+                                        choice.pending && choice.enabled -> "等待云端确认，暂不收集或复用经验。"
+                                        choice.pending -> "本机已关闭，等待云端同步。"
+                                        choice.enabled -> "云端归纳脱敏操作并用于后续任务，不含聊天正文、联系人、账号、密码、验证码或截图。"
+                                        else -> "已停止收集、写入和复用经验，不影响任务执行。"
+                                    }
+                                    Option("脱敏经验收集与复用", hint, choice.enabled) {
+                                        app.cloud.setExperience(choice.scope, it)
                                     }
                                 }
                             }
@@ -560,7 +539,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                         it.scope == consentScope && it.state != KnowledgeConsentBook.State.REVOKED
                     }.groupBy { it.task }
                     if (consents == null) item { Text("无法读取本机数据用途回执。请勿据此认定已撤销。") }
-                    if (decisions.isNotEmpty()) item { Heading("任务数据用途") }
+                    if (decisions.isNotEmpty()) item { Heading("历史授权与撤销") }
                     consentNotice?.let { item { Text(it) } }
                     items(decisions.keys.toList(), key = { "consent:" + it }) { id ->
                         val status = when {
