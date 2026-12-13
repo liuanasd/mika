@@ -11,6 +11,9 @@ import (
 )
 
 func (c *controlPlane) planV2Proof(in *planV2Input, n planV2Node) string {
+	if in.visual() {
+		return c.planV2MAC("ocr-readback-v33", in.TaskID, in.Package, in.Version, n.Role, n.Text, n.Bounds)
+	}
 	if n.Checked != nil {
 		// Disambiguate repeated switches without relying on the ephemeral
 		// action ref. Both issuance and a fresh observation use this MAC.
@@ -113,7 +116,7 @@ func planV2Reason(r *planV2Receipt) (code, provenance string) {
 			"FORBIDDEN_ACTION", "USER_FORBID", "FINANCIAL", "PRIVACY", "CAPTCHA", "RISK_CONTROL", "AUTHENTICATION", "HUMAN_REQUIRED",
 			"PROTECTED_ACTION", "SCOPE_CHANGED", "TARGET_CHANGED", "PAGE_CHANGED", "UNSAFE_TARGET", "UNAUTHORIZED_EFFECT",
 			"USER_PROHIBITION", "PROTECTED_TARGET", "FINANCIAL_ACTION", "EFFECT_OUTSIDE_GOAL",
-			"UNVERIFIED_EFFECT", "WINDOW_UNCERTAIN", "WINDOW_OVERLAY", "PROTECTED_SCREEN", "APP_OUTSIDE_GOAL", "STOP_PRIVATE_SURFACE",
+			"UNVERIFIED_EFFECT", "WINDOW_UNCERTAIN", "WINDOW_OVERLAY", "NO_SAFE_SURFACE", "PROTECTED_SCREEN", "APP_OUTSIDE_GOAL", "STOP_PRIVATE_SURFACE",
 			"FINANCIAL_BLOCK", "ACCOUNT_BLOCK", "USER_RESTRICTION", "EXPLICIT_PROHIBITION",
 			"DUPLICATE_EFFECT", "INPUT_UNKNOWN", "RESULT_UNKNOWN", "NATIVE_NOT_ACKNOWLEDGED", "TOGGLE_NOT_OBSERVED",
 			"EFFECT_NOT_OBSERVED", "UNSTABLE_SCREEN", "NO_SAFE_SURFACE", "SCREEN_CHANGED", "STALE_FRAME", "EXPIRED_FRAME",

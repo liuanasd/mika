@@ -113,6 +113,7 @@ internal class V2PlanScreen(
     private val targets: List<PlanApp>,
     private val goal: String,
     private val current: () -> Boolean,
+    private val captureAudit: (String) -> Unit,
 ) {
     private val rid = Regex("""[A-Za-z][A-Za-z0-9_.]*:id/[a-zA-Z_][a-zA-Z_0-9.]{0,78}""")
     private val role = Regex("""[a-zA-Z0-9_.$-]{1,96}""")
@@ -565,7 +566,9 @@ internal class V2PlanScreen(
         try {
             currentCoroutineContext().ensureActive()
             checkLease()
+            captureAudit(visual.status)
             when (visual.status) {
+                "STOP_PRIVATE_SURFACE" -> throw PlanHalt("STOP_PRIVATE_SURFACE", "当前页面涉及隐私，请亲自处理。")
                 "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。")
                 "WINDOW_CHANGED" -> throw PlanHalt("STALE_FRAME", "识别期间窗口已变化。")
             }

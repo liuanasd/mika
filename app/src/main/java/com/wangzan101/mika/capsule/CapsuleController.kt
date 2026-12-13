@@ -30,7 +30,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Single task-scoped accessibility overlay. Never creates an idle window. */
+/** Single secure overlay. Idle access is opt-in and never captures on its own. */
 class CapsuleController(
     private val app: MikaApp,
     internal val tasks: TaskCenterState,
@@ -50,10 +50,17 @@ class CapsuleController(
     internal val requestedHome = home.asStateFlow()
     internal fun openedHome(id: String) { home.compareAndSet(id, null) }
     internal fun showIdleHome(): Boolean {
-        val service = source ?: return false
-        if (service !== allowedService || service !== ScreenAccessibility.instance.value ||
-            flags.quitRequested() || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
+        if (flags.quitRequested() || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
             suppressed || captureHidden || plans.busy) return false
+        // Dashboard's explicit “启动下一件” is already inside Mika. There is
+        // deliberately no accessibility window while this Activity is visible.
+        if (foreground.visible.value) {
+            detail.value = null
+            home.value = ""
+            return true
+        }
+        val service = source ?: return false
+        if (service !== allowedService || service !== ScreenAccessibility.instance.value) return false
         collapse()
         detail.value = null
         home.value = ""
@@ -63,6 +70,13 @@ class CapsuleController(
     private val failed = MutableStateFlow(false)
     internal val attachFailed = failed.asStateFlow()
     private var window: OverlayWindow? = null
+    private var tools: IslandTools? = null
+    private var windowScope: String? = null
+    private var resumeAfterQueue = false
+    private var watchPreferences: AutoCloseable? = null
+    private var fullscreenWatch: Job? = null
+    private var watched: ScreenAccessibility? = null
+    private var fullscreen = false
     // Actual window measurements, also available to the device diagnostics.
     internal val edgeHidden: Boolean get() = window?.clippedHorizontally == true
     internal val alpha: Float get() = window?.contentAlpha ?: 0f
@@ -102,6 +116,12 @@ class CapsuleController(
 
     fun start() {
         if (observation != null || !app.cloud.devicePlanner) return
+        watchPreferences = IslandPreferences.observe(app) {
+            tools?.refreshVoice()
+            watchFullscreen()
+            position()
+            render()
+        }
         val screen = DeviceStateWatcher(app) { -1 }
         val availability = combine(
             ScreenAccessibility.instance, flags.capsuleModeChanges(), flags.quitChanges(),
@@ -115,10 +135,12 @@ class CapsuleController(
                 Snapshot(service, status?.takeIf { it.scope == app.cloud.consentScope }, showSummary)
             }.collect { snapshot ->
                 allowedService = snapshot.service
+                watchFullscreen()
                 summaries = snapshot.summaries
                 val before = current
                 val next = snapshot.plan
-                if (before?.taskId != next?.taskId) {
+                if (before?.taskId != next?.taskId || before?.goalRevision != next?.goalRevision ||
+                    window != null && windowScope != app.cloud.consentScope) {
                     close()
                     dismissed = null
                     openedTask = null
@@ -128,6 +150,7 @@ class CapsuleController(
                 if (before?.state != next?.state) folded = false
                 // Never keep a focused editor (or a draft) on a changed or protected screen.
                 if (next?.state == "STOPPING" ||
+                    tools?.let { it.active && !it.validFor(next) } == true ||
                     editing && (next?.paused != true || !next.canResume || next.goalRevision != before?.goalRevision)
                 ) collapse()
                 current = next
@@ -152,6 +175,7 @@ class CapsuleController(
         }
         app.registerComponentCallbacks(object : ComponentCallbacks {
             override fun onConfigurationChanged(newConfig: Configuration) {
+                if (tools?.active == true) collapse()
                 // Re-read safe bounds once Android has delivered the new metrics.
                 position()
                 scope.launch { delay(250L); position() }
@@ -163,28 +187,63 @@ class CapsuleController(
 
     private data class Snapshot(val service: ScreenAccessibility?, val plan: PlanStatus?, val summaries: Boolean)
 
+    private fun watchFullscreen() {
+        val service = allowedService?.takeIf {
+            IslandPreferences.alwaysOn(app) && IslandPreferences.autoHideFullscreen(app)
+        }
+        if (watched === service) return
+        fullscreenWatch?.cancel()
+        fullscreen = false
+        watched = service
+        if (service == null) return
+        fullscreenWatch = scope.launch {
+            service.overlays().fullscreenChanges().collect { full ->
+                if (watched === service && fullscreen != full) {
+                    fullscreen = full
+                    render()
+                }
+            }
+        }
+    }
+
     private fun render() {
-        val plan = current
+        val plan = current?.takeUnless { it.taskId == dismissed }
         val service = allowedService
-        if (plan == null || plan.taskId == dismissed || service == null || suppressed ||
-            plan.scope != app.cloud.consentScope || app.appAccess.sensitiveUi ||
+        // Never take away a safety takeover or stop control from a running task.
+        if (plan == null && (!IslandPreferences.alwaysOn(app) || fullscreen || plans.busy) ||
+            service == null || suppressed || plan != null && plan.scope != app.cloud.consentScope ||
+            app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
             ScreenAccessibility.instance.value !== service || flags.quitRequested()) {
             close()
             return
         }
-        if (source === service && window?.isOpen == true) return
+        if (source === service && window?.isOpen == true && tools?.sameSession() == true) return
         close()
         source = service
-        if (plan.running && openedTask != plan.taskId) {
+        windowScope = app.cloud.consentScope
+        if (plan?.running == true && openedTask != plan.taskId) {
             expanded = IslandPreferences.expanded(app)
         }
         position()
         val host = service.overlays()
-        val attached = host.open(geometry.placement, onOutside = { if (!editing) collapse() }, secure = true, onInsetsChanged = ::position) {
-            val state = current
-            if (state != null && state.scope == app.cloud.consentScope) {
-                MikaTheme(reduceMotion = animationsOff(app)) {
-                    TaskIsland(
+        val actions = IslandTools(app, service, scope, card = { window }, valid = {
+            source === service && service === allowedService && !captureHidden && !suppressed &&
+                !flags.quitRequested() && !foreground.visible.value && window?.visible == true
+        }, focus = ::setFocus, picker = ::setPicker, collapse = ::collapse, seed = plan)
+        tools = actions
+        val attached = host.open(geometry.placement, onOutside = {
+            if (!editing && !actions.active) collapse()
+        }, secure = true, onInsetsChanged = ::position) {
+            val state = current?.takeUnless { it.taskId == dismissed }
+            MikaTheme(reduceMotion = animationsOff(app)) {
+                when {
+                    actions.selecting -> IslandSelection(actions, ::collapse)
+                    actions.asking -> IslandQuestion(actions, geometry, ::collapse)
+                    state == null -> IslandIdle(actions, geometry, expanded,
+                        onExpand = { if (expanded) collapse() else expanded = true },
+                        onMain = { showIdleHome() }, onClose = ::collapse)
+                    state.scope == app.cloud.consentScope -> TaskIsland(
+                        tools = actions,
                         plan = state, geometry = geometry, summaries = summaries, expanded = expanded,
                         onModelSummaryDrawn = ::modelSummaryDrawn,
                         folded = folded, editing = editing, fading = fading,
@@ -194,6 +253,16 @@ class CapsuleController(
                         onPause = { collapse(); plans.pause(state.taskId) },
                         onContinue = { collapse(); plans.resume(state.taskId) },
                         onEdit = { openEditor(state) },
+                        onQueue = { text ->
+                            val live = plans.progress.value
+                            if (editing && live?.taskId == state.taskId && live.paused && live.canResume &&
+                                live.goalRevision == state.goalRevision && plans.queueNext(state.taskId, text)) {
+                                val resume = resumeAfterQueue
+                                collapse()
+                                if (resume) plans.resume(state.taskId)
+                                true
+                            } else false
+                        },
                         onSend = { text ->
                             val live = plans.progress.value
                             if (editing && live?.taskId == state.taskId && live.paused &&
@@ -206,11 +275,12 @@ class CapsuleController(
                         onMain = { openApp(state, replay = false) },
                         onDetails = { openApp(state, replay = true) },
                     )
+                    else -> Unit
                 }
             }
         }
         window = attached
-        if (attached != null && plan.running) openedTask = plan.taskId
+        if (attached != null && plan?.running == true) openedTask = plan.taskId
         failed.value = attached == null
         attached?.onBack(::collapse)
         setCaptureHidden(captureHidden)
@@ -232,18 +302,37 @@ class CapsuleController(
      * Neither a screen takeover nor a stale gesture can focus this overlay's IME. */
     private fun openEditor(plan: PlanStatus) {
         val card = window ?: return
-        val host = source?.overlays() ?: return
         if (editing || captureHidden || suppressed || !card.visible || app.appAccess.sensitiveUi) return
         val live = plans.progress.value ?: return
         if (live.taskId != plan.taskId || live.goalRevision != plan.goalRevision ||
             live.scope != app.cloud.consentScope) return
+        resumeAfterQueue = live.running
         if (live.running) plans.pause(live.taskId)
         val paused = plans.progress.value ?: return
         if (!paused.paused || !paused.canResume || paused.taskId != plan.taskId ||
             paused.goalRevision != plan.goalRevision || card !== window) return
         editing = true
         expanded = true
-        card.setFocusable(true)
+        setFocus(true)
+    }
+
+    private fun setPicker(active: Boolean) {
+        val card = window ?: return
+        card.setFullScreen(active)
+        card.place(if (active) OverlayPlacement(Gravity.TOP or Gravity.LEFT, 0, 0) else geometry.placement)
+    }
+
+    private fun setFocus(enabled: Boolean) {
+        val card = window ?: return
+        val host = source?.overlays() ?: return
+        keyboardBounds?.cancel()
+        keyboardBounds = null
+        card.setFocusable(enabled)
+        if (!enabled) {
+            keyboardTop = null
+            position()
+            return
+        }
         keyboardBounds = scope.launch {
             host.imeTop().collect { top ->
                 keyboardTop = top
@@ -257,19 +346,19 @@ class CapsuleController(
     internal suspend fun withPasteIndicator(cleaning: Boolean, block: () -> Boolean): Boolean =
         kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
             val card = window?.takeIf { it.visible } ?: return@withContext false
-            if (editing || captureHidden || suppressed || app.appAccess.sensitiveUi ||
+            if (editing || tools?.active == true || captureHidden || suppressed || app.appAccess.sensitiveUi ||
                 (!cleaning && current?.running != true)) return@withContext false
             card.setFocusable(true)
             try {
                 repeat(15) {
-                    if (window !== card || editing || !card.visible || (!cleaning && current?.running != true))
+                    if (window !== card || editing || tools?.active == true || !card.visible || (!cleaning && current?.running != true))
                         return@withContext false
                     if (card.focused) return@withContext block()
                     delay(16)
                 }
                 false
             } finally {
-                if (card === window && !editing) card.setFocusable(false)
+                if (card === window && !editing && tools?.active != true) card.setFocusable(false)
             }
         }
 
@@ -294,10 +383,12 @@ class CapsuleController(
         )
         if (updated == geometry) return
         geometry = updated
-        window?.place(updated.placement)
+        if (tools?.selecting != true) window?.place(updated.placement)
     }
 
     private fun collapse() {
+        tools?.reset()
+        resumeAfterQueue = false
         editing = false
         expanded = false
         keyboardBounds?.cancel()
@@ -312,12 +403,15 @@ class CapsuleController(
     private fun dismiss() {
         dismissed = current?.taskId
         close()
+        render()
     }
 
     private fun close() {
         collapse()
         val owned = window
         window = null
+        tools = null
+        windowScope = null
         source = null
         visible.value = false
         owned?.close()
@@ -328,6 +422,7 @@ class CapsuleController(
     fun yieldToTeaching() = close()
 
     internal fun setCaptureHidden(hidden: Boolean) {
+        if (hidden && tools?.active == true) collapse()
         captureHidden = hidden
         window?.setVisible(!hidden)
         visible.value = window?.visible == true

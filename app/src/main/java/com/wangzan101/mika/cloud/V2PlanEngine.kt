@@ -131,7 +131,7 @@ internal class V2PlanEngine(
     private val render: (PlanStatus) -> Unit,
 ) {
     private var goal = original
-    private var screen = V2PlanScreen(app, source, apps, goal, valid)
+    private var screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit)
     private val expires = SystemClock.elapsedRealtime() + 8 * 60 * 60_000L
     private val recovery = V2PlanRecovery(taskId)
     private var pendingStep = 0
@@ -165,6 +165,17 @@ internal class V2PlanEngine(
     private var touched = false
     private var issued = false
     private var step = 0
+
+    private fun captureAudit(status: String) {
+        if (!app.packageName.endsWith(".dev")) return
+        val code = when (status) {
+            "PROTECTED_SCREEN", "SECURE_WINDOW", "STOP_PRIVATE_SURFACE", "WINDOW_CHANGED",
+            "CAPTURE_UNCERTAIN", "CAPTURE_UNAVAILABLE", "OCR_EMPTY", "OCR_UNAVAILABLE", "OK" -> status
+            else -> "UNAVAILABLE"
+        }
+        Log.i("MikaPerception", "task_id=$taskId step=$step capture_status=$code")
+    }
+
     private var stage = "INITIAL_OBSERVATION"
     private var tool = "none"
     var attempted = false
@@ -432,7 +443,7 @@ internal class V2PlanEngine(
                 PlanPrivacy.prohibits(goal, next.pkg)
         }
         apps = (apps + more).take(8)
-        screen = V2PlanScreen(app, source, apps, goal, valid)
+        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit)
         expanded = true
     }
 

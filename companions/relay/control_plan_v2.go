@@ -393,6 +393,10 @@ func (c *controlPlane) planV2MAC(scope string, values ...any) string {
 var visionIngress = make(chan struct{}, 1)
 
 func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id controlIdentity) {
+	if len(r.Header.Values("X-Mika-Conversation")) != 0 {
+		c.conversationV33(w, r, id)
+		return
+	}
 	limit := int64(96 << 10)
 	if values := r.Header.Values("X-Mika-Perception"); len(values) > 0 {
 		if len(values) != 1 || values[0] != "L2" {

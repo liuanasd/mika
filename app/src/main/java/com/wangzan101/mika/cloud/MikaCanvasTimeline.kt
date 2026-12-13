@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wangzan101.mika.core.cloud.CloudConversationTurn
 import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlinx.coroutines.delay
@@ -79,6 +80,35 @@ internal fun MikaCanvasReplay(
 }
 
 @Composable
+internal fun CanvasDialogue(turns: List<CloudConversationTurn>, waiting: Boolean) {
+    val list = rememberLazyListState()
+    LaunchedEffect(turns.size, waiting) {
+        val bottom = turns.lastIndex + if (waiting) 1 else 0
+        if (bottom >= 0) list.scrollToItem(bottom)
+    }
+    LazyColumn(Modifier.fillMaxSize(), state = list,
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(15.dp)) {
+        turns.forEachIndexed { i, turn -> item(key = i) { DialogueBubble(turn) } }
+        if (waiting) item { Text("正在准备答复…", color = Grey, fontSize = 13.sp) }
+    }
+}
+
+@Composable
+private fun DialogueBubble(turn: CloudConversationTurn) {
+    val user = turn.role == "user"
+    val text = CloudDisplay.text(turn.text, "")
+    if (text.isEmpty()) return
+    Box(Modifier.fillMaxWidth(), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
+        SelectionContainer {
+            Text(text, color = Ink, fontSize = 16.sp, lineHeight = 24.sp,
+                modifier = if (user) Modifier.widthIn(max = 560.dp)
+                    .background(Color(0xffeff1f6), RoundedCornerShape(21.dp, 21.dp, 6.dp, 21.dp))
+                    .padding(horizontal = 16.dp, vertical = 11.dp) else Modifier.padding(end = 12.dp))
+        }
+    }
+}
+@Composable
 private fun ReplayClock(plan: PlanStatus) {
     val live = plan.running || plan.held || plan.state == "STOPPING"
     val now by produceState(System.currentTimeMillis(), plan.taskId, live) {
@@ -97,7 +127,7 @@ private fun ReplayClock(plan: PlanStatus) {
 @Composable
 internal fun CanvasConversation(
     plan: PlanStatus, replay: Boolean, onPause: () -> Unit = {}, onResume: () -> Unit = {},
-    onDetail: () -> Unit = {},
+    onDetail: () -> Unit = {}, priorDialogue: List<CloudConversationTurn> = emptyList(),
 ) = key(plan.taskId, replay) {
     val turns = remember(plan.goal, plan.turnBoundaries, plan.timeline) { plan.canvasTurns() }
     val list = rememberLazyListState()
@@ -121,6 +151,9 @@ internal fun CanvasConversation(
     LazyColumn(Modifier.fillMaxSize(), state = list,
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(15.dp)) {
+        if (!replay) priorDialogue.forEachIndexed { index, turn ->
+            item(key = "dialogue:$index") { DialogueBubble(turn) }
+        }
         turns.forEachIndexed { index, turn ->
             item(key = "wish:$index") {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {

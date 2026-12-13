@@ -42,18 +42,20 @@ import java.util.Locale
 /** Renders the existing public plan projection, never raw traces or screen contents. */
 @Composable
 internal fun TaskIsland(
+    tools: IslandTools,
     plan: PlanStatus, geometry: IslandGeometry, summaries: Boolean,
     expanded: Boolean, folded: Boolean, editing: Boolean, fading: Boolean,
     onModelSummaryDrawn: (PlanStatus) -> Unit,
     onExpand: () -> Unit, onFold: () -> Unit, onStop: () -> Unit, onPause: () -> Unit,
     onContinue: () -> Unit, onEdit: () -> Unit, onSend: (String) -> Boolean,
-    onMain: () -> Unit, onDetails: () -> Unit,
+    onMain: () -> Unit, onDetails: () -> Unit, onQueue: (String) -> Boolean,
 ) {
     val editor = editing && plan.paused && plan.canResume
     val controls = expanded && plan.running && !editing
     val active = plan.held || plan.running
     val stopping = plan.state == "STOPPING"
     val success = plan.state == "VERIFIED_DONE" && !plan.unresolved
+    val next by tools.ready.collectAsState()
     val lookup = plan.timeline.lastOrNull()?.takeIf {
         plan.running && it.step == plan.step && it.action.isEmpty() && it.thoughtSummary == plan.thoughtSummary
     }?.webSearchStatus
@@ -87,7 +89,7 @@ internal fun TaskIsland(
     val liveLine = !controls && !editing && (fromModel || web)
     val panel = editor || controls || plan.held && !folded || !active && !stopping
     val targetWidth = when {
-        panel -> 386f
+        panel || tools.listening -> 386f
         liveLine -> 322f
         else -> 222f + geometry.cameraGap
     }
@@ -118,9 +120,11 @@ internal fun TaskIsland(
     ) {
         IslandHeader(
             plan, title, tone, motion, geometry.cameraGap, editor, controls, web, folded, success,
+            tools = tools,
             onToggle = toggle, onFold = onFold, onStop = onStop,
         )
-        if (panel || liveLine) {
+        IslandWave(tools)
+        if ((panel || liveLine) && (!tools.listening || editor)) {
             key(plan.taskId, plan.goalRevision, editor, plan.state, controls) {
                 Column(
                     Modifier.fillMaxWidth().weight(1f, fill = false)
@@ -132,7 +136,7 @@ internal fun TaskIsland(
                         editor -> {
                             Text("保留当前已收集事实（v" + plan.goalRevision + "）",
                                 color = IslandInk.silver, fontSize = 13.sp, lineHeight = 18.sp)
-                            IslandEditor(onSend)
+                            IslandEditor(tools, onSend, onQueue)
                         }
                         plan.running -> {
                             val line = message.ifBlank {
@@ -150,10 +154,20 @@ internal fun TaskIsland(
                                 }
                             }
                             if (web || controls) IslandLight(tone, motion)
-                            if (controls) RunningActions(onPause, onEdit, onMain, onStop)
+                            if (controls) {
+                                IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
+                                RunningActions(onPause, onEdit, onMain, onStop)
+                            }
                         }
-                        plan.held -> Handoff(plan, onContinue, onEdit, onMain, onStop)
-                        else -> Outcome(plan, success, summaries, onDetails)
+                        plan.held -> {
+                            Handoff(plan, onContinue, onEdit, onMain, onStop)
+                            if (plan.paused && plan.canResume) IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
+                        }
+                        else -> {
+                            Outcome(plan, success, summaries, onDetails)
+                            if (success && next) IslandButton("启动下一件", Modifier.fillMaxWidth(),
+                                tint = IslandInk.mint, onClick = tools::startNext)
+                        }
                     }
                 }
             }
@@ -165,6 +179,7 @@ internal fun TaskIsland(
 private fun IslandHeader(
     plan: PlanStatus, title: String, tone: Color, motion: State<Float>?, gap: Float,
     editor: Boolean, controls: Boolean, web: Boolean, folded: Boolean, success: Boolean,
+    tools: IslandTools,
     onToggle: () -> Unit, onFold: () -> Unit, onStop: () -> Unit,
 ) {
     val icon = when {
@@ -185,9 +200,9 @@ private fun IslandHeader(
     }
     Row(
         Modifier.fillMaxWidth().heightIn(min = 46.dp)
-            .clickable(enabled = !stopping, role = Role.Button,
-                onClickLabel = if (compact) "打开控制面板" else if (plan.held || plan.running) option else "看回放",
-                onClick = onToggle)
+            .then(if (stopping) Modifier else Modifier.islandPress(tools,
+                if (compact) "打开控制面板" else if (plan.held || plan.running) option else "看回放",
+                onToggle, allowVoice = !editor && (plan.running || plan.paused && plan.canResume)))
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

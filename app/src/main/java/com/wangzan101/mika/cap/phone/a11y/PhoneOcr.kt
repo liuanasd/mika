@@ -13,6 +13,7 @@ import com.wangzan101.mika.core.screen.uistate.VisibleTextLine
 import com.wangzan101.mika.core.screen.uistate.normalize
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -29,9 +30,13 @@ internal object PhoneOcr {
     }
 
     /** Takes ownership of the bitmap until both native recognizers have finished. */
-    suspend fun read(bitmap: Bitmap, rotationDegrees: Int = 0): List<VisibleTextLine> {
+    suspend fun read(bitmap: Bitmap, rotationDegrees: Int = 0, onReleased: () -> Unit = {}): List<VisibleTextLine> {
+        val released=AtomicBoolean()
+        fun release() {
+            if(released.compareAndSet(false,true)) try { bitmap.recycle() } finally { onReleased() }
+        }
         val recognizers = try { listOf(chinese, latin) } catch (e: Exception) {
-            bitmap.recycle()
+            release()
             throw e
         }
         val safeDeg = when (rotationDegrees) {
@@ -40,12 +45,12 @@ internal object PhoneOcr {
         }
         val (logicalW, logicalH) = DisplayRotationMath.logicalSizeForRotation(bitmap.width, bitmap.height, safeDeg)
         val image = try { InputImage.fromBitmap(bitmap, safeDeg) } catch (e: Exception) {
-            bitmap.recycle()
+            release()
             throw e
         }
         return suspendCancellableCoroutine { continuation ->
             if (!continuation.isActive) {
-                bitmap.recycle()
+                release()
                 return@suspendCancellableCoroutine
             }
             val remaining = AtomicInteger(recognizers.size)
@@ -66,7 +71,7 @@ internal object PhoneOcr {
                 if (remaining.decrementAndGet() == 0) {
                     val complete = lines.toList()
                     Log.i(TAG, "OCR ${bitmap.width}x${bitmap.height} (rot=$safeDeg, logical=${logicalW}x${logicalH}) -> ${complete.size} lines")
-                    bitmap.recycle()
+                    release()
                     // 两套都出错不是「屏上没字」:照实报错,读屏结果才写得出 ocr: failed
                     if (continuation.isActive) {
                         if (succeeded.get() == 0) continuation.resumeWithException(IllegalStateException("text recognition failed"))

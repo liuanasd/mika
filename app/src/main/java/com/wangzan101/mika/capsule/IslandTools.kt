@@ -15,6 +15,7 @@ import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cloud.PlanPrivacy
 import com.wangzan101.mika.cloud.PlanStatus
 import com.wangzan101.mika.cloud.V33Visual
+import com.wangzan101.mika.cloud.V33VisualPolicy
 import com.wangzan101.mika.voice.LocalDictation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +39,8 @@ internal class IslandTools(
     private val seed: PlanStatus?,
 ) {
     private val owner = app.cloud.consentScope
+    private val identity = app.cloud.screenIdentity()
+    private val connection = service.cloudConnection
     private val plans get() = app.cloud.plans
     val ready get() = plans.nextTaskReady
     var voiceEnabled by mutableStateOf(IslandPreferences.voiceEnabled(app))
@@ -60,6 +63,8 @@ internal class IslandTools(
         private set
     var releasing by mutableStateOf(false)
         private set
+    var dictating by mutableStateOf(false)
+        private set
     var transcript by mutableStateOf("")
         private set
     var waveform by mutableStateOf(emptyList<Float>())
@@ -80,8 +85,11 @@ internal class IslandTools(
         if (!voiceEnabled) cancelVoice()
     }
 
+    fun sameSession() = owner == app.cloud.consentScope && identity === app.cloud.screenIdentity() &&
+        connection === service.cloudConnection
+
     fun validFor(status: PlanStatus?): Boolean = when {
-        owner == null || owner != app.cloud.consentScope -> false
+        owner == null || identity == null || connection == null || !sameSession() -> false
         seed == null -> !plans.busy && status?.running != true && status?.held != true && status?.state != "STOPPING"
         else -> seed.taskId == status?.taskId && status.scope == owner &&
             status.goalRevision == seed.goalRevision && status.paused && status.canResume
@@ -92,7 +100,7 @@ internal class IslandTools(
         ScreenAccessibility.instance.value === service
 
     private fun prepare(): Boolean {
-        if (!valid() || owner == null || owner != app.cloud.consentScope ||
+        if (!valid() || owner == null || identity == null || connection == null || !sameSession() ||
             app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive) return false
         val state = plans.progress.value
         if (seed != null && state?.taskId == seed.taskId && state.goalRevision == seed.goalRevision &&
@@ -111,7 +119,7 @@ internal class IslandTools(
     fun start(text: String): Boolean = seed == null && live() && plans.startFromIsland(text)
 
     fun startNext() {
-        if (!valid() || owner == null || owner != app.cloud.consentScope || !plans.startNextTask())
+        if (!valid() || owner == null || !sameSession() || !plans.startNextTask())
             notice = "下一件任务已过期或暂不可用。"
     }
 
@@ -130,7 +138,8 @@ internal class IslandTools(
     private fun sameWindow(id: Int) = live() && applicationWindow() == id
 
     fun beginQuestion(region: Boolean) {
-        if (active && !typing || !prepare()) return
+        if (active && !typing) return
+        if (!prepare()) { notice = "请先回 Mika 确认连接。"; return }
         val id = applicationWindow()
         focus(false)
         typing = false
@@ -140,7 +149,7 @@ internal class IslandTools(
         sourceWindow = id
         val epoch = ++questionEpoch
         timeout = scope.launch {
-            delay(90_000)
+            delay(V33VisualPolicy.PREVIEW_LIFETIME_MS)
             if (epoch == questionEpoch) collapse()
         }
         if (region) {
@@ -171,7 +180,7 @@ internal class IslandTools(
         waiting = false
         focus(false)
         notice = when (code) {
-            "PROTECTED_SCREEN", "SECURE_WINDOW" -> "受保护的页面，无法提问。"
+            "PROTECTED_SCREEN", "SECURE_WINDOW", "STOP_PRIVATE_SURFACE" -> "受保护的页面，无法提问。"
             "OCR_UNAVAILABLE" -> "本机离线识别暂不可用。"
             "OCR_EMPTY" -> "没有识别到可安全使用的文字，请重新框选。"
             "WINDOW_CHANGED" -> "原页面已变化，请重新选择。"
@@ -180,8 +189,20 @@ internal class IslandTools(
         }
     }
 
-    // OverlayWindow.hiddenWhile restores a View in its finally block. Keep just that
-    // bracket non-cancellable; a cancelled lease can never be captured or submitted.
+    // Restore the secure card even on cancellation. Never leave an invisible
+    // touch trap. The operation itself retains its original, cancellable job.
+    private suspend fun <T> behindCard(overlay: OverlayWindow, body: suspend () -> T): T {
+        val job = kotlin.coroutines.coroutineContext
+        return withContext(NonCancellable) {
+            overlay.setTouchable(false)
+            try {
+                overlay.hiddenWhile { withContext(job) { body() } }
+            } finally {
+                if (overlay === card()) overlay.setTouchable(true)
+            }
+        }
+    }
+
     private fun capture(id: Int, box: Rect?) {
         val overlay = card() ?: return
         val epoch = questionEpoch
@@ -193,12 +214,10 @@ internal class IslandTools(
             try {
                 delay(300)
                 if (!leased() || !sameWindow(id)) { if (leased()) fail("WINDOW_CHANGED"); return@launch }
-                withContext(NonCancellable) {
-                    overlay.hiddenWhile {
-                        if (leased()) owned = V33Visual.capture(
-                            service, expectedWindow = id, crop = box, wantImage = true, leaseValid = ::leased,
-                        )
-                    }
+                behindCard(overlay) {
+                    if (leased()) owned = V33Visual.capture(
+                        service, expectedWindow = id, crop = box, wantImage = true, leaseValid = ::leased,
+                    )
                 }
                 if (!leased()) return@launch
                 val result = owned
@@ -235,16 +254,21 @@ internal class IslandTools(
             fun leased() = epoch == questionEpoch && asking && live() && card() === overlay
             try {
                 delay(300)
-                val current = withContext(NonCancellable) {
-                    overlay.hiddenWhile {
-                        leased() && sameWindow(id) && V33Visual.current(service, result, ::leased)
+                // Keep the same mask and underlying window through the final
+                // network-bound freshness checks, including any OCR fallback.
+                var current = false
+                val response = behindCard(overlay) {
+                    if (!leased() || !sameWindow(id)) return@behindCard null
+                    val checked = V33Visual.refreshPreview(service, result, ::leased) ?: return@behindCard null
+                    try {
+                        current = leased() && V33Visual.current(service, checked, ::leased)
+                        if (!current) null else app.cloud.askScreen(question, checked)
+                    } finally {
+                        checked.close()
                     }
                 }
                 if (!leased()) return@launch
-                if (!current) { fail("WINDOW_CHANGED"); return@launch }
-                val response = app.cloud.askScreen(question, result)
-                if (!leased()) return@launch
-                if (!sameWindow(id) || !V33Visual.safeForVoice(service)) { fail("WINDOW_CHANGED"); return@launch }
+                if (!current || !sameWindow(id)) { fail("WINDOW_CHANGED"); return@launch }
                 if (response.isNullOrBlank()) fail("ANSWER")
                 else { answer = response; waiting = false }
             } catch (e: CancellationException) {
@@ -266,11 +290,12 @@ internal class IslandTools(
             notice = "请在 Mika 主屏允许麦克风，或直接打字。"
             return
         }
-        if (!prepare()) return
+        if (!prepare()) { notice = "请先回 Mika 确认连接。"; return }
         val id = applicationWindow() ?: run { notice = "当前页面无法安全听写。"; return }
         if (asking && id != sourceWindow) { fail("WINDOW_CHANGED"); return }
         val epoch = ++voiceEpoch
         notice = ""
+        dictating = insert != null
         listening = true
         focus(false)
         fun eligible() = voiceEpoch == epoch && listening && voiceEnabled && sameWindow(id) &&
@@ -281,7 +306,7 @@ internal class IslandTools(
             notice = message
         }
         voiceJob = scope.launch {
-            if (insert != null) delay(280)
+            if (insert != null) delay(280) else delay(70)
             if (!eligible()) { refuse("当前页面无法安全听写。"); return@launch }
             val listener = LocalDictation(
                 app, finalOnly = true,
@@ -331,6 +356,7 @@ internal class IslandTools(
         waveform = emptyList()
         listening = false
         releasing = false
+        dictating = false
     }
 
     fun reset() {

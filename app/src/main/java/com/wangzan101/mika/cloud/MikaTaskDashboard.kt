@@ -34,6 +34,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.cloud.CloudApi
+import com.wangzan101.mika.core.cloud.CloudConversationTurn
 import com.wangzan101.mika.core.cloud.CloudUserRating
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.run.record.RunSummary
@@ -107,6 +108,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     // Volatile and purpose-bound: a correction cannot silently become a new task.
     val editId = plan?.taskId?.takeIf { planBusy }
     var draft by remember(consentScope, editId) { mutableStateOf("") }
+    var dialogue by remember(consentScope) { mutableStateOf(emptyList<CloudConversationTurn>()) }
+    var answering by remember(consentScope) { mutableStateOf(false) }
     var hiddenId by remember(consentScope) { mutableStateOf<String?>(null) }
     var replayId by remember(consentScope) { mutableStateOf<String?>(null) }
     val permissions = rememberMikaPermissionReadiness(app)
@@ -249,10 +252,56 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             return@LaunchedEffect
         consentScope?.let { owner -> controller.takeIslandTaskOnDashboard(owner)?.let { start(it) } }
     }
+    fun converse(text: String) {
+        if (pending || answering || planBusy || consentScope != app.cloud.consentScope) return
+        if (device == null) { access = true; return }
+        if (state.accountReachable != true) { notice = "云端暂时不可用，请稍后重试。"; return }
+        if (!PlanPrivacy.validGoal(text)) { notice = "请不要发送密码、验证码或其他私密信息。"; return }
+        if (text.codePointCount(0, text.length) > 512) { notice = "请把这条消息精简到 512 字以内。"; return }
+        val owner = consentScope
+        val prior = current?.takeIf { it.taskId != hiddenId && it.state == "VERIFIED_DONE" && !it.unresolved }
+        val history = (dialogue + listOfNotNull(
+            prior?.goal?.takeIf { it.isNotBlank() }?.let { CloudConversationTurn("user", it) },
+            prior?.message?.takeIf { it.isNotBlank() }?.let { CloudConversationTurn("assistant", it) })
+        ).takeLast(6)
+        val original = dialogue
+        val originalHidden = hiddenId
+        dialogue = (history + CloudConversationTurn("user", text)).takeLast(11)
+        keyboard?.hide()
+        notice = null
+        answering = true
+        pending = true
+        hiddenId = current?.taskId
+        scope.launch {
+            var handoff = false
+            try {
+                val result = app.cloud.converseFromHome(text, history)
+                if (owner != app.cloud.consentScope) return@launch
+                // Only the original user text ever becomes a device goal.
+                // The classifier's result is not an execution credential.
+                if (result?.needsDevice == true) {
+                    dialogue = history
+                    pending = false
+                    handoff = true
+                    start(text)
+                } else if (result != null) {
+                    dialogue = (dialogue + CloudConversationTurn("assistant", result.answer)).takeLast(12)
+                    if (draft.trim() == text) draft = ""
+                } else {
+                    dialogue = original
+                    hiddenId = originalHidden
+                    notice = "暂时没有取得答复，未在手机上执行操作。"
+                }
+            } finally {
+                answering = false
+                if (!handoff) pending = false
+            }
+        }
+    }
     fun send() {
         val text = draft.trim()
         if (text.isEmpty()) return
-        if (!planBusy) { start(text); return }
+        if (!planBusy) { if (devicePlanner) converse(text) else start(text); return }
         keyboard?.hide()
         if (plan != null && (plan.running || plan.canResume) && plan.scope == app.cloud.consentScope &&
             controller.amend(plan.taskId, text)) {
@@ -267,6 +316,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         }
         keyboard?.hide()
         hiddenId = current?.taskId
+        dialogue = emptyList()
         draft = ""
         notice = null
     }
@@ -449,7 +499,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     ) {
         val shown = current?.takeIf { planBusy || it.taskId != hiddenId }
         val length = draft.trim().let { it.codePointCount(0, it.length) }
-        val limit = if (planBusy) 512 else CloudApi.MAX_INTENT
+        val limit = if (planBusy || devicePlanner) 512 else CloudApi.MAX_INTENT
         val message = when {
             state.stopStorageUnavailable -> cloudError("E_STORAGE_UNAVAILABLE")
             state.stopIdentityUnavailable -> cloudError("E_STOP_IDENTITY_UNAVAILABLE")
@@ -462,7 +512,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         val editing = if (planBusy) plan != null && (plan.running || plan.canResume) else !pending
         Column(Modifier.fillMaxSize().background(Color.White).safeDrawingPadding()) {
             CanvasTopBar(
-                title = shown?.canvasTitle(), ready = permissions.allReady,
+                title = shown?.canvasTitle() ?: dialogue.firstOrNull { it.role == "user" }?.text?.take(24), ready = permissions.allReady,
                 onMenu = { keyboard?.hide(); scope.launch { drawer.open() } },
                 onStatus = {
                     keyboard?.hide()
@@ -492,11 +542,14 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                if (shown == null) {
+                if (shown == null && (dialogue.isNotEmpty() || answering)) {
+                    CanvasDialogue(dialogue, answering)
+                } else if (shown == null) {
                     CanvasWelcome(enabled = !pending && liveId == null && !busy) { start(it) }
                 } else {
                     CanvasConversation(shown, replay = false, onPause = { controller.pause(shown.taskId) },
-                        onResume = { controller.resume(shown.taskId) }, onDetail = { replayId = shown.taskId })
+                        onResume = { controller.resume(shown.taskId) }, onDetail = { replayId = shown.taskId },
+                        priorDialogue = dialogue)
                 }
             }
             if (!planBusy && !refreshing && !connected) {
@@ -511,7 +564,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     draft = draft, editing = editing, active = planBusy,
                     stoppable = plan != null && (plan.running || plan.held),
                     sending = pending, canSubmit = editing && length in 1..limit &&
-                        (planBusy || device == null || accessible == null || readyFor(draft.trim())),
+                        (planBusy || devicePlanner || device == null || accessible == null || readyFor(draft.trim())),
                     onChange = { draft = it; notice = null },
                     onUnavailable = { notice = "设备端听写不可用，请检查麦克风权限或直接输入。" },
                     onStop = { keyboard?.hide(); plan?.let { controller.stop(it.taskId) } },

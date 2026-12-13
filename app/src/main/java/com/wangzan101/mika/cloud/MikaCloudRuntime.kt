@@ -11,6 +11,8 @@ import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.core.cloud.CloudApi
+import com.wangzan101.mika.core.cloud.CloudConversationReply
+import com.wangzan101.mika.core.cloud.CloudConversationTurn
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.cloud.CloudAssignment
 import com.wangzan101.mika.core.cloud.CloudDevice
@@ -90,6 +92,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     val knowledgeReview = review.asStateFlow()
     private val checkingHistory = AtomicBoolean()
     private val askingScreen = AtomicBoolean()
+    private val askingConversation = AtomicBoolean()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private class ExecutionLink(
         val owner: String, val epoch: Any, val service: ScreenAccessibility, val connection: Any,
@@ -370,6 +373,59 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
+    /** Text-only conversation does not ask for screen or microphone permissions. */
+    internal suspend fun converseFromHome(question: String, history: List<CloudConversationTurn>): CloudConversationReply? =
+        withContext(Dispatchers.IO) {
+            val text = question.trim()
+            if (!devicePlanner || !PlanPrivacy.validGoal(text) || text.codePointCount(0, text.length) > 512 ||
+                app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
+                !askingConversation.compareAndSet(false, true)) return@withContext null
+            try {
+                val origin = synchronized(this@MikaCloudRuntime) {
+                    ClaimIdentity(state.value.device?.id ?: return@withContext null, identityEpoch,
+                        deviceToken ?: return@withContext null)
+                }
+                val permitted = history.takeLast(6).filter {
+                    it.role in setOf("user", "assistant") && PlanPrivacy.validGoal(it.text) &&
+                        it.text.codePointCount(0, it.text.length) <= 512
+                }
+                val access = identityApi(origin).restrictedTo {
+                    !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive
+                }
+                val reply = withTimeoutOrNull(45_000) { access.conversationV33(text, permitted) }
+                    ?: return@withContext null
+                if (reply.needsDevice) reply
+                else CloudDisplay.text(reply.answer, "").takeIf(String::isNotBlank)?.let { CloudConversationReply(false, it) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            } finally { askingConversation.set(false) }
+        }
+    /** Diagnostic UI only. A previous process may have lost its live controller,
+     * but an already-held receipt can still be stopped by the same paired phone. */
+    internal suspend fun stopHeldPlanFromDiagnostics(taskId: String): String = withContext(Dispatchers.IO) {
+        if (!devicePlanner || !Regex("task_[0-9a-f]{32}").matches(taskId) || plans.busy)
+            return@withContext "无法核对这条停止请求。"
+        val origin = synchronized(this@MikaCloudRuntime) {
+            ClaimIdentity(state.value.device?.id ?: return@withContext "设备未连接。",
+                identityEpoch, deviceToken ?: return@withContext "设备未连接。")
+        }
+        val bound = identityApi(origin).restrictedTo { !plans.busy && devicePlanner }
+        try {
+            val current = planState(bound.planStatusV2(taskId), taskId)
+            if (current == "CANCELLED") return@withContext "该任务已经停止。"
+            if (current != "PAUSED_FOR_HUMAN")
+                return@withContext "该任务不处于等待接管，未发送停止。"
+            val ended = planState(bound.cancelPlanV2(taskId), taskId)
+            if (ended == "CANCELLED") "云端已确认该任务停止。"
+            else "未收到停止确认，请刷新后核对。"
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            "无法取得停止回执，未确认成功。"
+        }
+    }
     /** Explicitly submitted, already redacted preview. No action, task or
      * training submission can originate from a screen question. */
     internal suspend fun askScreen(question: String, screen: V33Visual.Result): String? = withContext(Dispatchers.IO) {

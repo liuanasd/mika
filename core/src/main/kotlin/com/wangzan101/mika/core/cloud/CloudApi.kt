@@ -34,6 +34,8 @@ data class CloudDevice(
     @SerialName("vision_available") val visionAvailable: Boolean = false,
 )
 
+data class CloudConversationTurn(val role: String, val text: String)
+data class CloudConversationReply(val needsDevice: Boolean, val answer: String = "")
 @Serializable
 data class CloudAssignment(
     @SerialName("task_id") val taskId: String,
@@ -489,6 +491,39 @@ class CloudApi private constructor(
             ?.content?.trim()?.takeIf { it.isNotEmpty() && it.codePointCount(0, it.length) <= 480 }
             ?: throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
     }
+    /** Separate from any device observation, lease or execution receipt. */
+    suspend fun conversationV33(question: String, history: List<CloudConversationTurn>): CloudConversationReply {
+        require(network.origin == DEFAULT_BASE.toHttpUrl())
+        require(question.isNotBlank() && question.codePointCount(0, question.length) <= 512 &&
+            history.size <= 6 && history.all { it.role in setOf("user", "assistant") &&
+                it.text.isNotBlank() && it.text.codePointCount(0, it.text.length) <= 512 })
+        val id = UUID.randomUUID().toString().replace("-", "")
+        val frame = buildJsonObject {
+            put("conversation_request_id", id)
+            put("question", question)
+            put("history", JsonArray(history.map { turn ->
+                buildJsonObject { put("role", turn.role); put("text", turn.text) }
+            }))
+        }
+        val raw = exchange("agent/step", frame, planV2 = true, nativeConversation = true)
+            ?: throw CloudHttpError(502, "PLAN_EMPTY_REPLY")
+        require(raw.length <= 4_096)
+        val response = wire.parseToJsonElement(raw) as JsonObject
+        require(response["conversation_request_id"] == JsonPrimitive(id))
+        return when (response["goal_status"]) {
+            JsonPrimitive("DEVICE_REQUIRED") -> {
+                require(response.keys == setOf("conversation_request_id", "goal_status"))
+                CloudConversationReply(true)
+            }
+            JsonPrimitive("COMPLETED") -> {
+                require(response.keys == setOf("conversation_request_id", "goal_status", "final_message"))
+                val answer = (response["final_message"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+                require(answer.isNotEmpty() && answer.codePointCount(0, answer.length) <= 1_024)
+                CloudConversationReply(false, answer)
+            }
+            else -> throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
+        }
+    }
     suspend fun cancelPlanV2(taskId: String): JsonObject =
         planExchange("tasks/state", buildJsonObject {
             put("task_id", taskId)
@@ -522,7 +557,7 @@ class CloudApi private constructor(
                                  knowledge: Boolean = false, fence: CloudFenceSession? = null,
                                  experiencePolicy: Boolean = false,
                                  stillQueued: (() -> Boolean)? = null, planV2: Boolean = false,
-                                 screenQuestion: Boolean = false,
+                                 screenQuestion: Boolean = false, nativeConversation: Boolean = false,
                                  distillHeader: String? = null, reuseHeader: String? = null,
                                  onProgress: ((PlanProgress) -> Unit)? = null): String? {
         requireCurrentSession()
@@ -554,18 +589,22 @@ class CloudApi private constructor(
                 !knowledge && !planV2 && fence == null && payload?.keys == setOf("enabled"))
             request.header("X-Mika-Experience-Policy", "v1").header("Cache-Control", "no-store")
         }
-        val experience = planV2 && !screenQuestion && experienceEnabled()
+        val experience = planV2 && !screenQuestion && !nativeConversation && experienceEnabled()
         if (planV2) {
             require(auth && (path == "agent/step" || path == "tasks/state") && payload != null)
             request.header("X-Mika-Plan", "v2").header("Cache-Control", "no-store")
                 .header("X-Mika-Experience", if (experience) "v1-on" else "v1-off")
             if (path == "agent/step") {
                 request.header("Accept-Encoding", "identity")
-                if (screenQuestion) {
+                require(!screenQuestion || !nativeConversation)
+                if (nativeConversation) {
+                    require(!knowledge && fence == null && distillHeader == null && reuseHeader == null)
+                    request.header("X-Mika-Conversation", "1")
+                } else if (screenQuestion) {
                     require(!knowledge && fence == null && distillHeader == null && reuseHeader == null)
                     request.header("X-Mika-Screen-Question", "1")
                 } else request.header("Accept", "text/event-stream")
-            } else require(!screenQuestion)
+            } else require(!screenQuestion && !nativeConversation)
             if (distillHeader != null || reuseHeader != null) {
                 require(path == "agent/step" && payload["step"] == JsonPrimitive(1))
                 val format = Regex("""[a-f0-9]{32}\.[a-f0-9]{64}\.[A-Za-z0-9_-]{11,96}""")

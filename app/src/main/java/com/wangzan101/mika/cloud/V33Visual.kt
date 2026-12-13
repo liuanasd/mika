@@ -15,12 +15,16 @@ import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.awaitSystemCallback
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -50,26 +54,39 @@ internal object V33Visual {
 
     private class Issued(
         override val status:String,
-        val bound:V33VisualWindow.Bound?=null,
+        source:V33VisualWindow.Bound?=null,
         labels:List<Line> = emptyList(),
         jpeg:ByteArray?=null,
         override val width:Int=0, override val height:Int=0,
         val minted:Long=SystemClock.elapsedRealtime(),
     ):Result {
         private val open=AtomicBoolean(true)
-        private val scopedLines = Collections.unmodifiableList(ArrayList(labels))
+        @Volatile var bound:V33VisualWindow.Bound? = source
+            private set
+        @Volatile private var scopedLines:List<Line> = Collections.unmodifiableList(ArrayList(labels))
         @Volatile private var bytes = jpeg
+        private val imageSeal=jpeg?.let { MessageDigest.getInstance("SHA-256").digest(it) }
         override val lines:List<Line> get() = if(open.get()) scopedLines else emptyList()
         override val image:ByteArray? get() = bytes.takeIf { open.get() }
         override val pkg:String? get()=bound?.pkg
         override val appVersion:Long? get()=bound?.version
         override val windowId:Int? get() = bound?.id
         override val region:Rect? get() = bound?.let { Rect(it.area) }
-        fun valid()=open.get() && SystemClock.elapsedRealtime()-minted in 0..V33VisualPolicy.PREVIEW_LIFETIME_MS
-        override fun close() { if(open.getAndSet(false)) { bytes?.fill(0); bytes=null } }
+        fun valid():Boolean {
+            if(!open.get() || SystemClock.elapsedRealtime()-minted !in 0..V33VisualPolicy.PREVIEW_LIFETIME_MS) return false
+            val inspected=bytes
+            return if(inspected==null) imageSeal==null else imageSeal!=null &&
+                MessageDigest.isEqual(imageSeal,MessageDigest.getInstance("SHA-256").digest(inspected))
+        }
+        override fun close() { if(open.getAndSet(false)) {
+            bytes?.fill(0); bytes=null; scopedLines=emptyList(); bound=null
+        } }
     }
 
     private val serial=Mutex()
+    // A timeout cancels the Kotlin continuation, not the two native ML tasks reading its bitmap.
+    // Hold one slot until both tasks actually release that bitmap, never just until timeout.
+    private val ocrBusy=AtomicBoolean(false)
     private var lastRequest=-V33VisualPolicy.INTERVAL_MS
 
     fun safeForVoice(service:ScreenAccessibility):Boolean = try {
@@ -82,7 +99,7 @@ internal object V33Visual {
         val original=result as? Issued ?: return false
         val b=original.bound ?: return false
         if(!original.valid() || original.status!="OK" || b.service!==service) return false
-        return try { b.same(V33VisualWindow.inspect(service,b.pkg,b.id,b.area,leaseValid),checkGeneration=false) }
+        return try { b.same(V33VisualWindow.inspect(service,b.pkg,b.id,b.area,leaseValid)) }
         catch (_:Exception) { false }
     }
     fun fresh(app:Context,result:Result):Boolean {
@@ -90,17 +107,47 @@ internal object V33Visual {
         return service.applicationContext===app.applicationContext && current(service,result)
     }
 
+    /** User examined an explicit screen-question preview before typing. The IME can legitimately
+     * change the global generation, but that is not a licence to send the historical buffer.
+     * With the overlay dismissed, re-read the same app/window/region and issue a NEW proof
+     * only if the entire projection they saw is unchanged. The reviewer still owns the original. */
+    suspend fun refreshPreview(service:ScreenAccessibility,reviewed:Result,leaseValid:()->Boolean={true}):Result? {
+        val old=reviewed as? Issued ?: return null
+        val b=old.bound ?: return null
+        if(old.status!="OK" || !old.valid() || service!==b.service) return null
+        val initial=try { V33VisualWindow.inspect(service,b.pkg,b.id,b.area,leaseValid) }
+            catch(_:Exception){return null}
+        if(!b.same(initial,checkGeneration=false)) return null
+        val again=capture(service,b.pkg,b.id,b.area,old.image!=null,leaseValid)
+        var handed=false
+        try {
+            val newer=again as? Issued ?: return null
+            val second=newer.bound ?: return null
+            if(newer.status!="OK" || !old.valid() || !newer.valid() || !b.same(second,checkGeneration=false) ||
+                old.width!=newer.width || old.height!=newer.height || old.lines.size!=newer.lines.size) return null
+            if(!old.lines.zip(newer.lines).all { (a,c) -> a.text==c.text && a.bounds==c.bounds }) return null
+            val a=old.image
+            val c=newer.image
+            if((a==null)!=(c==null) || a!=null && c!=null && !MessageDigest.isEqual(a,c)) return null
+            if(!current(service,newer,leaseValid)) return null
+            handed=true
+            return newer
+        } finally { if(!handed) again.close() }
+    }
+
     suspend fun capture(service:ScreenAccessibility,expectedPackage:String?=null,expectedWindow:Int?=null,
                         crop:Rect?=null,wantImage:Boolean=false,leaseValid:()->Boolean={true}):Result {
         val requested = crop?.let(::Rect)
         return serial.withLock {
             // Stay in the caller's structured job. Never start a detached screen read.
-            withContext(Dispatchers.Default) {
-                var delivered:Result?=null
+            var pending:Result?=null
+            try {
+                val received=withContext(Dispatchers.Default) {
                 try {
                     val wait = V33VisualPolicy.INTERVAL_MS-(SystemClock.elapsedRealtime()-lastRequest)
                     if(wait>0) delay(wait)
                     val b=V33VisualWindow.inspect(service,expectedPackage,expectedWindow,requested,leaseValid)
+                    if(ocrBusy.get()) return@withContext Issued("OCR_UNAVAILABLE")
                     // Older callbacks do not report secure *window* status. Never export their pixels;
                     // for OCR require independent visible app metadata and reject uniform or ambiguous captures.
                     if(Build.VERSION.SDK_INT<34 && b.controls.size<2) return@withContext Issued("CAPTURE_UNCERTAIN")
@@ -114,17 +161,29 @@ internal object V33Visual {
                         val recognized = try {
                             // PhoneOcr takes sole ownership of this copy until both bundled native models finish.
                             withTimeoutOrNull(7_000L) {
-                                PhoneOcr.read(frame.copy(Bitmap.Config.ARGB_8888,false)
-                                    ?: throw V33VisualWindow.Refusal("OCR_UNAVAILABLE"))
+                                val input=frame.copy(Bitmap.Config.ARGB_8888,false)
+                                    ?: throw V33VisualWindow.Refusal("OCR_UNAVAILABLE")
+                                if(!ocrBusy.compareAndSet(false,true)) {
+                                    input.recycle()
+                                    throw V33VisualWindow.Refusal("OCR_UNAVAILABLE")
+                                }
+                                PhoneOcr.read(input,onReleased={ocrBusy.set(false)})
                             } ?: return@withContext Issued("OCR_UNAVAILABLE")
                         } catch(e:CancellationException){ throw e }
                         catch(_:Exception){ return@withContext Issued("OCR_UNAVAILABLE") }
                         val refs=ArrayList<Line>()
                         val keep=ArrayList<Rect>()
                         if(recognized.size>320) return@withContext Issued("CAPTURE_UNCERTAIN")
-                        for(line in recognized) {
+                        // Native Chinese and Latin recognizers finish independently. Deterministic reading
+                        // order makes action references and explicit fresh-preview comparison repeatable.
+                        if(recognized.any { V33VisualPolicy.privateText(it.text.trim()) })
+                            return@withContext Issued("STOP_PRIVATE_SURFACE")
+                        val readingOrder=recognized.sortedWith(compareBy(
+                            { it.bounds.getOrNull(1) ?: Int.MAX_VALUE }, { it.bounds.getOrNull(0) ?: Int.MAX_VALUE },
+                            { it.bounds.getOrNull(3) ?: Int.MAX_VALUE }, { it.bounds.getOrNull(2) ?: Int.MAX_VALUE },
+                            { it.text }))
+                        for(line in readingOrder) {
                             val txt=line.text.trim()
-                            if(V33VisualPolicy.privateText(txt)) return@withContext Issued("STOP_PRIVATE_SURFACE")
                             if(!V33VisualPolicy.eligibleLabel(txt) || line.bounds.size!=4) continue
                             val local=fromOcr(line.bounds,frame.width,frame.height) ?: continue
                             val actual=position(local,b.area,frame.width,frame.height)
@@ -152,14 +211,17 @@ internal object V33Visual {
                         val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && keep.isNotEmpty()) project(frame,keep) else null
                         val result=Issued("OK",b,refs,jpeg,frame.width,frame.height)
                         // Mark close ownership on cancellation while Dispatchers.Default returns the result.
-                        delivered=result
+                        pending=result
                         return@withContext result
                     } finally { frame.recycle() }
-                } catch(e:CancellationException){ delivered?.close(); throw e }
+                } catch(e:CancellationException){ throw e }
                 catch(e:V33VisualWindow.Refusal){ Issued(e.code) }
                 catch(_:SecurityException){ Issued("CAPTURE_UNAVAILABLE") }
                 catch(_:Exception){ Issued("CAPTURE_UNCERTAIN") }
-            }
+                }
+                pending=null
+                received
+            } finally { pending?.close() }
         }
     }
 
@@ -167,13 +229,18 @@ internal object V33Visual {
     private suspend fun native(s:ScreenAccessibility,b:V33VisualWindow.Bound,dims:Pair<Int,Int>,
                                lease:()->Boolean):Shot {
         if(Build.VERSION.SDK_INT<30) return Shot("CAPTURE_UNAVAILABLE")
-        val result=awaitSystemCallback<Shot>(4_000,{it.bitmap?.recycle()}) { done ->
+        val waiting=AtomicBoolean(true)
+        val deadline=SystemClock.elapsedRealtime()+4_000L
+        val caller=currentCoroutineContext()[Job]
+        fun live()=waiting.get() && caller?.isActive!=false && SystemClock.elapsedRealtime()<deadline
+        val result=try { awaitSystemCallback<Shot>(4_000,{it.bitmap?.recycle()}) { done ->
             val cb=object:AccessibilityService.TakeScreenshotCallback {
                 override fun onSuccess(snap:AccessibilityService.ScreenshotResult) {
                     val out=try {
                         snap.hardwareBuffer.use { buf ->
                             // Stop stale callbacks before converting any pixels; the hardware buffer is closed even then.
-                            if(!b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.area,lease))) return@use Shot("WINDOW_CHANGED")
+                            if(!live() || !b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.area,lease)) || !live())
+                                return@use Shot("WINDOW_CHANGED")
                             val hw=Bitmap.wrapHardwareBuffer(buf,snap.colorSpace) ?: return@use Shot("CAPTURE_UNCERTAIN")
                             try {
                                 val coord=when {
@@ -218,9 +285,11 @@ internal object V33Visual {
                 }
             }
             // Never fall back to the display after a per-window denial.
-            if(Build.VERSION.SDK_INT>=34) s.takeScreenshotOfWindow(b.id,s.mainExecutor,cb)
-            else s.takeScreenshot(Display.DEFAULT_DISPLAY,s.mainExecutor,cb)
-        }
+            // Freshness checks and bounded hardware copies must not stall the accessibility/UI thread.
+            val executor=Dispatchers.Default.asExecutor()
+            if(Build.VERSION.SDK_INT>=34) s.takeScreenshotOfWindow(b.id,executor,cb)
+            else s.takeScreenshot(Display.DEFAULT_DISPLAY,executor,cb)
+        } } finally { waiting.set(false) }
         return result ?: Shot("CAPTURE_UNAVAILABLE")
     }
     private fun overlap(a:Rect,b:Rect):Double {

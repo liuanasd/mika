@@ -90,6 +90,10 @@ internal fun MikaPermissionsCenter(
     val summaries by remember(flags) { flags.islandSummaryChanges() }.collectAsState(flags.islandSummaries())
     val coroutine = rememberCoroutineScope()
     var page by remember(guide) { mutableStateOf(if (guide) "guide" else "settings") }
+    var stopInput by remember(consentScope) { mutableStateOf("") }
+    var stopNotice by remember(consentScope) { mutableStateOf("") }
+    var stopConfirm by remember(consentScope) { mutableStateOf(false) }
+    var stopping by remember(consentScope) { mutableStateOf(false) }
     var expanded by remember(app) { mutableStateOf(IslandPreferences.expanded(app)) }
     var always by remember(app) { mutableStateOf(IslandPreferences.alwaysOn(app)) }
     var hideFullscreen by remember(app) { mutableStateOf(IslandPreferences.autoHideFullscreen(app)) }
@@ -122,6 +126,7 @@ internal fun MikaPermissionsCenter(
                 "checks" -> "通用权限自检"
                 "island" -> "自适应灵动岛"
                 "safety" -> "安全底线"
+                "stop" -> "停止未恢复的任务"
                 "about" -> "关于 Mika"
                 else -> "权限与设置"
             }, color = Ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -202,6 +207,15 @@ internal fun MikaPermissionsCenter(
                     DividerLine()
                     SettingsText("S3 · 明确禁止的操作", "Mika 不会越过你明确设置的禁令。")
                 }
+                "stop" -> {
+                    Text("仅停止当前设备上仍处于等待接管的旧任务，不会重试已执行步骤。", color = Muted)
+                    OutlinedTextField(value = stopInput, onValueChange = { stopInput = it.take(37); stopNotice = "" },
+                        label = { Text("任务 ID") }, enabled = !stopping, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    Button(onClick = { stopConfirm = true },
+                        enabled = !stopping && Regex("task_[0-9a-f]{32}").matches(stopInput.trim())) { Text("核对并停止") }
+                    if (stopNotice.isNotBlank()) Text(stopNotice, color = Ink)
+                }
                 "about" -> SettingsGroup { SettingsText("Mika", version) }
                 else -> {
                     GroupLabel("基础运行")
@@ -238,11 +252,29 @@ internal fun MikaPermissionsCenter(
                         DividerLine()
                         SettingsRow(MikaIcons.Phone, "核对连接与更新", "查看设备连接与版本状态", onConnection)
                         DividerLine()
+                        if (app.cloud.devicePlanner && consentScope != null) {
+                            SettingsRow(MikaIcons.Shield, "停止未恢复的任务", "只处理本设备仍在等待接管的旧任务") { page = "stop" }
+                            DividerLine()
+                        }
                         SettingsRow(MikaIcons.Gear, "关于 Mika", version) { page = "about" }
                     }
                 }
             }
         }
+        if (stopConfirm) AlertDialog(
+            onDismissRequest = { stopConfirm = false },
+            title = { Text("停止这条任务？") },
+            text = { Text("仅停止尾号 ${stopInput.trim().takeLast(8)} 的等待接管任务。") },
+            dismissButton = { TextButton(onClick = { stopConfirm = false }) { Text("取消") } },
+            confirmButton = { TextButton(onClick = {
+                val task = stopInput.trim()
+                stopConfirm = false
+                stopping = true
+                coroutine.launch {
+                    try { stopNotice = app.cloud.stopHeldPlanFromDiagnostics(task) } finally { stopping = false }
+                }
+            }) { Text("确认停止") } },
+        )
         if (guide) Button(onClick = onBack, modifier = Modifier.fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 14.dp).heightIn(min = 52.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Blue)) { Text("进入 Mika") }

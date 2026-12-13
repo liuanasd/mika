@@ -25,12 +25,14 @@ internal object V33VisualWindow {
         val service:ScreenAccessibility, val pkg:String, val version:Long, val id:Int,
         val display:Rect, val win:Rect, val area:Rect, val masks:List<Rect>,
         val controls:List<PublicControl>, val generation:Long, val epoch:Pair<Boolean,Long>,
-        val stamp:Int,
+        val stamp:Int, val identity:Any?, val policyRevision:Long, val connection:Any, val knownPublicPage:Boolean,
     ) {
         fun same(other:Bound,checkGeneration:Boolean=true) =
             service === other.service && pkg == other.pkg && version == other.version && id == other.id &&
             display == other.display && win == other.win && area == other.area &&
             masks == other.masks && epoch == other.epoch && stamp == other.stamp &&
+            identity === other.identity && connection===other.connection && policyRevision==other.policyRevision &&
+            knownPublicPage==other.knownPublicPage &&
             (!checkGeneration || generation == other.generation)
     }
     private fun refuse(s:String):Nothing = throw Refusal(s)
@@ -55,6 +57,10 @@ internal object V33VisualWindow {
         if (Build.VERSION.SDK_INT < 30) refuse("CAPTURE_UNAVAILABLE")
         val app = service.applicationContext as? MikaApp ?: refuse("CAPTURE_UNAVAILABLE")
         ensureLive(service,app,lease)
+        val identity=app.cloud.screenIdentity()
+        if(identity==null && !allowOwnForVoice) refuse("WINDOW_CHANGED")
+        val connection=service.cloudConnection ?: refuse("WINDOW_CHANGED")
+        val policy=app.appAccess.current()
         val startEpoch=epoch()
         val gen=ScreenAccessibility.windowGeneration()
         val windows=service.windowsOn(Display.DEFAULT_DISPLAY)
@@ -70,11 +76,12 @@ internal object V33VisualWindow {
                 if (root.windowId!=w.id || expected!=null && pkg!=expected) refuse("WINDOW_CHANGED")
                 if (pkg==app.packageName && !allowOwnForVoice || privatePkg.containsMatchIn(pkg) ||
                     PlanApplications.sensitivePackage(app,pkg) || app.phone.smsLogin.isPrivate(pkg) ||
-                    DevPrivacyFence.privateApp(pkg) || app.appAccess.current().denial(pkg)!=null) refuse("STOP_PRIVATE_SURFACE")
+                    DevPrivacyFence.privateApp(pkg) || policy.denial(pkg)!=null) refuse("STOP_PRIVATE_SURFACE")
                 val pm=app.packageManager
                 val version=pm.getPackageInfo(pkg,0).longVersionCode
-                val displayContext=service.createDisplayContext(service.getSystemService(android.hardware.display.DisplayManager::class.java)
-                    .getDisplay(Display.DEFAULT_DISPLAY) ?: refuse("CAPTURE_UNCERTAIN"))
+                val screen=service.getSystemService(android.hardware.display.DisplayManager::class.java)
+                    ?.getDisplay(Display.DEFAULT_DISPLAY) ?: refuse("CAPTURE_UNCERTAIN")
+                val displayContext=service.createDisplayContext(screen)
                 val wm=displayContext.createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,null)
                     .getSystemService(WindowManager::class.java) ?: refuse("CAPTURE_UNCERTAIN")
                 val metrics=wm.maximumWindowMetrics
@@ -100,12 +107,14 @@ internal object V33VisualWindow {
                     try { if(overlay.packageName?.toString()!=app.packageName) refuse("CAPTURE_UNCERTAIN") }
                     finally { overlay.recycle() }
                     // A focusable overlay may own credentials or typed draft text. It must be hidden before sampling.
-                    if(other.isFocused || other.isActive) refuse("CAPTURE_UNCERTAIN")
+                    if(other.isFocused || other.isActive && !(allowOwnForVoice && w.isFocused))
+                        refuse("CAPTURE_UNCERTAIN")
                     masks.add(bounds)
                 }
                 val island=OverlayExclusion.currentRect()
                 if(island.intersect(area)) masks.add(island)
                 val controls=ArrayList<PublicControl>()
+                var publicAnchor=false
                 var nodes=0
                 var stamp=1
                 fun visit(n:AccessibilityNodeInfo,depth:Int) {
@@ -128,6 +137,7 @@ internal object V33VisualWindow {
                     val labels=listOfNotNull(n.text,n.contentDescription,n.hintText,n.paneTitle)
                     if(labels.any { it.length>2048 || V33VisualPolicy.privateText(it.toString().trim()) })
                         refuse("STOP_PRIVATE_SURFACE")
+                    if(labels.any { V33VisualPolicy.publicToken(it.toString().trim()) }) publicAnchor=true
                     val rect=Rect().also(n::getBoundsInScreen)
                     stamp=31*stamp+role.hashCode(); stamp=31*stamp+rect.hashCode(); stamp=31*stamp+id.hashCode()
                     for(label in labels) stamp=31*stamp+label.toString().hashCode()
@@ -151,9 +161,14 @@ internal object V33VisualWindow {
                     }
                 }
                 visit(root,0)
+                if(!publicAnchor && controls.isEmpty() && pkg !in policy.shareAllowed) refuse("CAPTURE_UNCERTAIN")
                 if(gen!=ScreenAccessibility.windowGeneration() || epoch()!=startEpoch) refuse("WINDOW_CHANGED")
+                if(app.cloud.screenIdentity() !== identity || service.cloudConnection!==connection ||
+                    app.appAccess.current().revision!=policy.revision)
+                    refuse("WINDOW_CHANGED")
                 ensureLive(service,app,lease)
-                return Bound(service,pkg,version,w.id,display,win,area,masks,controls,gen,startEpoch,stamp)
+                return Bound(service,pkg,version,w.id,display,win,area,masks,controls,gen,startEpoch,stamp,identity,
+                    policy.revision,connection,publicAnchor)
             } finally { root.recycle() }
         } finally { windows.forEach { it.recycle() } }
     }
