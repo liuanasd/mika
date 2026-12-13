@@ -280,10 +280,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     /** v4.4 C03-2: a strict refresh succeeds only on a reachable, error-free account
-     * read. 503 / network failure returns false so callers never fake an unlock. */
-    internal suspend fun refreshAccountStrict(origin: ClaimIdentity): Boolean {
+     * read. 503 / network failure returns false so callers never fake an unlock.
+     * Private because ClaimIdentity is private-in-class; only forceEndResidualTask calls it. */
+    private suspend fun refreshAccountStrict(origin: ClaimIdentity): Boolean {
         refreshAccount(origin)
-        return state.value.accountReachable && state.value.error == null
+        return state.value.accountReachable == true && state.value.error == null
     }
 
     /** Refresh only nonterminal IDs already witnessed by this device, never list unknown tasks. */
