@@ -108,6 +108,16 @@ open class ScreenAccessibility : AccessibilityService() {
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                     event.packageName?.toString() == packageName && event.contentChangeTypes == 0 ->
                     VisualWindowEvents.Kind.OWN_STATE
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> VisualWindowEvents.Kind.STATE
+                event.windowChanges and (AccessibilityEvent.WINDOWS_CHANGE_ADDED or
+                    AccessibilityEvent.WINDOWS_CHANGE_REMOVED or AccessibilityEvent.WINDOWS_CHANGE_PARENT or
+                    AccessibilityEvent.WINDOWS_CHANGE_CHILDREN or AccessibilityEvent.WINDOWS_CHANGE_PIP) != 0 ->
+                    VisualWindowEvents.Kind.TOPOLOGY
+                event.windowChanges and (AccessibilityEvent.WINDOWS_CHANGE_BOUNDS or
+                    AccessibilityEvent.WINDOWS_CHANGE_LAYER) != 0 -> VisualWindowEvents.Kind.GEOMETRY
+                event.windowChanges and (AccessibilityEvent.WINDOWS_CHANGE_FOCUSED or
+                    AccessibilityEvent.WINDOWS_CHANGE_ACTIVE or AccessibilityEvent.WINDOWS_CHANGE_ACCESSIBILITY_FOCUSED) != 0 ->
+                    VisualWindowEvents.Kind.FOCUS
                 else -> VisualWindowEvents.Kind.STRUCTURAL
             }
             synchronized(visualWindowEvents) {
@@ -389,8 +399,8 @@ open class ScreenAccessibility : AccessibilityService() {
         private val visualWindowEvents = VisualWindowEvents()
 
         fun windowGeneration(): Long = windowGeneration.get()
-        internal fun visualWindowChange(from: Long, to: Long, own: Set<Int>, bars: Set<Int>) =
-            synchronized(visualWindowEvents) { visualWindowEvents.check(from, to, own, bars) }
+        internal fun visualWindowChange(from: Long, to: Long, own: Set<Int>, bars: Set<Int>, target: Int?=null) =
+            synchronized(visualWindowEvents) { visualWindowEvents.check(from, to, own, bars, target) }
 
         /** 指定屏幕上最近一次无障碍界面事件的 uptimeMillis；尚未记录过返回 0L。 */
         fun lastEventUptimeMs(displayId: Int): Long = lastEventUptimeByDisplay[displayId] ?: 0L

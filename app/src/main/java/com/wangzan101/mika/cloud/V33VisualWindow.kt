@@ -43,7 +43,7 @@ internal enum class CaptureDetail {
     ACCESS_DENIED, CAPTURE_FAILURE, NATIVE_UNSUPPORTED, NATIVE_RATE_LIMIT, NATIVE_FAILURE, CALLBACK_TIMEOUT,
     NO_RECOGNITION, NO_ALLOWED_LINES,
     GENERATION_CHANGED, DISPLAY_EPOCH_CHANGED, SERVICE_CHANGED, LEASE_CHANGED, IDENTITY_CHANGED,
-    CONNECTION_CHANGED, POLICY_CHANGED, TARGET_CHANGED, OWNER_CHANGED, CALLBACK_EXPIRED, FRAME_MISMATCH,
+    CONNECTION_CHANGED, POLICY_CHANGED, TARGET_CHANGED, OWNER_CHANGED, CALLBACK_EXPIRED, FRAME_MISMATCH, VISUAL_GEOMETRY_CHANGED, VISUAL_LAYER_CHANGED, VISUAL_TREE_CHANGED,
 }
 
 /** Metadata only. Never traverses other applications or stores the text of a private node. */
@@ -64,14 +64,24 @@ internal object V33VisualWindow {
         val layerProofs:List<LayerProof>, val requestedCrop:Rect?, val ownMasks:Map<Int,Rect>,
     ) {
         fun same(other:Bound,checkGeneration:Boolean=true) =
-            service === other.service && pkg == other.pkg && version == other.version && id == other.id &&
-            display == other.display && win == other.win && area == other.area &&
-            masks == other.masks && epoch == other.epoch && stamp == other.stamp &&
-            identity === other.identity && connection===other.connection && policyRevision==other.policyRevision &&
-            knownPublicPage==other.knownPublicPage && layerProofs==other.layerProofs &&
-            requestedCrop==other.requestedCrop && ownMasks==other.ownMasks &&
-            (!checkGeneration || stableEvent(ScreenAccessibility.visualWindowChange(generation,other.generation,
-                ownMasks.keys, croppedBars(layerProofs))))
+            compare(other,checkGeneration)==null
+
+        fun compare(other:Bound,checkGeneration:Boolean=true):CaptureDetail? = when {
+            service !== other.service || pkg != other.pkg || version != other.version || id != other.id ->
+                CaptureDetail.TARGET_CHANGED
+            display != other.display || win != other.win || area != other.area || requestedCrop != other.requestedCrop ->
+                CaptureDetail.VISUAL_GEOMETRY_CHANGED
+            masks != other.masks || layerProofs != other.layerProofs || ownMasks != other.ownMasks ->
+                CaptureDetail.VISUAL_LAYER_CHANGED
+            stamp != other.stamp || knownPublicPage != other.knownPublicPage -> CaptureDetail.VISUAL_TREE_CHANGED
+            epoch != other.epoch -> CaptureDetail.DISPLAY_EPOCH_CHANGED
+            identity !== other.identity -> CaptureDetail.IDENTITY_CHANGED
+            connection !== other.connection -> CaptureDetail.CONNECTION_CHANGED
+            policyRevision != other.policyRevision -> CaptureDetail.POLICY_CHANGED
+            checkGeneration && !stableEvent(ScreenAccessibility.visualWindowChange(generation,other.generation,
+                ownMasks.keys, croppedBars(layerProofs))) -> CaptureDetail.GENERATION_CHANGED
+            else -> null
+        }
     }
     private fun croppedBars(proofs:List<LayerProof>) = proofs.asSequence()
         .filter { it.decision==Decision.CROP_STATUS || it.decision==Decision.CROP_GESTURE }
@@ -317,12 +327,28 @@ internal object V33VisualWindow {
                         else -> CaptureDetail.EMPTY_OTHER_BOUNDS
                     })
                     val clipped=Rect(bounds)
-                    if (!clipped.intersect(area)) continue
+                    if (!clipped.intersect(area)) {
+                        // A cropped-out island can still emit window-state events. Its
+                        // identity must be re-attested, never inferred from package alone.
+                        if(other.type==AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                            island.contains(bounds) && !other.isActive && !other.isFocused) {
+                            val chrome=other.root
+                            try {
+                                if(chrome!=null && chrome.windowId==other.id && chrome.packageName?.toString()==app.packageName &&
+                                    !chrome.isPassword && !chrome.isEditable && !chrome.isFocused)
+                                    ownMasks[other.id]=Rect(bounds)
+                            } finally { chrome?.recycle() }
+                        }
+                        continue
+                    }
                     if (other.type==AccessibilityWindowInfo.TYPE_SYSTEM) {
                         val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice,display,
                             metrics.windowInsets,audit)
                         layerProofs.add(proof)
-                        if(proof.decision==Decision.MASK_BANNER) masks.add(clipped)
+                        if(proof.decision==Decision.MASK_BANNER) {
+                            masks.add(clipped)
+                            ownMasks[other.id]=Rect(bounds)
+                        }
                         continue
                     }
                     if (other.type!=AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
@@ -335,7 +361,7 @@ internal object V33VisualWindow {
                     if(other.isActive && !(allowOwnForVoice && w.isFocused)) uncertain(CaptureDetail.ACTIVE_OVERLAY)
                     masks.add(clipped)
                     // Only the known Mika island, not another same-package window.
-                    if(island?.contains(clipped)==true) ownMasks[other.id]=Rect(clipped)
+                    if(island.contains(bounds)) ownMasks[other.id]=Rect(bounds)
                 }
                 if(layerProofs.any { it.decision==Decision.PENDING_TRIPLET }) {
                     // No individual overlap can authorize itself. Resolve only
@@ -437,7 +463,7 @@ internal object V33VisualWindow {
                 if(app.appAccess.current().revision!=policy.revision) changed(CaptureDetail.POLICY_CHANGED)
                 val last=ScreenAccessibility.windowGeneration()
                 val verdict=ScreenAccessibility.visualWindowChange(minOf(gen,baseGeneration ?: gen),
-                    last,ownMasks.keys,croppedBars(layerProofs))
+                    last,ownMasks.keys,croppedBars(layerProofs),w.id)
                 if(verdict!=VisualWindowEvents.Check.CLEAN) audit?.eventCheck(verdict)
                 if(!stableEvent(verdict)) changed(CaptureDetail.GENERATION_CHANGED)
                 ensureLive(service,app,lease)

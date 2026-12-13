@@ -221,8 +221,10 @@ internal object V33Visual {
                             if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued(uncertain(CaptureDetail.OCR_OUTPUT_LIMIT))
                         }
                         stage=V33DevPerception.Stage.POST_OCR
-                        if(!b.same(V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid,audit=audit))) {
-                            return@withContext Issued(diagnostic("WINDOW_CHANGED",CaptureDetail.FRAME_MISMATCH))
+                        val recovered=V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid,
+                            audit=audit,baseGeneration=b.generation)
+                        b.compare(recovered)?.let { detail ->
+                            return@withContext Issued(diagnostic("WINDOW_CHANGED",detail),detail=detail)
                         }
                         if(refs.isEmpty()) return@withContext Issued(diagnostic("OCR_EMPTY",
                             if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES))
