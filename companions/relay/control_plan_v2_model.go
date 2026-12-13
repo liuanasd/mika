@@ -119,7 +119,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				if e := planV2BuildContext(&spec, in, run); e != nil {
 					return empty, e
 				}
-				if run.Trace.reusedWeb {
+				if run.Trace.reusedWeb && spec.compact == 0 {
 					// No new facts to process. Keep the same route and cap;
 					// the next call needs a native decision, not another search.
 					spec = spec.planV2Compact(run, false, false)
@@ -145,7 +145,9 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				replyCorrection = true
 				continue
 			}
-			spec.outputTier = 0
+			if temporary {
+				spec.outputTier = 0
+			}
 			// Never switch on denial, exhausted quota, context overflow,
 			// local validation or refusal. No fallback if the observation
 			// won't fit; retry the same route within the same hard bound.
@@ -198,7 +200,6 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		code := c.checkPlanV2Action(in, run, a)
 		if code == "UNKNOWN_TARGET_REF" && canRetry && !refCorrected {
-			spec.outputTier = 0
 			if retry, ok := planV2RefCorrection(spec, run); ok && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
 				refCorrection, refCorrected = true, true
 				spec = retry
@@ -259,9 +260,9 @@ func planV2ReplyCorrection(spec modelRequest, run *planV2Run) modelRequest {
 	const fix = "\nCorrection: no action ran. Return exactly one nonempty JSON action object matching the schema above, without markdown, commentary or extra fields."
 	retry := spec
 	retry.Messages = slices.Clone(spec.Messages)
-	retry.Messages[0] = stringMessage("system", planV2Grammar(run.Offered, run.Trace)+fix)
-	window, output := spec.routes.budget(retry.Model)
-	retry.MaxTokens = min(spec.MaxTokens, output, window-planV2InputTokens(retry.Messages))
+	retry.Messages[0] = stringMessage("system", spec.planV2RetryGrammar(run)+fix)
+	p, _ := retry.routes.profile(retry.Model)
+	retry.MaxTokens = retry.planV2OutputLimit(p)
 	if retry.MaxTokens < 128 {
 		return spec
 	}
@@ -276,9 +277,9 @@ func planV2RefCorrection(spec modelRequest, run *planV2Run) (modelRequest, bool)
 	}
 	const fix = "\nCorrection: no action ran. The previous target_ref was absent from this screen. Re-evaluate the goal from this same observation. For a targeted action, select a listed valid_target_refs entry for that action and copy its exact target_ref string from the matching control."
 	spec.Messages = slices.Clone(spec.Messages)
-	spec.Messages[0] = stringMessage("system", planV2Grammar(run.Offered, run.Trace)+fix)
-	window, output := spec.routes.budget(spec.Model)
-	spec.MaxTokens = min(spec.MaxTokens, output, window-planV2InputTokens(spec.Messages))
+	spec.Messages[0] = stringMessage("system", spec.planV2RetryGrammar(run)+fix)
+	p, _ := spec.routes.profile(spec.Model)
+	spec.MaxTokens = spec.planV2OutputLimit(p)
 	return spec, spec.MaxTokens >= 128
 }
 

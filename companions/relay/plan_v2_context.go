@@ -291,7 +291,8 @@ func planV2View(in *planV2Input, limit int) planV2Input {
 // losing expendable context over reducing the response headroom. The last
 // receipt, goal and denials are never truncated. Limit models to live refs.
 func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) error {
-	spec.compact, spec.outputTier = 0, 0
+	// The request is fresh per reservation. A lookup rebuild in that
+	// reservation must not undo a measured empty-output recovery.
 	window, output := spec.routes.budget(spec.Model)
 	if window <= 0 || output <= 0 {
 		return planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
@@ -356,6 +357,9 @@ func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) err
 			}
 			run.Offered = &view
 			spec.Messages, spec.MaxTokens = messages, min(remaining, target)
+			if spec.compact != 0 {
+				*spec = spec.planV2Compact(run, false, false)
+			}
 			return nil
 		}
 	}
