@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
+import com.wangzan101.mika.cloud.MAX_WISH_DRAFT_CHARS
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.Dp
@@ -171,7 +172,7 @@ private fun InputField(field: CardInput, ui: CardInputUi, actions: CardActions, 
         Box(Modifier.weight(1f).padding(vertical = 10.dp)) {
             if (ui.draft.isEmpty()) Text(field.hint, style = Body, color = c.ink3, maxLines = 1)
             BasicTextField(
-                shownValue, { v -> fieldValue = v; if (v.text != ui.draft) actions.draft(v.text) },
+                shownValue, { v -> fieldValue = v; if (v.text != ui.draft) actions.draft(v.text.take(MAX_WISH_DRAFT_CHARS)) },
                 Modifier.testTag("capsule-field").fillMaxWidth().focusRequester(focus).semantics { contentDescription = field.hint },
                 textStyle = Body.copy(color = c.ink, textDirection = TextDirection.Content), maxLines = 4, cursorBrush = SolidColor(c.accent),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),

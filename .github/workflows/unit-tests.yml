@@ -10,13 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       test_filter:
-        description: "Gradle --tests filter"
+        description: "Gradle --tests filters (space separated)"
         required: false
-        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest"
+        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest"
       min_tests:
         description: "Minimum executed tests required"
         required: false
-        default: "2"
+        default: "4"
 
 permissions:
   contents: read
@@ -63,8 +63,10 @@ jobs:
           FILTER: ${{ github.event.inputs.test_filter }}
         run: |
           set -euo pipefail
-          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest}"
-          ./gradlew :app:testDebugUnitTest --tests "${FILTER}" --build-cache --parallel --stacktrace --console=plain \
+          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest}"
+          TEST_ARGS=""
+          for t in ${FILTER}; do TEST_ARGS="${TEST_ARGS} --tests ${t}"; done
+          ./gradlew :app:testDebugUnitTest ${TEST_ARGS} --build-cache --parallel --stacktrace --console=plain \
             -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
             -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
       - name: Verify executed test count from JUnit XML
@@ -83,7 +85,7 @@ jobs:
               ran += int(r.get("tests", 0)); failed += int(r.get("failures", 0))
               errored += int(r.get("errors", 0)); skipped += int(r.get("skipped", 0))
               print(f"{r.get('name')}: tests={r.get('tests')} failures={r.get('failures')} errors={r.get('errors')}")
-          minimum = int(os.environ.get("MIN_TESTS") or "2")
+          minimum = int(os.environ.get("MIN_TESTS") or "4")
           if ran < minimum:
               print(f"ERROR: expected >= {minimum} executed tests, actually ran {ran}"); sys.exit(3)
           if failed or errored:

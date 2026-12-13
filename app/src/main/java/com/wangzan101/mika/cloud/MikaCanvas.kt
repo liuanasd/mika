@@ -100,7 +100,7 @@ internal fun CanvasComposer(
         .background(canvasColors.panel, shape).border(1.dp, outline, shape)
         .padding(start = 18.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        BasicTextField(draft, onChange, Modifier.weight(1f).heightIn(min = 40.dp).semantics {
+        BasicTextField(draft, { onChange(it.take(MAX_WISH_DRAFT_CHARS)) }, Modifier.weight(1f).heightIn(min = 40.dp).semantics {
             contentDescription = if (active) "补充指令" else "任务要求"
         }, singleLine = true, enabled = editing, textStyle = TextStyle(color = Ink, fontSize = 16.sp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -116,13 +116,17 @@ internal fun CanvasComposer(
                     inner()
                 }
             })
+        if (draft.length >= MAX_WISH_DRAFT_CHARS - 200) {
+            Text("${MAX_WISH_DRAFT_CHARS - draft.length}", color = Grey, fontSize = 11.sp,
+                modifier = Modifier.padding(end = 6.dp).semantics { contentDescription = "剩余可输入字数" })
+        }
         if (active) {
             IconButton(onClick = onStop, enabled = stoppable) {
                 Icon(MikaIcons.Stop, "停止", tint = if (stoppable) Color(0xffdf414e) else Grey,
                     modifier = Modifier.size(36.dp).background(canvasColors.panel, CircleShape).padding(4.dp))
             }
         } else {
-            MikaHoldToTalk(onText = { onChange(draft + it) }, enabled = editing, tint = Ink,
+            MikaHoldToTalk(onText = { onChange((draft + it).take(MAX_WISH_DRAFT_CHARS)) }, enabled = editing, tint = Ink,
                 requestPermission = true, onUnavailable = onUnavailable)
         }
         IconButton(onClick = onSubmit, enabled = canSubmit, modifier = Modifier.semantics {

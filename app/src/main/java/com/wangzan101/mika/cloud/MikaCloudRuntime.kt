@@ -87,7 +87,17 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     // Serializes legacy withdrawal and submissions with claims; never blocks STOP.
     private val reviewLane = Mutex()
     internal val consentBook = KnowledgeConsentBook(app)
-    internal val plans = V2PlanController(app)
+    internal val inputCoordinator = SharedInputCoordinator()
+    internal val plans = V2PlanController(app, inputCoordinator)
+
+    init {
+        // Restore the persisted mode into the shared coordinator (single source of truth).
+        app.getSharedPreferences("mika_input", Context.MODE_PRIVATE).getString("mode", null)?.let { name ->
+            InputMode.entries.firstOrNull { it.name == name }?.let {
+                if (inputCoordinator.selection.value.mode != it) inputCoordinator.selectMode(it)
+            }
+        }
+    }
     private val experience = DeviceExperience(app.getSharedPreferences("device-experience-v1", Context.MODE_PRIVATE))
     val experienceSetting = experience.state
     fun setExperience(scope: String, enabled: Boolean) = experience.choose(scope, enabled)

@@ -9,3 +9,4 @@
 | 2026-12-13T20:32:07Z | MainAgent-cloudvm | C01-1 | `PUSHED` | `0cc1a1d9525e6e33984bb0b49d4665a67adb8378` | 2/2 | Actions 首编/增编 build_seconds | 前置 P0-1 三次强杀 0 崩溃 0 残留锁 |
 | 2026-12-13T20:32:07Z | MainAgent-cloudvm | C01-2 | `TEST_PASSED` | pending | 2/2 (verify_dev_ota_security) + 函数反例实测 | Actions 实跑原子发布 | deploy key+known_hosts+签名门禁+staging mv -f+.bak |
 | 2026-12-13T20:36:09Z | MainAgent-cloudvm | C02-1 | `IN_PROGRESS` | pending | 待 Actions Gradle 2/2 | MuMu 覆盖安装验证 | devicePlanner=true+统一核心函数；BetaHome 死代码删除；旧邀请码/额度/底栏/悬浮球 grep 全仓零残留；补 unit-tests.yml 真实 Gradle 测试通道（guard 无 gradle 模式） |
+| 2026-12-13T20:42:34Z | MainAgent-cloudvm | C02-2 | `IN_PROGRESS` | pending | 待 Actions Gradle 4/4(含C02-1回归) | MuMu 双入口同步目视 | SharedInputCoordinator 单一来源；runtime.inputCoordinator+V2PlanController 委托；dashboard 草稿接 coordinator（§15 接线需超出§9列表，按总纲补隙并记此）；composer/胶囊 4000 截断+余量提示 |

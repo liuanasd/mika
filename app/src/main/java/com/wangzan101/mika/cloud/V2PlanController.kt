@@ -33,22 +33,19 @@ class V2StopReceiver : BroadcastReceiver() {
     companion object { const val ACTION = "com.wangzan101.mika.STOP_PLAN_V2" }
 }
 
-internal class V2PlanController(private val app: MikaApp) {
+internal class V2PlanController(private val app: MikaApp, private val coord: SharedInputCoordinator) {
     private val journal = PlanJournal(app)
     private val mutable = MutableStateFlow<PlanStatus?>(null)
     val progress = mutable.asStateFlow()
     private val modePrefs = app.getSharedPreferences("mika_input", Context.MODE_PRIVATE)
-    private val mode = MutableStateFlow(InputSelection(
-        InputMode.entries.firstOrNull { it.name == modePrefs.getString("mode", null) } ?: InputMode.Auto
-    ))
-    val selection = mode.asStateFlow()
+    val selection get() = coord.selection
     private val modeLock = Any()
 
     /** Local, explicit user selection, never a model or receipt field. A switch
      * to Talk synchronously fences further handoffs, including a paused task. */
     fun selectMode(value: InputMode) = synchronized(modeLock) {
-        if (mode.value.mode == value) return@synchronized
-        mode.value = InputSelection(value)
+        if (coord.selection.value.mode == value) return@synchronized
+        coord.selectMode(value)
         next.clear()
         if (!value.permitsDevice) active.get()?.let { stop(it.id) }
         modePrefs.edit().putString("mode", value.name).apply()
@@ -84,7 +81,7 @@ internal class V2PlanController(private val app: MikaApp) {
     fun queueNext(id: String, text: String): Boolean {
         val goal = text.trim()
         val run = active.get()?.takeIf { it.id == id } ?: return false
-        if (!mode.value.mode.permitsDevice || !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
+        if (!coord.selection.value.mode.permitsDevice || !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
         synchronized(run) {
             val current = mutable.value?.takeIf { it.taskId == id } ?: return false
             if ((!current.running && current.state != "PAUSED") || current.unresolved || !current.resumeAllowed ||
@@ -132,7 +129,7 @@ internal class V2PlanController(private val app: MikaApp) {
                       ticket: String, selected: InputSelection, bindingCurrent: () -> Boolean): String? {
         val run = Session(scope, goal)
         synchronized(modeLock) {
-            if (!selected.canStart(mode.value)) return "TASK_CHANGED"
+            if (!selected.canStart(coord.selection.value)) return "TASK_CHANGED"
             if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
         }
         next.clear()
@@ -179,7 +176,7 @@ internal class V2PlanController(private val app: MikaApp) {
 
     private suspend fun executeOne(run: Session, source: ScreenAccessibility, api: CloudApi,
                                    bindingCurrent: () -> Boolean): Boolean = supervisorScope {
-        fun bound() = mode.value.mode.permitsDevice && active.get() === run && !run.stopped.get() && !run.retired && bindingCurrent()
+        fun bound() = coord.selection.value.mode.permitsDevice && active.get() === run && !run.stopped.get() && !run.retired && bindingCurrent()
         fun valid() = !run.paused && bound()
         val work = async(start = CoroutineStart.LAZY) {
             planRequire(valid(), "TASK_CHANGED", "设备或任务已变化。")
@@ -321,7 +318,7 @@ internal class V2PlanController(private val app: MikaApp) {
         val run = active.get()?.takeIf { it.id == id } ?: return false
         synchronized(run) {
             val state = mutable.value?.takeIf { it.taskId == id } ?: return false
-            if (!mode.value.mode.permitsDevice || run.stopped.get() || run.retired || run.nextNote != null || active.get() !== run ||
+            if (!coord.selection.value.mode.permitsDevice || run.stopped.get() || run.retired || run.nextNote != null || active.get() !== run ||
                 run.scope != app.cloud.consentScope || state.unresolved) return false
             if (!state.held && (!state.running || addition == null)) return false
             if (!state.resumeAllowed) return false

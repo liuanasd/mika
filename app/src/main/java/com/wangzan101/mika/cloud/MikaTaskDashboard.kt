@@ -112,7 +112,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val recent = (listOfNotNull(current) + boundHistory).distinctBy { it.taskId }
     // Volatile and purpose-bound: a correction cannot silently become a new task.
     val editId = plan?.taskId?.takeIf { planBusy }
-    var draft by remember(consentScope, editId) { mutableStateOf("") }
+    val draft by app.cloud.inputCoordinator.draft.collectAsState()
+    LaunchedEffect(consentScope, editId) { app.cloud.inputCoordinator.clearDraft() }
     var dialogue by remember(consentScope) { mutableStateOf(emptyList<CloudConversationTurn>()) }
     var answering by remember(consentScope) { mutableStateOf(false) }
     var hiddenId by remember(consentScope) { mutableStateOf<String?>(null) }
@@ -228,10 +229,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         if (pending || planBusy || consentScope != app.cloud.consentScope ||
             !selected.canStart(controller.selection.value)) return
         notice = null
-        if (device == null) { draft = sent; access = true; return }
-        if (accessible == null) { draft = sent; guide = true; return }
+        if (device == null) { app.cloud.inputCoordinator.updateDraft(sent); access = true; return }
+        if (accessible == null) { app.cloud.inputCoordinator.updateDraft(sent); guide = true; return }
         if (!readyFor(sent)) {
-            if (again == null) draft = sent
+            if (again == null) app.cloud.inputCoordinator.updateDraft(sent)
             notice = "暂时无法提交，请核对连接和当前任务。"
             return
         }
@@ -244,7 +245,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 val result = if (devicePlanner) app.cloud.submitDevicePlan(sent, submission)
                     else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
-                    if (again == null && draft.trim() == sent) draft = ""
+                    if (again == null && draft.trim() == sent) app.cloud.inputCoordinator.clearDraft()
                     retryWish = null
                     notice = if (devicePlanner) null else "云端已受理。执行进度与最终结果见任务回执。"
                 } else {
@@ -295,7 +296,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     start(text)
                 } else if (result != null) {
                     dialogue = (dialogue + CloudConversationTurn("assistant", result.answer)).takeLast(12)
-                    if (draft.trim() == text) draft = ""
+                    if (draft.trim() == text) app.cloud.inputCoordinator.clearDraft()
                 } else {
                     dialogue = original
                     hiddenId = originalHidden
@@ -324,7 +325,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         keyboard?.hide()
         if (plan != null && (plan.running || plan.canResume) && plan.scope == app.cloud.consentScope &&
             controller.amend(plan.taskId, text)) {
-            draft = ""
+            app.cloud.inputCoordinator.clearDraft()
             notice = null
         } else notice = "未能提交补充，请核对内容与任务状态。"
     }
@@ -336,7 +337,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         keyboard?.hide()
         hiddenId = current?.taskId
         dialogue = emptyList()
-        draft = ""
+        app.cloud.inputCoordinator.clearDraft()
         notice = null
     }
     LaunchedEffect(editId) { if (editId != null) notice = null }
@@ -614,7 +615,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     stoppable = plan != null && (plan.running || plan.held),
                     sending = pending, canSubmit = editing && length in 1..limit &&
                         (planBusy || devicePlanner || device == null || accessible == null || readyFor(draft.trim())),
-                    onChange = { draft = it; notice = null },
+                    onChange = { app.cloud.inputCoordinator.updateDraft(it); notice = null },
                     onUnavailable = { notice = "设备端听写不可用，请检查麦克风权限或直接输入。" },
                     onStop = { keyboard?.hide(); plan?.let { controller.stop(it.taskId) } },
                     onSubmit = ::send,
