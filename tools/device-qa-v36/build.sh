@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+variant="${2:-landscape}"
+case "$variant" in
+    landscape) manifest=AndroidManifest.xml ;;
+    icon) manifest=AndroidManifest.icon.xml ;;
+    *) echo 'Expected landscape or icon variant' >&2; exit 2 ;;
+esac
 here="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 out="${1:?pass an absolute output APK path}"
 [[ "$out" == /* && "$out" == *.apk && ! -e "$out" ]] || { echo "Expected a new absolute APK path" >&2; exit 2; }
@@ -16,7 +22,8 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$work"/{classes,dex}
-"$bt/aapt" package -f -M "$here/AndroidManifest.xml" -I "$platform" -F "$work/fixture.apk"
+cp -- "$here/$manifest" "$work/AndroidManifest.xml"
+"$bt/aapt" package -f -M "$work/AndroidManifest.xml" -I "$platform" -F "$work/fixture.apk"
 find "$here/src" -type f -name '*.java' -print0 |
     xargs -0 javac --release 8 -encoding UTF-8 -classpath "$platform" -d "$work/classes"
 jar cf "$work/classes.jar" -C "$work/classes" .

@@ -8,3 +8,5 @@ For the device run, start from Mika and request: “Open Landscape QA, tap Help 
 
 ## Frame sampling
 On Windows, run `Measure-MikaFrames.ps1 -Adb <adb.exe> -Serial <serial> -Phase <idle|scroll|transition|stream|overlay>` while executing the stated phase. Its frame count is process-wide HWUI activity and its timestamps are a bounded history: neither proves panel refresh, an individual window's frame pace, or absence of GPU copies. Observe the platform's actual display mode separately, and label the measurement time and interaction.
+## L2 synthetic icon test
+Build the separate `org.mikaqacheck.v36vision` variant with `build.sh /absolute/icon.apk icon`. Ask Mika to open Icon Vision QA, tap the right arrow, and report the destination page title (do not supply the answer). Require an actual L2 request and coordinate action in the same run, independent `ICON_READY / ICON_TOUCHED / ICON_RESULT` device markers, and Relay `VERIFIED_DONE`. Do not reuse the icon case to assert OCR-only recognition. For L3 fallback, use the text-labeled fixture and disable vision in an isolated test configuration only.
