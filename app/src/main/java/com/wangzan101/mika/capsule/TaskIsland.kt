@@ -156,6 +156,7 @@ internal fun TaskIsland(
                             if (web || controls) IslandLight(tone, motion)
                             if (controls) {
                                 IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
+                                SecondaryPreviewPanel(motion)
                                 RunningActions(onPause, onEdit, onMain, onStop)
                             }
                         }
@@ -217,6 +218,7 @@ private fun IslandHeader(
         Spacer(Modifier.width(gap.dp))
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.End) {
+            SecondaryIndicator(motion)
             if (!editor && (plan.step > 0 || controls)) {
                 StepClock(plan.step, if (controls) plan.startedAt else 0L, Modifier.weight(1f, fill = false))
             }

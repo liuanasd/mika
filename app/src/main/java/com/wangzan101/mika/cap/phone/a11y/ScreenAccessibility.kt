@@ -132,6 +132,7 @@ open class ScreenAccessibility : AccessibilityService() {
             }
         }
         val eventDisplayId = displayOf(event)
+        com.wangzan101.mika.cloud.SecondarySession.changed(eventDisplayId, event.eventType, event.isPassword)
         if (event.eventType != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
             event.eventType != AccessibilityEvent.TYPE_ANNOUNCEMENT
         ) {

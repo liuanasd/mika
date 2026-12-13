@@ -131,6 +131,7 @@ internal class V2PlanController(private val app: MikaApp) {
             } catch (_: Exception) {
                 show(run, PlanStatus(run.id, scope, 0, "FAILED", "手机执行环境已变化，请稍后重试。", stageLabel = "未能完成"))
             } finally {
+                run.engine?.secondary?.finish(false)
                 V2PlanService.release(run.id)
                 runCatching { lease?.close() }
                 active.compareAndSet(run, null)
@@ -194,6 +195,7 @@ internal class V2PlanController(private val app: MikaApp) {
             // Never replace the session until the old coroutine has left the
             // Android handoff and all its single-use reservations are settled.
             work.join()
+            run.engine?.secondary?.finish(run.paused || outcome?.held == true)
             run.attempted = run.engine?.attempted == true
             settle(run, api, outcome, ::bound)
         }
@@ -273,14 +275,19 @@ internal class V2PlanController(private val app: MikaApp) {
 
     /** Close the handoff fence before the UI opens its correction keyboard.
      * OS calls already issued cannot be recalled or assumed to have failed. */
-    fun pause(id: String) {
+    fun pause(id: String) = pause(id, securityHold = false)
+
+    internal fun pause(id: String, securityHold: Boolean) {
         val run = active.get()?.takeIf { it.id == id } ?: return
         synchronized(run) {
             val state = mutable.value?.takeIf { it.taskId == id && it.running } ?: return
             if (run.stopped.get() || run.paused || run.retired || active.get() !== run) return
             run.paused = true
+            run.engine?.secondary?.revoke()
             run.job?.cancel()
-            mutable.value = state.copy(state = "PAUSED", message = "已暂停，由你接管。继续时会重新查看当前画面。",
+            mutable.value = if (securityHold) state.copy(state = "PAUSED_FOR_HUMAN",
+                message = "已停止副屏采集，请在主屏亲自处理。", stageLabel = "安全接管", thoughtSummary = "")
+            else state.copy(state = "PAUSED", message = "已暂停，由你接管。继续时会重新查看当前画面。",
                 stageLabel = "等待接管", thoughtSummary = "已暂停，保留目标和上次进度。")
             V2PlanService.release(id)
         }
@@ -315,6 +322,7 @@ internal class V2PlanController(private val app: MikaApp) {
         synchronized(run) {
             if (active.get() !== run || !run.stopped.compareAndSet(false, true)) return
             run.nextNote = null
+            run.engine?.secondary?.revoke()
             V2PlanService.release(id)
             val state = mutable.value?.takeIf { it.taskId == id && (it.running || it.held) }
             if (state != null && !run.retired) mutable.value = state.copy(state = "STOPPING",

@@ -168,6 +168,12 @@ class ShellService(
         }.onFailure { Log.w(TAG, "display keep-awake unavailable: ${it.message}") }.getOrNull()
     }
 
+    override fun createIslandDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int =
+        createIslandOnly(surface, width, height, dpi)
+
+    override fun startIslandApp(displayId: Int, packageName: String, launcher: String): Int =
+        launchIslandOnly(displayId, packageName, launcher)
+
     override fun releaseDisplay(displayId: Int) {
         awake.stop(displayId)
         // 锁里只摘下来,关监听(binder)和放屏在锁外做

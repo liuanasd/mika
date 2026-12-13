@@ -98,6 +98,7 @@ internal fun MikaPermissionsCenter(
     var stopping by remember(consentScope) { mutableStateOf(false) }
     var expanded by remember(app) { mutableStateOf(IslandPreferences.expanded(app)) }
     var always by remember(app) { mutableStateOf(IslandPreferences.alwaysOn(app)) }
+    var secondary by remember(app) { mutableStateOf(IslandPreferences.secondary(app)) }
     var hideFullscreen by remember(app) { mutableStateOf(IslandPreferences.autoHideFullscreen(app)) }
     var holdVoice by remember(app) { mutableStateOf(IslandPreferences.voiceEnabled(app)) }
     var offset by remember(app) { mutableFloatStateOf(IslandPreferences.offsetDp(app).toFloat()) }
@@ -166,6 +167,7 @@ internal fun MikaPermissionsCenter(
                 "island" -> {
                     SettingsGroup {
                         SettingSwitch("启用灵动岛", "可以选择仅任务期间显示，或空闲时也贴合顶部。", mode != CapsuleMode.Off) { checked ->
+                            if (!checked) SecondarySession.requestPrimary()
                             coroutine.launch(Dispatchers.IO) {
                                 flags.setCapsuleMode(if (checked) CapsuleMode.DuringTasks else CapsuleMode.Off)
                             }
@@ -174,6 +176,13 @@ internal fun MikaPermissionsCenter(
                         SettingSwitch("一直显示", "关闭时仅在任务期间显示。", always, enabled = mode != CapsuleMode.Off) {
                             always = it
                             IslandPreferences.setAlwaysOn(app, it)
+                        }
+                        DividerLine()
+                        SettingSwitch("虚拟副屏 · 实验功能",
+                            "默认关闭。仅使用已授权的本机无线调试助手或 Shizuku。仅兼容可独立聚焦的应用；不支持时回主屏。",
+                            secondary, enabled = secondary || mode != CapsuleMode.Off && Build.VERSION.SDK_INT >= 34) {
+                            secondary = it
+                            IslandPreferences.setSecondary(app, it)
                         }
                         DividerLine()
                         SettingSwitch("全屏自动收紧", "全屏游戏或视频中，空闲时隐藏，执行时只留一行和停止键。", hideFullscreen) {

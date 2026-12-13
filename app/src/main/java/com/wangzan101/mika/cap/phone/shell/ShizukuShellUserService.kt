@@ -43,6 +43,12 @@ class ShizukuShellUserService : IMikaShell.Stub {
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int =
         delegate.createDisplay(surface, width, height, dpi)
 
+    override fun createIslandDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int =
+        delegate.createIslandDisplay(surface, width, height, dpi)
+
+    override fun startIslandApp(displayId: Int, packageName: String, launcher: String): Int =
+        delegate.startIslandApp(displayId, packageName, launcher)
+
     override fun releaseDisplay(displayId: Int) = delegate.releaseDisplay(displayId)
 
     override fun startApp(displayId: Int, packageName: String): Int =

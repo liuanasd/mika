@@ -96,6 +96,7 @@ internal class IslandTools(
     }
 
     private fun live() = valid() && validFor(plans.progress.value) &&
+        (!asking || !com.wangzan101.mika.cloud.SecondarySession.active.value) &&
         !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
         ScreenAccessibility.instance.value === service
 
@@ -138,6 +139,10 @@ internal class IslandTools(
     private fun sameWindow(id: Int) = live() && applicationWindow() == id
 
     fun beginQuestion(region: Boolean) {
+        if (com.wangzan101.mika.cloud.SecondarySession.active.value) {
+            notice = "先切回主屏，再选择要提问的画面。"
+            return
+        }
         if (active && !typing) return
         if (!prepare()) { notice = "请先回 Mika 确认连接。"; return }
         val id = applicationWindow()

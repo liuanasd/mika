@@ -10,6 +10,7 @@ internal object IslandPreferences {
     private const val ALWAYS = "always_on"
     private const val HIDE_FULLSCREEN = "hide_fullscreen"
     private const val VOICE = "hold_to_speak"
+    private const val SECONDARY = "secondary_display_opt_in"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences("mika_island_layout", Context.MODE_PRIVATE)
@@ -29,6 +30,12 @@ internal object IslandPreferences {
     fun alwaysOn(context: Context) = prefs(context).getBoolean(ALWAYS, false)
     fun autoHideFullscreen(context: Context) = prefs(context).getBoolean(HIDE_FULLSCREEN, true)
     fun voiceEnabled(context: Context) = prefs(context).getBoolean(VOICE, true)
+
+    fun secondary(context: Context) = prefs(context).getBoolean(SECONDARY, false)
+    fun setSecondary(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(SECONDARY, value).apply()
+        if (!value) com.wangzan101.mika.cloud.SecondarySession.requestPrimary()
+    }
 
     fun setAlwaysOn(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean(ALWAYS, value).apply()

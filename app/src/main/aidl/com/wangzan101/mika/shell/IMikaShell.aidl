@@ -174,4 +174,9 @@ interface IMikaShell {
 
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
+
+    // Optional island display: no trusted-display or always-unlocked flags.
+    int createIslandDisplay(in Surface surface, int width, int height, int dpi) = 71;
+    // Pinned launcher only, no model command line. 0 started, 1 declined before launch, 2 uncertain.
+    int startIslandApp(int displayId, String packageName, String launcher) = 72;
 }

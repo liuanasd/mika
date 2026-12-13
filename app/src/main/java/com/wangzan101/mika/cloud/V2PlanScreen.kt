@@ -92,6 +92,7 @@ internal class PlanFrame(
     val localTitleDigest: String? = null,
     // Local-only; does not add a control or grant authority to sample a screen.
     val loadingIndicator: Boolean = false,
+    val boundDisplay: Int = Display.DEFAULT_DISPLAY,
 ) {
     val visualEligible: Boolean get() = visualGate == VisualGate.ELIGIBLE
     val nativeReady: Boolean get() = items.size > 2 && items.any { it.clickable || it.scrollable }
@@ -102,7 +103,7 @@ internal class PlanFrame(
     // never replaces same(), a visual rebind or the final pre-dispatch lease.
     fun sameObservationSurface(prior: PlanFrame): Boolean {
         if (!visualEligible || !prior.visualEligible || pkg != prior.pkg ||
-            window != prior.window || version != prior.version || foreground != prior.foreground) return false
+            boundDisplay != prior.boundDisplay || window != prior.window || version != prior.version || foreground != prior.foreground) return false
         val before = prior.nativeSource ?: prior
         val after = nativeSource ?: this
         return after.stamp == before.stamp || after.items == before.items
@@ -124,7 +125,7 @@ internal class PlanFrame(
         add("observe")
         add("fail")
     }
-    fun same(other: PlanFrame) = pkg == other.pkg && window == other.window &&
+    fun same(other: PlanFrame) = boundDisplay == other.boundDisplay && pkg == other.pkg && window == other.window &&
         stamp == other.stamp && items == other.items && version == other.version &&
         foreground == other.foreground && region == other.region &&
         visualEligible == other.visualEligible
@@ -141,6 +142,7 @@ internal class V2PlanScreen(
     private val current: () -> Boolean,
     private val captureAudit: (String) -> Unit,
     private val devPerception: V33DevPerception? = null,
+    private val secondary: SecondarySession? = null,
 ) {
     private val rid = Regex("""[A-Za-z][A-Za-z0-9_.]*:id/[a-zA-Z_][a-zA-Z_0-9.]{0,78}""")
     private val role = Regex("""[a-zA-Z0-9_.$-]{1,96}""")
@@ -225,13 +227,14 @@ internal class V2PlanScreen(
             try { block() } finally { owned.release() }
         }
     }
-    private fun windows() = service.windowsOn(Display.DEFAULT_DISPLAY).also { batch.get()?.windows?.addAll(it) }
+    private val displayId get() = secondary?.displayId ?: Display.DEFAULT_DISPLAY
+    private fun windows() = service.windowsOn(displayId).also { batch.get()?.windows?.addAll(it) }
     private fun own(node: AccessibilityNodeInfo?) = node?.also { batch.get()?.nodes?.add(it) }
 
     private fun window(): AccessibilityWindowInfo {
         checkLease()
         val windows = windows()
-        val dm = service.resources.displayMetrics
+        val dm = secondary?.metrics() ?: service.resources.displayMetrics
         val display = Rect(0, 0, dm.widthPixels, dm.heightPixels)
         fun onDisplay(win: AccessibilityWindowInfo): Rect? =
             Rect().also(win::getBoundsInScreen).takeIf { it.intersect(display) }
@@ -260,6 +263,7 @@ internal class V2PlanScreen(
                 (other.isFocused || other.isActive ||
                     other.type == AccessibilityWindowInfo.TYPE_APPLICATION && other.layer > win.layer)
         }, "WINDOW_TRANSITION", "应用窗口正在切换。")
+        secondary?.verifyWindow(win)
         return win
     }
 
@@ -401,7 +405,7 @@ internal class V2PlanScreen(
                 }
         }
         val digest = MessageDigest.getInstance("SHA-256")
-        val display = service.resources.displayMetrics
+        val display = secondary?.metrics() ?: service.resources.displayMetrics
         val scratch = ArrayList<UiElement>()
         val names = mutableMapOf<Row, String>()
         val hints = mutableMapOf<Row, String>()
@@ -594,7 +598,7 @@ internal class V2PlanScreen(
         // A visual rebind still requires a fresh native read. If it races,
         // permit only the same independently proven out-of-crop chrome events
         // as capture itself, never a blanket exemption on the visual branch.
-        val visualRace = sameWindow && raced && visualRead && gate == VisualGate.ELIGIBLE &&
+        val visualRace = displayId == Display.DEFAULT_DISPLAY && sameWindow && raced && visualRead && gate == VisualGate.ELIGIBLE &&
             win.isActive && win.isFocused && latest.isActive && latest.isFocused &&
             Rect().also(win::getBoundsInScreen) == Rect().also(latest::getBoundsInScreen)
         val rebound = if (visualRace) try {
@@ -610,7 +614,7 @@ internal class V2PlanScreen(
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         val observation = Live(PlanFrame(pkg, target.version, mark, win.id, rebound?.generation ?: generation, items,
-            foreground = child, nodeCount = entries.size, visualGate = gate, loadingIndicator = loadingIndicator,
+            foreground = child, nodeCount = entries.size, visualGate = gate, loadingIndicator = loadingIndicator, boundDisplay = displayId,
             localTitleDigest = if (gate == VisualGate.ELIGIBLE) {
                 val title = latest.title
                 when {
@@ -646,6 +650,14 @@ internal class V2PlanScreen(
         refreshAllowed: (() -> Boolean)? = null,
         settleAfterAction: Boolean = false,
     ): V33Observation {
+        planRequire(frame.boundDisplay == displayId, "STALE_FRAME", "任务所在的屏幕已更改。")
+        // L2/L3 operate on the primary display only. Never substitute its pixels for a
+        // virtual page, even when an unrelated main-screen app has an identical package.
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            planRequire(!rebind && frame.region == null, "STALE_FRAME", "请重新核验副屏。")
+            if (frame.items.isEmpty()) throw PlanHalt("SECONDARY_HANDOFF", "此页需要主屏，已暂停。", "HELD")
+            return V33Observation(frame)
+        }
         val expected = frame.nativeSource ?: frame
         if (!expected.visualEligible || expected.obscured || expected.pkg == app.packageName ||
             !force && expected.nativeReady) {
@@ -799,7 +811,7 @@ internal class V2PlanScreen(
         checkLease()
         val win = window()
         val bounds = Rect().also(win::getBoundsInScreen)
-        val display = service.resources.displayMetrics
+        val display = secondary?.metrics() ?: service.resources.displayMetrics
         planRequire(win.id == frame.window && own(win.root)?.packageName?.toString() == frame.pkg &&
             bounds.contains(area) && Rect(0, 0, display.widthPixels, display.heightPixels).contains(area) &&
             live.blockedBounds.none { Rect.intersects(it, area) } &&
@@ -882,7 +894,7 @@ internal class V2PlanScreen(
         val bounds = Rect().also(row.node::getBoundsInScreen)
         val x = bounds.centerX()
         val y = bounds.centerY()
-        val display = service.resources.displayMetrics
+        val display = secondary?.metrics() ?: service.resources.displayMetrics
         if (bounds.width() < 4 || bounds.height() < 4 || x !in 0 until display.widthPixels ||
             y !in 0 until display.heightPixels || live.blockedBounds.any { it.contains(x, y) }) return null
         val win = window()
@@ -896,7 +908,9 @@ internal class V2PlanScreen(
                 }
             }) return null
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        return GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 65)).build()
+        return GestureDescription.Builder().apply {
+            if (Build.VERSION.SDK_INT >= 30) setDisplayId(live.frame.boundDisplay)
+        }.addStroke(GestureDescription.StrokeDescription(path, 0, 65)).build()
     }
 
     private suspend fun tap(
@@ -1044,6 +1058,8 @@ internal class V2PlanScreen(
         }
         val refreshed = inspect()
         if (field(refreshed)?.isFocused != true || com.wangzan101.mika.DevPrivacyFence.unsafeInput(proposal.text)) return false
+        // The system clipboard is global; the side task must not borrow the owner's clipboard.
+        if (displayId != Display.DEFAULT_DISPLAY) return false
         val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return false
         val mark = "mika:" + newPlanId()
         var borrowed = false
@@ -1094,6 +1110,7 @@ internal class V2PlanScreen(
     suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
                     reserve: () -> Unit, handoff: () -> Unit, route: (String) -> Unit) =
         withContext(Dispatchers.IO) { withNodes {
+            planRequire(frame.boundDisplay == displayId, "STALE_FRAME", "任务已切换屏幕，未使用原屏幕的操作。")
             val intent = if (proposal.type == "open_app") {
                 val dest = targets.singleOrNull { it.pkg == proposal.packageName }
                     ?: throw PlanHalt("APP_NOT_REQUESTED", "已阻止打开任务以外的应用。", "REJECTED")
@@ -1162,6 +1179,17 @@ internal class V2PlanScreen(
             planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "这一操作已过期，未执行。")
             if (intent != null) {
+                val dest = targets.single { it.pkg == proposal.packageName }
+                if (secondary?.launch(dest) {
+                        currentCoroutineContext().ensureActive()
+                        checkLease()
+                        val rebound = inspect()
+                        planRequire(native.same(rebound.frame) &&
+                            ScreenAccessibility.windowGeneration() == rebound.frame.generation &&
+                            SystemClock.elapsedRealtime() < expires, "STALE_FRAME", "启动副屏前画面已变化。")
+                        handoff()
+                        remember(dest)
+                    } == true) return@withNodes true
                 return@withNodes withContext(Dispatchers.Main.immediate) {
                     checkLease()
                     planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
@@ -1180,6 +1208,7 @@ internal class V2PlanScreen(
             checkLease()
             planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
+            secondary?.action()
             if (proposal.type == "tap") {
                 val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
                 return@withNodes tap(live, proposal, expires, {
@@ -1192,6 +1221,7 @@ internal class V2PlanScreen(
             handoff()
             when {
                 action != null -> requireNotNull(node).performAction(action, input)
+                proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back() == true
                 proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                 else -> false
             }
