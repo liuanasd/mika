@@ -64,3 +64,45 @@ internal fun List<PlanTimelineStep>.webCaption(): String {
     val lookups = count { it.webLabel() != null }
     return if (lookups > 0) " · 联网查证 $lookups 步" else ""
 }
+
+/** v4.4 C06-1: collapsible public live progress shared by home canvas and capsule.
+ * Reaching a terminal state auto-collapses both entries simultaneously. */
+internal data class LiveProgressUiState(
+    val taskId: String,
+    val planSummary: String,
+    val currentAction: String,
+    val lastResult: String,
+    val nextStep: String,
+    val blocker: String?,
+    val isTerminal: Boolean,
+    val expanded: Boolean,
+) {
+    fun onTerminalReached(): LiveProgressUiState =
+        copy(isTerminal = true, expanded = false)
+}
+
+/** v4.4 C06-1: per-display edge-glow state so a secondary-display task never lights
+ * the main-screen rim and the two rims never overwrite each other. */
+internal class DisplayEdgeGlowRegistry {
+    private val activeDisplays = LinkedHashMap<Int, Boolean>()
+    @Synchronized fun setGlow(displayId: Int, active: Boolean) { activeDisplays[displayId] = active }
+    @Synchronized fun isGlowActive(displayId: Int): Boolean = activeDisplays[displayId] == true
+    @Synchronized fun clearAll() { activeDisplays.clear() }
+}
+
+/** Project the shared transcript into the collapsible progress card; terminal auto-folds. */
+internal fun PlanStatus.liveProgressUiState(expanded: Boolean): LiveProgressUiState {
+    val terminal = !running && !held && state != "STOPPING" && (endedAt > 0 || state in setOf("VERIFIED_DONE", "PARTIAL_DONE", "FALSE_DONE", "FAILED", "CANCELLED"))
+    val last = timeline.lastOrNull()
+    val state0 = LiveProgressUiState(
+        taskId = taskId,
+        planSummary = CloudDisplay.text(goal, "本机任务"),
+        currentAction = last?.action?.ifBlank { last.stageLabel } ?: "",
+        lastResult = last?.result ?: "",
+        nextStep = if (running) "继续执行" else "",
+        blocker = if (held) "等待人工处理" else null,
+        isTerminal = terminal,
+        expanded = expanded,
+    )
+    return if (terminal) state0.onTerminalReached() else state0
+}

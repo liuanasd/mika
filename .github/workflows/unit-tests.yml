@@ -12,11 +12,11 @@ on:
       test_filter:
         description: "Gradle --tests filters (space separated)"
         required: false
-        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest"
+        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest"
       min_tests:
         description: "Minimum executed tests required"
         required: false
-        default: "9"
+        default: "11"
 
 permissions:
   contents: read

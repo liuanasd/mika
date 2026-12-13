@@ -28,6 +28,7 @@ import androidx.annotation.RequiresApi
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cloud.PlanStatus
+import com.wangzan101.mika.cloud.DisplayEdgeGlowRegistry
 import com.wangzan101.mika.cloud.SecondarySession
 import com.wangzan101.mika.ui.components.MotionBudget
 import com.wangzan101.mika.ui.components.RefreshPolicy
@@ -56,6 +57,10 @@ internal object ControlBorder {
     private var retired: String? = null
     private var completed: String? = null
     private var captureHidden = false
+    // v4.4 C06-1: per-display glow state; secondary tasks never light the main rim.
+    private val glowRegistry = DisplayEdgeGlowRegistry()
+    internal fun edgeGlowRegistry(): DisplayEdgeGlowRegistry = glowRegistry
+    internal fun releaseAll() { hide(); glowRegistry.clearAll() }
     val visible get() = view?.let { it.isAttachedToWindow && it.visibility == View.VISIBLE } == true
 
     fun matchesWindow(id: Int): Boolean {
@@ -119,6 +124,7 @@ internal object ControlBorder {
             attach(service)
         }
         val root = view ?: return
+        glowRegistry.setGlow(Display.DEFAULT_DISPLAY, true)
         root.update(style, limited || animationsOff(service))
         if (style == Rim.Done) {
             completed = status.taskId
@@ -176,6 +182,7 @@ internal object ControlBorder {
     }
 
     fun hide() {
+        glowRegistry.setGlow(Display.DEFAULT_DISPLAY, false)
         val previous = view ?: return
         view = null
         generation++
