@@ -440,7 +440,13 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 }
 
 func (c *controlPlane) currentPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) bool {
-	if c.planV2Bound(ctx, tx, r, id) != nil || dispatchPaused(ctx, tx) || !run.planV2Live(c.now()) {
+	if c.planV2Bound(ctx, tx, r, id) != nil || dispatchPaused(ctx, tx) {
+		return false
+	}
+	// v4.4 C05-1: an exhausted inference session rolls over instead of terminating
+	// a still-active user task (R5). Best-effort; terminal user tasks fall through.
+	c.rolloverExhaustedSession(ctx, run)
+	if !run.planV2Live(c.now()) {
 		return false
 	}
 	var live bool

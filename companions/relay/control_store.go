@@ -218,6 +218,33 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
  ON control_task_cancel_idempotency(created_at)`); err != nil {
 		return fail(err)
 	}
+	// M03 (v4.4 C05-1): decouple the long-lived user task from a single inference
+	// session. control_user_tasks tracks the user task across session rollovers;
+	// control_plan_v2_handoff (04_DATABASE_MIGRATIONS M03) persists the checkpoint
+	// handoff so a 2048-step / 8h session expiry never terminates a still-active task.
+	if _, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS control_user_tasks (
+ user_task_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
+ active_session_id TEXT NOT NULL, session_epoch INTEGER NOT NULL DEFAULT 1,
+ user_goal_revision INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'ACTIVE',
+ goal_tree_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(goal_tree_json)),
+ evidence_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(evidence_json)),
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+)`); err != nil {
+		return fail(err)
+	}
+	if _, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS control_plan_v2_handoff (
+ task_id TEXT NOT NULL REFERENCES control_tasks(id) ON DELETE CASCADE,
+ session_seq INTEGER NOT NULL,
+ last_checkpoint_id TEXT NOT NULL,
+ goal_tree_json TEXT NOT NULL CHECK(json_valid(goal_tree_json)),
+ verified_facts_json TEXT NOT NULL CHECK(json_valid(verified_facts_json)),
+ research_state_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(research_state_json)),
+ uncertain_writes TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(uncertain_writes)),
+ created_at INTEGER NOT NULL,
+ PRIMARY KEY (task_id, session_seq)
+) WITHOUT ROWID`); err != nil {
+		return fail(err)
+	}
 	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
 		return fail(err)
 	}
