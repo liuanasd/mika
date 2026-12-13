@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -119,6 +120,7 @@ func (u *stepUpstream) answerScreen(ctx context.Context, spec modelRequest, fram
 		if !visionRecoverable(e) || i+1 == len(profiles) || !u.waitPlanV2Retry(ctx, cutoff, i+1) {
 			return reply, e
 		}
+		spec.emptyRetry = errors.Is(e, errEmptyOutput) || errors.Is(e, errPlanReply)
 	}
 	return modelResponse{}, errPlanCapability
 }

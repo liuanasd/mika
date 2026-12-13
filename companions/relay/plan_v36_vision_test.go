@@ -98,6 +98,22 @@ func TestV36GroundingNeverUsesRawCoordinates(t *testing.T) {
 	}
 }
 
+func TestV36UnlabeledFrameAfterVisionWithdrawal(t *testing.T) {
+	// After reservation the current config snapshot may no longer have
+	// image support. No network call, screenshot replay or speculative tap.
+	in := fixtureV36Image(t)
+	in.Controls = in.Controls[1:]
+	if code := in.validateObservation(); code != "" {
+		t.Fatal(code)
+	}
+	c := &controlPlane{store: &controlStore{}, upstream: &stepUpstream{}}
+	run := &planV2Run{}
+	action, e := c.proposeV2(context.Background(), nil, controlIdentity{}, &in, run)
+	if e != nil || action.Type != "fail" || action.Reason != "USER_INPUT_NEEDED" || action.Ref != "" || in.Image != "" || run.Offered.Image != "" {
+		t.Fatal("unlabeled frame did not hand off", e)
+	}
+}
+
 func TestV36StreamImageAndFailover(t *testing.T) {
 	in := fixtureV36Image(t)
 	db, e := sql.Open("sqlite", ":memory:")

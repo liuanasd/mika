@@ -115,6 +115,14 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			// This is the same reservation and fresh frame, without any pixels.
 			in.Image = ""
 			text := in.ocrOnly()
+			if len(text.Controls) == 0 {
+				// Already reserved: never send a replayable 409 or ask a
+				// text-only planner to guess at an unlabeled icon.
+				if !slices.Contains(in.Capabilities, "fail") {
+					return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
+				}
+				return planV2Action{Type: "fail", Reason: "USER_INPUT_NEEDED"}, nil
+			}
 			if e := planV2BuildContext(&spec, &text, run); e != nil {
 				return empty, e
 			}
@@ -217,9 +225,17 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			return empty, interruptedPlanV2(ctx)
 		}
 		if usingImage && canRetry && visionRecoverable(err) && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+			if errors.Is(err, errEmptyOutput) || errors.Is(err, errPlanReply) {
+				// Charge the same measured pressure as any other model call.
+				// Only the next route's explicitly declared effort/tier applies.
+				spec = spec.planV2EmptyRetry(run, response, err, round+2 >= planV2MaxCalls)
+				replyCorrection = true
+			}
 			if len(vision) == 0 || round+2 >= planV2MaxCalls {
 				vision = nil
-				signalOCR(ctx)
+				if len(in.ocrOnly().Controls) > 0 {
+					signalOCR(ctx)
+				}
 			}
 			continue
 		}
