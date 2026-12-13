@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"image/jpeg"
+	"io"
 	"slices"
 	"strings"
 )
@@ -14,7 +15,7 @@ import (
 const visionBase64Limit = 160 << 10
 const visionRequestLimit = (96 << 10) + visionBase64Limit
 
-// Opaque on any accidental whole-input serialization. Only visionContent
+// Opaque on any accidental whole-input serialization. Only visionWire
 // below can put this ephemeral request field in a provider payload.
 type transientJPEG string
 
@@ -32,6 +33,7 @@ func validVisionJPEG(s transientJPEG) bool {
 		return false
 	}
 	data, e := base64.StdEncoding.Strict().DecodeString(string(s))
+	defer clear(data)
 	if e != nil || len(data) > 120<<10 || !bytes.HasSuffix(data, []byte{0xff, 0xd9}) {
 		return false
 	}
@@ -56,7 +58,7 @@ func (in *planV2Input) validateV33() string {
 			return "INVALID_PERCEPTION"
 		}
 		for _, n := range in.Controls {
-			if n.Bounds != nil || n.Role == "OcrText" {
+			if n.Bounds != nil || n.Role == "OcrText" || n.Role == "VisualRegion" {
 				return "INVALID_PERCEPTION"
 			}
 		}
@@ -72,14 +74,51 @@ func (in *planV2Input) validateV33() string {
 	if planV2Dashboard(in.Package) || in.Burst != nil || len(in.Controls) == 0 || len(in.Controls) > 80 || in.Level == "L2" && !validVisionJPEG(in.Image) || in.Level == "L3" && in.Image != "" {
 		return "INVALID_PERCEPTION"
 	}
+	regions := 0
 	for _, n := range in.Controls {
 		b := n.Bounds
-		if n.Role != "OcrText" || n.Resource != "" || n.Surface != "" || n.Checked != nil || n.Editable || n.Hint != "" || n.RowRef != "" ||
-			!n.Clickable || !n.Scrollable || strings.TrimSpace(n.Text) == "" || len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > 1000 || b[3] > 1000 || b[0] >= b[2] || b[1] >= b[3] {
+		ocr := n.Role == "OcrText" && strings.TrimSpace(n.Text) != ""
+		region := n.Role == "VisualRegion" && in.Level == "L2" && n.Text == ""
+		if (!ocr && !region) || n.Resource != "" || n.Surface != "" || n.Checked != nil || n.Editable || n.Hint != "" || n.RowRef != "" ||
+			!n.Clickable || !n.Scrollable || len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > 1000 || b[3] > 1000 || b[0] >= b[2] || b[1] >= b[3] {
 			return "INVALID_OCR_CONTROL"
+		}
+		if region {
+			regions++
+			if regions > 12 || b[2]-b[0] > 510 || b[3]-b[1] > 510 {
+				return "INVALID_VISUAL_REGION"
+			}
 		}
 	}
 	return ""
+}
+
+const planV36VisionSyntax = "Return one bare JSON object with action_type, listed arguments and thought_summary. Only on tap, long_press and swipe emit x,y integers relative to this sanitized image (top left 0,0; right/bottom 1000,1000). bounds_1000=[left,top,right,bottom]. For finish only, copy target_ref from valid_target_refs.finish (live text evidence)."
+
+func (in *planV2Input) ocrOnly() planV2Input {
+	out := *in
+	out.Level, out.Image = "L3", ""
+	out.Controls = slices.DeleteFunc(slices.Clone(in.Controls), func(n planV2Node) bool { return n.Role != "OcrText" })
+	return out
+}
+
+func visualGesture(typ string) bool { return typ == "tap" || typ == "long_press" || typ == "swipe" }
+
+// Discard raw model coordinates immediately. Only an unambiguous reference
+// inside the current sanitized crop may cross the device boundary, where
+// the frame, target and gesture center must be checked again.
+func (in *planV2Input) groundVisiblePoint(x, y int) string {
+	ref := ""
+	for _, n := range in.Controls {
+		b := n.Bounds
+		if len(b) == 4 && (n.Role == "VisualRegion" || n.Role == "OcrText") && x >= b[0] && x < b[2] && y >= b[1] && y < b[3] {
+			if ref != "" {
+				return ""
+			}
+			ref = n.Ref
+		}
+	}
+	return ref
 }
 
 func (r *planV2Routes) visionProfiles() []planV2Capabilities {
@@ -98,14 +137,23 @@ func (r *planV2Routes) visionProfiles() []planV2Capabilities {
 	return out
 }
 
-func visionContent(text json.RawMessage, img transientJPEG) json.RawMessage {
-	// Base64 is validated on ingress and is JSON-safe. No client-supplied URL.
-	out := make([]byte, 0, len(text)+len(img)+128)
+func visionEnvelope(text json.RawMessage) json.RawMessage {
+	// Marshal only an empty marker; the image itself must never enter
+	// the JSON encoder's pooled buffers, persisted hints or transcripts.
+	out := make([]byte, 0, len(text)+128)
 	out = append(out, `[{"type":"text","text":`...)
 	out = append(out, text...)
 	out = append(out, `},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,`...)
-	out = append(out, img...)
 	return append(out, `"}}]`...)
+}
+
+func visionWire(envelope []byte, frame transientJPEG) (io.Reader, error) {
+	const marker = `"url":"data:image/jpeg;base64,"`
+	if !validVisionJPEG(frame) || bytes.Count(envelope, []byte(marker)) != 1 {
+		return nil, errPlanCapability
+	}
+	i := bytes.Index(envelope, []byte(marker)) + len(marker) - 1
+	return io.MultiReader(bytes.NewReader(envelope[:i]), strings.NewReader(string(frame)), bytes.NewReader(envelope[i:])), nil
 }
 
 // Scope the image to just this physical call, not model context, tools,

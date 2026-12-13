@@ -115,6 +115,7 @@ type planV2Input struct {
 
 type planV2Action struct {
 	// Ephemeral public display copy; not part of the executable envelope.
+	grounded   bool // only set after unique L2 coordinate-to-box binding; never on the wire
 	summary    string
 	alternates [2]string
 	Type       string `json:"action_type"`

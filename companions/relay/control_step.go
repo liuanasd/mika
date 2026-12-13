@@ -293,9 +293,19 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	if err != nil {
 		return normalized, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.url, bytes.NewReader(body))
+	var requestBody io.Reader = bytes.NewReader(body)
+	if spec.visionFrame != "" {
+		requestBody, err = visionWire(body, spec.visionFrame)
+		if err != nil {
+			return normalized, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.url, requestBody)
 	if err != nil {
 		return normalized, err
+	}
+	if spec.visionFrame != "" {
+		req.ContentLength = int64(len(body) + len(spec.visionFrame))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+u.key)

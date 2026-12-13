@@ -133,7 +133,7 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 			return nil, errPlanCapability
 		}
 		payload.Messages = append([]modelMessage(nil), spec.Messages...)
-		payload.Messages[1].Content = visionContent(spec.Messages[1].Content, spec.visionFrame)
+		payload.Messages[1].Content = visionEnvelope(spec.Messages[1].Content)
 	}
 	if p.completionOnly {
 		payload.Completion = cap

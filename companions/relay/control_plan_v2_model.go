@@ -59,6 +59,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	routes := c.upstream.gateway.snapshot()
 	var vision []planV2Capabilities
 	if in.Level == "L2" {
+		defer func() { in.Image = "" }()
 		vision = routes.visionProfiles()
 		if len(vision) == 0 {
 			signalOCR(ctx)
@@ -108,10 +109,23 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if meter != nil {
 			calls = len(meter.Calls)
 		}
-		physical := spec
 		usingImage := len(vision) > 0 && round < planV2MaxCalls-1
+		if !usingImage && run.Offered.Level == "L2" {
+			// Never expose an unlabeled visual region to a text-only planner.
+			// This is the same reservation and fresh frame, without any pixels.
+			in.Image = ""
+			text := in.ocrOnly()
+			if e := planV2BuildContext(&spec, &text, run); e != nil {
+				return empty, e
+			}
+		}
+		physical := spec
+		var groundedFrame *planV2Input
 		if usingImage {
+			groundedFrame = run.Offered
 			physical = spec.withVision(vision[0], in.Image)
+			physical.Messages = slices.Clone(spec.Messages)
+			physical.Messages[0] = stringMessage("system", planV2GrammarWithSyntax(groundedFrame, run.Trace, planV36VisionSyntax, spec.compact > 0, true))
 			vision = vision[1:]
 		}
 		response, err := c.upstream.chatPhoneStep(ctx, physical, callUntil)
@@ -123,11 +137,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				meter.Calls[calls].DecisionAdmission = class
 			}
 		}
-		if usingImage && err == nil {
-			// If an image route requested a tool, do not replay the same screenshot
-			// on a subsequent model call. Re-use the already validated live OCR.
-			vision = nil
-		}
+		physical.visionFrame = ""
 		if meter != nil && len(meter.Calls) > calls {
 			if replyCorrection {
 				meter.ReplyCorrections++
@@ -156,6 +166,8 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		if err == nil && canRetry && run.Trace.webOffered {
 			if topic, requested := planV2WebRequest(response); requested {
+				vision = nil
+				in.Image = "" // never replay a frame after a tool call
 				markDecision("web_lookup")
 				run.Trace.webOffered = false
 				// Separate read-only fence: do not charge help requests as model
@@ -183,7 +195,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		var a planV2Action
 		if err == nil {
-			a, err = decodePlanV2Reply(response)
+			a, err = decodePlanV2ReplyForFrame(response, groundedFrame)
 		}
 		switch {
 		case errors.Is(err, errEmptyLength):
@@ -340,6 +352,10 @@ func interruptedPlanV2(ctx context.Context) error {
 }
 
 func decodePlanV2Reply(response modelResponse) (planV2Action, error) {
+	return decodePlanV2ReplyForFrame(response, nil)
+}
+
+func decodePlanV2ReplyForFrame(response modelResponse, frame *planV2Input) (planV2Action, error) {
 	if len(response.Choices) == 0 {
 		return planV2Action{}, errEmptyOutput
 	}
@@ -349,7 +365,7 @@ func decodePlanV2Reply(response modelResponse) (planV2Action, error) {
 		len(choice.Message.ToolCalls) != 0 || json.Unmarshal(choice.Message.Content, &raw) != nil {
 		return planV2Action{}, errPlanReply
 	}
-	action, err := parsePlanV2Action(raw)
+	action, err := parsePlanV2ActionForFrame(raw, frame)
 	if err != nil {
 		if emptyDecisionObject(raw) {
 			return planV2Action{}, errNoPlanDecision
@@ -391,6 +407,10 @@ func planV2RefCorrection(spec modelRequest, run *planV2Run) (modelRequest, bool)
 // A strict one-action grammar is used in place of parsing model prose into
 // executable operations. Repeated/unknown fields and extra JSON are errors.
 func parsePlanV2Action(raw string) (planV2Action, error) {
+	return parsePlanV2ActionForFrame(raw, nil)
+}
+
+func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, error) {
 	var a planV2Action
 	raw = strings.TrimSpace(raw)
 	if strings.HasPrefix(raw, "```json\n") && strings.HasSuffix(raw, "```") {
@@ -400,6 +420,8 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 		return a, errGeneralAction
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	x, y := -1, -1
 	err := readRunObject(dec, func(k string) error {
 		if k == "thought_summary" {
 			// Bad optional presentation data must not turn a good Android
@@ -419,6 +441,22 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 			return nil
 		}
 		val, err := dec.Token()
+		if k == "x" || k == "y" {
+			n, ok := val.(json.Number)
+			if err != nil || !ok || frame == nil || frame.Level != "L2" {
+				return errGeneralAction
+			}
+			i, e := n.Int64()
+			if e != nil || i < 0 || i > 1000 {
+				return errGeneralAction
+			}
+			if k == "x" {
+				x = int(i)
+			} else {
+				y = int(i)
+			}
+			return nil
+		}
 		s, ok := val.(string)
 		if err != nil || !ok || s == "" {
 			return errGeneralAction
@@ -447,6 +485,18 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 	if _, err = dec.Token(); err != io.EOF {
 		return a, errGeneralAction
 	}
+	if frame != nil && visualGesture(a.Type) {
+		if a.Ref != "" || frame.Level != "L2" || planV2Dashboard(frame.Package) {
+			return a, errGeneralAction
+		}
+		a.Ref = frame.groundVisiblePoint(x, y)
+		if a.Ref == "" {
+			return a, errGeneralAction
+		}
+		a.grounded = true
+	} else if x != -1 || y != -1 {
+		return a, errGeneralAction
+	}
 	if !slices.Contains(planV2ActionTypes, a.Type) ||
 		(a.Ref != "") != slices.Contains([]string{"tap", "input_text", "finish", "scroll", "swipe", "long_press"}, a.Type) ||
 		(a.Package != "") != (a.Type == "open_app") || (a.Direction != "") != (a.Type == "scroll" || a.Type == "swipe") ||
@@ -466,7 +516,7 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 }
 
 func (n planV2Node) canProve() bool {
-	return !n.Editable && (strings.TrimSpace(n.Text) != "" || n.Checked != nil)
+	return n.Role != "VisualRegion" && !n.Editable && (strings.TrimSpace(n.Text) != "" || n.Checked != nil)
 }
 
 func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a planV2Action) string {
@@ -487,12 +537,22 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 	if !ok {
 		return "UNKNOWN_TARGET_REF"
 	}
+	if n.Role == "VisualRegion" && !a.grounded {
+		return "UNKNOWN_TARGET_REF"
+	}
+	if a.grounded {
+		b := n.Bounds
+		if !visualGesture(a.Type) || in.Level != "L2" || len(b) != 4 ||
+			in.groundVisiblePoint((b[0]+b[2])/2, (b[1]+b[3])/2) != a.Ref {
+			return "UNKNOWN_TARGET_REF"
+		}
+	}
 	if planV2Protected.MatchString(n.Text + " " + n.Resource) {
 		return "PROTECTED_TARGET"
 	}
 	switch a.Type {
 	case "long_press", "swipe":
-		if !in.visual() || n.Role != "OcrText" || len(n.Bounds) != 4 || !slices.Contains(in.Capabilities, a.Type) {
+		if !in.visual() || (n.Role != "OcrText" && n.Role != "VisualRegion") || len(n.Bounds) != 4 || !slices.Contains(in.Capabilities, a.Type) {
 			return "CAPABILITY_NOT_OFFERED"
 		}
 		if a.Type == "long_press" && !n.Clickable {
