@@ -215,7 +215,7 @@ internal object PlanPrivacy {
         if (labels.any { prohibits(goal, it, history) } ||
             input != null && prohibits(goal, input) ||
             changes && prohibitEffect.containsMatchIn(PlanApplications.folded(goal)))
-            throw PlanHalt("USER_PROHIBITION", "已阻止与本次明确禁令冲突的操作。", "REJECTED")
+            throw PlanHalt("USER_PROHIBITION", "已阻止与本次明确禁令冲突的操作。", "HELD")
         return changes
     }
 }

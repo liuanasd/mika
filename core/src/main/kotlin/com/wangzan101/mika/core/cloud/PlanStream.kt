@@ -14,6 +14,7 @@ import java.io.EOFException
 data class PlanProgress(
     val step: Int, val stageLabel: String, val thoughtSummary: String,
     val goalStatus: String = "", val actionType: String = "",
+    val webSearchStatus: String = "", val modelSummary: Boolean = false,
 )
 
 private const val MAX_PACKET_BYTES = 32_768L
@@ -92,7 +93,9 @@ internal suspend fun planV2Exchange(
                 }
                 val stage = payload.publicString("stage_label", publicLabel) ?: continue
                 val summary = payload.publicString("thought_summary", publicSummary) ?: continue
-                progress(PlanProgress(index, stage, summary))
+                val search = payload.publicString("web_search_status", Regex("searching|fetching|found|unavailable"))
+                progress(PlanProgress(index, stage, summary, webSearchStatus = search.orEmpty(),
+                    modelSummary = payload["summary_source"] == JsonPrimitive("model")))
             }
         }
     }

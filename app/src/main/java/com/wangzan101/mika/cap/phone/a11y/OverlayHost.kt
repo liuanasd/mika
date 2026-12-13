@@ -373,6 +373,7 @@ class OverlayWindow internal constructor(
 
     /** 窗口此刻显示着:还没拆掉,也没被 [setVisible] 藏起来。 */
     val visible: Boolean get() = isOpen && frame.visibility == View.VISIBLE
+    internal val focused: Boolean get() = visible && frame.hasWindowFocus()
 
     /** 上次被 [setVisible] 藏起来的时刻([SystemClock.uptimeMillis])。 */
     private var hiddenAt = 0L

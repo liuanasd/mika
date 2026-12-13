@@ -528,9 +528,20 @@ internal class V2PlanEngine(
                     landed = observed.pkg != app.packageName
                 }
             } else if (a.type == "input_text") {
-                planRequire(acknowledged, "NATIVE_NOT_ACKNOWLEDGED", "系统未确认输入，未重复操作。")
-                planRequire(matchesField(observed, requireNotNull(target)), "INPUT_UNKNOWN",
-                    "未能核实编辑后的内容，未重复填写。")
+                val field = requireNotNull(target)
+                if (!matchesField(observed, field)) {
+                    val blank = observed.pkg == frame.pkg && observed.window == frame.window &&
+                        field.text.isEmpty() && observed.items.any { it.editable && it.path == field.path &&
+                            it.resource == field.resource && it.hint == field.hint && it.text.isEmpty() }
+                    planRequire(blank && !acknowledged, "INPUT_UNKNOWN", "未能核实编辑后的内容，未重复填写。")
+                    if (handed && reserved && effectKey != null) {
+                        journal.unreserve(scope, taskId, effectKey)
+                        effects.remove(effectKey)
+                    }
+                    noChange = "NO_EFFECT"
+                    issued = false
+                    return observed
+                }
             } else if (!isEffect && (!acknowledged || observed.same(frame))) {
                 noChange = "NO_EFFECT"
             }

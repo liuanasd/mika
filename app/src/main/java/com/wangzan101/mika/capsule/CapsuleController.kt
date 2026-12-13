@@ -177,6 +177,27 @@ class CapsuleController(
         setCaptureHidden(captureHidden)
     }
 
+    /** Only the visible, secure progress card can request temporary IME focus.
+     * No invisible window or privileged input method, and never interrupt the editor. */
+    internal suspend fun withPasteIndicator(cleaning: Boolean, block: () -> Boolean): Boolean =
+        kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+            val card = window?.takeIf { it.visible } ?: return@withContext false
+            if (editing || captureHidden || suppressed || app.appAccess.sensitiveUi ||
+                (!cleaning && current?.running != true)) return@withContext false
+            card.setFocusable(true)
+            try {
+                repeat(15) {
+                    if (window !== card || editing || !card.visible || (!cleaning && current?.running != true))
+                        return@withContext false
+                    if (card.focused) return@withContext block()
+                    delay(16)
+                }
+                false
+            } finally {
+                if (card === window && !editing) card.setFocusable(false)
+            }
+        }
+
     private fun position() {
         val service = source ?: return
         val area = service.overlays().area()

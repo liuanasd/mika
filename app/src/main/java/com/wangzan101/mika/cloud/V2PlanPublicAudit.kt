@@ -26,7 +26,11 @@ internal object V2PlanPublicAudit {
     fun record(task: String, event: PlanProgress) {
         val prefix = "task_id=$task step_index=${event.step} stage_label=${event.stageLabel}"
         if (event.goalStatus.isEmpty()) {
-            if (event.stageLabel to event.thoughtSummary in announcements)
+            if (event.webSearchStatus.isNotEmpty() || event.modelSummary) {
+                Log.i("MikaPlanStream", "task_id=" + task + " step_index=" + event.step +
+                    " event=progress web_search_status=" + event.webSearchStatus.ifBlank { "none" } +
+                    " summary_source=" + if (event.modelSummary) "model" else "relay")
+            } else if (event.stageLabel to event.thoughtSummary in announcements)
                 Log.i("MikaPlanStream", "$prefix event=progress thought_summary=${event.thoughtSummary}")
         } else if (event.stageLabel in results) {
             // Both status and verb are decoded from closed enums by PlanStream.

@@ -2,6 +2,9 @@ package com.wangzan101.mika.cloud
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.PersistableBundle
 import android.graphics.Path
 import android.graphics.Region
 import android.os.Build
@@ -20,6 +23,8 @@ import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.screen.uistate.UiElement
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -148,9 +153,33 @@ internal class V2PlanScreen(
                     !it.dangerous && it.radioCount == 1 && it.descendants <= 4 }
                 .any { it.node.isSelected || (it.node.isCheckable && it.node.isChecked) }
 
+    // Before API 33 these two object types come from native pools. Every observation
+    // owns its own batch, including discarded nodes and early-return/error paths.
+    private class NodeBatch {
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        val windows = ArrayList<AccessibilityWindowInfo>()
+        @Suppress("DEPRECATION")
+        fun release() {
+            nodes.forEach { it.recycle() }
+            windows.forEach { it.recycle() }
+            nodes.clear()
+            windows.clear()
+        }
+    }
+    private val batch = ThreadLocal<NodeBatch?>()
+    private suspend fun <T> withNodes(block: suspend () -> T): T {
+        if (Build.VERSION.SDK_INT >= 33) return block()
+        val owned = NodeBatch()
+        return withContext(batch.asContextElement(owned)) {
+            try { block() } finally { owned.release() }
+        }
+    }
+    private fun windows() = service.windowsOn(Display.DEFAULT_DISPLAY).also { batch.get()?.windows?.addAll(it) }
+    private fun own(node: AccessibilityNodeInfo?) = node?.also { batch.get()?.nodes?.add(it) }
+
     private fun window(): AccessibilityWindowInfo {
         checkLease()
-        val windows = service.windowsOn(Display.DEFAULT_DISPLAY)
+        val windows = windows()
         val dm = service.resources.displayMetrics
         val display = Rect(0, 0, dm.widthPixels, dm.heightPixels)
         fun onDisplay(win: AccessibilityWindowInfo): Rect? =
@@ -163,14 +192,14 @@ internal class V2PlanScreen(
             ?: active.maxByOrNull { it.layer }
             ?: throw PlanHalt("WINDOW_UNCERTAIN", "无法确认当前应用窗口。")
         val anchorBounds = requireNotNull(onDisplay(anchor))
-        val owner = anchor.root?.packageName?.toString()
+        val owner = own(anchor.root)?.packageName?.toString()
             ?: throw PlanHalt("NO_WINDOW", "当前应用窗口尚未准备好。")
         // After a modal is presented, OEMs can report keyboard focus on the previous
         // activity. Prefer the overlapping top window of that same app; never merge trees.
         val win = applications.asSequence()
             .filter { it.layer >= anchor.layer &&
                 onDisplay(it)?.let { b -> Rect.intersects(anchorBounds, b) } == true &&
-                it.root?.let { n -> n.windowId == it.id && n.packageName?.toString() == owner } == true }
+                own(it.root)?.let { n -> n.windowId == it.id && n.packageName?.toString() == owner } == true }
             .maxByOrNull { it.layer } ?: anchor
         val newBounds = requireNotNull(onDisplay(win))
         planRequire(windows.none { other ->
@@ -203,7 +232,7 @@ internal class V2PlanScreen(
             result.add(row)
             for (child in 0 until node.childCount.coerceAtMost(480)) {
                 if (result.size >= 960) break
-                val item = node.getChild(child) ?: continue
+                val item = own(node.getChild(child)) ?: continue
                 visit(item, "$path/$child", row)
             }
         }
@@ -220,7 +249,7 @@ internal class V2PlanScreen(
     private fun inspect(launched: String? = null): Live {
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
-        val root = win.root ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
+        val root = own(win.root) ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
         val pkg = root.packageName?.toString() ?: throw PlanHalt("NO_PACKAGE", "无法确认当前应用。")
         val direct = targets.singleOrNull { it.pkg == pkg }
         if (pkg != app.packageName && PlanApplications.sensitivePackage(app, pkg))
@@ -333,8 +362,8 @@ internal class V2PlanScreen(
                     !PlanPrivacy.hiddenId(it) && PlanPrivacy.safeLabel(it.substringAfter('/'))
             }.orEmpty()
             val click = if (clickableRow(row, row)) row else clickableParent(row)
-            val editable = n.isEditable && n.isEnabled &&
-                n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+            val editable = n.isEditable && n.isEnabled && (n.isFocusable || n.isFocused || n.isClickable ||
+                n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
             val scrollable = n.isScrollable && n.isEnabled && !n.isEditable && !n.isCheckable
             val toggle = when {
                 n.isCheckable -> row
@@ -375,7 +404,7 @@ internal class V2PlanScreen(
             if (items.size >= 80) break
         }
         val latest = window()
-        planRequire(latest.id == win.id && latest.root?.packageName?.toString() == pkg &&
+        planRequire(latest.id == win.id && own(latest.root)?.packageName?.toString() == pkg &&
             ScreenAccessibility.windowGeneration() == generation, "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -401,7 +430,7 @@ internal class V2PlanScreen(
             try {
                 // If Android silently declined the launch, the last observations must describe
                 // the actual previous app rather than fabricate a successful transition.
-                val frame = inspect(launched.takeIf { attempt < rounds - 4 }).frame
+                val frame = withNodes { inspect(launched.takeIf { attempt < rounds - 4 }).frame }
                 if ((!repeatFrame || previous?.same(frame) == true) && (ready(frame) || attempt == rounds - 1))
                     return@withContext frame
                 previous = frame
@@ -442,7 +471,7 @@ internal class V2PlanScreen(
             y !in 0 until display.heightPixels || live.blockedBounds.any { it.contains(x, y) }) return null
         val win = window()
         if (win.id != live.frame.window || !Rect().also(win::getBoundsInScreen).contains(x, y)) return null
-        if (service.windowsOn(Display.DEFAULT_DISPLAY).any { other ->
+        if (windows().any { other ->
                 other.id != win.id && other.layer >= win.layer && if (Build.VERSION.SDK_INT >= 30) {
                     Region().also(other::getRegionInScreen).contains(x, y)
                 } else {
@@ -527,10 +556,107 @@ internal class V2PlanScreen(
         return accepted || touch
     }
 
+    /** No global paste gestures, saved clipboard copies, custom IME, or blind replay.
+     * Rebind after focus/IME animation. A custom field may receive a short-lived, sensitive
+     * clip only if it is still empty, visible, safe and owns focus in the original window. */
+    private suspend fun typeText(
+        live: Live, proposal: PlanProposal, args: Bundle, expires: Long, handoff: () -> Unit, route: (String) -> Unit,
+    ): Boolean {
+        val initial = live.frame.target(proposal.targetRef)
+        val first = requireNotNull(live.nodes[proposal.targetRef])
+        fun allowed(view: Live): Boolean {
+            checkLease()
+            return view.frame.generation == ScreenAccessibility.windowGeneration() &&
+                SystemClock.elapsedRealtime() < expires
+        }
+        fun field(view: Live): AccessibilityNodeInfo? {
+            if (!allowed(view) || view.frame.pkg != live.frame.pkg || view.frame.window != live.frame.window) return null
+            val item = view.frame.items.singleOrNull {
+                it.editable && it.resource == initial.resource && it.path == initial.path &&
+                    it.role == initial.role && it.hint == initial.hint && it.text.isBlank()
+            } ?: return null
+            PlanPrivacy.guard(goal, item, proposal.text)
+            return view.nodes[item.ref]?.takeIf { it.isEditable && !it.isPassword && it.isEnabled && it.isVisibleToUser }
+        }
+        if (first.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT } && allowed(live)) {
+            handoff()
+            route("set_text")
+            if (first.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+            delay(250)
+        }
+        if (initial.text.isNotBlank() || proposal.text.isBlank() || Build.VERSION.SDK_INT < 28) return false
+        val current = inspect()
+        val native = field(current) ?: return false
+        if (!native.isFocused) {
+            handoff()
+            route("focus")
+            if (!native.performAction(AccessibilityNodeInfo.ACTION_FOCUS) && native.isClickable && allowed(current)) {
+                handoff()
+                native.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            delay(420)
+        }
+        val focused = inspect()
+        val target = field(focused)?.takeIf { it.isFocused } ?: return false
+        // An input connection is commonly installed only after focus. Prefer the field API.
+        if (!first.isFocused && target.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }) {
+            handoff()
+            route("focused_set_text")
+            if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+            delay(250)
+        }
+        val refreshed = inspect()
+        if (field(refreshed)?.isFocused != true || com.wangzan101.mika.DevPrivacyFence.unsafeInput(proposal.text)) return false
+        val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return false
+        val mark = "mika:" + newPlanId()
+        var borrowed = false
+        return try {
+            // Android 10+ can claim the clipboard is empty when our process is unfocused.
+            // Use only the visible task card. Never request clipboard contents, save or restore
+            // another app's data. Decline paste if the clipboard is busy or the island is hidden.
+            val bound = requireNotNull(field(refreshed))
+            val pasted = app.capsule.withPasteIndicator(cleaning = false) {
+                checkLease()
+                fun sameEditor() = bound.refresh() && bound.isFocused && bound.isEditable && bound.isEnabled &&
+                    bound.isVisibleToUser && !bound.isPassword && bound.windowId == live.frame.window &&
+                    bound.packageName?.toString() == live.frame.pkg && (bound.isShowingHintText || bound.text.isNullOrBlank()) &&
+                    !com.wangzan101.mika.DevPrivacyFence.protectedNode(bound) &&
+                    SystemClock.elapsedRealtime() < expires
+                if (clipboard.hasPrimaryClip() || !sameEditor()) false else {
+                    val clip = ClipData.newPlainText(mark, proposal.text)
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    }
+                    handoff()
+                    clipboard.setPrimaryClip(clip)
+                    borrowed = true
+                    if (clipboard.primaryClipDescription?.label != mark || !sameEditor()) false else {
+                        checkLease()
+                        handoff()
+                        route("focused_paste")
+                        bound.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    }
+                }
+            }
+            if (borrowed) delay(220)
+            pasted
+        } catch (_: SecurityException) { false }
+        finally {
+            if (borrowed) withContext(NonCancellable) {
+                runCatching {
+                    app.capsule.withPasteIndicator(cleaning = true) {
+                        if (clipboard.primaryClipDescription?.label == mark) clipboard.clearPrimaryClip()
+                        true
+                    }
+                }
+            }
+        }
+    }
+
     /** Rebind before input; touch fallback is limited to the original native control. */
     suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
                     reserve: () -> Unit, handoff: () -> Unit, route: (String) -> Unit) =
-        withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) { withNodes {
             val intent = if (proposal.type == "open_app") {
                 val dest = targets.singleOrNull { it.pkg == proposal.packageName }
                     ?: throw PlanHalt("APP_NOT_REQUESTED", "已阻止打开任务以外的应用。", "REJECTED")
@@ -557,14 +683,14 @@ internal class V2PlanScreen(
             if (action != null) {
                 planRequire(node != null && node.windowId == frame.window && node.isVisibleToUser && node.isEnabled &&
                     !node.isPassword && node.packageName?.toString() == frame.pkg &&
-                    node.actionList.any { it.id == action }, "NO_ACTION_SUPPORT", "当前控件不支持需要的操作。")
+                    (input != null && node.isEditable || node.actionList.any { it.id == action }), "NO_ACTION_SUPPORT", "当前控件不支持需要的操作。")
             }
             currentCoroutineContext().ensureActive()
             checkLease()
             planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "这一操作已过期，未执行。")
             if (intent != null) {
-                return@withContext withContext(Dispatchers.Main.immediate) {
+                return@withNodes withContext(Dispatchers.Main.immediate) {
                     checkLease()
                     planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                         SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "启动时页面已变化。")
@@ -584,17 +710,18 @@ internal class V2PlanScreen(
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
             if (proposal.type == "tap") {
                 val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
-                return@withContext tap(live, proposal, expires, {
+                return@withNodes tap(live, proposal, expires, {
                     handoff()
                     remember(source, frame.target(proposal.targetRef).text)
                 }, route)
             }
             remember(null)
+            if (input != null) return@withNodes typeText(live, proposal, input, expires, handoff, route)
             handoff()
             when {
                 action != null -> requireNotNull(node).performAction(action, input)
                 proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                 else -> false
             }
-        }
+        } }
 }
