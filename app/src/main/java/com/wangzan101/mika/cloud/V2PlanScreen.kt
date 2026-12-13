@@ -341,7 +341,7 @@ internal class V2PlanScreen(
         }
     }
 
-    private fun inspect(launched: String? = null, read: NavigationRead? = null): Live {
+    private fun inspect(launched: String? = null, read: NavigationRead? = null, visualRead: Boolean = false): Live {
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
         val root = own(win.root) ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
@@ -584,10 +584,25 @@ internal class V2PlanScreen(
         val latest = window()
         val sameWindow = latest.id == win.id && own(latest.root)?.packageName?.toString() == pkg
         val raced = ScreenAccessibility.windowGeneration() != generation
-        planRequire(sameWindow && (!raced || read != null), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
+        // A visual rebind still requires a fresh native read. If it races,
+        // permit only the same independently proven out-of-crop chrome events
+        // as capture itself, never a blanket exemption on the visual branch.
+        val visualRace = sameWindow && raced && visualRead && gate == VisualGate.ELIGIBLE &&
+            win.isActive && win.isFocused && latest.isActive && latest.isFocused &&
+            Rect().also(win::getBoundsInScreen) == Rect().also(latest::getBoundsInScreen)
+        val rebound = if (visualRace) try {
+            V33VisualWindow.inspect(service, pkg, win.id, null, {
+                current() && service === ScreenAccessibility.instance.value &&
+                    app.appAccess.current().canShare(pkg)
+            }, audit = devPerception, baseGeneration = generation)
+        } catch (_: V33VisualWindow.Refusal) { null }
+        else null
+        val provedVisualRace = rebound != null && rebound.foregroundBits == 3 &&
+            rebound.win == Rect().also(win::getBoundsInScreen)
+        planRequire(sameWindow && (!raced || read != null || provedVisualRace), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-        val observation = Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
+        val observation = Live(PlanFrame(pkg, target.version, mark, win.id, rebound?.generation ?: generation, items,
             foreground = child, nodeCount = entries.size, visualGate = gate,
             localTitleDigest = if (gate == VisualGate.ELIGIBLE) {
                 val title = latest.title
@@ -641,14 +656,14 @@ internal class V2PlanScreen(
             }
             currentCoroutineContext().ensureActive()
             checkLease()
-            val native = withNodes { inspect().frame }
+            val native = withNodes { inspect(visualRead = true).frame }
             planRequire(native.same(expected), "STALE_FRAME", "视觉识别前页面已发生变化。")
             fun principalMatches() = fence != null && refreshAllowed?.invoke() == true &&
                 fence.matches(app.cloud.screenIdentity(), service.cloudConnection,
                     GuardedMainDisplay.guardedEpoch(), app.appAccess.current().revision, native.localTitleDigest)
             fun sameLease() = visualLease(native) && (!retrying || principalMatches())
             suspend fun validate() {
-                val now = withNodes { inspect().frame }
+                val now = withNodes { inspect(visualRead = true).frame }
                 planRequire(sameLease() && now.same(native) &&
                     (!retrying || now.localTitleDigest == native.localTitleDigest), "STALE_FRAME", "视觉识别期间页面已发生变化。")
             }
@@ -1019,7 +1034,7 @@ internal class V2PlanScreen(
                 frame.items.singleOrNull { it.ref == proposal.targetRef }?.let {
                     V2Burst.exactRow(frame, it, goal)
                 } == true
-            val live = if (!exactRead) inspect() else settleNavigationRead(expires,
+            val live = if (!exactRead) inspect(visualRead = frame.region != null) else settleNavigationRead(expires,
                 now = SystemClock::elapsedRealtime, pause = { delay(it) }) { recheck ->
                 currentCoroutineContext().ensureActive()
                 checkLease()
@@ -1031,7 +1046,7 @@ internal class V2PlanScreen(
                 return@withNodes observe(frame, force = true, wantImage = false, rebind = true).use { currentFrame ->
                     currentCoroutineContext().ensureActive()
                     reserve()
-                    val bound = inspect()
+                    val bound = inspect(visualRead = true)
                     planRequire(native.same(bound.frame), "STALE_FRAME", "执行前页面已变化。")
                     withContext(Dispatchers.Main.immediate) {
                         V33PlanGesture.issue(service, currentFrame.frame, proposal, goal,
