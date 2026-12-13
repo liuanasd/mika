@@ -67,7 +67,9 @@ type taskReceipt struct {
 const expireQueuedSQL = `UPDATE control_tasks SET status='FAILED',
 		terminal_source=CASE WHEN status='QUEUED' THEN 'relay_queue_expiry' ELSE 'relay_claim_expiry' END, terminal_at=?
 		WHERE device_id=? AND ((status='QUEUED' AND created_at<?) OR
-		(status IN ('RUNNING','PAUSED_FOR_HUMAN') AND claimed_at<?))`
+		(status IN ('RUNNING','PAUSED_FOR_HUMAN') AND claimed_at<?
+		 AND NOT EXISTS(SELECT 1 FROM control_plan_v2_checkpoint d
+		   WHERE d.task_id=control_tasks.id AND d.expires_at>unixepoch())))`
 
 func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) error {
 	_, err := tx.ExecContext(ctx, expireQueuedSQL, now.Unix(), id, now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix())

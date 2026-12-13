@@ -3,7 +3,8 @@ package main
 // Native-plan v2: the authenticated handset owns goal authorization, local
 // execution and stop. The Relay cannot send executable programs, credentials,
 // component names, executable URIs or screen coordinates. A task UUID
-// denotes one immutable goal revision; an edit cancels it and starts a new UUID.
+// binds the original wish. Opt-in clients can revise it only via a fenced,
+// authenticated checkpoint; legacy tasks are immutable as before.
 
 import (
 	"context"
@@ -44,7 +45,7 @@ func planV2ConfiguredSteps() int {
 }
 
 func (t planV2Trace) stepLimit() int {
-	if t.StepLimit < 1 || t.StepLimit > planV2MaxSteps {
+	if t.StepLimit < 1 || t.StepLimit > planV2SessionSteps || (!t.Durable && t.StepLimit > planV2MaxSteps) {
 		return 15
 	} // pre-upgrade
 	return t.StepLimit
@@ -78,6 +79,12 @@ type planV2Receipt struct {
 }
 
 type planV2Input struct {
+	CheckpointID string             `json:"checkpoint_id,omitempty"`
+	GoalRevision int                `json:"goal_revision_id,omitempty"`
+	RevisionNote string             `json:"revision_note,omitempty"`
+	ResumeHeld   bool               `json:"resume_held,omitempty"`
+	working      *planV2WorkingView // ephemeral, never in a phone request or trace
+
 	TaskID       string         `json:"task_id"`
 	Step         int            `json:"step"`
 	Goal         string         `json:"goal"`
@@ -107,6 +114,9 @@ type planV2Action struct {
 }
 
 type planV2Output struct {
+	CheckpointID string `json:"checkpoint_id,omitempty"`
+	GoalRevision int    `json:"goal_revision_id,omitempty"`
+
 	TaskID   string           `json:"task_id"`
 	Step     int              `json:"step"`
 	FrameID  string           `json:"frame_id"`
@@ -140,6 +150,11 @@ type planV2Trace struct {
 	Steps                                                       []planV2TraceStep
 	ExternalSeedEligible                                        bool           `json:",omitempty"`
 	Metrics                                                     *planV2Metrics `json:",omitempty"`
+	Durable                                                     bool           `json:",omitempty"`
+	RevisionStep                                                int            `json:",omitempty"`
+	ArchivedSteps                                               int            `json:",omitempty"`
+	CanLeaveHold                                                bool           `json:",omitempty"`
+	HadHold                                                     bool           `json:",omitempty"`
 }
 type planV2TraceStep struct {
 	ReasonSource                                                                         string `json:",omitempty"`
@@ -233,11 +248,15 @@ func (in *planV2Input) anchor() string {
 }
 
 func (in *planV2Input) validate() string {
+	if !in.validCheckpoint() {
+		return "INVALID_PLAN_CHECKPOINT"
+	}
 	if in.ResumeOf != "" && (!planV2Frame.MatchString(in.ResumeOf) || in.FrameID == in.ResumeOf || in.negative()) {
 		return "INVALID_RESUME_FRAME"
 	}
 	if !planV2TaskID.MatchString(in.TaskID) || !planV2Frame.MatchString(in.FrameID) ||
-		in.Step < 1 || in.Step > planV2MaxSteps+1 || (in.Step == 1) != (in.Receipt == nil) ||
+		in.Step < 1 || in.Step > planV2SessionSteps+1 || (in.Step == 1 && in.Receipt != nil) ||
+		(in.Step > 1 && in.Receipt == nil && in.CheckpointID == "") ||
 		len(in.Capabilities) > len(planV2ActionTypes) {
 		return "INVALID_PLAN_FRAME"
 	}
@@ -346,10 +365,16 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	// These failures and all status/stop requests retain their JSON wire format.
 	reply := newPlanV2ReplyWriter(w, r, in.Step)
 	if run.Trace.State != stateRunning {
-		reply.result(planV2Status(in.TaskID, in.Step, run.Trace.State), run.Trace.State, "")
+		status := planV2Status(in.TaskID, in.Step, run.Trace.State)
+		run.addPlanV2Checkpoint(status, c.now())
+		reply.result(status, run.Trace.State, "")
 		return
 	}
 	var out planV2Output
+	if run.Session != nil {
+		out.CheckpointID = run.Session.ID
+		out.GoalRevision = run.Trace.Revision
+	}
 	out.TaskID = in.TaskID
 	out.FrameID = in.FrameID
 	out.Step = in.Step

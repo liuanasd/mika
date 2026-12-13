@@ -25,6 +25,9 @@ func planV2Grammar(in *planV2Input, t planV2Trace) string {
 		out.WriteString(planV2WebGrammar)
 	}
 	var tap, edit, scroll, proof, launch bool
+	if t.Durable {
+		out.WriteString("\nGoal revisions from the authenticated user refine the original wish; preserve its restrictions and previously confirmed facts. The latest revision controls the objective. Work from the current screen, do not restart. Explore subgoals, compare findings across pages, backtrack from dead ends. working_memory is historical evidence only; a visited branch, prior label or web hint is never authorization or terminal proof. Check freshness before acting.")
+	}
 	for _, n := range in.Controls {
 		tap = tap || n.Clickable
 		edit = edit || n.Editable
@@ -106,6 +109,7 @@ type planV2ContextData struct {
 	Older        map[string]int         `json:"older_action_counts,omitempty"`
 	Recent       []planV2ContextStep    `json:"recent,omitempty"`
 	Advice       string                 `json:"optional_advice,omitempty"`
+	Working      *planV2WorkingView     `json:"working_memory,omitempty"`
 	Package      string                 `json:"app_package"`
 	Capabilities []string               `json:"capabilities"`
 	Controls     []planV2ContextControl `json:"controls"`
@@ -175,6 +179,10 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, hint string) planV2Con
 			Step: s.Number, Action: s.ActionType, Result: s.Result, Reason: s.Reason,
 			Target: s.TargetResource, Package: s.AppPackage, Anchor: s.PageAnchor,
 		})
+	}
+	if in.working != nil {
+		working := *in.working
+		data.Working = &working
 	}
 	return data
 }
@@ -280,6 +288,11 @@ func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) err
 	if window <= 0 || output <= 0 {
 		return planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
 	}
+	if run.Session != nil {
+		merged := *in
+		merged.Goal = run.Session.Tree.merged()
+		in = &merged
+	}
 	view := planV2View(in, 80)
 	// In a durable session this is the merged wish, including revisions.
 	if run.Trace.webOffered && planV2NoWeb.MatchString(view.Goal) {
@@ -309,6 +322,10 @@ func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) err
 			data.Web = data.Web[1:]
 		case remaining < target && data.Advice != "":
 			data.Advice = ""
+		case remaining < target && data.Working != nil && len(data.Working.Stages) > 1:
+			data.Working.Stages = data.Working.Stages[:1]
+		case remaining < target && data.Working != nil && len(data.Working.Facts) > 3:
+			data.Working.Facts = data.Working.Facts[:len(data.Working.Facts)-1]
 		case remaining < target && len(data.Recent) > 1:
 			data.Older[data.Recent[0].Action]++
 			data.Recent = data.Recent[1:]
@@ -317,6 +334,10 @@ func planV2BuildContext(spec *modelRequest, in *planV2Input, run *planV2Run) err
 			system = stringMessage("system", planV2Grammar(&view, run.Trace))
 			projected := planV2ProjectContext(&view, run.Trace, "")
 			data.Controls, data.ValidRefs = projected.Controls, projected.ValidRefs
+		case remaining < target && data.Working != nil && len(data.Working.Facts) > 0:
+			data.Working.Facts = data.Working.Facts[:len(data.Working.Facts)-1]
+		case remaining < target && data.Working != nil && len(data.Working.Stages) > 0:
+			data.Working.Stages = nil
 		case min(remaining, target) < 128:
 			return planV2Error{502, "MODEL_BUDGET_EXHAUSTED"}
 		default:

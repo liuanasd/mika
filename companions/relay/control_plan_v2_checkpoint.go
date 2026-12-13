@@ -61,8 +61,8 @@ func recordPlanV2Call(ctx context.Context, elapsed time.Duration, status int, us
 }
 
 func (run *planV2Run) planV2Live(now time.Time) bool {
-	return run.Created > 0 && now.Unix() >= run.Created && now.Unix()-run.Created < int64(planV2Deadline/time.Second) &&
-		run.Trace.Revision == 1 && run.Trace.State == stateRunning && run.Trace.Unresolved == 0 && !run.Trace.Guarded
+	return run.planV2LeaseLive(now) && (run.Trace.Revision == 1 || run.Session != nil) &&
+		run.Trace.State == stateRunning && run.Trace.Unresolved == 0 && !run.Trace.Guarded
 }
 
 // Scoped device binding and goal/app pins are verified separately. A new
@@ -141,6 +141,12 @@ func (c *controlPlane) beginPlanV2Observation(in *planV2Input, run *planV2Run) {
 func (run *planV2Run) canResumePlanV2(now time.Time) bool {
 	p, m := run.Pending, run.Trace.Metrics
 	cp := p.Checkpoint
+	if run.Session != nil {
+		return cp != nil && run.planV2Live(now) && !p.Checked && !p.LocalOnly && p.IssuedAt == 0 &&
+			p.Action == "" && run.Session.Replans < planV2MaxReplans &&
+			cp.ReadyAt < run.Session.ExpiresAt*1000 && cp.ReadyAt >= cp.StartedAt &&
+			run.Trace.ArchivedSteps+len(run.Trace.Steps) == run.Step-1
+	}
 	return cp != nil && m != nil && m.Version == 1 && m.Resumes >= 0 && m.Resumes < planV2ResumeLimit &&
 		m.Attempts > 0 && m.Attempts < planV2MaxSteps+planV2ResumeLimit && len(p.RetiredFrames) == m.Resumes &&
 		run.planV2Live(now) && run.Step >= 1 && run.Step <= planV2MaxSteps && len(run.Trace.Steps) == run.Step-1 &&
@@ -173,10 +179,14 @@ func (c *controlPlane) holdPlanV2(run *planV2Run, err error) bool {
 	now := c.now()
 	m := run.Trace.Metrics
 	m.Outages++
-	if m.Resumes < 0 || m.Resumes >= planV2ResumeLimit {
+	count, limit := m.Resumes, planV2ResumeLimit
+	if run.Session != nil {
+		count, limit = run.Session.Replans, planV2MaxReplans
+	}
+	if count < 0 || count >= limit {
 		return false
 	}
-	wait := 2 << m.Resumes
+	wait := 2 << min(count, 4)
 	if c.upstream != nil {
 		wait = max(wait, c.upstream.planV2RetryAfterSeconds())
 	}

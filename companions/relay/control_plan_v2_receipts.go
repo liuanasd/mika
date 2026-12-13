@@ -78,8 +78,18 @@ func (run *planV2Run) audit(ctx context.Context, tx *sql.Tx, source, event, code
 	if p.Role == "" {
 		a.Role = "target_unknown"
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO control_general_guard_audit(task_id,tenant_id,step_no,step_no_v2,step_id,source,event,action_type,deny_code,target_role,target_resource)
- VALUES(?,?,?,?,?,?,?,?,?,?,?)`, run.Trace.TaskID, run.Trace.TenantID, min(run.Step, 15), planV2ExtendedStep(run.Step), p.ID, source, event, a.Action, a.Code, a.Role, a.Resource)
+	query := `INSERT INTO control_general_guard_audit(task_id,tenant_id,step_no,step_no_v2,step_id,source,event,action_type,deny_code,target_role,target_resource)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+	if run.Session != nil {
+		// The legacy primary key saturates at 15. Preserve every occurrence
+		// under its real step in the independent, append-only audit.
+		b, _ := json.Marshal(a)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO control_plan_v2_guards(task_id,step_no,action_id,source,guard_json) VALUES(?,?,?,?,?)`, run.Trace.TaskID, run.Step, p.ID, source, string(b)); err != nil {
+			return nil, err
+		}
+		query += " ON CONFLICT(task_id,step_no,source,event,action_type) DO NOTHING"
+	}
+	_, err := tx.ExecContext(ctx, query, run.Trace.TaskID, run.Trace.TenantID, min(run.Step, 15), planV2ExtendedStep(run.Step), p.ID, source, event, a.Action, a.Code, a.Role, a.Resource)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +148,11 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		if event != nil && event.Code == "CAPTCHA" {
 			reason = "captcha"
 		}
-		if err := storeHumanHoldTx(ctx, tx, t.TaskID, reason, "", now, defaultHumanHoldTimeout); err != nil {
+		timeout := defaultHumanHoldTimeout
+		if run.Session != nil && run.Session.ExpiresAt > now.Unix() {
+			timeout = time.Duration(run.Session.ExpiresAt-now.Unix()) * time.Second
+		}
+		if err := storeHumanHoldTx(ctx, tx, t.TaskID, reason, "", now, timeout); err != nil {
 			return err
 		}
 	} else {
@@ -164,7 +178,13 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		if event != nil {
 			events = append(events, *event)
 		}
-		if state == stateCancelled && event == nil {
+		if run.Session != nil && (event != nil || t.HadHold) {
+			recent, err := run.planV2RecentGuards(ctx, tx)
+			if err != nil {
+				return err
+			}
+			events = recent
+		} else if state == stateCancelled && event == nil {
 			var a planV2Audit
 			e := tx.QueryRowContext(ctx, `SELECT COALESCE(step_no_v2,step_no),event,action_type,deny_code,target_role,target_resource FROM control_general_guard_audit
     WHERE task_id=? AND tenant_id=? ORDER BY COALESCE(step_no_v2,step_no) DESC LIMIT 1`, t.TaskID, t.TenantID).
@@ -206,28 +226,8 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	var event *planV2Audit
 	now := c.now()
 	if !in.negative() {
-		t.AppPackage = in.Package
-		t.AppVersion = in.Version
-		t.PageAnchor = in.anchor()
-		t.SigningDigest = ""
-		if a, ok := in.foregroundApp(); ok {
-			if _, listed := in.app(in.Package); !listed {
-				// Linked-window cards are observations, not new launch grants or
-				// signed learning consents. Pin each package on its first sighting.
-				pin := c.planV2MAC("linked", in.TaskID, a.Package, a.Signer, a.Version)
-				if seen, ok := t.LinkedPins[a.Package]; ok && seen != pin {
-					return errPlanV2Stale
-				}
-				if t.LinkedPins == nil {
-					t.LinkedPins = make(map[string]string)
-				}
-				t.LinkedPins[a.Package] = pin
-				t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible = false, false, false
-				t.LearningEpoch = 0
-			}
-			t.SigningDigest = a.Signer
-		} else if !planV2Dashboard(in.Package) {
-			return errPlanV2Stale
+		if err := c.observePlanV2Foreground(in, t); err != nil {
+			return err
 		}
 	}
 	if in.negative() {
@@ -240,6 +240,11 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 				state = stateHuman
 				code = "HELD"
 				kind = stateHuman
+				if run.Session != nil {
+					t.HadHold = true
+					t.CanLeaveHold = planV2HoldMayResume(reason, p)
+					t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
+				}
 			}
 			var err error
 			event, err = run.audit(ctx, tx, "device_feedback", kind, reason)
@@ -258,7 +263,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 			code = "FAILED"
 		}
 	} else if p.IssuedAt <= 0 || now.UnixMilli() < p.IssuedAt || now.UnixMilli()-p.IssuedAt > (planV2TTL+15*time.Second).Milliseconds() ||
-		now.Unix()-run.Created >= int64(planV2Deadline/time.Second) {
+		!run.planV2LeaseLive(now) {
 		// Delivery time by itself is not proof a native operation was never tried.
 		state = planV2Unknown
 		code = "UNKNOWN"
@@ -296,6 +301,11 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		Number:              run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
 		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
 	})
+	if run.Session != nil {
+		if err := run.recordPlanV2Receipt(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if state == stateRunning {
 		return nil
 	}
@@ -319,6 +329,11 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		modelErr = planV2Error{409, "KNOWLEDGE_SCOPE_CHANGED"}
 	}
 	p := &run.Pending
+	if run.Session != nil {
+		if err = c.retainPlanV2Web(ctx, tx, run); err != nil {
+			return err
+		}
+	}
 	// Settle just the planning attempt. A provider outage is not a native
 	// failure or a new logical step, and no action was sent to the device.
 	if run.Trace.Metrics != nil {
@@ -361,7 +376,7 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	if run.Hint != "" {
 		p.AdviceMAC = c.planV2AdviceMAC(run, run.Hint)
 	}
-	if in.ResumeOf != "" && run.Trace.Metrics != nil {
+	if (in.ResumeOf != "" || run.Session != nil && run.Session.Replans > 0) && run.Trace.Metrics != nil {
 		run.Trace.Metrics.Replanned++
 	}
 	p.Action = out.Type
@@ -387,15 +402,16 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 // manufacture a legacy read receipt or expose any fields usable for dispatch.
 func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w http.ResponseWriter, r *http.Request, id controlIdentity, task controlTask) bool {
 	var binding string
-	var invalid, proven bool
+	var invalid, proven, durable bool
 	var step int
-	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, COALESCE(p.step_no_v2,p.step_no),
+	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, COALESCE(d.step_no,p.step_no_v2,p.step_no),d.task_id IS NOT NULL,
 		EXISTS(SELECT 1 FROM control_feedback f WHERE f.task_id=p.task_id AND f.status=p.state
 		AND p.state='VERIFIED_DONE' AND f.worker_status='v2_recorded' AND json_extract(f.report,'$.confirmed')=1
 		AND json_extract(p.trace_json,'$.Confirmed')=1 AND json_extract(p.trace_json,'$.Guarded')=0
-		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')=COALESCE(p.step_no_v2,p.step_no)
+		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')+COALESCE(json_extract(p.trace_json,'$.ArchivedSteps'),0)=COALESCE(d.step_no,p.step_no_v2,p.step_no)
+		AND (d.task_id IS NULL OR (SELECT count(*) FROM control_plan_v2_ledger l WHERE l.task_id=p.task_id)=d.step_no)
 		AND json_extract(p.trace_json,'$.Steps[#-1].Result')='VERIFIED')
-		FROM control_plan_v2 p WHERE p.task_id=?`, task.ID).Scan(&binding, &invalid, &step, &proven)
+		FROM control_plan_v2 p LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id WHERE p.task_id=?`, task.ID).Scan(&binding, &invalid, &step, &durable, &proven)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false
 	}
@@ -403,7 +419,11 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 		controlStorageError(w)
 		return true
 	}
-	if !id.owner && (invalid || binding != c.planV2StepBinding(r, id, step)) {
+	wanted := c.planV2StepBinding(r, id, step)
+	if durable {
+		wanted = c.planV2SessionBinding(r, id)
+	}
+	if !id.owner && (invalid || binding != wanted) {
 		controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
 		return true
 	}
@@ -468,7 +488,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		now := c.now()
 		if _, err = tx.ExecContext(ctx, `DELETE FROM control_plan_v2_cancel WHERE until_at<?`, now.Unix()); err == nil {
 			_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_plan_v2_cancel(stop_digest,until_at) VALUES(?,?)`,
-				c.planV2MAC("stop", id.tenant, id.id, in.TaskID), now.Add(planV2Deadline).Unix())
+				c.planV2MAC("stop", id.tenant, id.id, in.TaskID), now.Add(planV2SessionLifetime).Unix())
 		}
 		run.Trace.State = stateCancelled
 	} else if err == nil && in.State == stateCancelled && (run.Trace.State == stateRunning || run.Trace.State == stateHuman) {
@@ -487,7 +507,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		now := c.now()
 		p := run.Pending
 		if run.Trace.State != stateRunning || in.ActionID != p.ID || !p.requiresPreflight() || p.Checked || p.IssuedAt <= 0 || now.UnixMilli() < p.IssuedAt ||
-			now.UnixMilli()-p.IssuedAt > planV2TTL.Milliseconds() || now.Unix()-run.Created >= int64(planV2Deadline/time.Second) || dispatchPaused(ctx, tx) {
+			now.UnixMilli()-p.IssuedAt > planV2TTL.Milliseconds() || !run.planV2Live(now) || dispatchPaused(ctx, tx) {
 			planV2WriteError(w, errPlanV2Stale)
 			return
 		}
@@ -509,7 +529,12 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		}
 	}
 	status := planV2Status(in.TaskID, run.Step, run.Trace.State)
-	if in.State == "STATUS" && in.ActionID == "" && run.canResumePlanV2(c.now()) && !dispatchPaused(ctx, tx) {
+	run.addPlanV2Checkpoint(status, c.now())
+	if run.Session != nil && in.State == "STATUS" && in.ActionID == "" && dispatchPaused(ctx, tx) && run.Trace.State == stateRunning {
+		status["checkpoint_mode"] = "BLOCKED"
+		delete(status, "next_observation_in_ms")
+	}
+	if run.Session == nil && in.State == "STATUS" && in.ActionID == "" && run.canResumePlanV2(c.now()) && !dispatchPaused(ctx, tx) {
 		status["next_observation_in_ms"] = max(int64(0), run.Pending.Checkpoint.ReadyAt-c.now().UnixMilli())
 	}
 	if in.State == "STATUS" && in.ActionID == "" && run.Trace.State == planV2Unknown {

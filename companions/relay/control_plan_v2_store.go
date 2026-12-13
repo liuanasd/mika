@@ -45,7 +45,7 @@ CREATE TRIGGER IF NOT EXISTS control_plan_v2_task_fence
   OR OLD.workflow_version IS NOT NEW.workflow_version OR OLD.claim_id IS NOT NEW.claim_id
   OR OLD.claimed_at IS NOT NEW.claimed_at
  BEGIN UPDATE control_plan_v2 SET invalidated=1 WHERE task_id=OLD.id; END;
-`
+` + planV2SessionSchema
 
 // The prior screenshot/tree is not retained. A keyed digest of the app/UI
 // object and value is sufficient to check the next independent device read.
@@ -70,6 +70,7 @@ func (p planV2Pending) requiresPreflight() bool {
 }
 
 type planV2Run struct {
+	Session *planV2Session
 	Trace   planV2Trace
 	Pending planV2Pending
 	Step    int
@@ -132,8 +133,9 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	if _, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=CASE WHEN EXISTS(
   SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id AND json_extract(p.pending_json,'$.Action') IN ('tap','input_text') AND json_extract(p.pending_json,'$.Checked')=1)
   THEN 'UNKNOWN' ELSE 'FAILED' END,terminal_source='relay_claim_expiry',terminal_at=?
-  WHERE device_id=? AND tenant_id=? AND status='RUNNING' AND claimed_at<=?
-  AND EXISTS(SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id)`, now.Unix(), id.id, id.tenant, now.Add(-planV2Deadline).Unix()); err != nil {
+  WHERE device_id=? AND tenant_id=? AND status='RUNNING'
+  AND EXISTS(SELECT 1 FROM control_plan_v2 p LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id
+   WHERE p.task_id=control_tasks.id AND COALESCE(d.expires_at,claimed_at+?)<=?)`, now.Unix(), id.id, id.tenant, int64(planV2Deadline/time.Second), now.Unix()); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, expireQueuedSQL+" AND tenant_id=?", now.Unix(), id.id, now.Add(-15*time.Minute).Unix(), now.Add(-32*time.Minute).Unix(), id.tenant); err != nil {
@@ -163,6 +165,11 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	t.DeviceID = id.id
 	t.Revision = 1
 	t.StepLimit = planV2ConfiguredSteps()
+	binding := c.planV2Binding(r, id)
+	if in.GoalRevision == 1 {
+		run.initializePlanV2Session(in, c.planV2Scope(in))
+		binding = c.planV2SessionBinding(r, id)
+	}
 	t.Metrics = &planV2Metrics{Version: 1}
 	t.State = stateRunning
 	// Keep private consent and external aggregate evaluation disjoint even
@@ -190,7 +197,7 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	}
 	traceJSON, _ := json.Marshal(t)
 	if _, err = tx.ExecContext(ctx, `INSERT INTO control_plan_v2(task_id,trace_json,state,step_no,pending_json,binding_hash)
-  VALUES(?,?,'RUNNING',0,'{}',?)`, t.TaskID, string(traceJSON), c.planV2Binding(r, id)); err != nil {
+  VALUES(?,?,'RUNNING',0,'{}',?)`, t.TaskID, string(traceJSON), binding); err != nil {
 		return err
 	}
 	// Failure of the optional signed learning enrollment never manufactures
@@ -221,10 +228,11 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 
 func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, task string, run *planV2Run) (string, error) {
 	var trace, pending, state, scope string
-	err := tx.QueryRowContext(ctx, `SELECT p.trace_json,p.pending_json,t.status,COALESCE(p.step_no_v2,p.step_no),t.created_at,t.request_hash
+	err := tx.QueryRowContext(ctx, `SELECT p.trace_json,p.pending_json,t.status,COALESCE(d.step_no,p.step_no_v2,p.step_no),t.created_at,t.request_hash
   FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
-  WHERE t.id=? AND t.device_id=? AND t.tenant_id=? AND p.binding_hash=CASE WHEN p.step_no_v2 IS NULL THEN ? ELSE ? END AND p.invalidated=0
-  AND t.workflow_id=? AND t.workflow_version=2 AND t.claim_id=t.id`, task, id.id, id.tenant, c.planV2Binding(r, id), c.planV2StepBinding(r, id, 16), generalID).
+  LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id
+  WHERE t.id=? AND t.device_id=? AND t.tenant_id=? AND p.binding_hash=CASE WHEN d.task_id IS NOT NULL THEN ? WHEN p.step_no_v2 IS NULL THEN ? ELSE ? END AND p.invalidated=0
+  AND t.workflow_id=? AND t.workflow_version=2 AND t.claim_id=t.id`, task, id.id, id.tenant, c.planV2SessionBinding(r, id), c.planV2Binding(r, id), c.planV2StepBinding(r, id, 16), generalID).
 		Scan(&trace, &pending, &state, &run.Step, &run.Created, &scope)
 	if err != nil {
 		return "", err
@@ -240,6 +248,11 @@ func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Reque
 		}
 		run.Trace.State = state
 	}
+	if run.Trace.Durable {
+		if err = run.loadPlanV2Session(ctx, tx, scope); err != nil {
+			return "", err
+		}
+	}
 	return scope, nil
 }
 
@@ -247,7 +260,7 @@ func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Reque
 // use the nullable extension only for longer v2 tasks.
 func planV2ExtendedStep(step int) any {
 	if step > 15 {
-		return step
+		return min(step, planV2MaxSteps)
 	}
 	return nil
 }
@@ -291,6 +304,9 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		return run, err
 	}
 	scope, err := c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
+	if err == nil && run.Trace.Durable != (in.GoalRevision > 0) {
+		return run, errPlanV2Stale
+	}
 	if in.ResumeOf != "" {
 		if errors.Is(err, sql.ErrNoRows) {
 			return run, errPlanV2Stale
@@ -307,7 +323,7 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		if in.Step != 1 || !planV2Dashboard(in.Package) {
+		if in.Step != 1 || !planV2Dashboard(in.Package) || in.CheckpointID != "" {
 			return run, errPlanV2Stale
 		}
 		if err = c.startPlanV2(ctx, tx, r, id, in, &run); err != nil {
@@ -315,6 +331,13 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		}
 	case err != nil:
 		return run, err
+	case run.Session != nil:
+		if err = c.matchPlanV2Session(ctx, tx, r, in, &run); err != nil {
+			return run, err
+		}
+		if run.Trace.State != stateRunning {
+			return run, nil
+		}
 	case run.Trace.State != stateRunning:
 		// A lost terminal acknowledgment may be queried again. Never replay
 		// an action envelope or restart an old task.
@@ -324,12 +347,11 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		}
 		return run, nil
 	default:
-		if in.Step != run.Step+1 || in.Receipt == nil || in.Receipt.ActionID != run.Pending.ID ||
-			(in.Receipt.Result == "NO_CHANGE" && !run.Pending.acceptsNoChange(in.Receipt)) ||
-			(in.Receipt.Result == "APPLIED" && run.Pending.requiresPreflight() && !run.Pending.Checked) ||
-			run.Pending.Action == "" || (!in.negative() && c.planV2Scope(in) != scope) {
+		if !run.matchesReceipt(in) || (!in.negative() && c.planV2Scope(in) != scope) {
 			return run, errPlanV2Stale
 		}
+	}
+	if run.Step > 0 {
 		if !in.Learn || in.Epoch != run.Trace.LearningEpoch {
 			run.Trace.LearningAllowed = false
 		}
@@ -344,7 +366,11 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		}
 	}
 	var duplicate bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_steps WHERE task_id=? AND request_hash=?)`, in.TaskID, c.planV2MAC("frame", in.TaskID, in.FrameID)).Scan(&duplicate); err != nil {
+	frameSQL := `SELECT EXISTS(SELECT 1 FROM control_steps WHERE task_id=? AND request_hash=?)`
+	if run.Session != nil {
+		frameSQL = `SELECT EXISTS(SELECT 1 FROM control_plan_v2_frames WHERE task_id=? AND frame_mac=?)`
+	}
+	if err = tx.QueryRowContext(ctx, frameSQL, in.TaskID, c.planV2MAC("frame", in.TaskID, in.FrameID)).Scan(&duplicate); err != nil {
 		return run, err
 	}
 	if (duplicate || slices.Contains(run.Pending.RetiredFrames, c.planV2MAC("frame", in.TaskID, in.FrameID))) && !in.negative() {
@@ -361,15 +387,31 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	if dispatchPaused(ctx, tx) {
 		return run, planV2Error{503, "DISPATCH_PAUSED"}
 	}
-	if in.Step == 16 {
+	if in.Step == 16 && run.Session == nil {
 		if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2 SET binding_hash=?
 		WHERE task_id=? AND step_no=15 AND step_no_v2 IS NULL AND binding_hash=? AND invalidated=0`,
 			c.planV2StepBinding(r, id, in.Step), in.TaskID, c.planV2Binding(r, id))); err != nil {
 			return run, err
 		}
 	}
+	if run.Session != nil {
+		if err = c.advancePlanV2Session(ctx, tx, in, &run); err != nil {
+			return run, err
+		}
+	}
 	run.Step = in.Step
 	c.beginPlanV2Observation(in, &run)
+	if run.Session != nil {
+		if err = c.persistPlanV2Session(ctx, tx, in, &run); err != nil {
+			return run, err
+		}
+		if run.Session.Replans > 0 {
+			if err = savePlanV2(ctx, tx, &run); err != nil {
+				return run, err
+			}
+			return run, tx.Commit()
+		}
+	}
 	if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_tasks SET step_count=? WHERE id=? AND status='RUNNING' AND step_count=?`, in.Step, in.TaskID, in.Step-1)); err != nil {
 		return run, err
 	}
@@ -388,10 +430,16 @@ func (c *controlPlane) currentPlanV2(ctx context.Context, tx *sql.Tx, r *http.Re
 		return false
 	}
 	var live bool
+	scope, binding := c.planV2Scope(in), c.planV2StepBinding(r, id, in.Step)
+	if run.Session != nil {
+		scope, binding = run.Session.RootScope, c.planV2SessionBinding(r, id)
+	}
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
+  LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id
   JOIN control_steps s ON s.task_id=p.task_id WHERE p.task_id=? AND t.device_id=? AND t.tenant_id=?
   AND t.claim_id=t.id AND t.claimed_at=t.created_at AND t.request_hash=? AND p.binding_hash=? AND p.invalidated=0
-  AND t.status='RUNNING' AND p.state='RUNNING' AND COALESCE(p.step_no_v2,p.step_no)=? AND t.step_count=? AND s.step_id=? AND s.finished=0)`,
-		in.TaskID, id.id, id.tenant, c.planV2Scope(in), c.planV2StepBinding(r, id, in.Step), in.Step, in.Step, run.Pending.ID).Scan(&live)
+  AND t.status='RUNNING' AND p.state='RUNNING' AND COALESCE(d.step_no,p.step_no_v2,p.step_no)=? AND t.step_count=? AND s.step_id=? AND s.finished=0
+  AND COALESCE(d.checkpoint_id,'')=? AND COALESCE(d.goal_revision_id,1)=?)`,
+		in.TaskID, id.id, id.tenant, scope, binding, in.Step, in.Step, run.Pending.ID, run.checkpointID(), run.Trace.Revision).Scan(&live)
 	return err == nil && live
 }
