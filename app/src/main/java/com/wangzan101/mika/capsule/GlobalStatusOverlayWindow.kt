@@ -91,7 +91,6 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val wm = app.getSystemService(WindowManager::class.java)
-    private val edgeGlow = MainScreenEdgeGlowWindow(app)
     private val touchRipple = TouchRippleOverlayController(app)
     private val auraForeground = MutableStateFlow(false)
     private val scopedRead = MutableStateFlow(false)
@@ -103,11 +102,11 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
         if (scopedOwner != null && scopedOwner != taskId) return false
         scopedOwner = taskId
         val banner = bannerView
-        val noEdge = edgeGlow.checkPreviousWindowDetached()
+        val noEdge = ControlBorder.detachedCheck()
         val noCapsule = app.capsule.suppressForScopedRead()
         val noRipple = touchRipple.setScopedSuppressed(true)
         scopedRead.value = true
-        edgeGlow.hide()
+        ControlBorder.hide()
         removeBanner()
         // Check the actual old app-owned Views after removeViewImmediate; never assume success.
         return kotlinx.coroutines.withTimeoutOrNull(600L) {
@@ -152,7 +151,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
         auraForeground.value = inForeground
         if (inForeground) {
             runOnMainSync {
-                edgeGlow.hide()
+                if (!app.cloud.devicePlanner) ControlBorder.hide()
                 removeBanner()
             }
         }
@@ -160,10 +159,11 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
 
     fun start() {
         if (watchJob != null) return
-        touchRipple.start()
+        if (!app.cloud.devicePlanner) touchRipple.start()
         OverlayExclusion.temporaryHideOverlay = { hidden ->
             runOnMainSync {
                 app.capsule.setCaptureHidden(hidden)
+                if (Build.VERSION.SDK_INT < 34) ControlBorder.setCaptureHidden(hidden)
                 bannerView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
             }
         }
@@ -186,8 +186,8 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
             }.collect { (banner, edgePair, inForeground) ->
                 val (showEdge, isTakeoverOrPaused) = edgePair
                 val canDraw = !scopedRead.value && Settings.canDrawOverlays(app)
-                edgeGlow.setStyle(if (isTakeoverOrPaused) EdgeGlowStyle.Amber else EdgeGlowStyle.Aurora)
-                edgeGlow.setVisible(canDraw && showEdge && !inForeground)
+                if (!app.cloud.devicePlanner)
+                    ControlBorder.legacy(canDraw && showEdge && !inForeground, isTakeoverOrPaused)
                 val showOverlayBanner = canDraw && !inForeground && banner != GlobalBannerState.Hidden
                 if (showOverlayBanner) ensureBannerAttached() else removeBanner()
             }
@@ -200,7 +200,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
         OverlayExclusion.temporaryHideOverlay = null
         OverlayExclusion.setBannerBounds(null)
         touchRipple.stop()
-        edgeGlow.hide()
+        ControlBorder.hide()
         removeBanner()
         scope.cancel()
     }
@@ -329,7 +329,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                                 TaskService.cancel(app)
                             },
                             onOpenDetails = { convId ->
-                                edgeGlow.hide()
+                                ControlBorder.hide()
                                 removeBanner()
                                 app.startActivity(TaskService.openAppIntent(app, convId))
                             },

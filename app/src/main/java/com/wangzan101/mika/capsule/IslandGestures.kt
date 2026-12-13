@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wangzan101.mika.cloud.InputModePill
 import com.wangzan101.mika.ui.theme.MikaIcons
 import kotlin.math.abs
 
@@ -100,11 +101,11 @@ internal fun IslandWave(tools: IslandTools) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Canvas(Modifier.fillMaxWidth(.82f).height(28.dp)) {
+            Canvas(Modifier.width(42.dp).height(24.dp)) {
                 val bars = tools.waveform
-                val pitch = size.width / 28
-                repeat(28) { i ->
-                    val level = bars.getOrNull(i - 28 + bars.size) ?: 0f
+                val pitch = size.width / 4
+                repeat(4) { i ->
+                    val level = bars.getOrNull(i - 4 + bars.size) ?: 0f
                     val half = (size.height * .42f * level).coerceAtLeast(1.dp.toPx())
                     val x = pitch * (i + .5f)
                     drawLine(IslandInk.cyan, Offset(x, center.y - half), Offset(x, center.y + half),
@@ -127,6 +128,8 @@ internal fun IslandWave(tools: IslandTools) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun IslandAskButton(tools: IslandTools, modifier: Modifier = Modifier, hint: Boolean = false) {
+    val selection by tools.plans.selection.collectAsState()
+    if (!selection.mode.permitsDevice) return
     val keyboard = LocalSoftwareKeyboardController.current
     Row(modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(14.dp)).background(Color.White.copy(.09f))
         .combinedClickable(
@@ -149,8 +152,8 @@ internal fun IslandIdle(
     val panel = expanded || tools.typing || tools.listening || tools.notice.isNotBlank()
     val next by tools.ready.collectAsState()
     val width = if (panel) 386f else 160f + geometry.cameraGap
-    Column(Modifier.width(minOf(geometry.available, width).dp).heightIn(max = geometry.maxHeight.dp)
-        .islandGlass(IslandInk.blue, compact = !panel)) {
+    Column(Modifier.heightIn(max = geometry.maxHeight.dp).islandGlass(IslandInk.blue, compact = !panel)
+        .islandSpring(panel).width(minOf(geometry.available, width).dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
             .islandPress(tools, if (expanded) "收起" else "展开 Mika",
                 if (tools.typing) onClose else onExpand, allowVoice = !tools.typing)
@@ -174,6 +177,7 @@ internal fun IslandIdle(
         if (expanded) Column(Modifier.fillMaxWidth().weight(1f, fill = false)
             .verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            InputModePill(tools.plans, dark = true, modifier = Modifier.align(Alignment.CenterHorizontally))
             if (tools.typing) {
                 IslandEditor(tools, onSend = tools::start, mode = EditorMode.New)
             } else {
@@ -192,7 +196,8 @@ internal fun IslandIdle(
                     IslandButton("打字", Modifier.weight(1f), icon = MikaIcons.Keyboard, onClick = tools::startTyping)
                     IslandButton("回 Mika", Modifier.weight(1f), icon = MikaIcons.Home, onClick = onMain)
                 }
-                Text("长按「问这一屏」框选区域", color = IslandInk.faint, fontSize = 12.sp)
+                val selection by tools.plans.selection.collectAsState()
+                if (selection.mode.permitsDevice) Text("长按「问这一屏」框选区域", color = IslandInk.faint, fontSize = 12.sp)
                 if (next) IslandButton("启动下一件", Modifier.fillMaxWidth(), tint = IslandInk.mint, onClick = tools::startNext)
             }
         }

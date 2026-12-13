@@ -1,10 +1,9 @@
 package com.wangzan101.mika.cloud
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.snap
+import com.wangzan101.mika.ui.components.ambientPhase
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,10 +35,10 @@ import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlinx.coroutines.delay
 
-private val Ink = Color(0xff171c26)
-private val Grey = Color(0xff566378)
-private val Link = Color(0xff1f5ddf)
-private val Mist = Color(0xfff4f6fb)
+private val Ink @Composable get() = canvasColors.ink
+private val Grey @Composable get() = canvasColors.muted
+private val Link @Composable get() = canvasColors.link
+private val Mist @Composable get() = canvasColors.mist
 private val Glow = Color(0xff2470ff)
 private val Card = RoundedCornerShape(19.dp)
 private const val PHASE_LIMIT = 12
@@ -49,7 +48,7 @@ internal fun MikaCanvasReplay(
     plan: PlanStatus, again: Boolean, resume: Boolean,
     onBack: () -> Unit, onRepeat: () -> Unit, onResume: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().background(Color.White).safeDrawingPadding()) {
+    Column(Modifier.fillMaxSize().background(canvasColors.surface).safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(MikaIcons.Back, "返回", tint = Ink) }
@@ -103,7 +102,7 @@ private fun DialogueBubble(turn: CloudConversationTurn) {
         SelectionContainer {
             Text(text, color = Ink, fontSize = 16.sp, lineHeight = 24.sp,
                 modifier = if (user) Modifier.widthIn(max = 560.dp)
-                    .background(Color(0xffeff1f6), RoundedCornerShape(21.dp, 21.dp, 6.dp, 21.dp))
+                    .background(canvasColors.bubble, RoundedCornerShape(21.dp, 21.dp, 6.dp, 21.dp))
                     .padding(horizontal = 16.dp, vertical = 11.dp) else Modifier.padding(end = 12.dp))
         }
     }
@@ -132,6 +131,8 @@ internal fun CanvasConversation(
     val turns = remember(plan.goal, plan.turnBoundaries, plan.timeline) { plan.canvasTurns() }
     val list = rememberLazyListState()
     val terminal = !plan.running && !plan.held && plan.state != "STOPPING"
+    var showAll by remember(plan.taskId, terminal) { mutableStateOf(false) }
+    val compact = terminal && !replay && !showAll
     // A reader who scrolled back to an earlier stage keeps their position.
     var follow by remember { mutableStateOf(!replay) }
     if (!replay) {
@@ -163,7 +164,7 @@ internal fun CanvasConversation(
                     }
                     Box(Modifier.fillMaxWidth(.9f), contentAlignment = Alignment.CenterEnd) {
                         Text(turn.wish, fontSize = 16.sp, lineHeight = 24.sp, color = Ink,
-                            modifier = Modifier.background(Color(0xffeff1f6), RoundedCornerShape(21.dp, 21.dp, 6.dp, 21.dp))
+                            modifier = Modifier.background(canvasColors.bubble, RoundedCornerShape(21.dp, 21.dp, 6.dp, 21.dp))
                                 .padding(horizontal = 16.dp, vertical = 11.dp))
                     }
                 }
@@ -172,29 +173,43 @@ internal fun CanvasConversation(
             val activeTurn = index == turns.lastIndex && plan.running
             val activeNode = activeTurn && turn.steps.lastOrNull()?.result?.isEmpty() == true
             val settled = if (activeNode) turn.steps.dropLast(1) else turn.steps
-            val blocks = (settled.size + PHASE_LIMIT - 1) / PHASE_LIMIT
-            for (block in 0 until blocks) {
+            val blocks = maxOf(if (activeTurn) 1 else 0, (settled.size + PHASE_LIMIT - 1) / PHASE_LIMIT)
+            if (!compact) for (block in 0 until blocks) {
                 val from = block * PHASE_LIMIT
                 val until = minOf(from + PHASE_LIMIT, settled.size)
                 item(key = "steps:$index:$block") {
-                    val steps = settled.subList(from, until)
                     val last = block == blocks - 1
-                    val expanded = !replay && activeTurn && last
-                    TimelineSection(steps, expanded, terminal, replay,
-                        whole = turns.size == 1 && blocks == 1,
-                        verified = plan.state == "VERIFIED_DONE")
+                    val live = activeTurn && last
+                    TimelineSection(settled.subList(from, until), expanded = !replay && (live || showAll),
+                        terminal, replay, current = if (live) plan else null)
                 }
             }
         }
+        if (!replay && terminal && plan.timeline.isNotEmpty()) item(key = "disclosure") {
+            val done = plan.state == "VERIFIED_DONE" && !plan.unresolved
+            Row(Modifier.fillMaxWidth().clip(Card).background(Mist)
+                .semantics { stateDescription = if (showAll) "已展开" else "已收起" }
+                .clickable(role = Role.Button) { showAll = !showAll }
+                .padding(horizontal = 14.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(if (done) MikaIcons.Check else MikaIcons.ListChecks, null, tint = Link,
+                    modifier = Modifier.size(18.dp))
+                val elapsed = plan.elapsedLabel(System.currentTimeMillis())?.let { " · 耗时 $it" }.orEmpty()
+                val label = if (done) "已完成 ${plan.timeline.size} 步" else "执行记录 · ${plan.timeline.size} 步"
+                Text(label + plan.timeline.webCaption() + elapsed, fontSize = 14.sp, color = Ink,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f))
+                Icon(MikaIcons.Chevron, if (showAll) "收起" else "展开", tint = Grey,
+                    modifier = Modifier.size(16.dp).graphicsLayer { rotationZ = if (showAll) 90f else 0f })
+            }
+        }
         item(key = "outcome") {
-            if (plan.running) {
-                ActiveThought(plan)
-            } else {
+            if (!plan.running) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (plan.state != "VERIFIED_DONE" || plan.unresolved) {
                         Text(if (plan.unresolved) "结果待核实" else planLabel(plan),
                             fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
-                            color = if (plan.held || plan.unresolved) Color(0xff975004) else Grey)
+                            color = if (plan.held || plan.unresolved) canvasColors.amber else Grey)
                     }
                     SelectionContainer {
                         Text(CloudDisplay.text(plan.message, "暂无可显示的结果。"), color = Ink, fontSize = 16.sp, lineHeight = 25.sp)
@@ -225,24 +240,34 @@ internal fun CanvasConversation(
 @Composable
 private fun TimelineSection(
     steps: List<PlanTimelineStep>, expanded: Boolean, terminal: Boolean, replay: Boolean,
-    whole: Boolean, verified: Boolean,
+    current: PlanStatus?,
 ) {
     var open by remember(terminal, expanded) { mutableStateOf(expanded) }
     val label = when {
-        whole && terminal && verified -> "已执行 ${steps.size} 步"
-        whole -> "执行记录 · ${steps.size} 步"
+        current != null -> CloudDisplay.text(current.stageLabel, "正在执行") + if (current.step > 0) " · 第 " + current.step + " 步" else ""
+        steps.isEmpty() -> "准备执行"
         else -> "第 ${steps.first().step}–${steps.last().step} 步"
     } + steps.webCaption()
+    val reduced = MikaTheme.reduceMotion
     Column(Modifier.then(if (open || replay) Modifier.fillMaxWidth() else Modifier)
-        .clip(Card).background(Mist)) {
+        .clip(Card).background(Mist)
+        .animateContentSize(if (reduced) snap() else spring(dampingRatio = .95f, stiffness = 660f))) {
         Row(Modifier.semantics { stateDescription = if (open) "已展开" else "已收起" }
             .clickable(role = Role.Button) { open = !open }.padding(horizontal = 14.dp, vertical = 13.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (open || replay) Icon(MikaIcons.ListChecks, null, tint = Link, modifier = Modifier.size(18.dp))
+            if (current != null) {
+                val pulse = ambientPhase(true)
+                Canvas(Modifier.size(19.dp)) {
+                    val p = pulse?.let { 1f - kotlin.math.abs(it.value * 2f - 1f) } ?: .5f
+                    drawCircle(Glow.copy(alpha = .2f * (1f - p)), radius = (6f + 3f * p).dp.toPx())
+                    drawCircle(Glow, radius = 4.dp.toPx())
+                }
+            } else if (open || replay) Icon(MikaIcons.ListChecks, null, tint = Link, modifier = Modifier.size(18.dp))
             Column(Modifier.weight(1f, fill = open || replay)) {
                 if (replay) Text(CloudDisplay.text(steps.first().stageLabel, "步骤记录"), color = Ink,
                     fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(label, color = Grey, fontSize = 13.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium)
+                Text(label, color = if (current != null) Ink else Grey, fontSize = if (current != null) 15.sp else 13.sp,
+                    lineHeight = 20.sp, fontWeight = if (current != null) FontWeight.SemiBold else FontWeight.Medium)
             }
             Icon(MikaIcons.Chevron, null, tint = Grey, modifier = Modifier.size(16.dp).graphicsLayer {
                 rotationZ = if (open) 90f else 0f
@@ -250,7 +275,8 @@ private fun TimelineSection(
         }
         if (open) {
             Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 4.dp)) {
-                steps.forEachIndexed { index, step -> TimelineNode(step, last = index == steps.lastIndex) }
+                steps.forEachIndexed { index, step -> TimelineNode(step, last = index == steps.lastIndex && current == null) }
+                if (current != null) ActiveThought(current)
             }
         }
     }
@@ -260,14 +286,15 @@ private fun TimelineSection(
 private fun TimelineNode(step: PlanTimelineStep, last: Boolean) {
     val web = step.webLabel()
     val success = step.result == "已执行" || step.result == "手机已复核"
+    val divider = canvasColors.divider
     Row(Modifier.fillMaxWidth().drawBehind {
         if (!last) {
             val x = 10.dp.toPx()
-            drawLine(Color(0xffcdd7e9), Offset(x, 22.dp.toPx()), Offset(x, size.height), 1.dp.toPx())
+            drawLine(divider, Offset(x, 22.dp.toPx()), Offset(x, size.height), 1.dp.toPx())
         }
     }, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(20.dp).background(if (web != null || success) Color(0xffdfeaff)
-            else Color(0xffe4e8f0), CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(20.dp).background(if (web != null || success) canvasColors.icon
+            else canvasColors.bubble, CircleShape), contentAlignment = Alignment.Center) {
             when {
                 web != null -> Icon(MikaIcons.Globe, "联网查证", tint = Link, modifier = Modifier.size(16.dp))
                 success -> Icon(MikaIcons.Check, "已执行", tint = Link, modifier = Modifier.size(14.dp))
@@ -279,8 +306,9 @@ private fun TimelineNode(step: PlanTimelineStep, last: Boolean) {
             Text(summary, color = Ink, fontSize = 15.sp, lineHeight = 22.sp)
             val details = listOfNotNull("第 ${step.step} 步", web, step.action, step.result)
                 .map { CloudDisplay.text(it, "") }.filter { it.isNotBlank() && it != summary }.distinct()
-            Text(details.joinToString(" · "), color = Grey, fontSize = 12.sp, lineHeight = 18.sp,
-                modifier = Modifier.padding(top = 3.dp))
+            if (web != null || !success && step.result.isNotBlank())
+                Text(details.joinToString(" · "), color = Grey, fontSize = 12.sp, lineHeight = 18.sp,
+                    modifier = Modifier.padding(top = 3.dp))
         }
     }
 }
@@ -288,15 +316,13 @@ private fun TimelineNode(step: PlanTimelineStep, last: Boolean) {
 /** Only public, filtered status summaries from the plan projection are visible on this surface. */
 @Composable
 private fun ActiveThought(plan: PlanStatus) {
-    val motion = !MikaTheme.reduceMotion
-    val phase = if (motion) {
-        val animation = rememberInfiniteTransition(label = "pulse")
-        animation.animateFloat(0f, 1f, infiniteRepeatable(tween(1850, easing = LinearEasing)), label = "sweep")
-    } else remember { mutableFloatStateOf(.5f) }
+    val animation = ambientPhase(true)
+    val phase = animation ?: remember { mutableFloatStateOf(.5f) }
+    val motion = animation != null
     val text = CloudDisplay.text(plan.thoughtSummary.ifBlank { plan.message }, "正在核对进度")
     val web = plan.timeline.lastOrNull()?.webLabel()
-    Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xfff6f9ff), Mist)), Card)
-        .border(1.dp, Color(0xffd9e5ff), Card).padding(14.dp),
+    val track = canvasColors.stroke
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Canvas(Modifier.size(23.dp)) {
@@ -320,14 +346,13 @@ private fun ActiveThought(plan: PlanStatus) {
         Canvas(Modifier.fillMaxWidth().height(2.dp).clip(CircleShape)) {
             val x = (phase.value * 1.8f - .4f) * size.width
             val half = maxOf(1f, .4f * size.width)
-            drawRect(Color(0xffdfe8fa))
+            drawRect(track)
             drawRect(Brush.horizontalGradient(listOf(Color.Transparent, Glow, Color(0xff66cfff), Color.Transparent),
                 x - half, x + half))
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (web != null) Icon(MikaIcons.Globe, null, tint = Link, modifier = Modifier.size(15.dp))
-            val marker = if (plan.step > 0) "第 ${plan.step} 步 · " else ""
-            Text(marker + (web ?: planLabel(plan)), color = Grey, fontSize = 13.sp, lineHeight = 18.sp)
+        if (web != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+             Icon(MikaIcons.Globe, null, tint = Link, modifier = Modifier.size(15.dp))
+            Text(web, color = Grey, fontSize = 13.sp, lineHeight = 18.sp)
         }
     }
 }

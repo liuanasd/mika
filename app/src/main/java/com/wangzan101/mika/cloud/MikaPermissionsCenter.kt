@@ -34,12 +34,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-private val Background = Color(0xfffafbfc)
-private val Ink = Color(0xff171c25)
-private val Muted = Color(0xff566273)
-private val Line = Color(0xffe7eaf0)
-private val Blue = Color(0xff245fdd)
-private val Green = Color(0xff186642)
+private val Background @Composable get() = canvasColors.panel
+private val Ink @Composable get() = canvasColors.ink
+private val Muted @Composable get() = canvasColors.muted
+private val Line @Composable get() = canvasColors.divider
+private val Blue @Composable get() = canvasColors.link
+private val Green @Composable get() = canvasColors.green
 private val Shape = RoundedCornerShape(18.dp)
 private const val PREFS = "mika_presentation_checks"
 
@@ -289,13 +289,13 @@ internal fun MikaPermissionsCenter(
         )
         if (guide) Button(onClick = onBack, modifier = Modifier.fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 14.dp).heightIn(min = 52.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Blue)) { Text("进入 Mika") }
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xff245fdd), contentColor = Color.White)) { Text("进入 Mika") }
     }
 }
 
 @Composable
 private fun SettingsGroup(content: @Composable ColumnScope.() -> Unit) =
-    Column(Modifier.fillMaxWidth().clip(Shape).background(Color.White), content = content)
+    Column(Modifier.fillMaxWidth().clip(Shape).background(canvasColors.surface), content = content)
 
 @Composable
 private fun GroupLabel(text: String) = Text(text, color = Muted, fontSize = 13.sp, modifier = Modifier.padding(start = 5.dp, top = 6.dp))

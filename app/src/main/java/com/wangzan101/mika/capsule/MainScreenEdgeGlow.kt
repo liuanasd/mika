@@ -1,302 +1,399 @@
 package com.wangzan101.mika.capsule
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
+import android.view.RoundedCorner
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.lifecycle.LifecycleEventObserver
-import com.wangzan101.mika.ui.components.FramePacing
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ShaderBrush
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
-import androidx.lifecycle.ViewModelStore
-import androidx.lifecycle.ViewModelStoreOwner
-import androidx.lifecycle.setViewTreeLifecycleOwner
-import androidx.lifecycle.setViewTreeViewModelStoreOwner
-import androidx.savedstate.SavedStateRegistry
-import androidx.savedstate.SavedStateRegistryController
-import androidx.savedstate.SavedStateRegistryOwner
-import androidx.savedstate.setViewTreeSavedStateRegistryOwner
-import com.wangzan101.mika.ui.theme.MikaTheme
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
+import android.view.WindowManager.LayoutParams
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
+import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cloud.PlanStatus
+import com.wangzan101.mika.cloud.SecondarySession
+import com.wangzan101.mika.ui.components.MotionBudget
+import com.wangzan101.mika.ui.components.RefreshPolicy
+import com.wangzan101.mika.ui.theme.animationsOff
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
-internal enum class EdgeGlowStyle { Aurora, Amber }
+private enum class Rim { Running, Guard, Done }
 
 /**
- * 主屏幕直控模式边缘呼吸流光窗：
- * - 设置 [WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE] 与 [WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE]，完全不拦截任何触摸与点击事件；
- * - Android 13+（API 33+）使用纯 GPU **AGSL `RuntimeShader`** 渲染四边流动极光呼吸光晕（接管等待态切换为柔和琥珀色）；
- * - API 29–32 自动优雅降级为 Compose 渐变描边呼吸动画。
+ * The single attached, draw-only accessibility window is the authority for
+ * exclusion. A label or package name alone (including ours) is never enough.
+ * No input listeners, touch areas, text, images or per-event window updates.
  */
-internal class MainScreenEdgeGlowWindow(private val context: Context) {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val wm = context.getSystemService(WindowManager::class.java)
-    private var rootView: View? = null
-    private var owner: EdgeGlowOwner? = null
-    private var shown = false
-    private val styleState = mutableStateOf(EdgeGlowStyle.Aurora)
+internal object ControlBorder {
+    const val TITLE = "Mika.control.rim.v36"
+    private const val REQUIRED = LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCHABLE or
+        LayoutParams.FLAG_SECURE or LayoutParams.FLAG_LAYOUT_IN_SCREEN
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var view: RimView? = null
+    @Volatile var generation = 0L
+        private set
+    private var owner: String? = null
+    private var retired: String? = null
+    private var completed: String? = null
+    private var captureHidden = false
+    val visible get() = view?.let { it.isAttachedToWindow && it.visibility == View.VISIBLE } == true
 
-    private fun onMain(action: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) runCatching(action)
-        else mainHandler.post { runCatching(action) }
+    fun matchesWindow(id: Int): Boolean {
+        val current = view ?: return false
+        val lp = current.layoutParams as? LayoutParams ?: return false
+        return id >= 0 && id != Int.MAX_VALUE && current.verifiedId == id && current.isAttachedToWindow &&
+            current.context === ScreenAccessibility.instance.value &&
+            current.display?.displayId == Display.DEFAULT_DISPLAY &&
+            lp.type == LayoutParams.TYPE_ACCESSIBILITY_OVERLAY && lp.title == TITLE &&
+            (lp.flags and REQUIRED) == REQUIRED && !current.isFocusable && !current.isClickable &&
+            current === view
     }
 
-    fun setStyle(style: EdgeGlowStyle) = onMain {
-        styleState.value = style
+    fun setCaptureHidden(hidden: Boolean) {
+        check(Looper.myLooper() === Looper.getMainLooper())
+        captureHidden = hidden
+        view?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
     }
 
-    fun setTemporaryHidden(hidden: Boolean) = onMain {
-        rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+    /** Legacy full-display capture cannot safely sample through FLAG_SECURE.
+     * Retire for the remainder of this run, never re-attach between frames. */
+    fun retireForLegacyCapture(): Boolean {
+        if (Build.VERSION.SDK_INT >= 34) return false
+        check(Looper.myLooper() === Looper.getMainLooper())
+        retired = owner
+        val previous = view ?: return false
+        hide()
+        return !previous.isAttachedToWindow
     }
 
-    fun setVisible(visible: Boolean) = onMain {
-        if (visible == shown) return@onMain
-        if (visible) show() else hide()
-    }
-
-    private fun show() {
-        val manager = wm ?: return
-        val holder = EdgeGlowOwner()
-        val view = ComposeView(context).apply {
-            setViewTreeLifecycleOwner(holder)
-            setViewTreeViewModelStoreOwner(holder)
-            setViewTreeSavedStateRegistryOwner(holder)
-            setContent {
-                MikaTheme {
-                    EdgeGlowCanvas(style = styleState.value)
-                }
+    fun observe(app: MikaApp, scope: CoroutineScope, available: Flow<ScreenAccessibility?>) {
+        val plans = app.cloud.plans
+        scope.launch {
+            combine(available, plans.progress, plans.selection, MotionBudget.limited, SecondarySession.active) {
+                    service, status, selection, limited, secondary ->
+                val current = status?.takeIf { selection.mode.permitsDevice && !secondary &&
+                    it.scope == app.cloud.consentScope && !app.phone.smsLogin.privateLoginActive && !app.appAccess.sensitiveUi }
+                Triple(service, current, limited)
+            }.collect { (service, status, limited) ->
+                runCatching { render(service, status, limited) }.onFailure { hide() }
             }
         }
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
+    }
+
+    private fun render(service: ScreenAccessibility?, status: PlanStatus?, limited: Boolean) {
+        val style = when {
+            status == null -> null
+            status.running -> Rim.Running
+            status.state == "PAUSED_FOR_HUMAN" && status.resumeAllowed -> Rim.Guard
+            status.state == "VERIFIED_DONE" && !status.unresolved && status.taskId == owner -> Rim.Done
+            else -> null
         }
+        if (service == null || status == null || style == null || retired == status.taskId) {
+            hide()
+            return
+        }
+        if (completed == status.taskId) return
+        if (view?.context !== service || owner != status.taskId) {
+            hide()
+            owner = status.taskId
+            attach(service)
+        }
+        val root = view ?: return
+        root.update(style, limited || animationsOff(service))
+        if (style == Rim.Done) {
+            completed = status.taskId
+            main.postDelayed({ if (view === root) hide() }, RefreshPolicy.DONE_MS)
+        }
+    }
+
+    /** Older local execution does not publish V2 receipts. Reuse the same
+     * non-touchable view instead of drawing a second application overlay. */
+    fun legacy(show: Boolean, takeover: Boolean) {
+        val service = ScreenAccessibility.instance.value
+        if (!show || service == null) {
+            hide()
+            if (retired == "legacy") retired = null
+            return
+        }
+        if (retired == "legacy") return
         runCatching {
-            holder.moveTo(Lifecycle.State.RESUMED)
-            manager.addView(view, params)
-            rootView = view
-            owner = holder
-            shown = true
-        }.onFailure {
-            holder.moveTo(Lifecycle.State.DESTROYED)
+            if (view?.context !== service) {
+                hide()
+                owner = "legacy"
+                attach(service)
+            }
+            view?.update(if (takeover) Rim.Guard else Rim.Running, MotionBudget.limited.value || animationsOff(service))
+        }.onFailure { hide() }
+    }
+
+    private fun attach(service: ScreenAccessibility) {
+        val manager = service.getSystemService(WindowManager::class.java) ?: return
+        val root = RimView(service)
+        val params = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
+            LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, REQUIRED or LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT).apply {
+            title = TITLE
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 30) {
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        if (captureHidden) root.visibility = View.INVISIBLE
+        view = root
+        generation++
+        manager.addView(root, params)
+        // View.getAccessibilityWindowId isn't a public SDK API. Take only the
+        // ID from this exact app-created View's own local node after attach.
+        root.post {
+            if (view !== root) return@post
+            root.verifyIdentity()
+            if (!matchesWindow(root.verifiedId)) {
+                retired = owner
+                hide()
+            }
         }
     }
 
-    internal fun checkPreviousWindowDetached(): () -> Boolean {
-        val old = rootView
+    fun hide() {
+        val previous = view ?: return
+        view = null
+        generation++
+        previous.stop()
+        runCatching { previous.context.getSystemService(WindowManager::class.java)?.removeViewImmediate(previous) }
+    }
+
+    internal fun detachedCheck(): () -> Boolean {
+        val old = view
         return { old?.isAttachedToWindow != true }
     }
 
-    fun hide() = onMain {
-        val view = rootView ?: return@onMain
-        rootView = null
-        shown = false
-        owner?.moveTo(Lifecycle.State.DESTROYED)
-        owner = null
-        runCatching { wm?.removeViewImmediate(view) }
+    /** Never record or persist these local visual coordinates. */
+    fun ripple(x: Int, y: Int) {
+        val root = view ?: return
+        main.post { if (view === root && visible) root.pulse(x, y) }
     }
 
-    private class EdgeGlowOwner : LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
-        private val registry = LifecycleRegistry(this)
-        private val store = ViewModelStore()
-        private val saved = SavedStateRegistryController.create(this).apply { performRestore(null) }
-        override val lifecycle: Lifecycle get() = registry
-        override val viewModelStore: ViewModelStore get() = store
-        override val savedStateRegistry: SavedStateRegistry get() = saved.savedStateRegistry
-        fun moveTo(state: Lifecycle.State) {
-            registry.currentState = state
+    fun ripple(node: AccessibilityNodeInfo) {
+        runCatching {
+            val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
+            if (!bounds.isEmpty) ripple(bounds.centerX(), bounds.centerY())
         }
     }
 }
 
-@Composable
-internal fun EdgeGlowCanvas(
-    modifier: Modifier = Modifier,
-    style: EdgeGlowStyle = EdgeGlowStyle.Aurora,
-) {
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var lifecycleStarted by remember(lifecycleOwner) {
-        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+private class RimView(context: Context) : View(context) {
+    @Volatile var verifiedId = -1
+        private set
+    private val density = resources.displayMetrics.density
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * density
     }
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, _ ->
-            lifecycleStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * density
+    }
+    private val path = Path()
+    private val radii = FloatArray(8)
+    private var shader: Shader? = null
+    private val rotate = Matrix()
+    private val scheduler = Choreographer.getInstance()
+    private var scheduled = false
+    private val draw = Choreographer.FrameCallback {
+        scheduled = false
+        if (isAttachedToWindow && isShown) invalidate()
+    }
+    private var style = Rim.Running
+    private var limited = false
+    private var transition = 0L
+    private var rippleStart = 0L
+    private var touchX = 0
+    private var touchY = 0
+
+    init {
+        isFocusable = false
+        isClickable = false
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 
-    val phaseState = remember { mutableFloatStateOf(0f) }
-    val twoPi = (2.0 * PI).toFloat()
-    LaunchedEffect(lifecycleStarted) {
-        if (!lifecycleStarted) return@LaunchedEffect
-        var lastRenderNanos = 0L
-        while (true) {
-            withFrameNanos { nowNanos ->
-                if (!FramePacing.shouldStepFrame(nowNanos, lastRenderNanos)) return@withFrameNanos
-                val dt = if (lastRenderNanos == 0L) 0.033f else ((nowNanos - lastRenderNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
-                lastRenderNanos = nowNanos
-                phaseState.floatValue = (phaseState.floatValue + dt * (twoPi / 3.6f)) % twoPi
+    @Suppress("DEPRECATION")
+    fun verifyIdentity() {
+        verifiedId = runCatching {
+            val info = createAccessibilityNodeInfo()
+            try { info.windowId } finally { if (Build.VERSION.SDK_INT < 33) info.recycle() }
+        }.getOrDefault(-1)
+    }
+
+    fun update(next: Rim, saver: Boolean) {
+        if (next == style && limited == saver) return
+        if (style != next) {
+            transition = SystemClock.uptimeMillis()
+            if (!saver && next != Rim.Running) {
+                val feedback = when {
+                    Build.VERSION.SDK_INT < 30 -> android.view.HapticFeedbackConstants.CLOCK_TICK
+                    next == Rim.Done -> android.view.HapticFeedbackConstants.CONFIRM
+                    else -> android.view.HapticFeedbackConstants.REJECT
+                }
+                post { if (isAttachedToWindow && style == next) performHapticFeedback(feedback) }
             }
         }
+        style = next
+        limited = saver
+        if (limited || style != Rim.Running) stop()
+        invalidate()
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        AgslEdgeGlowCanvas({ phaseState.floatValue }, style, modifier)
-    } else {
-        FallbackEdgeGlowCanvas({ phaseState.floatValue }, style, modifier)
+
+    fun pulse(x: Int, y: Int) {
+        if (limited || style != Rim.Running || x !in 0 until width || y !in 0 until height) return
+        touchX = x
+        touchY = y
+        rippleStart = SystemClock.uptimeMillis()
+        cancelFrame()
+        postInvalidateOnAnimation()
+    }
+
+    private fun cancelFrame() {
+        scheduler.removeFrameCallback(draw)
+        scheduled = false
+    }
+
+    fun stop() {
+        cancelFrame()
+        rippleStart = 0
+        touchX = 0
+        touchY = 0
+    }
+
+    override fun onDetachedFromWindow() {
+        verifiedId = -1
+        stop()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        stop()
+        shader = if (Build.VERSION.SDK_INT >= 33) runCatching { iceShader(w, h) }.getOrNull() else null
+        if (shader == null) shader = SweepGradient(w / 2f, h / 2f,
+            intArrayOf(0xff77bfff.toInt(), 0xffb4f3ff.toInt(), 0xff75cffa.toInt(),
+                0xffe3fdff.toInt(), 0xff77bfff.toInt()), null)
+        outline(rootWindowInsets)
+    }
+
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        outline(insets)
+        return super.onApplyWindowInsets(insets)
+    }
+
+    private fun outline(insets: WindowInsets?) {
+        val half = line.strokeWidth * .5f
+        if (width <= half * 2f || height <= half * 2f) return
+        // RoundedCorner order TL, TR, BR, BL. Respect asymmetric radii and a
+        // square or unavailable corner; don't invent an OEM pixel offset.
+        for (i in 0..3) {
+            val value = if (Build.VERSION.SDK_INT >= 31)
+                insets?.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT + i)?.radius?.toFloat() ?: 0f else 0f
+            radii[2 * i] = (value - half).coerceAtLeast(0f)
+            radii[2 * i + 1] = radii[2 * i]
+        }
+        path.reset()
+        path.addRoundRect(RectF(half, half, width - half, height - half), radii, Path.Direction.CW)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (!canvas.isHardwareAccelerated || path.isEmpty) return
+        val now = SystemClock.uptimeMillis()
+        val phase = if (limited) 0f else RefreshPolicy.phase(now)
+        val elapsed = (now - transition).coerceAtLeast(0L)
+        val ripple = !limited && rippleStart > 0 && now - rippleStart < RefreshPolicy.RIPPLE_MS
+        val changing = !limited && when (style) {
+            Rim.Done -> elapsed < RefreshPolicy.DONE_MS
+            Rim.Guard -> elapsed < 200L
+            Rim.Running -> ripple
+        }
+        line.shader = null
+        when (style) {
+            Rim.Guard -> {
+                line.color = Color.rgb(255, 182, 66)
+                line.alpha = if (changing) 105 + (elapsed * 85 / 200).toInt() else 190
+            }
+            Rim.Done -> {
+                line.color = Color.rgb(80, 210, 148)
+                line.alpha = if (limited) 130 else (150 * (1 - elapsed / RefreshPolicy.DONE_MS.toFloat()))
+                    .toInt().coerceIn(0, 150)
+            }
+            Rim.Running -> {
+                val effect = shader
+                if (Build.VERSION.SDK_INT >= 33 && effect is RuntimeShader) {
+                    effect.setFloatUniform("phase", phase)
+                } else {
+                    rotate.setRotate(phase * 360f, width / 2f, height / 2f)
+                    effect?.setLocalMatrix(rotate)
+                }
+                line.shader = effect
+                line.alpha = if (limited) 116 else 164
+            }
+        }
+        canvas.drawPath(path, line)
+        if (ripple) {
+            val p = (now - rippleStart) / RefreshPolicy.RIPPLE_MS.toFloat()
+            ring.color = Color.rgb(86, 178, 250)
+            ring.alpha = (160 * (1 - p)).toInt().coerceIn(0, 160)
+            canvas.drawCircle(touchX.toFloat(), touchY.toFloat(), (9 + 25 * p) * density, ring)
+        } else if (rippleStart != 0L) {
+            rippleStart = 0
+            touchX = 0
+            touchY = 0
+        }
+        if (Build.VERSION.SDK_INT >= 35) runCatching {
+            val vote = when {
+                changing -> REQUESTED_FRAME_RATE_CATEGORY_HIGH
+                limited || style != Rim.Running -> REQUESTED_FRAME_RATE_CATEGORY_LOW
+                else -> 24f
+            }
+            if (requestedFrameRate != vote) requestedFrameRate = vote
+        }
+        if (!scheduled && !limited && (changing || style == Rim.Running)) {
+            scheduled = true
+            if (changing) scheduler.postFrameCallback(draw)
+            else scheduler.postFrameCallbackDelayed(draw, RefreshPolicy.AMBIENT_MS - 6L)
+        }
     }
 }
 
-@androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
-@Composable
-private fun AgslEdgeGlowCanvas(phaseProvider: () -> Float, style: EdgeGlowStyle, modifier: Modifier) {
-    val shader = rememberRuntimeGlowShader()
-    Canvas(modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
-        if (w <= 0f || h <= 0f) return@Canvas
-        val isAmber = style == EdgeGlowStyle.Amber
-        shader.setFloatUniform("uResolution", w, h)
-        shader.setFloatUniform("uTime", phaseProvider())
-        shader.setFloatUniform("uAmber", if (isAmber) 1f else 0f)
-        val strokePx = (if (isAmber) 5.dp else 6.dp).toPx()
-        val glowPx = (if (isAmber) 16.dp else 18.dp).toPx()
-        val brush = ShaderBrush(shader)
-        // 外层柔和呼吸光晕
-        drawRoundRect(
-            brush = brush,
-            topLeft = Offset(glowPx / 2f, glowPx / 2f),
-            size = Size(w - glowPx, h - glowPx),
-            cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
-            alpha = if (isAmber) 0.26f else 0.34f,
-            style = Stroke(width = glowPx),
-        )
-        // 内层高饱和流光细边框
-        drawRoundRect(
-            brush = brush,
-            topLeft = Offset(strokePx / 2f, strokePx / 2f),
-            size = Size(w - strokePx, h - strokePx),
-            cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
-            alpha = if (isAmber) 0.72f else 0.88f,
-            style = Stroke(width = strokePx),
-        )
+@RequiresApi(33)
+private fun iceShader(width: Int, height: Int): Shader = RuntimeShader("""
+    uniform float2 extent;
+    uniform float phase;
+    half4 main(float2 p) {
+        float2 v = p / max(extent, float2(1.0)) - 0.5;
+        float angle = atan(v.y, v.x) - phase * 6.2831853;
+        half bloom = half(pow(max(0.0, 0.5 + 0.5 * cos(angle)), 9.0));
+        half3 ink = mix(half3(0.38, 0.74, 0.99), half3(0.82, 0.99, 1.0), bloom);
+        return half4(ink, 1.0);
     }
+""").apply {
+    setFloatUniform("extent", width.toFloat(), height.toFloat())
+    setFloatUniform("phase", 0f)
 }
-
-@Composable
-private fun FallbackEdgeGlowCanvas(phaseProvider: () -> Float, style: EdgeGlowStyle, modifier: Modifier) {
-    Canvas(modifier.fillMaxSize()) {
-        val phase = phaseProvider()
-        val isAmber = style == EdgeGlowStyle.Amber
-        val breath = (if (isAmber) 0.38f else 0.45f) + 0.32f * sin(phase)
-        val xShift = 0.5f + 0.5f * cos(phase)
-        val brush = Brush.linearGradient(
-            colors = if (isAmber) {
-                listOf(
-                    Color(0xFFF59E0B),
-                    Color(0xFFFBBF24),
-                    Color(0xFFFB923C),
-                    Color(0xFFF59E0B),
-                )
-            } else {
-                listOf(
-                    Color(0xFF00D4FF),
-                    Color(0xFF4C7BFF),
-                    Color(0xFF9C5BFF),
-                    Color(0xFF10D8A6),
-                )
-            },
-            start = Offset(xShift * 400f, 0f),
-            end = Offset(1080f - xShift * 400f, 2200f),
-        )
-        val strokePx = 4.dp.toPx()
-        drawRoundRect(
-            brush = brush,
-            topLeft = Offset(strokePx / 2f, strokePx / 2f),
-            size = Size((size.width - strokePx).coerceAtLeast(1f), (size.height - strokePx).coerceAtLeast(1f)),
-            cornerRadius = CornerRadius(22.dp.toPx(), 22.dp.toPx()),
-            alpha = breath.coerceIn(0.25f, 0.85f),
-            style = Stroke(width = strokePx),
-        )
-    }
-}
-
-@androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
-@Composable
-private fun rememberRuntimeGlowShader(): RuntimeShader = androidx.compose.runtime.remember {
-    RuntimeShader(AGSL_EDGE_GLOW)
-}
-
-private const val AGSL_EDGE_GLOW = """
-    uniform float2 uResolution;
-    uniform float uTime;
-    uniform float uAmber;
-
-    half4 main(float2 fragCoord) {
-        float2 uv = fragCoord / max(uResolution, float2(1.0, 1.0));
-        float angle = atan(uv.y - 0.5, uv.x - 0.5);
-        float wave = 0.5 + 0.5 * sin(angle * 2.0 + uTime);
-        float pulse = 0.72 + 0.28 * sin(uTime * 1.5);
-        half3 cyan = half3(0.06, 0.84, 0.96);
-        half3 blue = half3(0.32, 0.48, 1.0);
-        half3 emerald = half3(0.10, 0.88, 0.65);
-        half3 c1 = mix(cyan, blue, half(wave));
-        half3 aurora = mix(c1, emerald, half(0.5 + 0.5 * cos(angle * 3.0 - uTime)));
-
-        half3 amber1 = half3(0.96, 0.62, 0.04);
-        half3 amber2 = half3(0.99, 0.78, 0.22);
-        half3 amber3 = half3(0.98, 0.54, 0.16);
-        half3 a1 = mix(amber1, amber2, half(wave));
-        half3 amber = mix(a1, amber3, half(0.5 + 0.5 * cos(angle * 2.0 - uTime)));
-
-        half3 col = mix(aurora, amber, half(clamp(uAmber, 0.0, 1.0)));
-        return half4(col * half(pulse), 1.0);
-    }
-"""

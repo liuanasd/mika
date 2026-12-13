@@ -1,6 +1,5 @@
 package com.wangzan101.mika.capsule
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -31,10 +30,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wangzan101.mika.cloud.CloudDisplay
+import com.wangzan101.mika.cloud.InputModePill
 import com.wangzan101.mika.cloud.PlanPrivacy
 import com.wangzan101.mika.cloud.PlanStatus
 import com.wangzan101.mika.ui.theme.MikaIcons
-import com.wangzan101.mika.ui.theme.MikaMotion
 import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -60,12 +59,14 @@ internal fun TaskIsland(
         plan.running && it.step == plan.step && it.action.isEmpty() && it.thoughtSummary == plan.thoughtSummary
     }?.webSearchStatus
     val web = lookup == "searching" || lookup == "fetching"
+    val research = plan.running && plan.stageLabel == "深度探索"
     val title = when {
         editor -> "中途转向"
         stopping -> "正在停止"
         plan.paused -> "已暂停"
         plan.held && !plan.resumeAllowed -> "已遵守禁令"
         plan.held -> "需要接管"
+        research -> "深度探索"
         web -> if (lookup == "fetching") "查阅资料" else "联网查证"
         plan.running -> CloudDisplay.text(plan.stageLabel, "正在执行")
         success -> "已完成"
@@ -86,7 +87,7 @@ internal fun TaskIsland(
     val fromModel = message.isNotBlank() && plan.modelSummaryStep == plan.step && plan.step > 0
     // Keep the ordinary capsule one row high. A genuine summary or live lookup gets one
     // additional line outside the camera band, not a duplicate progress template.
-    val liveLine = !controls && !editing && (fromModel || web)
+    val liveLine = !geometry.fullscreenCompact && !controls && !editing && (fromModel || web || research)
     val panel = editor || controls || plan.held && !folded || !active && !stopping
     val targetWidth = when {
         panel || tools.listening -> 386f
@@ -112,9 +113,8 @@ internal fun TaskIsland(
     Column(
         Modifier.heightIn(max = geometry.maxHeight.dp)
             .graphicsLayer { alpha = opacity }
-            .islandGlass(tone, compact = !panel && !liveLine)
-            .animateContentSize(tween(if (reduced) 0 else 190, easing = MikaMotion.Decelerate),
-                alignment = Alignment.TopCenter)
+            .islandGlass(tone, compact = !panel && !liveLine, phase = motion)
+            .islandSpring(panel || liveLine || tools.listening)
             .width(width.dp)
             .testTag("mika-island"),
     ) {
@@ -132,6 +132,8 @@ internal fun TaskIsland(
                         .padding(start = 13.dp, end = 13.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
+                    if (controls || editor || plan.paused && plan.canResume)
+                        InputModePill(tools.plans, dark = true, modifier = Modifier.align(Alignment.CenterHorizontally))
                     when {
                         editor -> {
                             Text("保留当前已收集事实（v" + plan.goalRevision + "）",
@@ -208,7 +210,8 @@ private fun IslandHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-            if (icon == null) IslandPulse(tone, motion)
+            if (plan.running && plan.stageLabel == "深度探索") IslandPulse(tone, motion, paired = true)
+            else if (icon == null) IslandPulse(tone, motion)
             else Icon(icon, null, Modifier.size(19.dp), tint = tone)
             Spacer(Modifier.width(5.dp))
             Text(title, color = IslandInk.white, fontSize = if (compact) 13.sp else 15.sp,

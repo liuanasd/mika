@@ -37,6 +37,22 @@ internal class V2PlanController(private val app: MikaApp) {
     private val journal = PlanJournal(app)
     private val mutable = MutableStateFlow<PlanStatus?>(null)
     val progress = mutable.asStateFlow()
+    private val modePrefs = app.getSharedPreferences("mika_input", Context.MODE_PRIVATE)
+    private val mode = MutableStateFlow(InputSelection(
+        InputMode.entries.firstOrNull { it.name == modePrefs.getString("mode", null) } ?: InputMode.Auto
+    ))
+    val selection = mode.asStateFlow()
+    private val modeLock = Any()
+
+    /** Local, explicit user selection, never a model or receipt field. A switch
+     * to Talk synchronously fences further handoffs, including a paused task. */
+    fun selectMode(value: InputMode) = synchronized(modeLock) {
+        if (mode.value.mode == value) return@synchronized
+        mode.value = InputSelection(value)
+        next.clear()
+        if (!value.permitsDevice) active.get()?.let { stop(it.id) }
+        modePrefs.edit().putString("mode", value.name).apply()
+    }
     private val archive = V2PlanHistory(app)
     val history = archive.entries
     fun restoreHistory(scope: String) = archive.bind(scope) { scope == app.cloud.consentScope }
@@ -68,7 +84,7 @@ internal class V2PlanController(private val app: MikaApp) {
     fun queueNext(id: String, text: String): Boolean {
         val goal = text.trim()
         val run = active.get()?.takeIf { it.id == id } ?: return false
-        if (!CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
+        if (!mode.value.mode.permitsDevice || !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
         synchronized(run) {
             val current = mutable.value?.takeIf { it.taskId == id } ?: return false
             if ((!current.running && current.state != "PAUSED") || current.unresolved || !current.resumeAllowed ||
@@ -113,9 +129,12 @@ internal class V2PlanController(private val app: MikaApp) {
     /** One device lease, one task and one engine across all revisions. The user's
      * steering gesture fences the old call before the editor receives input. */
     suspend fun start(goal: String, scope: String, source: ScreenAccessibility, api: CloudApi,
-                      ticket: String, bindingCurrent: () -> Boolean): String? {
+                      ticket: String, selected: InputSelection, bindingCurrent: () -> Boolean): String? {
         val run = Session(scope, goal)
-        if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
+        synchronized(modeLock) {
+            if (!selected.canStart(mode.value)) return "TASK_CHANGED"
+            if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
+        }
         next.clear()
         app.appScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             var lease: AutoCloseable? = null
@@ -160,7 +179,7 @@ internal class V2PlanController(private val app: MikaApp) {
 
     private suspend fun executeOne(run: Session, source: ScreenAccessibility, api: CloudApi,
                                    bindingCurrent: () -> Boolean): Boolean = supervisorScope {
-        fun bound() = active.get() === run && !run.stopped.get() && !run.retired && bindingCurrent()
+        fun bound() = mode.value.mode.permitsDevice && active.get() === run && !run.stopped.get() && !run.retired && bindingCurrent()
         fun valid() = !run.paused && bound()
         val work = async(start = CoroutineStart.LAZY) {
             planRequire(valid(), "TASK_CHANGED", "设备或任务已变化。")
@@ -302,7 +321,7 @@ internal class V2PlanController(private val app: MikaApp) {
         val run = active.get()?.takeIf { it.id == id } ?: return false
         synchronized(run) {
             val state = mutable.value?.takeIf { it.taskId == id } ?: return false
-            if (run.stopped.get() || run.retired || run.nextNote != null || active.get() !== run ||
+            if (!mode.value.mode.permitsDevice || run.stopped.get() || run.retired || run.nextNote != null || active.get() !== run ||
                 run.scope != app.cloud.consentScope || state.unresolved) return false
             if (!state.held && (!state.running || addition == null)) return false
             if (!state.resumeAllowed) return false

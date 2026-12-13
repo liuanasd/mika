@@ -41,7 +41,7 @@ internal class IslandTools(
     private val owner = app.cloud.consentScope
     private val identity = app.cloud.screenIdentity()
     private val connection = service.cloudConnection
-    private val plans get() = app.cloud.plans
+    val plans get() = app.cloud.plans
     val ready get() = plans.nextTaskReady
     var voiceEnabled by mutableStateOf(IslandPreferences.voiceEnabled(app))
         private set
@@ -144,7 +144,9 @@ internal class IslandTools(
             return
         }
         if (active && !typing) return
+        if (!plans.selection.value.mode.permitsDevice) { notice = "仅对话模式不读取屏幕。"; return }
         if (!prepare()) { notice = "请先回 Mika 确认连接。"; return }
+        ControlBorder.retireForLegacyCapture()
         val id = applicationWindow()
         focus(false)
         typing = false
@@ -158,7 +160,7 @@ internal class IslandTools(
             if (epoch == questionEpoch) collapse()
         }
         if (region) {
-            val area = service.overlays().area()
+            val area = service.overlays().islandArea().safe
             selectionBounds = Rect(area.insetLeft, area.insetTop, area.width - area.insetRight, area.height - area.insetBottom)
             selecting = true
             picker(true)
@@ -298,12 +300,13 @@ internal class IslandTools(
         if (!prepare()) { notice = "请先回 Mika 确认连接。"; return }
         val id = applicationWindow() ?: run { notice = "当前页面无法安全听写。"; return }
         if (asking && id != sourceWindow) { fail("WINDOW_CHANGED"); return }
+        val selection = plans.selection.value
         val epoch = ++voiceEpoch
         notice = ""
         dictating = insert != null
         listening = true
         focus(false)
-        fun eligible() = voiceEpoch == epoch && listening && voiceEnabled && sameWindow(id) &&
+        fun eligible() = voiceEpoch == epoch && listening && voiceEnabled && selection === plans.selection.value && sameWindow(id) &&
             runCatching { V33Visual.safeForVoice(service) }.getOrDefault(false)
         fun refuse(message: String) {
             if (epoch != voiceEpoch) return
@@ -316,7 +319,7 @@ internal class IslandTools(
             val listener = LocalDictation(
                 app, finalOnly = true,
                 onError = { refuse("本机离线听写未完成，请重试或打字。") },
-                onLevel = { if (epoch == voiceEpoch) waveform = waveform.takeLast(27) + it },
+                onLevel = { if (epoch == voiceEpoch) waveform = waveform.takeLast(3) + it },
                 onPartial = { value ->
                     if (epoch == voiceEpoch) transcript = value.takeIf(PlanPrivacy::validGoal).orEmpty()
                 },

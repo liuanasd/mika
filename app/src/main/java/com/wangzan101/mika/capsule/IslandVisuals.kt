@@ -1,10 +1,13 @@
 package com.wangzan101.mika.capsule
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.CornerRadius
+import com.wangzan101.mika.ui.components.ambientPhase
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,31 +52,56 @@ internal object IslandInk {
 
 /** One clock for this small surface, observed only in the draw pass. No frames while held. */
 @Composable
-internal fun islandMotion(running: Boolean): State<Float>? {
-    if (!running || MikaTheme.reduceMotion) return null
-    val loop = rememberInfiniteTransition(label = "island-running")
-    return loop.animateFloat(
-        0f, 1f, infiniteRepeatable(tween(2200, easing = LinearEasing)), label = "island-light"
-    )
+internal fun islandMotion(running: Boolean): State<Float>? = ambientPhase(running)
+
+/** Animated size keeps its current velocity when the user changes direction.
+ * Blur belongs to our layer only, never to the app below the island. */
+@Composable
+internal fun Modifier.islandSpring(open: Boolean): Modifier {
+    if (MikaTheme.reduceMotion) return this
+    val phase = animateFloatAsState(if (open) 1f else 0f,
+        spring(dampingRatio = .91f, stiffness = 780f), label = "island-shape")
+    return graphicsLayer {
+        val crossing = (1f - abs(phase.value * 2f - 1f)).coerceIn(0f, 1f)
+        alpha = 1f - .09f * crossing
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            val blur = 1.1.dp.toPx() * crossing
+            renderEffect = if (blur > .25f) BlurEffect(blur, blur, TileMode.Decal) else null
+        }
+    }.animateContentSize(spring(dampingRatio = .94f, stiffness = 830f), alignment = Alignment.TopCenter)
 }
 
 /** Translucent matte layers, without sampling, copying or blurring private windows. */
-internal fun Modifier.islandGlass(accent: Color, compact: Boolean): Modifier {
+internal fun Modifier.islandGlass(accent: Color, compact: Boolean, phase: State<Float>? = null): Modifier {
     val shape = RoundedCornerShape(if (compact) 26.dp else 23.dp)
     return clip(shape)
         .background(Brush.verticalGradient(listOf(Color(0xf5141921), Color(0xf5090c11))))
         .background(Brush.linearGradient(listOf(accent.copy(.075f), Color.Transparent, accent.copy(.045f))))
         .border(1.dp, Brush.linearGradient(listOf(
-            accent.copy(if (compact) .34f else .82f), Color.White.copy(.15f), accent.copy(.54f)
+            accent.copy(if (compact) .31f else .49f), Color.White.copy(.12f), accent.copy(.34f)
         )), shape)
+        .then(if (phase == null) Modifier else Modifier.drawWithCache {
+            val radius = (if (compact) 26.dp else 23.dp).toPx()
+            val stroke = Stroke(1.4.dp.toPx())
+            onDrawBehind {
+                val strength = .10f + .2f * (1f - abs(phase.value * 2f - 1f))
+                drawRoundRect(accent.copy(alpha = strength), cornerRadius = CornerRadius(radius, radius), style = stroke)
+            }
+        })
 }
 
 @Composable
-internal fun IslandPulse(tone: Color, motion: State<Float>?) {
+internal fun IslandPulse(tone: Color, motion: State<Float>?, paired: Boolean = false) {
     Canvas(Modifier.size(19.dp)) {
         val pulse = motion?.let { 1f - abs(it.value * 2f - 1f) } ?: .5f
         drawCircle(tone.copy(alpha = .24f - .13f * pulse), (6f + 3f * pulse).dp.toPx())
-        drawCircle(tone, (3.5f + pulse * .6f).dp.toPx())
+        if (!paired) drawCircle(tone, (3.5f + pulse * .6f).dp.toPx())
+        else {
+            val angle = (motion?.value ?: 0f) * 2f * kotlin.math.PI.toFloat()
+            val offset = Offset(kotlin.math.cos(angle), kotlin.math.sin(angle)) * 4.6.dp.toPx()
+            drawCircle(tone, 2.6.dp.toPx(), center + offset)
+            drawCircle(IslandInk.silver, 2.3.dp.toPx(), center - offset)
+        }
     }
 }
 

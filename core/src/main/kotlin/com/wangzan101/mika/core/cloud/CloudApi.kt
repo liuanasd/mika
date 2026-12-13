@@ -492,7 +492,7 @@ class CloudApi private constructor(
             ?: throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
     }
     /** Separate from any device observation, lease or execution receipt. */
-    suspend fun conversationV33(question: String, history: List<CloudConversationTurn>): CloudConversationReply {
+    suspend fun conversationV33(question: String, history: List<CloudConversationTurn>, chatOnly: Boolean = false): CloudConversationReply {
         require(network.origin == DEFAULT_BASE.toHttpUrl())
         require(question.isNotBlank() && question.codePointCount(0, question.length) <= 512 &&
             history.size <= 6 && history.all { it.role in setOf("user", "assistant") &&
@@ -500,6 +500,7 @@ class CloudApi private constructor(
         val id = UUID.randomUUID().toString().replace("-", "")
         val frame = buildJsonObject {
             put("conversation_request_id", id)
+            if (chatOnly) put("chat_only", true)
             put("question", question)
             put("history", JsonArray(history.map { turn ->
                 buildJsonObject { put("role", turn.role); put("text", turn.text) }

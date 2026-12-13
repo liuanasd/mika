@@ -374,7 +374,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     /** Text-only conversation does not ask for screen or microphone permissions. */
-    internal suspend fun converseFromHome(question: String, history: List<CloudConversationTurn>): CloudConversationReply? =
+    internal suspend fun converseFromHome(question: String, history: List<CloudConversationTurn>, chatOnly: Boolean = false): CloudConversationReply? =
         withContext(Dispatchers.IO) {
             val text = question.trim()
             if (!devicePlanner || !PlanPrivacy.validGoal(text) || text.codePointCount(0, text.length) > 512 ||
@@ -392,7 +392,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 val access = identityApi(origin).restrictedTo {
                     !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive
                 }
-                val reply = withTimeoutOrNull(45_000) { access.conversationV33(text, permitted) }
+                val reply = withTimeoutOrNull(45_000) { access.conversationV33(text, permitted, chatOnly) }
                     ?: return@withContext null
                 if (reply.needsDevice) reply
                 else CloudDisplay.text(reply.answer, "").takeIf(String::isNotBlank)?.let { CloudConversationReply(false, it) }
@@ -503,7 +503,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
     /** Only a live tap on the trusted dashboard creates this device grant. A background poll,
      * a plugin, history recovery, or Relay cannot manufacture a replacement submission. */
-    internal suspend fun submitDevicePlan(input: String): String? = withContext(Dispatchers.IO) {
+    internal suspend fun submitDevicePlan(input: String, selected: InputSelection): String? = withContext(Dispatchers.IO) {
+        if (!selected.canStart(plans.selection.value)) return@withContext "TASK_CHANGED"
         if (!devicePlanner) return@withContext "DEVICE_NOT_READY"
         val goal = input.trim()
         if (!CloudApi.validIntent(goal)) return@withContext "INVALID_GOAL"
@@ -527,7 +528,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 val ticket = TaskService.reserveStart() ?: return@withLock "DEVICE_BUSY"
                 var transferred = false
                 try {
-                    val error = plans.start(goal, owner, link.service, identityApi(origin), ticket) {
+                    val error = plans.start(goal, owner, link.service, identityApi(origin), ticket, selected) {
                         synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) && linkCurrent(link) } &&
                             canClaim() && !app.phone.smsLogin.privateLoginActive &&
                             !(app.teachReady && app.teach.blocksTasks()) && !app.taskState.busy.value &&

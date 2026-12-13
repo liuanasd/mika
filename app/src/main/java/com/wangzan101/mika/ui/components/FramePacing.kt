@@ -14,3 +14,21 @@ internal object FramePacing {
         minIntervalNs: Long = FRAME_INTERVAL_30FPS_NS,
     ): Boolean = lastRenderedNanos <= 0L || (nowNanos - lastRenderedNanos) >= minIntervalNs
 }
+
+/** Requests, not measurements: Android may clamp these to refresh modes supported
+ * by the current panel, thermal budget, and the owner's display preferences. */
+internal object RefreshPolicy {
+    const val CYCLE_MS = 3500L
+    const val RIPPLE_MS = 220L
+    const val DONE_MS = 300L
+    const val AMBIENT_MS = 42L
+    enum class Activity { Idle, Stream, Touch }
+    fun requested(activity: Activity, maxHz: Float, constrained: Boolean): Float = when {
+        constrained || activity == Activity.Idle -> 0f
+        maxHz <= 0f || !maxHz.isFinite() -> 0f
+        activity == Activity.Stream -> minOf(maxHz, 45f)
+        else -> maxHz
+    }
+
+    fun phase(ms: Long) = (ms % CYCLE_MS) / CYCLE_MS.toFloat()
+}

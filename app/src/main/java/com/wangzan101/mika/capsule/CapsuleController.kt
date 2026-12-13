@@ -121,6 +121,12 @@ class CapsuleController(
             render()
         }
         val screen = DeviceStateWatcher(app) { -1 }
+        // Control remains visible in the app as well as outside, independent of
+        // whether the optional island is enabled or compacted for fullscreen.
+        ControlBorder.observe(app, scope, combine(ScreenAccessibility.instance, flags.quitChanges(),
+            screen.locked, app.cloud.state) { service, quit, locked, _ ->
+            service?.takeUnless { quit || locked }
+        })
         val availability = combine(
             ScreenAccessibility.instance, flags.capsuleModeChanges(), flags.quitChanges(),
             foreground.visible, screen.locked,

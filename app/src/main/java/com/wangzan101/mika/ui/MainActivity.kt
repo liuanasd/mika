@@ -16,6 +16,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
@@ -192,27 +193,28 @@ class MainActivity : ComponentActivity() {
         super.attachBaseContext(AppLanguage.wrap(newBase))
     }
 
-    /** 主动向高刷屏(如 iQOO 11S 144Hz LTPO)申请当前分辨率下的最高刷新率,避免被系统降回 60Hz。 */
-    private fun requestHighRefreshRate() {
-        runCatching {
-            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
-            val cur = disp?.mode ?: return
-            val best = disp.supportedModes
-                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
-                .maxByOrNull { it.refreshRate }
-                ?: disp.supportedModes.maxByOrNull { it.refreshRate }
-                ?: return
-            val lp = window.attributes
-            lp.preferredRefreshRate = best.refreshRate
-            lp.preferredDisplayModeId = best.modeId
-            window.attributes = lp
-        }
+    private val refreshVote by lazy { com.wangzan101.mika.ui.components.WindowMotion(window) }
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        refreshVote.interaction()
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_SCROLL) refreshVote.interaction()
+        return super.dispatchGenericMotionEvent(event)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        requestHighRefreshRate()
+        lifecycleScope.launch {
+            kotlinx.coroutines.flow.combine(
+                (application as MikaApp).cloud.plans.progress,
+                com.wangzan101.mika.ui.components.MotionBudget.limited
+            ) { plan, limited -> (plan?.running == true) to limited }
+                .collect { (running, _) -> refreshVote.streaming(running) }
+        }
         jankStats = runCatching { (application as MikaApp).telemetry.audit.attachJankStats(window) }.getOrNull()
         recentsExclusion = RecentsExclusion(FeatureFlags.get(this), ActivityRecentsSystem(this))
         recentsExclusion.reapply()
@@ -240,7 +242,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(dark) { systemBarsFor(dark) }
             MikaTheme(dark = dark, reduceMotion = animationsOff(this)) {
                 // 在输入框外面点一下或拖动就收起键盘,全 App 统一
-                KeyboardDismissArea(Modifier.fillMaxSize()) {
+                KeyboardDismissArea(Modifier.fillMaxSize().nestedScroll(refreshVote)) {
                     CloudUpdateGate {
                         MikaRoot(
                             store, monitor, ::perform, requestedConversation, { requestedConversation = null },
@@ -361,6 +363,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshVote.foreground(true)
         foreground = true
         runCatching { jankStats?.isTrackingEnabled = true }
         monitor.refresh()
@@ -371,6 +374,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         runCatching { jankStats?.isTrackingEnabled = false }
+        refreshVote.foreground(false)
         super.onPause()
     }
 

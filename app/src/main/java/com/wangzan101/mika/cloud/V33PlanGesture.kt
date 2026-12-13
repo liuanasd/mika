@@ -88,7 +88,9 @@ internal object V33PlanGesture {
                 if (!waiting.isActive) return@suspendCancellableCoroutine
                 handoff()
                 route("visual_" + proposal.type)
-                if (!service.dispatchGesture(gesture, callback, null) && waiting.isActive) waiting.resume(false)
+                if (service.dispatchGesture(gesture, callback, null)) {
+                    com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)
+                } else if (waiting.isActive) waiting.resume(false)
             }
         } ?: false
     }

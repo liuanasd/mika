@@ -943,7 +943,9 @@ internal class V2PlanScreen(
                 SystemClock.elapsedRealtime() >= deadline) return false
             handoff()
             route(name)
-            return candidate.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            return candidate.node.performAction(AccessibilityNodeInfo.ACTION_CLICK).also { accepted ->
+                if (accepted && displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(candidate.node)
+            }
         }
         val target = requireNotNull(live.taps[proposal.targetRef])
         var next = live
@@ -1003,7 +1005,9 @@ internal class V2PlanScreen(
                                 if (waiting.isActive) waiting.resume(false)
                             }
                         }
-                        if (!service.dispatchGesture(gesture, callback, null) && waiting.isActive) waiting.resume(false)
+                        if (service.dispatchGesture(gesture, callback, null)) {
+                            if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(exact.node)
+                        } else if (waiting.isActive) waiting.resume(false)
                     }
                 }
             } ?: true // No callback does not justify sending another touch.
@@ -1224,7 +1228,9 @@ internal class V2PlanScreen(
             if (input != null) return@withNodes typeText(live, proposal, input, expires, handoff, route)
             handoff()
             when {
-                action != null -> requireNotNull(node).performAction(action, input)
+                action != null -> requireNotNull(node).performAction(action, input).also { accepted ->
+                    if (accepted && proposal.type == "scroll" && displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(requireNotNull(node))
+                }
                 proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back() == true
                 proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                 else -> false

@@ -121,7 +121,7 @@ fun MikaTheme(
     CompositionLocalProvider(
         LocalLayoutDirection provides layoutDirection,
         LocalMikaColors provides colors,
-        LocalReduceMotion provides reduceMotion,
+        LocalReduceMotion provides (reduceMotion || com.wangzan101.mika.ui.components.MotionBudget.limited.collectAsState().value),
     ) {
         MaterialTheme(colorScheme = materialColors) {
             CompositionLocalProvider(LocalContentColor provides colors.ink, content = content)

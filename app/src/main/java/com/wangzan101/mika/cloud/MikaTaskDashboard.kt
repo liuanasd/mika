@@ -47,11 +47,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Ink = Color(0xff17202a)
-private val Muted = Color(0xff58677e)
-private val Primary = Color(0xff285fe0)
-private val Tint = Color(0xffebf0ff)
-private val Line = Color(0xffdce4f0)
+private val Ink @Composable get() = canvasColors.ink
+private val Muted @Composable get() = canvasColors.muted
+private val Primary @Composable get() = canvasColors.link
+private val Tint @Composable get() = canvasColors.soft
+private val Line @Composable get() = canvasColors.divider
 private val CardShape = RoundedCornerShape(13.dp)
 // The cloud cancellation receipt has no device-fence acknowledgement.
 private const val CLOUD_CANCEL_RECEIPT = "云端已确认取消，不能据此确认手机已停止。已交给系统的操作结果仍需核对，请勿重复执行。"
@@ -66,14 +66,14 @@ internal fun StopReceipt.description(): String = when (this) {
 @Composable
 internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val view = LocalView.current
-    DisposableEffect(view) {
-        // The dashboard is intentionally light even if the rest of the app uses a dark theme.
+    val dark = canvasColors.dark
+    DisposableEffect(view, dark) {
         val window = (view.context as? Activity)?.window
         val bars = window?.let { WindowCompat.getInsetsController(it, view) }
         val oldStatus = bars?.isAppearanceLightStatusBars
         val oldNavigation = bars?.isAppearanceLightNavigationBars
-        bars?.isAppearanceLightStatusBars = true
-        bars?.isAppearanceLightNavigationBars = true
+        bars?.isAppearanceLightStatusBars = !dark
+        bars?.isAppearanceLightNavigationBars = !dark
         onDispose {
             if (oldStatus != null) bars.isAppearanceLightStatusBars = oldStatus
             if (oldNavigation != null) bars.isAppearanceLightNavigationBars = oldNavigation
@@ -98,6 +98,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     review?.let { key(it) { KnowledgeConsentPanel(app, it) } }
     val devicePlanner = app.cloud.devicePlanner
     val controller = app.cloud.plans
+    val selected by controller.selection.collectAsState()
     val phase by controller.progress.collectAsState()
     val plan = phase?.takeIf { devicePlanner && it.scope == consentScope }
     val planBusy = plan?.let { it.running || it.held || it.state == "STOPPING" } == true
@@ -220,7 +221,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         val sent = wish.trim()
         if (again != null && (again.scope != app.cloud.consentScope || !devicePlanner ||
                 !again.mayRunAgain() || again.goal != wish)) return
-        if (pending || planBusy || consentScope != app.cloud.consentScope) return
+        if (pending || planBusy || consentScope != app.cloud.consentScope ||
+            !selected.canStart(controller.selection.value)) return
         notice = null
         if (device == null) { draft = sent; access = true; return }
         if (accessible == null) { draft = sent; guide = true; return }
@@ -229,12 +231,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             notice = "暂时无法提交，请核对连接和当前任务。"
             return
         }
+        val submission = selected
         replayId = null
         keyboard?.hide()
         pending = true
         scope.launch {
             try {
-                val result = if (devicePlanner) app.cloud.submitDevicePlan(sent)
+                val result = if (devicePlanner) app.cloud.submitDevicePlan(sent, submission)
                     else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
                     if (again == null && draft.trim() == sent) draft = ""
@@ -245,19 +248,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     }
     val islandRequested by controller.dashboardNextRequested.collectAsState()
     val islandReady by controller.nextTaskReady.collectAsState()
-    LaunchedEffect(islandRequested, planBusy, state.accountReachable, refreshing, accessible, consentScope,
-        pending, guide, settings, access, busy, liveId) {
-        if (!islandRequested || planBusy || pending || guide || settings || access || !devicePlanner ||
-            device == null || busy || liveId != null || refreshing || state.accountReachable != true || accessible == null)
-            return@LaunchedEffect
-        consentScope?.let { owner -> controller.takeIslandTaskOnDashboard(owner)?.let { start(it) } }
-    }
     fun converse(text: String) {
         if (pending || answering || planBusy || consentScope != app.cloud.consentScope) return
         if (device == null) { access = true; return }
         if (state.accountReachable != true) { notice = "云端暂时不可用，请稍后重试。"; return }
         if (!PlanPrivacy.validGoal(text)) { notice = "请不要发送密码、验证码或其他私密信息。"; return }
         if (text.codePointCount(0, text.length) > 512) { notice = "请把这条消息精简到 512 字以内。"; return }
+        val submission = selected
         val owner = consentScope
         val prior = current?.takeIf { it.taskId != hiddenId && it.state == "VERIFIED_DONE" && !it.unresolved }
         val history = (dialogue + listOfNotNull(
@@ -275,11 +272,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         scope.launch {
             var handoff = false
             try {
-                val result = app.cloud.converseFromHome(text, history)
+                val result = app.cloud.converseFromHome(text, history, chatOnly = submission.mode == InputMode.Talk)
                 if (owner != app.cloud.consentScope) return@launch
                 // Only the original user text ever becomes a device goal.
                 // The classifier's result is not an execution credential.
-                if (result?.needsDevice == true) {
+                if (result?.needsDevice == true && !submission.allowHandoff(controller.selection.value)) {
+                    // Fail closed even against a stale or non-upgraded Relay.
+                    dialogue = (dialogue + CloudConversationTurn("assistant",
+                        "未操作手机。如需执行，请选择「控手机」并重新发送。")).takeLast(12)
+                } else if (result?.needsDevice == true) {
                     dialogue = history
                     pending = false
                     handoff = true
@@ -298,10 +299,20 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             }
         }
     }
+    fun dispatch(text: String) {
+        if (!devicePlanner || selected.mode.directDevice) start(text) else converse(text)
+    }
+    LaunchedEffect(islandRequested, planBusy, state.accountReachable, refreshing, accessible, consentScope,
+        pending, guide, settings, access, busy, liveId, selected) {
+        if (!islandRequested || planBusy || pending || guide || settings || access || !devicePlanner ||
+            device == null || busy || liveId != null || refreshing || state.accountReachable != true || selected.mode.directDevice && accessible == null)
+            return@LaunchedEffect
+        consentScope?.let { owner -> controller.takeIslandTaskOnDashboard(owner)?.let { dispatch(it) } }
+    }
     fun send() {
         val text = draft.trim()
         if (text.isEmpty()) return
-        if (!planBusy) { if (devicePlanner) converse(text) else start(text); return }
+        if (!planBusy) { dispatch(text); return }
         keyboard?.hide()
         if (plan != null && (plan.running || plan.canResume) && plan.scope == app.cloud.consentScope &&
             controller.amend(plan.taskId, text)) {
@@ -334,7 +345,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     }
     if (legacy && consentScope != null) {
         BackHandler { legacy = false }
-        LazyColumn(Modifier.fillMaxSize().background(Color.White).safeDrawingPadding(),
+        LazyColumn(Modifier.fillMaxSize().background(canvasColors.surface).safeDrawingPadding(),
             contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item { Heading("历史授权与撤销", "返回") { legacy = false } }
             if (decisions.isEmpty() && consents != null) item { Text("没有待管理的历史授权。", color = Muted) }
@@ -393,8 +404,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     if (replay != null) {
         BackHandler { replayId = null }
         MikaCanvasReplay(
-            replay, again = devicePlanner && device != null && replay.mayRunAgain() && readyFor(replay.goal),
-            resume = replay.currentCheckpoint(plan),
+            replay, again = selected.mode.permitsDevice && devicePlanner && device != null && replay.mayRunAgain() && readyFor(replay.goal),
+            resume = selected.mode.permitsDevice && replay.currentCheckpoint(plan),
             onBack = { replayId = null },
             onRepeat = { start(replay.goal, replay) },
             onResume = {
@@ -510,7 +521,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             else -> null
         }
         val editing = if (planBusy) plan != null && (plan.running || plan.canResume) else !pending
-        Column(Modifier.fillMaxSize().background(Color.White).safeDrawingPadding()) {
+        Column(Modifier.fillMaxSize().background(canvasColors.surface).safeDrawingPadding()) {
             CanvasTopBar(
                 title = shown?.canvasTitle() ?: dialogue.firstOrNull { it.role == "user" }?.text?.take(24), ready = permissions.allReady,
                 onMenu = { keyboard?.hide(); scope.launch { drawer.open() } },
@@ -518,7 +529,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     keyboard?.hide()
                     if (shown != null) replayId = shown.taskId else guide = true
                 },
-                onNew = ::newTask,
             )
             if (islandReady && !islandRequested && !planBusy && !pending) {
                 TextButton(onClick = { if (!controller.startNextTask()) notice = "暂时不能启动下一件事。" },
@@ -545,7 +555,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 if (shown == null && (dialogue.isNotEmpty() || answering)) {
                     CanvasDialogue(dialogue, answering)
                 } else if (shown == null) {
-                    CanvasWelcome(enabled = !pending && liveId == null && !busy) { start(it) }
+                    CanvasWelcome(enabled = !pending && liveId == null && !busy, chatOnly = selected.mode == InputMode.Talk, onWish = ::dispatch)
                 } else {
                     CanvasConversation(shown, replay = false, onPause = { controller.pause(shown.taskId) },
                         onResume = { controller.resume(shown.taskId) }, onDetail = { replayId = shown.taskId },
@@ -559,6 +569,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             }
             message?.let { Text(it, color = Muted, fontSize = 13.sp,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
+            if (devicePlanner) InputModePill(controller, dark = dark,
+                modifier = Modifier.padding(horizontal = 16.dp).align(Alignment.Start))
             key(consentScope, editId) {
                 CanvasComposer(
                     draft = draft, editing = editing, active = planBusy,
@@ -611,7 +623,7 @@ internal fun whenText(ms: Long) = DateFormat.getDateTimeInstance(DateFormat.SHOR
 
 @Composable
 private fun Panel(content: @Composable () -> Unit) = Surface(modifier = Modifier.fillMaxWidth(), shape = CardShape,
-    color = Color.White, border = androidx.compose.foundation.BorderStroke(1.dp, Line), content = content)
+    color = canvasColors.surface, border = androidx.compose.foundation.BorderStroke(1.dp, Line), content = content)
 
 @Composable
 private fun Badge(icon: ImageVector, fg: Color, bg: Color) {
