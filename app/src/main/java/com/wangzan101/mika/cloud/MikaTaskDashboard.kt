@@ -88,6 +88,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     var refreshing by remember { mutableStateOf(false) }
     var revision by remember { mutableIntStateOf(0) }
     var notice by remember(consentScope) { mutableStateOf<String?>(null) }
+    var unlocking by remember { mutableStateOf(false) }
+    var unlockNotice by remember(consentScope) { mutableStateOf<String?>(null) }
+    // The wish blocked by a residual lock; retried once the user force-ends it.
+    var retryWish by remember(consentScope) { mutableStateOf<String?>(null) }
     val task by app.taskState.state.collectAsState()
     val busy by app.taskState.busy.collectAsState()
     val accessible by ScreenAccessibility.instance.collectAsState()
@@ -241,8 +245,12 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
                     if (again == null && draft.trim() == sent) draft = ""
+                    retryWish = null
                     notice = if (devicePlanner) null else "云端已受理。执行进度与最终结果见任务回执。"
-                } else notice = cloudError(result)
+                } else {
+                    if (result == "DEVICE_BUSY") retryWish = sent
+                    notice = cloudError(result)
+                }
             } finally { pending = false }
         }
     }
@@ -535,7 +543,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("启动下一件") }
             }
             if (busy || task !is TaskState.Idle) CloudTaskStatus(task, busy)
-            if (liveId != null) {
+            if (liveId != null && liveId != state.residualTask?.taskId) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("云端任务 · " + userStatus(receipts.first { it.taskId == liveId }.status), color = Ink)
                     TextButton(onClick = {
@@ -549,6 +557,35 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                             }
                         }
                     }, enabled = !pending) { Text("停止") }
+                }
+            }
+            // DEVICE_BUSY conflict: the cloud names a residual lock for this device while nothing
+            // runs here. One explicit tap ends it and retries the blocked wish; no auto-cancel.
+            state.residualTask?.takeIf { !planBusy && !busy }?.let { residual ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("云端仍有一个本设备的残留任务（${userStatus(residual.status)}），会拒绝新任务。",
+                        color = Ink, fontSize = 13.sp)
+                    Text("任务 ID：${residual.taskId}", color = Muted, fontSize = 11.sp)
+                    TextButton(onClick = {
+                        if (!unlocking && !pending) {
+                            unlocking = true; unlockNotice = null
+                            scope.launch {
+                                try {
+                                    val err = app.cloud.forceEndResidualTask(residual.taskId)
+                                    if (err == null) {
+                                        unlockNotice = "残留任务已结束，可以重新提交。"
+                                        val wish = retryWish
+                                        retryWish = null
+                                        if (wish != null) start(wish)
+                                    } else unlockNotice = cloudError(err)
+                                } finally { unlocking = false }
+                            }
+                        }
+                    }, enabled = !unlocking && !pending) {
+                        Text(if (unlocking) "正在结束残留任务…" else "强制结束残留任务并重试")
+                    }
+                    unlockNotice?.let { Text(it, color = Muted, fontSize = 12.sp) }
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {

@@ -45,6 +45,8 @@ internal enum class CaptureDetail {
     NO_RECOGNITION, NO_ALLOWED_LINES,
     GENERATION_CHANGED, DISPLAY_EPOCH_CHANGED, SERVICE_CHANGED, LEASE_CHANGED, IDENTITY_CHANGED,
     CONNECTION_CHANGED, POLICY_CHANGED, TARGET_CHANGED, OWNER_CHANGED, CALLBACK_EXPIRED, FRAME_MISMATCH, VISUAL_GEOMETRY_CHANGED, VISUAL_LAYER_CHANGED, VISUAL_TREE_CHANGED,
+    // A protected surface that is neither credential (S1) nor financial (S2); the engine may leave it with BACK.
+    PRIVATE_SOFT,
 }
 
 /** Metadata only. Never traverses other applications or stores the text of a private node. */
@@ -94,7 +96,7 @@ internal object V33VisualWindow {
         .filter { it.decision==Decision.CROP_STATUS || it.decision==Decision.CROP_GESTURE }
         .map { it.id }.toSet()
 
-    private fun refuse(s:String):Nothing = throw Refusal(s)
+    private fun refuse(s:String, detail:CaptureDetail?=null):Nothing = throw Refusal(s, detail)
     private fun changed(detail:CaptureDetail):Nothing = throw Refusal("WINDOW_CHANGED",detail)
     private fun uncertain(detail:CaptureDetail):Nothing = throw Refusal("CAPTURE_UNCERTAIN", detail)
 
@@ -507,11 +509,18 @@ internal object V33VisualWindow {
                     }
                     if(n.isPassword || fieldPassword || Build.VERSION.SDK_INT>=34 && n.isAccessibilityDataSensitive)
                         refuse("PROTECTED_SCREEN")
-                    if(DevPrivacyFence.protectedNode(n) || PlanPrivacy.hiddenId(id) || unsafeSurface.containsMatchIn(id))
-                        refuse("STOP_PRIVATE_SURFACE")
+                    if(DevPrivacyFence.protectedNode(n) || PlanPrivacy.hiddenId(id) || unsafeSurface.containsMatchIn(id)) {
+                        // protectedNode (password / private app) is always hard; a resource-id-only hit
+                        // that is neither S1 nor S2 may be left with BACK.
+                        val soft = !DevPrivacyFence.protectedNode(n) && PlanPrivacy.surfaceClass(id) == "OTHER"
+                        refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                    }
                     val labels=listOfNotNull(n.text,n.contentDescription,n.hintText,n.paneTitle)
-                    if(labels.any { it.length>2048 || V33VisualPolicy.privateText(it.toString().trim()) })
-                        refuse("STOP_PRIVATE_SURFACE")
+                    val privateLabels = labels.filter { it.length>2048 || V33VisualPolicy.privateText(it.toString().trim()) }
+                    if(privateLabels.isNotEmpty()) {
+                        val soft = privateLabels.all { it.length<=2048 && PlanPrivacy.surfaceClass(it.toString().trim()) == "OTHER" }
+                        refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                    }
                     if(labels.any { V33VisualPolicy.publicToken(it.toString().trim()) }) publicAnchor=true
                     val rect=Rect().also(n::getBoundsInScreen)
                     stamp=31*stamp+role.hashCode(); stamp=31*stamp+rect.hashCode(); stamp=31*stamp+id.hashCode()

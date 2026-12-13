@@ -15,6 +15,7 @@ import com.wangzan101.mika.core.cloud.CloudConversationReply
 import com.wangzan101.mika.core.cloud.CloudConversationTurn
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.cloud.CloudAssignment
+import com.wangzan101.mika.core.cloud.CloudActiveTask
 import com.wangzan101.mika.core.cloud.CloudDevice
 import com.wangzan101.mika.core.cloud.CloudFeedback
 import com.wangzan101.mika.core.cloud.CloudHttpError
@@ -67,6 +68,9 @@ internal data class BetaState(
     val stopStorageUnavailable: Boolean = false,
     val fencedTaskId: String? = null,
     val stopIdentityUnavailable: Boolean = false,
+    // The cloud still names an active task for this device while no run is live here:
+    // a residual lock left by a killed process. Drives the one-tap unlock conflict UI.
+    val residualTask: CloudActiveTask? = null,
 )
 
 /** Credentials remain encrypted. Separate per-device history stores only bounded server receipt metadata. */
@@ -234,8 +238,10 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 experience.bind(scope, account.experienceEnabled, beforeRead)
                 if (prefs.getString("receipt_scope", null) != scope) prefs.edit().putString("receipt_scope", scope).apply()
                 // The handset needs an authenticated account, not a catalog, to submit a natural-language goal.
+                // A residual is the cloud's own active task for this device while nothing runs here.
+                val residual = account.activeTask?.takeIf { active == null && pending.isEmpty() && !plans.busy }
                 mutable.update { it.copy(device = account, error = null,
-                    accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true) }
+                    accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true, residualTask = residual) }
             }
             // Do not expose a previous account's wishes before this device's
             // identity is verified. Keystore IO runs outside the identity lock.
@@ -251,12 +257,12 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     prefs.edit().remove("device").remove("receipt_scope").apply()
                     history.bind(null)
                     mutable.update { it.copy(device = null, error = e.code,
-                        accountVerifiedAtMs = null, accountReachable = false) }
-                } else mutable.update { it.copy(error = e.code, accountReachable = false) }
+                        accountVerifiedAtMs = null, accountReachable = false, residualTask = null) }
+                } else mutable.update { it.copy(error = e.code, accountReachable = false, residualTask = null) }
             }
         } catch (e: Exception) {
             synchronized(this) {
-                if (identityEpoch === epoch) mutable.update { it.copy(error = code(e), accountReachable = false) }
+                if (identityEpoch === epoch) mutable.update { it.copy(error = code(e), accountReachable = false, residualTask = null) }
             }
         }
     }
@@ -425,6 +431,40 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             throw cancel
         } catch (_: Exception) {
             "无法取得停止回执，未确认成功。"
+        }
+    }
+    /** One-tap unlock from the DEVICE_BUSY conflict UI. Ends only this device's own residual
+     * cloud task (never a run live in this process), reconciles the local receipt, then the
+     * caller may retry. Null means the cloud confirms the device is free again. */
+    internal suspend fun forceEndResidualTask(taskId: String): String? = withContext(Dispatchers.IO) {
+        if (!CloudTaskReceipt.ID.matches(taskId)) return@withContext "INVALID_GOAL"
+        val origin = synchronized(this@MikaCloudRuntime) {
+            if (active?.taskId == taskId || pending.values.any { it.assignment.taskId == taskId } || plans.busy)
+                return@withContext "TASK_LIVE_LOCALLY"
+            ClaimIdentity(state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED",
+                identityEpoch, deviceToken ?: return@withContext "DEVICE_NOT_ACTIVATED")
+        }
+        val bound = identityApi(origin)
+        try {
+            // Plan-v2 cancel covers RUNNING / PAUSED_FOR_HUMAN runs; the legacy cancel covers the
+            // control-plane row including QUEUED. Both are device-scoped and idempotent.
+            runCatching { bound.cancelPlanV2(taskId) }
+            runCatching { bound.cancelTask(taskId) }
+            refreshAccount(origin)
+            val still = state.value.residualTask
+            if (still != null && still.taskId == taskId) return@withContext "RESIDUAL_END_UNCONFIRMED"
+            synchronized(this@MikaCloudRuntime) {
+                if (!matchesIdentity(origin)) return@withContext "DEVICE_NOT_ACTIVATED"
+                latchLocalStop(taskId)
+                val row = receipts.value.firstOrNull { it.taskId == taskId }
+                if (row != null && row.inProgress)
+                    history.record(origin.owner, CloudTaskReceipt(taskId, row.workflowId, row.workflowVersion, "CANCELLED"))
+            }
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            code(e)
         }
     }
     /** Explicitly submitted, already redacted preview. No action, task or
@@ -821,7 +861,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         queueEpoch = Any()
         claimLink = null
         proofLinks.clear()
-        mutable.update { it.copy(stopIdentityUnavailable = false) }
+        mutable.update { it.copy(stopIdentityUnavailable = false, residualTask = null) }
         review.value?.close()
         val run = active ?: return
         run.stopRequested = true

@@ -315,6 +315,8 @@ internal fun cloudError(code: String): String = when (code) {
     "TASK_NOT_ACTIVE" -> "任务已不在运行，请刷新回执。"
     "TASK_NOT_TERMINAL" -> "任务结束后才能评价结果。"
     "DEVICE_BUSY" -> "此设备已有任务在执行或等候处理。"
+    "RESIDUAL_END_UNCONFIRMED" -> "未收到残留任务的结束确认，请刷新后重试。"
+    "TASK_LIVE_LOCALLY" -> "该任务正在本机执行，请用停止按钮结束。"
     "DEVICE_NOT_READY" -> "请解锁设备并检查无障碍服务是否在线。"
     "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，请稍后重试。"
     else -> "请求未完成，请重试或检查连接状态。"

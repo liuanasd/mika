@@ -196,8 +196,11 @@ internal object V33Visual {
                         if(recognized.size>320) return@withContext Issued(uncertain(CaptureDetail.OCR_INPUT_LIMIT))
                         // Native Chinese and Latin recognizers finish independently. Deterministic reading
                         // order makes action references and explicit fresh-preview comparison repeatable.
-                        if(recognized.any { V33VisualPolicy.privateText(it.text.trim()) })
-                            return@withContext Issued("STOP_PRIVATE_SURFACE")
+                        val privateLines = recognized.filter { V33VisualPolicy.privateText(it.text.trim()) }
+                        if(privateLines.isNotEmpty()) {
+                            val soft = privateLines.all { PlanPrivacy.surfaceClass(it.text.trim()) == "OTHER" }
+                            return@withContext Issued("STOP_PRIVATE_SURFACE", detail = if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                        }
                         val readingOrder=recognized.sortedWith(compareBy(
                             { it.bounds.getOrNull(1) ?: Int.MAX_VALUE }, { it.bounds.getOrNull(0) ?: Int.MAX_VALUE },
                             { it.bounds.getOrNull(3) ?: Int.MAX_VALUE }, { it.bounds.getOrNull(2) ?: Int.MAX_VALUE },

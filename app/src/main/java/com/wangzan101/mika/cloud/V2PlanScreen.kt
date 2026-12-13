@@ -437,9 +437,18 @@ internal class V2PlanScreen(
             val hint = n.hintText?.take(321)?.toString().orEmpty()
             val combined = "$raw $desc $hint"
             val sensitive = PlanPrivacy.protected(combined) || PlanPrivacy.hiddenId(resource)
-            planRequire(!GeneralExploreBoundary.isChallenge(combined) && !privateLabel.containsMatchIn(combined) &&
-                !(sensitive && (n.isEditable || entries.size < 10 || n.isFocused)),
-                "STOP_PRIVATE_SURFACE", "已在涉及身份、财产或安全验证的页面暂停，未上传该页。")
+            val challenge = GeneralExploreBoundary.isChallenge(combined) || privateLabel.containsMatchIn(combined)
+            val sparse = sensitive && (n.isEditable || entries.size < 10 || n.isFocused)
+            if (challenge || sparse) {
+                // S1/S2 (challenge/login/password/payment labels) keep the whole-task hold; a sparse
+                // profile/account page that is neither is "OTHER" and may be left with BACK.
+                val cls = if (challenge) "S1" else PlanPrivacy.surfaceClass("$combined $resource")
+                if (BuildConfig.APPLICATION_ID.endsWith(".dev"))
+                    android.util.Log.i("MikaPrivacy", "rule=STOP_PRIVATE_SURFACE branch=" +
+                        (if (challenge) "CHALLENGE_LABEL" else "SPARSE_SENSITIVE") + " class=" + cls.ifEmpty { "UNKNOWN" })
+                throw PlanHalt("STOP_PRIVATE_SURFACE", "已在涉及身份、财产或安全验证的页面暂停，未上传该页。",
+                    "HELD", privacy = if (cls == "OTHER") "OTHER" else "")
+            }
             val name = if (n.isEditable) raw.takeUnless { n.isShowingHintText }.orEmpty()
                 else raw.ifBlank { desc }.trim()
             if (!n.isEditable && name.isNotBlank()) {
@@ -766,9 +775,15 @@ internal class V2PlanScreen(
                 currentCoroutineContext().ensureActive()
                 checkLease()
                 captureAudit(visual.status)
+                if (BuildConfig.APPLICATION_ID.endsWith(".dev") &&
+                    visual.status in setOf("STOP_PRIVATE_SURFACE", "PROTECTED_SCREEN", "SECURE_WINDOW"))
+                    android.util.Log.i("MikaPrivacy", "rule=" + visual.status + " branch=VISUAL class=" +
+                        (if (visual.detail == CaptureDetail.PRIVATE_SOFT) "OTHER" else "S1S2_OR_UNCLASSIFIED"))
                 when (visual.status) {
-                    "STOP_PRIVATE_SURFACE" -> throw PlanHalt("STOP_PRIVATE_SURFACE", "当前页面涉及隐私，请亲自处理。")
-                    "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。")
+                    "STOP_PRIVATE_SURFACE" -> throw PlanHalt("STOP_PRIVATE_SURFACE", "当前页面涉及隐私，请亲自处理。",
+                        "HELD", privacy = if (visual.detail == CaptureDetail.PRIVATE_SOFT) "OTHER" else "")
+                    "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。",
+                        "HELD", privacy = if (visual.detail == CaptureDetail.PRIVATE_SOFT) "OTHER" else "")
                     "WINDOW_CHANGED" -> {
                         if (!settleAfterAction && fence?.retry(visual.detail, principalMatches(),
                                 native.generation != ScreenAccessibility.windowGeneration()) == true) {
@@ -1143,6 +1158,19 @@ internal class V2PlanScreen(
     }
 
     /** Rebind before input; touch fallback is limited to the original native control. */
+    /** Bounded rebind for high-churn lists: when the whole frame drifted but the window is the
+     * same and the planned target is still uniquely present with an identical stable identity
+     * (resource/text/role/checked, encoded in its ref), allow the tap to proceed on the fresh
+     * frame instead of dropping the step. Any ambiguity falls back to STALE_FRAME. */
+    private fun reboundTarget(native: PlanFrame, live: PlanFrame, proposal: PlanProposal): Boolean {
+        val planned = native.items.singleOrNull { it.ref == proposal.targetRef } ?: return false
+        val current = live.items.singleOrNull { it.ref == proposal.targetRef } ?: return false
+        return current.clickable && !current.editable && !current.protectedParent &&
+            current.resource == planned.resource && current.text == planned.text &&
+            current.role == planned.role && current.checked == planned.checked &&
+            PlanPrivacy.safeLabel(current.text, 160) && !PlanPrivacy.protected(current.text)
+    }
+
     suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
                     reserve: () -> Unit, handoff: () -> Unit, route: (String) -> Unit) =
         withContext(Dispatchers.IO) { withNodes {
@@ -1169,7 +1197,13 @@ internal class V2PlanScreen(
                 checkLease()
                 inspect(read = NavigationRead(frame, proposal.targetRef, recheck))
             }
-            planRequire(native.same(live.frame), "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
+            val frameDrift = !native.same(live.frame)
+            val rebound = frameDrift && proposal.type == "tap" && frame.region == null &&
+                live.frame.pkg == native.pkg && live.frame.window == native.window &&
+                reboundTarget(native, live.frame, proposal)
+            if (rebound && BuildConfig.APPLICATION_ID.endsWith(".dev"))
+                android.util.Log.i("MikaPlanV2", "stale_rebind=OK")
+            planRequire(!frameDrift || rebound, "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
             if (frame.region != null && proposal.type in setOf("tap", "long_press", "swipe")) {
                 val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
                 return@withNodes observe(frame, force = true, wantImage = false, rebind = true).use { currentFrame ->

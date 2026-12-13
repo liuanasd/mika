@@ -24,6 +24,14 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+/** This device's own lock holder, named by the Relay so a restarted app can end a residual task.
+ * Absent when the device is free or the Relay predates the projection. Never another device's task. */
+@Serializable
+data class CloudActiveTask(
+    @SerialName("task_id") val taskId: String,
+    val status: String,
+)
+
 @Serializable
 data class CloudDevice(
     @SerialName("device_id") val id: String,
@@ -32,6 +40,7 @@ data class CloudDevice(
     // Absence identifies a legacy Relay, not permission to send learning metadata.
     @SerialName("experience_enabled") val experienceEnabled: Boolean? = null,
     @SerialName("vision_available") val visionAvailable: Boolean = false,
+    @SerialName("active_task") val activeTask: CloudActiveTask? = null,
 )
 
 data class CloudConversationTurn(val role: String, val text: String)

@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cloud
 
 import android.content.Context
+import android.accessibilityservice.AccessibilityService
 import android.os.SystemClock
 import android.util.Log
 import com.wangzan101.mika.MikaApp
@@ -9,6 +10,7 @@ import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudHttpError
 import com.wangzan101.mika.core.cloud.PlanProgress
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -167,6 +169,8 @@ internal class V2PlanEngine(
     private var touched = false
     private var issued = false
     private var step = 0
+    // Consecutive BACK returns past non-S1/S2 protected pages without a successful planning round.
+    private var privacyBacks = 0
 
     private fun captureAudit(status: String) {
         if (!app.packageName.endsWith(".dev")) return
@@ -187,6 +191,21 @@ internal class V2PlanEngine(
 
     private fun running() = valid() && SystemClock.elapsedRealtime() < expires
     private fun requireCurrent() = planRequire(running(), "SESSION_CHANGED", "任务已停止或已过期。")
+    /** A non-S1/S2 protected page (e.g. a profile/"我的" page) is never collected; leave it with
+     * BACK and continue the task. Bounded: at most 3 consecutive returns without a successful
+     * planning round, then the original whole-task human hold applies. S1/S2 never reach here. */
+    private suspend fun backPastProtected(e: PlanHalt): Boolean {
+        if (e.privacy != "OTHER" || e.reason !in setOf("STOP_PRIVATE_SURFACE", "PROTECTED_SCREEN")) return false
+        if (privacyBacks >= 3 || !running()) return false
+        privacyBacks++
+        if (app.packageName.endsWith(".dev"))
+            Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_back=$privacyBacks rule=${e.reason} class=OTHER")
+        withContext(Dispatchers.Main.immediate) {
+            source.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        }
+        delay(700)
+        return true
+    }
     // Only safe presentation fields are kept; a planning notice never creates
     // evidence of an executed action. The terminal receipt is a round, not another action.
     private var timeline = emptyList<PlanTimelineStep>()
@@ -556,6 +575,9 @@ internal class V2PlanEngine(
                     val (observed, response) = try {
                         plan(live, sourceFrame, index)
                     } catch (e: PlanHalt) {
+                        // A non-S1/S2 protected page is left with BACK by the outer handler,
+                        // never reported as a whole-task hold.
+                        if (e.privacy == "OTHER") throw e
                         // Never acknowledge a protected/unavailable visual page as
                         // observed. Report a hold for the actual prior action only.
                         if (e.verdict == "HELD" && pending != null && proof.isEmpty()) {
@@ -565,6 +587,7 @@ internal class V2PlanEngine(
                         }
                         throw e
                     }
+                    privacyBacks = 0
                     val received = SystemClock.elapsedRealtime()
                     requireCurrent()
                     currentCoroutineContext().ensureActive()
@@ -654,7 +677,13 @@ internal class V2PlanEngine(
                         return reportHalt(live, r, e.userMessage)
                     }
                 } catch (e: PlanHalt) {
-                    if (e.verdict == "HELD") return status("PAUSED_FOR_HUMAN", e.userMessage)
+                    if (backPastProtected(e)) { frame = null; continue }
+                    if (e.verdict == "HELD") {
+                        if (app.packageName.endsWith(".dev"))
+                            Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_hold rule=${e.reason} class=" +
+                                e.privacy.ifEmpty { "S1S2_OR_UNCLASSIFIED" })
+                        return status("PAUSED_FOR_HUMAN", e.userMessage)
+                    }
                     throw e
                 } catch (e: Exception) {
                     recovery.backoff(e, ::recovering)

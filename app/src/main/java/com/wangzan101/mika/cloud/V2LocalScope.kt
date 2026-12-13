@@ -21,7 +21,11 @@ internal fun newPlanId() = UUID.randomUUID().toString().replace("-", "")
 internal fun planHash(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data)
     .joinToString("") { "%02x".format(it.toInt() and 255) }
 
-internal class PlanHalt(val reason: String, val userMessage: String, val verdict: String = if (reason in setOf("PROTECTED_SCREEN", "STOP_PRIVATE_SURFACE", "PROTECTED_TARGET", "FINANCIAL_ACTION")) "HELD" else "FAILED") : Exception(reason)
+internal class PlanHalt(val reason: String, val userMessage: String, val verdict: String = if (reason in setOf("PROTECTED_SCREEN", "STOP_PRIVATE_SURFACE", "PROTECTED_TARGET", "FINANCIAL_ACTION")) "HELD" else "FAILED",
+                        // Privacy classification of a protected-surface halt: "S1"/"S2" keep the
+                        // whole-task human hold; "OTHER" is a non-credential/non-financial protected
+                        // page the engine may leave with BACK and continue. "" = unclassified (hold).
+                        val privacy: String = "") : Exception(reason)
 internal fun planRequire(ok: Boolean, reason: String, message: String) {
     if (!ok) throw PlanHalt(reason, message)
 }
@@ -169,6 +173,24 @@ internal object PlanPrivacy {
         return privateData.containsMatchIn(x) || privateContext.containsMatchIn(x) || GeneralExploreBoundary.isChallenge(x)
     }
     fun hiddenId(value: String) = privateContext.containsMatchIn(value) || privateData.containsMatchIn(value)
+
+    // S1 = credentials / verification codes / biometrics; S2 = payment / funds. These decide
+    // whether a protected surface keeps the whole-task human hold. Collection blocking is unchanged.
+    private val credentialSurface = Regex("""密码|口令|验证码|校验码|密钥|私钥|助记词|一次性口令|短信码|交易码|安全码|生物认证|安全验证|身份验证|人脸验证|人脸识别|指纹|面容|解锁|安全中心|安全设置|隐私密码|钥匙串|登录凭据|授权码|密碼|驗證碼|password|passcode|passwd|passphrase|verification[_-]?code|credential|api[_-]?key|access[_-]?token|private[_-]?key|seed[_-]?phrase|mnemonic|authenticator|secret[_-]?key|captcha|auth[_-]?code|security[_-]?code|login[_-]?form|verify[_-]?identity|(?:^|[^a-z])(pin|otp|cvv|cvc|2fa|mfa)(?:$|[^a-z])""", RegexOption.IGNORE_CASE)
+    private val financialSurface = Regex("""支付|付款|转账|转帐|充值|汇款|下单|结算|钱包|理财|金融|贷款|借贷|银行账户|证券|交易资产|加密货币|提现|银行卡|信用卡|轉帳|匯款|payment|pay[_-]?now|checkout|credit[_-]?card|banking|bank[_-]?card|transfer[_-]?money|wallet|crypto|brokerage|pay[_-]?code|billing""", RegexOption.IGNORE_CASE)
+
+    /** Classify a protected-surface hit. "S1"/"S2" keep the human hold; "OTHER" is a protected
+     * page that is neither credential nor financial (e.g. a profile/"我的" page) and may be left
+     * with BACK. "" means the text is not protected at all. Fail-safe: unknown stays unclassified. */
+    fun surfaceClass(value: String): String {
+        val x = PlanApplications.folded(value)
+        return when {
+            GeneralExploreBoundary.isChallenge(x) || credentialSurface.containsMatchIn(x) -> "S1"
+            financialSurface.containsMatchIn(x) -> "S2"
+            protected(value) -> "OTHER"
+            else -> ""
+        }
+    }
     fun safeLabel(text: String, limit: Int = 320): Boolean = text.codePointCount(0, text.length) <= limit && !secrets.containsMatchIn(text) &&
         !secrets.containsMatchIn(Normalizer.normalize(text, Normalizer.Form.NFKC)) &&
         SensitiveFilter.hitPortrait(text) == null && text.none { it.isISOControl() }
