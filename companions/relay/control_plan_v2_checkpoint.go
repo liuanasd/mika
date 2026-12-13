@@ -40,6 +40,8 @@ type planV2Call struct {
 type planV2Metrics struct {
 	PageCycleHints              int `json:",omitempty"` // observations with a repeated two/three-page suffix
 	PageCycleStops              int `json:",omitempty"` // authenticated holds, not merely suggested stops
+	PublicSummaryMissing        int `json:",omitempty"`
+	PublicSummaryFiltered       int `json:",omitempty"`
 	PublicSummaryAccepted       int `json:",omitempty"` // presentation admission, not a delivery receipt
 	RefCorrections              int `json:",omitempty"` // actual outbound correction calls, not model text
 	ReplyCorrections            int `json:",omitempty"` // format / empty-output recovery calls

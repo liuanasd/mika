@@ -229,9 +229,17 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if code != "" {
 			return empty, planV2Error{422, code}
 		}
+		summaryProvided := strings.TrimSpace(a.summary) != ""
 		a.summary = planV2PublicSummary(a.summary, a.Text, spec.Messages)
-		if a.summary != "" && run.Trace.Metrics != nil {
-			run.Trace.Metrics.PublicSummaryAccepted++
+		if m := run.Trace.Metrics; m != nil {
+			switch {
+			case !summaryProvided:
+				m.PublicSummaryMissing++
+			case a.summary == "":
+				m.PublicSummaryFiltered++
+			default:
+				m.PublicSummaryAccepted++
+			}
 		}
 		return a, nil
 	}
