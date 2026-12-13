@@ -2,6 +2,7 @@ package com.wangzan101.mika.cloud
 
 import android.app.KeyguardManager
 import android.graphics.Rect
+import android.graphics.Region
 import android.os.Build
 import android.os.PowerManager
 import android.text.InputType
@@ -12,6 +13,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
+import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
+import com.wangzan101.mika.cloud.V33SystemOverlap.Owner
+import com.wangzan101.mika.cloud.V33SystemOverlap.Touch
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.cap.phone.a11y.OverlayExclusion
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
@@ -36,18 +41,20 @@ internal enum class CaptureDetail {
 internal object V33VisualWindow {
     class Refusal(val code:String, val detail:CaptureDetail?=null) : Exception(code)
     class PublicControl(val label:String,val rect:Rect)
+    data class LayerProof(val id:Int, val appLayer:Int, val layer:Int, val bounds:Rect, val decision:Decision)
     class Bound(
         val service:ScreenAccessibility, val pkg:String, val version:Long, val id:Int,
         val display:Rect, val win:Rect, val area:Rect, val masks:List<Rect>,
         val controls:List<PublicControl>, val generation:Long, val epoch:Pair<Boolean,Long>,
         val stamp:Int, val identity:Any?, val policyRevision:Long, val connection:Any, val knownPublicPage:Boolean,
+        val layerProofs:List<LayerProof>,
     ) {
         fun same(other:Bound,checkGeneration:Boolean=true) =
             service === other.service && pkg == other.pkg && version == other.version && id == other.id &&
             display == other.display && win == other.win && area == other.area &&
             masks == other.masks && epoch == other.epoch && stamp == other.stamp &&
             identity === other.identity && connection===other.connection && policyRevision==other.policyRevision &&
-            knownPublicPage==other.knownPublicPage &&
+            knownPublicPage==other.knownPublicPage && layerProofs==other.layerProofs &&
             (!checkGeneration || generation == other.generation)
     }
     private fun refuse(s:String):Nothing = throw Refusal(s)
@@ -72,6 +79,55 @@ internal object V33VisualWindow {
         }
         uncertain(if(empty) CaptureDetail.INACTIVE_EXTRA_EMPTY else CaptureDetail.INACTIVE_EXTRA_DISJOINT)
     }
+    // API 34+ takes exactly the requested window, never the display. Reading an
+    // underlying layer or guessing an upper bar from screen position is forbidden.
+    private fun systemOverlap(
+        app:MikaApp, target:AccessibilityWindowInfo, other:AccessibilityWindowInfo,
+        bounds:Rect, clipped:Rect, banner:Rect, voice:Boolean,
+    ):LayerProof {
+        if (Build.VERSION.SDK_INT < 34 || voice) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+        val layer=when {
+            other.layer<target.layer -> Layer.BELOW
+            other.layer>target.layer -> Layer.ABOVE
+            else -> Layer.SAME
+        }
+        val exclusive=target.isActive && target.isFocused && target.id>=0 && target.layer>=0 &&
+            target.displayId==Display.DEFAULT_DISPLAY && !target.isInPictureInPictureMode
+        val passive=!other.isActive && !other.isFocused && !other.isAccessibilityFocused &&
+            !other.isInPictureInPictureMode && other.id>=0 && other.layer>=0 &&
+            other.displayId==Display.DEFAULT_DISPLAY && other.childCount==0
+        val touchRegion=Region().also(other::getRegionInScreen)
+        val touch=when {
+            touchRegion.isEmpty -> Touch.EMPTY
+            touchRegion.op(clipped,Region.Op.INTERSECT) -> Touch.INTERSECTS
+            else -> Touch.DISJOINT
+        }
+        val targetRegion=Region().also(target::getRegionInScreen)
+        val covered=!targetRegion.isEmpty && !Region(clipped).op(targetRegion,Region.Op.DIFFERENCE)
+        // Inspect at most one root's ownership on an upper passive window. No text,
+        // title, descendants, IDs supplied by an app, or OEM-specific package allowlist.
+        val owner=if(layer!=Layer.ABOVE || !exclusive || !passive) Owner.UNREAD else {
+            val node=other.getRoot(0)
+            if(node==null) Owner.UNKNOWN else try {
+                when {
+                    node.windowId!=other.id || node.packageName.isNullOrBlank() -> Owner.UNKNOWN
+                    node.packageName.toString()!=app.packageName -> Owner.OTHER
+                    node.isVisibleToUser && !node.isFocused && !node.isEditable && !node.isPassword &&
+                        !node.isAccessibilityDataSensitive && !banner.isEmpty && bounds==banner &&
+                        Rect().also(node::getBoundsInScreen).contains(bounds) -> Owner.SELF_BANNER
+                    else -> Owner.SELF_UNBOUND
+                }
+            } finally { node.recycle() }
+        }
+        val decision=V33SystemOverlap.decide(Build.VERSION.SDK_INT>=34 && !voice,
+            exclusive,passive,layer,touch,covered,owner)
+        if(com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
+            android.util.Log.i("MikaPerception","overlap=SYSTEM layer=$layer owner=$owner touch=$touch " +
+                "exclusive=$exclusive passive=$passive covered=$covered decision=$decision")
+        if(decision==Decision.REFUSE) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+        return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision)
+    }
+
     private val unsafeSurface = Regex("""(?i)(?:chat_body|message_(?:preview|text|body)|conversation_body|sender_name|account_name|email_address|mail_body|private[_-]?key|auth[_-]?code|pay[_-]?code|contact_name|address_book)""")
     private val privatePkg = Regex("""(?i)(?:^|[._])(?:mms|messaging|gmail|mail|email|contacts|dialer|bank\w*|wallet|alipay\w*|authenticator\w*|pay|crypto\w*|password\w*|keychain|credentials?)(?:$|[._])""")
     private val imageRole = Regex("""(?i)(?:ImageView|ImageButton|TextureView|SurfaceView|VideoView)$""")
@@ -137,6 +193,8 @@ internal object V33VisualWindow {
                 if (crop!=null && !area.intersect(crop)) uncertain(CaptureDetail.CROP_DISJOINT)
                 if (V33VisualPolicy.size(area.width(),area.height())==null) uncertain(CaptureDetail.INVALID_AREA)
                 val masks=ArrayList<Rect>()
+                val layerProofs=ArrayList<LayerProof>()
+                val island=OverlayExclusion.currentRect()
                 for (other in windows) {
                     if(other.id==w.id) continue
                     val bounds=Rect().also(other::getBoundsInScreen)
@@ -145,20 +203,25 @@ internal object V33VisualWindow {
                         AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> CaptureDetail.EMPTY_OVERLAY_BOUNDS
                         else -> CaptureDetail.EMPTY_OTHER_BOUNDS
                     })
-                    if (!bounds.intersect(area)) continue
+                    val clipped=Rect(bounds)
+                    if (!clipped.intersect(area)) continue
+                    if (other.type==AccessibilityWindowInfo.TYPE_SYSTEM) {
+                        val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice)
+                        layerProofs.add(proof)
+                        if(proof.decision==Decision.MASK_BANNER) masks.add(clipped)
+                        continue
+                    }
                     if (other.type!=AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
-                        uncertain(if(other.type==AccessibilityWindowInfo.TYPE_SYSTEM) CaptureDetail.SYSTEM_OVERLAP
-                            else CaptureDetail.NON_OVERLAY_OVERLAP)
+                        uncertain(CaptureDetail.NON_OVERLAY_OVERLAP)
                     val overlay=other.root ?: uncertain(CaptureDetail.OVERLAY_ROOT_UNKNOWN)
                     try { if(overlay.packageName?.toString()!=app.packageName) uncertain(CaptureDetail.FOREIGN_OVERLAY) }
                     finally { overlay.recycle() }
                     // A focusable overlay may own credentials or typed draft text. It must be hidden before sampling.
                     if(other.isFocused) uncertain(CaptureDetail.FOCUSED_OVERLAY)
                     if(other.isActive && !(allowOwnForVoice && w.isFocused)) uncertain(CaptureDetail.ACTIVE_OVERLAY)
-                    masks.add(bounds)
+                    masks.add(clipped)
                 }
-                val island=OverlayExclusion.currentRect()
-                if(island.intersect(area)) masks.add(island)
+                if(island.intersect(area) && island !in masks) masks.add(island)
                 val controls=ArrayList<PublicControl>()
                 var publicAnchor=false
                 var nodes=0
@@ -214,7 +277,7 @@ internal object V33VisualWindow {
                     refuse("WINDOW_CHANGED")
                 ensureLive(service,app,lease)
                 return Bound(service,pkg,version,w.id,display,win,area,masks,controls,gen,startEpoch,stamp,identity,
-                    policy.revision,connection,publicAnchor)
+                    policy.revision,connection,publicAnchor,layerProofs)
             } finally { root.recycle() }
         } finally { windows.forEach { it.recycle() } }
     }
