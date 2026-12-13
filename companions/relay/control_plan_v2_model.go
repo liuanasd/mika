@@ -208,7 +208,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
 		}
 		code := c.checkPlanV2Action(in, run, a)
-		if code == "UNKNOWN_TARGET_REF" && canRetry && !refCorrected {
+		if (code == "UNKNOWN_TARGET_REF" || code == "NOT_CLICKABLE" || code == "INVALID_SCROLL") && canRetry && !refCorrected {
 			if retry, ok := planV2RefCorrection(spec, run); ok && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
 				refCorrection, refCorrected = true, true
 				spec = retry
@@ -292,7 +292,7 @@ func planV2RefCorrection(spec modelRequest, run *planV2Run) (modelRequest, bool)
 	if len(spec.Messages) != 2 || run.Offered == nil || len(run.Offered.Controls) == 0 {
 		return spec, false
 	}
-	const fix = "\nCorrection: no action ran. The previous target_ref was absent from this screen. Re-evaluate the goal from this same observation. For a targeted action, select a listed valid_target_refs entry for that action and copy its exact target_ref string from the matching control."
+	const fix = "\nCorrection: no action ran. The prior target was unavailable for the proposed action. Re-evaluate this screen. For a targeted move, choose an entry listed under that exact action in valid_target_refs and copy it verbatim. If no such control advances the goal, choose another offered action instead of retrying the invalid click or scroll."
 	spec.Messages = slices.Clone(spec.Messages)
 	spec.Messages[0] = stringMessage("system", spec.planV2RetryGrammar(run)+fix)
 	p, _ := spec.routes.profile(spec.Model)
