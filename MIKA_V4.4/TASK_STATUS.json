@@ -1,0 +1,249 @@
+{
+  "schema_version": "4.4",
+  "allowed_statuses": [
+    "NOT_STARTED",
+    "IN_PROGRESS",
+    "CODE_COMPLETE",
+    "TEST_FAILED",
+    "TEST_PASSED",
+    "BLOCKED",
+    "COMMITTED",
+    "PUSHED",
+    "DEPLOYED",
+    "DEVICE_VERIFIED"
+  ],
+  "baseline_sha": "35c9838360b38d8242bfed525a9ae2c25533c159",
+  "last_updated_utc": "2026-12-13T20:29:43Z",
+  "tasks": {
+    "C01-1": {
+      "epic": "C01",
+      "status": "TEST_PASSED",
+      "assignee": "MainAgent-cloudvm",
+      "commit_sha": "",
+      "tests_executed": 2,
+      "tests_required": 2,
+      "blocker": "",
+      "updated_at": "2026-12-13T20:29:43Z"
+    },
+    "C01-2": {
+      "epic": "C01",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C02-1": {
+      "epic": "C02",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C02-2": {
+      "epic": "C02",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C03-1": {
+      "epic": "C03",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C03-2": {
+      "epic": "C03",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C04-1": {
+      "epic": "C04",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C04-2": {
+      "epic": "C04",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C05-1": {
+      "epic": "C05",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C05-2": {
+      "epic": "C05",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C06-1": {
+      "epic": "C06",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C06-2": {
+      "epic": "C06",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C08-1": {
+      "epic": "C08",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C08-2": {
+      "epic": "C08",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C07-1": {
+      "epic": "C07",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C07-2": {
+      "epic": "C07",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C09-1": {
+      "epic": "C09",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C09-2": {
+      "epic": "C09",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C10-1": {
+      "epic": "C10",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C10-2": {
+      "epic": "C10",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C11-1": {
+      "epic": "C11",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C12-1": {
+      "epic": "C12",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    },
+    "C12-2": {
+      "epic": "C12",
+      "status": "NOT_STARTED",
+      "assignee": "",
+      "commit_sha": "",
+      "tests_executed": 0,
+      "tests_required": 0,
+      "blocker": "",
+      "updated_at": "2026-12-13T19:15:00Z"
+    }
+  }
+}

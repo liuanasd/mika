@@ -1,8 +1,9 @@
 name: Mika Dev OTA
 
 # Fast owner-branch dev build with a fixed signing key, auto-incrementing versionCode,
-# and automatic publication to the VPS OTA channel. Kotlin-only changes reuse the Gradle
-# build cache and the cached SDK/NDK, so a warm run finishes in a couple of minutes.
+# and automatic publication to the VPS OTA channel. Build and publish are split into
+# separate jobs (C01-1) so each can be retried independently; a branch-scoped
+# concurrency group with cancel-in-progress:false serializes versionCode assignment.
 on:
   workflow_dispatch:
     inputs:
@@ -19,14 +20,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: mika-dev-ota-${{ github.ref }}
-  cancel-in-progress: true
+  group: dev-ota-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-publish:
-    name: Build dev APK and publish OTA
+  build_dev_apk:
+    name: Build dev APK
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    outputs:
+      version_code: ${{ steps.ver.outputs.code }}
+      apk_name: ${{ steps.pkg.outputs.name }}
+      apk_sha256: ${{ steps.pkg.outputs.sha256 }}
+      apk_size: ${{ steps.pkg.outputs.size }}
+      build_seconds: ${{ steps.build.outputs.seconds }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,13 +60,14 @@ jobs:
         with:
           cache-provider: basic
 
-      # NDK/CMake intermediate cache so Kotlin-only changes do not recompile C/C++.
-      - name: Cache NDK .cxx intermediates
+      # NDK/CMake intermediates + Gradle build cache so Kotlin-only changes stay warm.
+      - name: Cache NDK .cxx and Gradle build cache
         uses: actions/cache@v4
         with:
           path: |
             app/.cxx
             core/.cxx
+            ~/.gradle/caches/build-cache-1
           key: cxx-${{ runner.os }}-ndk28c-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake', 'app/src/main/cpp/**', 'core/src/main/cpp/**') }}
           restore-keys: |
             cxx-${{ runner.os }}-ndk28c-
@@ -79,7 +87,7 @@ jobs:
           printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
           chmod 600 "${HOME}/.android/debug.keystore"
 
-      - name: Resolve auto-incremented versionCode
+      - name: Resolve monotonic versionCode
         id: ver
         run: |
           set -euo pipefail
@@ -90,13 +98,26 @@ jobs:
           grep -nE "versionCode = ${VC}" app/build.gradle.kts
           echo "code=${VC}" >> "$GITHUB_OUTPUT"
 
-      - name: Build dev APK
+      - name: Build dev APK with timing
+        id: build
         env:
           MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
         # The app module's Kotlin IR + JVM codegen needs a large heap; the 3g default
         # OOMs during ASM frame analysis. The 16GB runner comfortably gives the Kotlin
-        # daemon 8g (Gradle itself 2g), so codegen finishes without GC thrash.
-        run: ./gradlew :app:assembleDebug -PdevInstall --stacktrace --console=plain -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
+        # daemon 8g (Gradle itself 2g). Injected signing properties force AGP to use the
+        # fixed keystore installed above (runner-default debug key must never leak in).
+        run: |
+          set -euo pipefail
+          START_TS=$(date +%s)
+          ./gradlew :app:assembleDebug -PdevInstall --build-cache --parallel --stacktrace --console=plain \
+            -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m" \
+            -Pandroid.injected.signing.store.file="${HOME}/.android/debug.keystore" \
+            -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=androiddebugkey \
+            -Pandroid.injected.signing.key.password=android
+          END_TS=$(date +%s)
+          echo "seconds=$((END_TS - START_TS))" >> "$GITHUB_OUTPUT"
 
       - name: Package and checksum
         id: pkg
@@ -111,20 +132,69 @@ jobs:
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
           echo "size=${SIZE}" >> "$GITHUB_OUTPUT"
           echo "sha256=${SUM}" >> "$GITHUB_OUTPUT"
-          echo "Built ${NAME} versionCode=${{ steps.ver.outputs.code }} size=${SIZE} sha256=${SUM}"
+          echo "Built ${NAME} versionCode=${{ steps.ver.outputs.code }} size=${SIZE} sha256=${SUM} build_seconds=${{ steps.build.outputs.seconds }}"
+
+      # Fail the build job early if the signer is not the fixed dev key.
+      - name: Verify fixed signer cert
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.MIKA_DEV_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          APKSIGNER="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0/apksigner"
+          SIGNER=$("${APKSIGNER}" verify --print-certs "dist/${{ steps.pkg.outputs.name }}" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          echo "signer=${SIGNER}"
+          if [ -n "${EXPECTED_SIGNER_SHA256}" ]; then
+            test "${SIGNER}" = "${EXPECTED_SIGNER_SHA256}" || { echo "::error::SIGNER_MISMATCH ${SIGNER} != ${EXPECTED_SIGNER_SHA256}"; exit 1; }
+          fi
+
+      - name: Upload built APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-apk-${{ steps.ver.outputs.code }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Step summary
+        run: |
+          {
+            echo "## Mika Dev build"
+            echo "- versionCode: ${{ steps.ver.outputs.code }}"
+            echo "- sha256: ${{ steps.pkg.outputs.sha256 }}"
+            echo "- size: ${{ steps.pkg.outputs.size }}"
+            echo "- build_seconds: ${{ steps.build.outputs.seconds }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish_dev_ota:
+    name: Publish dev OTA
+    needs: build_dev_apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: dev-apk-${{ needs.build_dev_apk.outputs.version_code }}
+          path: dist/
 
       # Publish to the VPS OTA channel the .dev app checks (DEFAULT_BASE/api/v1/app/latest).
       # The public Caddy route is pinned to a fixed filename, so we overwrite that file in
       # place and refresh latest.json; no Caddy/443/Funnel change. Also refresh the relay OTA dir.
+      # NOTE(C01-2): this legacy sshpass path is replaced by deploy-key + atomic staging next.
       - name: Publish to VPS OTA
         env:
           VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
           VPS_USER: ${{ secrets.MIKA_VPS_USER }}
           VPS_PASS: ${{ secrets.MIKA_VPS_PASS }}
-          VC: ${{ steps.ver.outputs.code }}
-          SIZE: ${{ steps.pkg.outputs.size }}
-          SUM: ${{ steps.pkg.outputs.sha256 }}
-          NAME: ${{ steps.pkg.outputs.name }}
+          VC: ${{ needs.build_dev_apk.outputs.version_code }}
+          SIZE: ${{ needs.build_dev_apk.outputs.apk_size }}
+          SUM: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
+          NAME: ${{ needs.build_dev_apk.outputs.apk_name }}
           NOTES: ${{ github.event.inputs.release_notes }}
         run: |
           set -euo pipefail
@@ -149,23 +219,3 @@ jobs:
           JSON
           ${SSH} "chown root:mika-relay /mika-relay/ota/${NAME} /mika-relay/ota/latest.json; chmod 640 /mika-relay/ota/${NAME} /mika-relay/ota/latest.json"
           echo "Published versionCode=${VC} sha256=${SUM} to VPS OTA."
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: Mika-Dev-${{ github.sha }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
-
-      - name: Step summary
-        run: |
-          {
-            echo "## Mika Dev OTA"
-            echo "- versionCode: ${{ steps.ver.outputs.code }}"
-            echo "- versionName: 0.6.4"
-            echo "- sha256: ${{ steps.pkg.outputs.sha256 }}"
-            echo "- size: ${{ steps.pkg.outputs.size }}"
-            echo "- package: com.wangzan101.mika.dev"
-          } >> "$GITHUB_STEP_SUMMARY"

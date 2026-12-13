@@ -1,0 +1,307 @@
+{
+  "schema_version": "4.4",
+  "repository": "https://github.com/liuanasd/mika",
+  "branch": "review/mika-v2-rectification-20261212",
+  "baseline_sha": "35c9838360b38d8242bfed525a9ae2c25533c159",
+  "dag_note": "C08 (vision_region_v1) is strictly ordered BEFORE C07 (secondary display vision hook) to eliminate the v4.3 dependency conflict.",
+  "tasks": [
+    {
+      "id": "C01-1",
+      "epic": "C01",
+      "title": "核验 35c98383 OOM 修复、拆离构建与发布并固化增编缓存与串行 versionCode",
+      "requirements": [
+        "R8"
+      ],
+      "depends_on": [],
+      "card_path": "07_IMPLEMENTATION_TASKS/C01/C01-1.md"
+    },
+    {
+      "id": "C01-2",
+      "epic": "C01",
+      "title": "移除 sshpass/root 危险发布写法并加入 staging 签名与散列校验门禁",
+      "requirements": [
+        "R8"
+      ],
+      "depends_on": [
+        "C01-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C01/C01-2.md"
+    },
+    {
+      "id": "C02-1",
+      "epic": "C02",
+      "title": "统一 Dev 与正式变体智能体入口并清除旧邀请码/额度/90秒确认/底栏/悬浮球",
+      "requirements": [
+        "R1",
+        "R3"
+      ],
+      "depends_on": [
+        "C01-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C02/C02-1.md"
+    },
+    {
+      "id": "C02-2",
+      "epic": "C02",
+      "title": "受信任零门槛首装公钥挑战登记、双入口 InputSelection 同步与长度草稿保护",
+      "requirements": [
+        "R1",
+        "R3"
+      ],
+      "depends_on": [
+        "C02-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C02/C02-2.md"
+    },
+    {
+      "id": "C03-1",
+      "epic": "C03",
+      "title": "基于真实 control_tasks.id 与活跃枚举实现 M01 迁移与 X-Mika-Lock: v1 状态投影",
+      "requirements": [
+        "R2",
+        "R5"
+      ],
+      "depends_on": [
+        "C02-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C03/C03-1.md"
+    },
+    {
+      "id": "C03-2",
+      "epic": "C03",
+      "title": "实现原子取消/409 冲突/幂等表 M02、统一收口器与 Android 防假解锁崩溃账本",
+      "requirements": [
+        "R2",
+        "R5"
+      ],
+      "depends_on": [
+        "C03-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C03/C03-2.md"
+    },
+    {
+      "id": "C04-1",
+      "epic": "C04",
+      "title": "实现含应用签名的 StableTargetIdentity、全帧唯一重绑定与新节点派发",
+      "requirements": [
+        "R2",
+        "R5"
+      ],
+      "depends_on": [
+        "C03-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C04/C04-1.md"
+    },
+    {
+      "id": "C04-2",
+      "epic": "C04",
+      "title": "统一按屏安全返回、S1/S2/S3 精准解耦、隐私页三分法与 local_slots_v1 私密槽位",
+      "requirements": [
+        "R2",
+        "R4",
+        "R5"
+      ],
+      "depends_on": [
+        "C04-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C04/C04-2.md"
+    },
+    {
+      "id": "C05-1",
+      "epic": "C05",
+      "title": "解耦用户任务与单推理会话生命周期（M03 跨会话续接）与统一结构化目标树",
+      "requirements": [
+        "R2",
+        "R5"
+      ],
+      "depends_on": [
+        "C04-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C05/C05-1.md"
+    },
+    {
+      "id": "C05-2",
+      "epic": "C05",
+      "title": "终态独立证据核验、原子 revision_note 转向、循环检测与可热更提示词加载器",
+      "requirements": [
+        "R2",
+        "R5"
+      ],
+      "depends_on": [
+        "C05-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C05/C05-2.md"
+    },
+    {
+      "id": "C06-1",
+      "epic": "C06",
+      "title": "首页与灵动岛双入口实时同步、可折叠公开进度与主副屏独立动态边框",
+      "requirements": [
+        "R3"
+      ],
+      "depends_on": [
+        "C02-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C06/C06-1.md"
+    },
+    {
+      "id": "C06-2",
+      "epic": "C06",
+      "title": "建立全软件统一 FramePacingCoordinator 自适应帧率与触控透传防污染",
+      "requirements": [
+        "R3"
+      ],
+      "depends_on": [
+        "C06-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C06/C06-2.md"
+    },
+    {
+      "id": "C08-1",
+      "epic": "C08",
+      "title": "解耦 V33Visual 与 OCR 强依赖，实现无候选安全帧 80 KiB JPEG 投影与零泄漏回收",
+      "requirements": [
+        "R5"
+      ],
+      "depends_on": [
+        "C04-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C08/C08-1.md"
+    },
+    {
+      "id": "C08-2",
+      "epic": "C08",
+      "title": "双端实现 vision_region_v1 归一化坐标校验/逆变换、L3 兜底与独立视觉终态复核",
+      "requirements": [
+        "R5"
+      ],
+      "depends_on": [
+        "C08-1",
+        "C05-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C08/C08-2.md"
+    },
+    {
+      "id": "C07-1",
+      "epic": "C07",
+      "title": "实现副屏强绑定会话、双焦点与输入隔离及接入 C08 副屏独立安全视觉帧",
+      "requirements": [
+        "R4"
+      ],
+      "depends_on": [
+        "C04-2",
+        "C06-1",
+        "C08-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C07/C07-1.md"
+    },
+    {
+      "id": "C07-2",
+      "epic": "C07",
+      "title": "实现灵动岛副屏实时 Surface 展开、折叠零复制零绘制、受限安全迁移与彻底释放",
+      "requirements": [
+        "R4"
+      ],
+      "depends_on": [
+        "C07-1",
+        "C06-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C07/C07-2.md"
+    },
+    {
+      "id": "C09-1",
+      "epic": "C09",
+      "title": "抽象可配置通用 WebSearchBackend、严格 64 KiB 解码上限与网页注入隔离",
+      "requirements": [
+        "R6"
+      ],
+      "depends_on": [
+        "C05-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C09/C09-1.md"
+    },
+    {
+      "id": "C09-2",
+      "epic": "C09",
+      "title": "实现独立双模型多 AI 串行深度探索、四层预算分离、跨步研究状态保存与限流恢复",
+      "requirements": [
+        "R6"
+      ],
+      "depends_on": [
+        "C09-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C09/C09-2.md"
+    },
+    {
+      "id": "C10-1",
+      "epic": "C10",
+      "title": "实现 Trainer from_ts/to_ts 时间窗分页、M05 幂等作业表与确定性失败归因器",
+      "requirements": [
+        "R7"
+      ],
+      "depends_on": [
+        "C05-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C10/C10-1.md"
+    },
+    {
+      "id": "C10-2",
+      "epic": "C10",
+      "title": "实现带摘要绑定的每日审校、canary→active 与 <40 自动回滚、安全连发及开源冷启动导入",
+      "requirements": [
+        "R7"
+      ],
+      "depends_on": [
+        "C10-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C10/C10-2.md"
+    },
+    {
+      "id": "C11-1",
+      "epic": "C11",
+      "title": "实现无密钥远程 MuMu 回环调度器（严格序列号锁/并发1）与端到端匿名追溯链",
+      "requirements": [
+        "R7",
+        "R8"
+      ],
+      "depends_on": [
+        "C07-2",
+        "C09-2",
+        "C10-2"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C11/C11-1.md"
+    },
+    {
+      "id": "C12-1",
+      "epic": "C12",
+      "title": "实现 A/B 槽资源热更校验、双通道原子 staging OTA 切换、同 versionName 升级与在线备份",
+      "requirements": [
+        "R8"
+      ],
+      "depends_on": [
+        "C01-2",
+        "C11-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C12/C12-1.md"
+    },
+    {
+      "id": "C12-2",
+      "epic": "C12",
+      "title": "汇总最终同一候选全量证据（T01–T33）与独立审计签收归档",
+      "requirements": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+        "R7",
+        "R8"
+      ],
+      "depends_on": [
+        "C12-1"
+      ],
+      "card_path": "07_IMPLEMENTATION_TASKS/C12/C12-2.md"
+    }
+  ]
+}
