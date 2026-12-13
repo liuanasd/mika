@@ -81,13 +81,16 @@ type planV2Receipt struct {
 }
 
 type planV2Input struct {
-	ROMFamily    string             `json:"rom_family,omitempty"`
-	AndroidAPI   int                `json:"android_api,omitempty"`
-	CheckpointID string             `json:"checkpoint_id,omitempty"`
-	GoalRevision int                `json:"goal_revision_id,omitempty"`
-	RevisionNote string             `json:"revision_note,omitempty"`
-	ResumeHeld   bool               `json:"resume_held,omitempty"`
-	working      *planV2WorkingView // ephemeral, never in a phone request or trace
+	RevisionExpiry  int64              `json:"renew_until,omitempty"`
+	RevisionDistill string             `json:"renew_distill,omitempty"`
+	RevisionReuse   string             `json:"renew_reuse,omitempty"`
+	ROMFamily       string             `json:"rom_family,omitempty"`
+	AndroidAPI      int                `json:"android_api,omitempty"`
+	CheckpointID    string             `json:"checkpoint_id,omitempty"`
+	GoalRevision    int                `json:"goal_revision_id,omitempty"`
+	RevisionNote    string             `json:"revision_note,omitempty"`
+	ResumeHeld      bool               `json:"resume_held,omitempty"`
+	working         *planV2WorkingView // ephemeral, never in a phone request or trace
 
 	TaskID       string         `json:"task_id"`
 	Step         int            `json:"step"`

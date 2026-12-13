@@ -224,6 +224,44 @@ internal fun V2ConsentPanel(review: V2KnowledgeReview) {
     }
 }
 
+@Composable
+internal fun V2RenewalPanel(review: V2ConsentRenewal) {
+    val context = LocalContext.current
+    val app = context.applicationContext as MikaApp
+    val owner = context.reviewOwner()
+    val coroutine = rememberCoroutineScope()
+    var busy by remember(review) { mutableStateOf(false) }
+    var approved by remember(review) { mutableStateOf(emptySet<Boolean>()) }
+    ProtectedConsentDialog(app, review, review::close) { secureWindow ->
+        Surface(shape = MaterialTheme.shapes.large) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("目标修订 v" + review.revision + " · " + review.target.pkg)
+                Text(review.addition)
+                Text("原授权不自动沿用。重新确认本次用途，不延长有效期。跳过不影响任务执行。")
+                if (secureWindow && owner != null && Build.VERSION.SDK_INT >= 31) {
+                    for (learn in listOf(true, false)) {
+                        if (if (learn) review.consent.learn else review.consent.reuse) {
+                            val label = if (learn) "脱敏归纳" else "个人经验复用"
+                            PresenceButton(if (learn in approved) "已签名：" + label else label,
+                                enabled = !busy && learn !in approved) {
+                                busy = true
+                                coroutine.launch {
+                                    try { if (review.approve(owner, learn)) approved = approved + learn }
+                                    finally { busy = false }
+                                }
+                            }
+                        }
+                    }
+                    if (approved.isNotEmpty()) PresenceButton("仅提交已签用途", !busy, review::submit)
+                }
+                TextButton(onClick = review::close) { Text("不授权，继续执行") }
+                TextButton(onClick = { app.cloud.plans.stop(review.task) }) { Text("停止任务") }
+            }
+        }
+    }
+}
+
 /** A touch starts a request, never proves authentication. No accessibility-click,
  * exported intent or arbitrary-sign callback stands in for the platform CryptoObject.
  */

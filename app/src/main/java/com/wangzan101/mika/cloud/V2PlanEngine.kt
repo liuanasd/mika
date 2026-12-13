@@ -237,7 +237,25 @@ internal class V2PlanEngine(
         revise { it.copy(result = text) }
     }
 
-    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?) = buildJsonObject {
+    private suspend fun renewalProof(): JsonObject? {
+        val controller = app.cloud.plans
+        if (!controller.reviewForeground || android.os.Build.VERSION.SDK_INT < 31 ||
+            recovery.note.isEmpty() || recovery.checkpoint.isEmpty() || apps.size != 1 ||
+            !consent.learn && !consent.reuse || step > 30 || resumeHeld || !running()) return null
+        val panel = V2ConsentRenewal(app, scope, taskId, apps.single(), revision + 1,
+            recovery.checkpoint, original, recovery.note, consent, ::running)
+        if (!controller.renewal.compareAndSet(null, panel)) return null
+        val proofs = try { panel.await() } finally {
+            panel.close()
+            controller.renewal.compareAndSet(panel, null)
+        }
+        repeat(20) { if (app.appAccess.sensitiveUi) delay(50) }
+        requireCurrent()
+        return proofs
+    }
+
+    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?, renewal: JsonObject? = null) = buildJsonObject {
+        renewal?.forEach { (name, proof) -> put(name, proof) }
         put("task_id", taskId)
         put("step", index)
         put("goal", if (frame == null) "" else original)
@@ -410,6 +428,7 @@ internal class V2PlanEngine(
                         return reportHalt(live, pending, "上次操作的结果需要你核实，未重复操作。")
                     }
                     expandForNote()
+                    val renewal = renewalProof()
                     val observed = frame ?: screen.stable()
                     if (recovery.checkpoint.isEmpty()) {
                         planRequire(!observed.obscured && observed.pkg == app.packageName,
@@ -439,7 +458,7 @@ internal class V2PlanEngine(
                     tool = "none"
                     val first = index == 1 && recovery.checkpoint.isEmpty()
                     val started = SystemClock.elapsedRealtime()
-                    val response = live.planV2(body(observed, index, pendingReceipt),
+                    val response = live.planV2(body(observed, index, pendingReceipt, renewal),
                         consent.distillHeader.takeIf { first }, consent.reuseHeader.takeIf { first }, ::streamed)
                     val received = SystemClock.elapsedRealtime()
                     requireCurrent()

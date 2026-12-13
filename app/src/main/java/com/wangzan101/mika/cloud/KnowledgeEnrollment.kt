@@ -110,7 +110,9 @@ internal object KnowledgeEnrollment {
         }
     }
 
-    private suspend fun authenticate(activity: Activity, op: Signature) =
+    internal suspend fun authenticate(activity: Activity, op: Signature,
+        title: String = "登记本机学习验证密钥",
+        description: String = "仅向独立登记工具提供应用和硬件密钥证明。每次学习或复用仍需单独授权。") =
         suspendCancellableCoroutine<Boolean> { cont ->
             val signal = CancellationSignal()
             val done = AtomicBoolean()
@@ -118,8 +120,8 @@ internal object KnowledgeEnrollment {
                 if (done.compareAndSet(false, true) && cont.isActive) cont.resume(ok)
             }
             cont.invokeOnCancellation { signal.cancel() }
-            BiometricPrompt.Builder(activity).setTitle("登记本机学习验证密钥")
-                .setDescription("仅向独立登记工具提供应用和硬件密钥证明。每次学习或复用仍需单独授权。")
+            BiometricPrompt.Builder(activity).setTitle(title)
+                .setDescription(description)
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .setConfirmationRequired(true).setNegativeButton("取消", activity.mainExecutor) { _, _ -> finish(false) }
                 .build().authenticate(BiometricPrompt.CryptoObject(op), signal, activity.mainExecutor,

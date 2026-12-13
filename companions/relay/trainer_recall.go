@@ -65,7 +65,7 @@ type trainerHit struct {
 }
 
 func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2Trace, purpose string) bool {
-	if t == nil || t.LearningEpoch <= 0 || t.Revision != 1 || !(purpose == "distill" && t.LearningAllowed || purpose == "private_reuse" && t.ReuseAllowed) {
+	if t == nil || t.LearningEpoch <= 0 || t.Revision < 1 || !(purpose == "distill" && t.LearningAllowed || purpose == "private_reuse" && t.ReuseAllowed) {
 		return false
 	}
 	var live bool
@@ -155,7 +155,7 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 	if !trainerCheckProfile(in, t) {
 		return ""
 	}
-	if !t.ReuseAllowed && !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision != 1 || t.ExternalSeedEligible ||
+	if !t.ReuseAllowed && !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 || t.ExternalSeedEligible ||
 		!trainerROM(in.ROMFamily) || in.AndroidAPI < 23 || in.AndroidAPI > 100 || !trainerVersion.MatchString(t.EntryVersion) {
 		t.TrainerHits = nil
 		t.TrainerContext = nil
@@ -179,7 +179,7 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		return ""
 	}
 	defer tx.Rollback()
-	if run.Step != 1 {
+	if run.Step != 1 && in.RevisionNote == "" {
 		if len(t.TrainerHits) == 0 {
 			return ""
 		}
@@ -193,7 +193,11 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 	if distill {
 		t.TrainerContext = &trainerContext{ROM: in.ROMFamily, Scope: scope, AndroidAPI: in.AndroidAPI}
 	}
-	intent := trainerIntent(in.Goal)
+	goal := in.Goal
+	if t.Revision > 1 && run.Session != nil {
+		goal = in.RevisionNote
+	}
+	intent := trainerIntent(goal)
 	if intent == "" || !c.trainerConsent(ctx, tx, t, "private_reuse") {
 		return ""
 	}
@@ -207,7 +211,7 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		if e != nil || trainerHints[h.Hint] == "" {
 			continue
 		}
-		if kind == "knowledge" && distill && h.Status == "active" {
+		if kind == "knowledge" && t.Revision == 1 && distill && h.Status == "active" {
 			h.Streak = trainerStreak(ctx, tx, h)
 			h.Burst = h.Streak >= 5
 		}

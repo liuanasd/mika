@@ -73,10 +73,32 @@ CREATE TRIGGER IF NOT EXISTS plan_evidence_removed AFTER DELETE ON control_plan_
  ON CONFLICT(subject_type,subject_id) DO NOTHING;
  END;
 
+-- Do not mutate/replace a grant or extend its original lifetime on steering.
+CREATE TABLE IF NOT EXISTS control_plan_consent_extensions(
+ receipt_id TEXT NOT NULL REFERENCES control_plan_learning_grants(receipt_id),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 2 AND 33),
+ proof_hash TEXT NOT NULL UNIQUE CHECK(length(proof_hash)=64 AND proof_hash NOT GLOB '*[^0-9a-f]*'),
+ at_time INTEGER NOT NULL CHECK(at_time>0),
+ PRIMARY KEY(receipt_id,revision)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS consent_extension_once BEFORE INSERT ON control_plan_consent_extensions
+ WHEN NEW.revision<>2+(SELECT COUNT(*) FROM control_plan_consent_extensions WHERE receipt_id=NEW.receipt_id)
+ OR EXISTS(SELECT 1 FROM control_plan_consent_extensions WHERE proof_hash=NEW.proof_hash)
+ BEGIN SELECT RAISE(ABORT,'non-sequential revision'); END;
+CREATE TRIGGER IF NOT EXISTS consent_extension_fix BEFORE UPDATE ON control_plan_consent_extensions
+ BEGIN SELECT RAISE(ABORT,'immutable revision'); END;
+CREATE TRIGGER IF NOT EXISTS consent_extension_keep BEFORE DELETE ON control_plan_consent_extensions
+ BEGIN SELECT RAISE(ABORT,'immutable revision'); END;
+CREATE TRIGGER IF NOT EXISTS consent_extension_head AFTER INSERT ON control_plan_consent_extensions
+ BEGIN
+ UPDATE control_knowledge_head SET generation=generation+1,marker=lower(hex(randomblob(32))) WHERE singleton=1 AND frozen=0;
+ SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM control_knowledge_head h WHERE h.singleton=1 AND h.frozen=0
+  AND mika_knowledge_match(h.generation,h.marker)=1) THEN RAISE(ABORT,'knowledge authority unavailable') END;
+ END;
 DROP VIEW IF EXISTS control_plan_learning_reviewable;
 DROP VIEW IF EXISTS control_plan_learning_live;
 CREATE VIEW control_plan_learning_live AS
- SELECT k.*,g.app_signer,g.learning_epoch,g.revision FROM control_plan_learning_grants g
+ SELECT k.*,g.app_signer,g.learning_epoch,json_extract(v.trace_json,'$.Revision') AS revision FROM control_plan_learning_grants g
  JOIN control_knowledge_consents k ON k.receipt_id=g.receipt_id AND k.task_id=g.task_id AND k.purpose=g.purpose
  JOIN control_tasks t ON t.id=k.task_id AND t.tenant_id=k.tenant_id AND t.device_id=k.device_id
   AND t.workflow_id=k.workflow_id AND t.workflow_version=k.workflow_version AND t.claim_id=t.id
@@ -94,7 +116,9 @@ CREATE VIEW control_plan_learning_live AS
  WHERE k.tenant_id NOT IN ('','global','default') AND k.workflow_id='general_explore' AND k.workflow_version=2
  AND k.epoch=1 AND k.terms_version=1 AND k.issued_at>=t.created_at AND k.issued_at<=unixepoch()
  AND k.expires_at<=k.issued_at+604800 AND k.expires_at>unixepoch()
- AND length(v.trace_json)<=32768 AND json_extract(v.trace_json,'$.Revision')=g.revision
+ AND length(v.trace_json)<=32768 AND json_extract(v.trace_json,'$.Revision')=g.revision+
+ (SELECT count(*) FROM control_plan_consent_extensions ext WHERE ext.receipt_id=g.receipt_id
+  AND ext.at_time>=k.issued_at AND ext.at_time<k.expires_at AND ext.revision<=json_extract(v.trace_json,'$.Revision'))
  AND json_extract(v.trace_json,'$.EntrySigningDigest')=g.app_signer AND json_extract(v.trace_json,'$.EntryVersion')=k.app_version
  AND json_extract(v.trace_json,'$.EntryPackage')=k.app_package AND json_extract(v.trace_json,'$.EntryAnchor')=k.app_package
  AND json_extract(v.trace_json,'$.TaskKey')=k.task_key AND json_extract(v.trace_json,'$.TaskID')=t.id

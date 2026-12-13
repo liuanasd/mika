@@ -342,8 +342,19 @@ func (c *controlPlane) advancePlanV2Session(ctx context.Context, tx *sql.Tx, in 
 			return err
 		}
 	}
-	if t.Revision > 1 || t.HadHold || in.Step > planV2MaxSteps {
-		// An old learning signature does not authorize an amended/held trajectory.
+	if in.RevisionNote != "" {
+		t.LearningAllowed = t.LearningAllowed && c.renewPlanConsent(ctx, tx, in, run, "distill", in.RevisionDistill)
+		t.ReuseAllowed = t.ReuseAllowed && c.renewPlanConsent(ctx, tx, in, run, "private_reuse", in.RevisionReuse)
+		// Never credit a prior goal's advice or replay its burst after steering.
+		t.TrainerHits = nil
+		t.TrainerContext = nil
+		t.ExternalSeedEligible = false
+		if !t.LearningAllowed && !t.ReuseAllowed {
+			t.LearningEpoch = 0
+		}
+	}
+	if t.HadHold || in.Step > planV2MaxSteps {
+		// A renewed grant never overrides a protected hold or extends the evidence window.
 		t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
 	}
 	if in.Receipt == nil && run.Step > 0 {

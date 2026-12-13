@@ -43,6 +43,8 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
     fun restoreHistory(scope: String) = archive.bind(scope) { scope == app.cloud.consentScope }
     private val consent = MutableStateFlow<V2KnowledgeReview?>(null)
     val review = consent.asStateFlow()
+    val renewal = MutableStateFlow<V2ConsentRenewal?>(null)
+    @Volatile var reviewForeground = false
     private class Session(val scope: String, val goal: String) {
         val id = "task_" + newPlanId()
         val started = System.currentTimeMillis()

@@ -8,7 +8,7 @@ import (
 // Called after saving the authenticated terminal trace, within the same tx.
 // Optional telemetry failures must not turn a completed task into a retry.
 func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2Trace, source string) error {
-	if t.TrainerContext == nil || !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision != 1 ||
+	if t.TrainerContext == nil || !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 ||
 		(t.State != stateVerified && t.State != stateFailed && t.State != stateCancelled) || !c.trainerConsent(ctx, tx, t, "distill") {
 		return nil
 	}

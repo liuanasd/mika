@@ -116,6 +116,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     var askPurposes by remember(device?.id, device?.knowledgeCapability, draft) { mutableStateOf(false) }
     val devicePlanner = app.cloud.devicePlanner
     val controller = app.cloud.plans
+    LifecycleStartEffect(controller) {
+        controller.reviewForeground = true
+        onStopOrDispose {
+            controller.reviewForeground = false
+            controller.renewal.value?.close()
+        }
+    }
+    val renewal by controller.renewal.collectAsState()
+    renewal?.let { key(it) { V2RenewalPanel(it) } }
     val phase by controller.progress.collectAsState()
     val plan = phase?.takeIf { devicePlanner && it.scope == consentScope }
     val planBusy = plan?.let { it.running || it.held || it.state == "STOPPING" } == true
