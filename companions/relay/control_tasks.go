@@ -78,8 +78,9 @@ func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) err
 
 // A checkpoint proves progress, not presence. A claim whose device stopped
 // reporting steps ends with the reporting window instead of the session, so a
-// killed app cannot hold its device.
-const deviceSilenceWindow = 30 * time.Minute
+// killed app cannot hold its device. Every planned step writes a control_steps
+// row when it starts, and one step is bounded well below this window.
+const deviceSilenceWindow = 10 * time.Minute
 
 const expireSilentSQL = `UPDATE control_tasks SET status='FAILED',terminal_source='relay_claim_expiry',terminal_at=?
 		WHERE status='RUNNING' AND claimed_at<?

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -356,8 +357,25 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 	if c.stopCapable(r, identity) {
 		projection["stop_capability"] = true
 	}
+	// An app that was killed has lost its task ID. Name only this device's own
+	// lock holder, so the phone can end it; never another device's task or a list.
+	// A read failure leaves the field out, which the phone reads as "unknown".
+	if task, status, err := deviceActiveTask(r.Context(), c.store.db, identity); err == nil {
+		projection["active_task"] = map[string]string{"task_id": task, "status": status}
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, projection)
+}
+
+// The partial unique index allows one active task per device.
+func deviceActiveTask(ctx context.Context, db *sql.DB, id controlIdentity) (string, string, error) {
+	if db == nil || id.id == "" {
+		return "", "", sql.ErrNoRows
+	}
+	var task, status string
+	err := db.QueryRowContext(ctx, `SELECT id,status FROM control_tasks
+ WHERE device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, id.id, id.tenant).Scan(&task, &status)
+	return task, status, err
 }
 
 // Device management is strictly owner-only (see serve). Old daily_quota
