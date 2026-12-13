@@ -313,7 +313,33 @@ internal class V2PlanScreen(
         return VisualGate.ELIGIBLE
     }
 
-    private fun inspect(launched: String? = null): Live {
+    // Strictly local, read-only recovery. A failed traversal never yields actionable nodes.
+    private data class NavigationRead(val expected: PlanFrame, val ref: String, val recheck: Boolean)
+
+    private fun sameNavigationSurface(read: NavigationRead, live: Live, first: AccessibilityWindowInfo,
+                                      last: AccessibilityWindowInfo): Boolean {
+        val frame = live.frame
+        if (!first.isFocused || !last.isFocused || !first.isActive || !last.isActive ||
+            frame.window != first.id || frame.window != last.id || !frame.visualEligible ||
+            !read.expected.same(frame) || read.expected.nodeCount != frame.nodeCount) return false
+        val target = live.taps[read.ref] ?: return false
+        val control = frame.items.singleOrNull { it.ref == read.ref } ?: return false
+        if (!V2Burst.exactRow(frame, control, goal) ||
+            clickableParent(target)?.path != control.navigationOwner) return false
+        val principal = targets.singleOrNull { it.pkg == frame.pkg } ?: return false
+        if (PlanApplications.bind(app, frame.pkg, principal.label) != principal) return false
+        val box = Rect().also(target.node::getBoundsInScreen)
+        val firstBounds = Rect().also(first::getBoundsInScreen)
+        if (box.isEmpty || firstBounds != Rect().also(last::getBoundsInScreen) ||
+            !firstBounds.contains(box)) return false
+        // No exemptions for our island or an outside overlay if either covers the target.
+        return windows().none { other ->
+            other.id != last.id && other.layer >= last.layer &&
+                Rect.intersects(Rect().also(other::getBoundsInScreen), box)
+        }
+    }
+
+    private fun inspect(launched: String? = null, read: NavigationRead? = null): Live {
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
         val root = own(win.root) ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
@@ -554,13 +580,20 @@ internal class V2PlanScreen(
             if (items.size >= 80) break
         }
         val latest = window()
-        planRequire(latest.id == win.id && own(latest.root)?.packageName?.toString() == pkg &&
-            ScreenAccessibility.windowGeneration() == generation, "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
+        val sameWindow = latest.id == win.id && own(latest.root)?.packageName?.toString() == pkg
+        val raced = ScreenAccessibility.windowGeneration() != generation
+        planRequire(sameWindow && (!raced || read != null), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-        return Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
+        val live = Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
             foreground = child, nodeCount = entries.size, visualGate = gate), live, taps,
             entries.filter { it.directlyBlocked }.map { Rect().also(it.node::getBoundsInScreen) })
+        if (read != null && (raced || read.recheck)) {
+            planRequire(sameNavigationSurface(read, live, win, latest), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
+            if (raced || ScreenAccessibility.windowGeneration() != generation)
+                throw NavigationReadRace(PlanHalt("SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。"))
+        }
+        return live
     }
 
     private fun visualLease(frame: PlanFrame) = current() && service === ScreenAccessibility.instance.value &&
@@ -948,7 +981,17 @@ internal class V2PlanScreen(
             } else null
             currentCoroutineContext().ensureActive()
             val native = frame.nativeSource ?: frame
-            val live = inspect()
+            val exactRead = proposal.type == "tap" && frame.region == null && frame.nativeSource == null &&
+                frame.visualEligible && frame.foreground == null && targets.any { it.pkg == frame.pkg } &&
+                frame.items.singleOrNull { it.ref == proposal.targetRef }?.let {
+                    V2Burst.exactRow(frame, it, goal)
+                } == true
+            val live = if (!exactRead) inspect() else settleNavigationRead(expires,
+                now = SystemClock::elapsedRealtime, pause = { delay(it) }) { recheck ->
+                currentCoroutineContext().ensureActive()
+                checkLease()
+                inspect(read = NavigationRead(frame, proposal.targetRef, recheck))
+            }
             planRequire(native.same(live.frame), "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
             if (frame.region != null && proposal.type in setOf("tap", "long_press", "swipe")) {
                 val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
