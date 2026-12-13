@@ -266,7 +266,7 @@ func (c *controlPlane) issueBurst(ctx context.Context, tx *sql.Tx, in *planV2Inp
 			t.BurstAdmission = "not_eligible"
 		}
 	}
-	if in.Step == 2 && len(t.Steps) == 1 && t.Steps[0].ActionType == "open_app" && t.Steps[0].Result == "APPLIED" &&
+	if in.Step == 2 && t.TrainerContext != nil && len(t.Steps) == 1 && t.Steps[0].ActionType == "open_app" && t.Steps[0].Result == "APPLIED" &&
 		t.Steps[0].AppPackage == in.Package && !t.Unchanged && t.PagePeriod == 0 && c.trainerConsent(ctx, tx, t, "distill") {
 		for _, h := range t.TrainerHits {
 			if h.Kind == "knowledge" && h.Package == in.Package && h.Signer == t.SigningDigest && h.AppVersion == in.Version && h.ROM == in.ROMFamily && h.AndroidAPI == in.AndroidAPI {

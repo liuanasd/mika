@@ -64,6 +64,31 @@ type trainerHit struct {
 	AppVersion, Scope, Signer, Tenant, Device string
 }
 
+// The selected asset is an immutable (ID,Version). ROM/API on trainerHit
+// always describe the *observing device*, never the source of a shared hint:
+// receipts, streaks and burst edge proofs must not migrate between platforms.
+// Unknown device profiles may consume active third-party semantics only.
+func trainerDevicePlatform(rom string, api int) (string, int) {
+	if trainerROM(rom) && api >= 23 && api <= 100 {
+		return rom, api
+	}
+	return "", 0
+}
+
+// Shared by selection and the per-attempt live authority reread. App
+// compatibility is the exact attested version; there is no range manifest.
+// These are public, closed-vocabulary hints, never source rows/actions.
+const trainerRuntimeScope = `a.package_name=? AND a.app_version=? AND a.scope=? AND
+ (a.scope='third_party' OR (a.scope='system' AND a.rom_family=? AND a.android_api=?))`
+
+// A different installation version/system platform must not supersede a
+// compatible snapshot. Retiring a newer card restores its eligible fallback.
+const trainerLatestActive = `NOT EXISTS(SELECT 1 FROM control_trainer_assets b
+ WHERE b.asset_id=a.asset_id AND b.version>a.version AND b.status='active' AND b.confidence>=40
+ AND b.kind=a.kind AND b.package_name=a.package_name AND b.app_version=a.app_version
+ AND b.scope=a.scope AND b.intent=a.intent
+ AND (a.scope='third_party' OR (b.rom_family=a.rom_family AND b.android_api=a.android_api)))`
+
 func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2Trace, purpose string) bool {
 	if t == nil || t.Revision < 1 || (purpose != "distill" && purpose != "private_reuse") {
 		return false
@@ -121,13 +146,14 @@ func trainerStreak(ctx context.Context, tx *sql.Tx, h trainerHit) int {
 func trainerLive(ctx context.Context, tx *sql.Tx, h trainerHit) bool {
 	var live bool
 	return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a WHERE asset_id=? AND version=? AND kind=?
- AND package_name=? AND android_api=? AND app_version=? AND scope=? AND (scope='third_party' OR rom_family=?)
+ AND `+trainerRuntimeScope+`
  AND intent=? AND hint=? AND route=? AND status=? AND status IN ('active','canary') AND confidence>=40 AND `+planLearningEnabled+`
- AND NOT EXISTS(SELECT 1 FROM control_trainer_assets b WHERE b.asset_id=a.asset_id AND b.app_version=a.app_version AND b.version>a.version AND b.status='active'))`,
-		h.ID, h.Version, h.Kind, h.Package, h.AndroidAPI, h.AppVersion, h.Scope, h.ROM, h.Intent, h.Hint, h.Route, h.Status).Scan(&live) == nil && live
+ AND `+trainerLatestActive+`)`,
+		h.ID, h.Version, h.Kind, h.Package, h.AppVersion, h.Scope, h.ROM, h.AndroidAPI, h.Intent, h.Hint, h.Route, h.Status).Scan(&live) == nil && live
 }
 func (c *controlPlane) trainerBurstValid(ctx context.Context, tx *sql.Tx, h trainerHit) bool {
-	return h.Burst && h.Kind == "knowledge" && h.Status == "active" && h.Streak >= 5 && trainerLive(ctx, tx, h) && trainerStreak(ctx, tx, h) >= 5
+	rom, _ := trainerDevicePlatform(h.ROM, h.AndroidAPI)
+	return rom != "" && h.Burst && h.Kind == "knowledge" && h.Status == "active" && h.Streak >= 5 && trainerLive(ctx, tx, h) && trainerStreak(ctx, tx, h) >= 5
 }
 
 func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV2Trace) string {
@@ -137,7 +163,7 @@ func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV
 	hints := []string{}
 	for _, h := range t.TrainerHits {
 		if h.Tenant != t.TenantID || h.Device != t.DeviceID || h.Package != t.EntryPackage || h.Signer != t.EntrySigningDigest || h.AppVersion != t.EntryVersion ||
-			!trainerLive(ctx, tx, h) || h.Status == "canary" && !c.trainerConsent(ctx, tx, t, "distill") || trainerHints[h.Hint] == "" {
+			!trainerLive(ctx, tx, h) || h.Status == "canary" && (h.ROM == "" || !c.trainerConsent(ctx, tx, t, "distill")) || trainerHints[h.Hint] == "" {
 			return ""
 		}
 		hints = append(hints, trainerHints[h.Hint])
@@ -152,8 +178,9 @@ func trainerCheckProfile(in *planV2Input, t *planV2Trace) bool {
 	}
 	app, ok := in.app(t.EntryPackage)
 	valid := ok && app.System != nil && app.Signer == t.EntrySigningDigest && app.Version == t.EntryVersion
+	deviceROM, deviceAPI := trainerDevicePlatform(in.ROMFamily, in.AndroidAPI)
 	matches := func(rom string, api int, scope string) bool {
-		return valid && in.ROMFamily == rom && in.AndroidAPI == api && ((*app.System && scope == "system") || (!*app.System && scope == "third_party"))
+		return valid && deviceROM == rom && deviceAPI == api && ((*app.System && scope == "system" && rom != "") || (!*app.System && scope == "third_party"))
 	}
 	if m := t.TrainerContext; m != nil {
 		valid = matches(m.ROM, m.AndroidAPI, m.Scope)
@@ -181,10 +208,8 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		return ""
 	}
 	if !t.ReuseAllowed && !t.LearningAllowed && !t.ExperienceOn || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 || t.ExternalSeedEligible ||
-		!trainerROM(in.ROMFamily) || in.AndroidAPI < 23 || in.AndroidAPI > 100 || !trainerVersion.MatchString(t.EntryVersion) {
+		!trainerVersion.MatchString(t.EntryVersion) {
 		switch {
-		case !trainerROM(in.ROMFamily), in.AndroidAPI < 23, in.AndroidAPI > 100:
-			record("rom_profile_unavailable")
 		case !trainerVersion.MatchString(t.EntryVersion):
 			record("entry_unbound")
 		default:
@@ -202,7 +227,13 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		return ""
 	}
 	scope := "third_party"
+	rom, api := trainerDevicePlatform(in.ROMFamily, in.AndroidAPI)
 	if *app.System {
+		if rom == "" {
+			record("rom_profile_unavailable")
+			t.TrainerHits, t.TrainerContext = nil, nil
+			return ""
+		}
 		scope = "system"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
@@ -224,9 +255,9 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		t.TrainerHits = nil
 		return ""
 	}
-	distill := c.trainerConsent(ctx, tx, t, "distill")
+	distill := rom != "" && c.trainerConsent(ctx, tx, t, "distill")
 	if distill {
-		t.TrainerContext = &trainerContext{ROM: in.ROMFamily, Scope: scope, AndroidAPI: in.AndroidAPI}
+		t.TrainerContext = &trainerContext{ROM: rom, Scope: scope, AndroidAPI: api}
 	}
 	goal := in.Goal
 	if t.Revision > 1 && run.Session != nil {
@@ -242,11 +273,11 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		return ""
 	}
 	for _, kind := range []string{"knowledge", "strategies"} {
-		h := trainerHit{Kind: kind, Intent: intent, Package: app.Package, ROM: in.ROMFamily, AndroidAPI: in.AndroidAPI, AppVersion: app.Version, Scope: scope, Signer: app.Signer, Tenant: t.TenantID, Device: t.DeviceID}
-		e = tx.QueryRowContext(ctx, `SELECT asset_id,version,hint,route,status FROM control_trainer_assets a WHERE package_name=? AND android_api=? AND app_version=? AND scope=?
- AND intent=? AND kind=? AND (scope='third_party' OR rom_family=?) AND confidence>=40 AND (status='active' OR (? AND status='canary'))
- AND NOT EXISTS(SELECT 1 FROM control_trainer_assets b WHERE b.asset_id=a.asset_id AND b.app_version=a.app_version AND b.version>a.version AND b.status='active')
- ORDER BY (status='canary') DESC,confidence DESC,version DESC,asset_id LIMIT 1`, h.Package, h.AndroidAPI, h.AppVersion, h.Scope, h.Intent, h.Kind, h.ROM, distill).
+		h := trainerHit{Kind: kind, Intent: intent, Package: app.Package, ROM: rom, AndroidAPI: api, AppVersion: app.Version, Scope: scope, Signer: app.Signer, Tenant: t.TenantID, Device: t.DeviceID}
+		e = tx.QueryRowContext(ctx, `SELECT asset_id,version,hint,route,status FROM control_trainer_assets a WHERE `+trainerRuntimeScope+`
+ AND intent=? AND kind=? AND confidence>=40 AND (status='active' OR (? AND status='canary'))
+ AND `+trainerLatestActive+`
+ ORDER BY (status='canary') DESC,confidence DESC,version DESC,asset_id LIMIT 1`, h.Package, h.AppVersion, h.Scope, h.ROM, h.AndroidAPI, h.Intent, h.Kind, distill).
 			Scan(&h.ID, &h.Version, &h.Hint, &h.Route, &h.Status)
 		if e != nil || trainerHints[h.Hint] == "" {
 			continue
