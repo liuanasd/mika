@@ -352,7 +352,8 @@ internal class V2PlanScreen(
         }
     }
 
-    private fun inspect(launched: String? = null, read: NavigationRead? = null, visualRead: Boolean = false): Live {
+    private fun inspect(launched: String? = null, read: NavigationRead? = null, visualRead: Boolean = false,
+                        passivePlanningRead: Boolean = false): Live {
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
         val root = own(win.root) ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
@@ -618,19 +619,22 @@ internal class V2PlanScreen(
         val visualRace = displayId == Display.DEFAULT_DISPLAY && sameWindow && raced && visualRead && gate == VisualGate.ELIGIBLE &&
             win.isActive && win.isFocused && latest.isActive && latest.isFocused &&
             Rect().also(win::getBoundsInScreen) == Rect().also(latest::getBoundsInScreen)
-        val rebound = if (visualRace) try {
-            V33VisualWindow.inspect(service, pkg, win.id, null, {
-                current() && service === ScreenAccessibility.instance.value &&
-                    app.appAccess.current().canShare(pkg)
-            }, audit = devPerception, baseGeneration = generation)
+        val reboundGeneration = if (visualRace) try {
+            val bounds = Rect().also(win::getBoundsInScreen)
+            val lease = { current() && service === ScreenAccessibility.instance.value &&
+                app.appAccess.current().canShare(pkg) }
+            if (passivePlanningRead && V36NativeRead.passive(items)) {
+                V33VisualWindow.attestNativeRead(service, pkg, win.id, bounds, lease, devPerception, generation)
+            } else {
+                V33VisualWindow.inspect(service, pkg, win.id, null, lease, audit = devPerception,
+                    baseGeneration = generation).takeIf { it.foregroundBits == 3 && it.win == bounds }?.generation
+            }
         } catch (_: V33VisualWindow.Refusal) { null }
         else null
-        val provedVisualRace = rebound != null && rebound.foregroundBits == 3 &&
-            rebound.win == Rect().also(win::getBoundsInScreen)
-        planRequire(sameWindow && (!raced || read != null || provedVisualRace), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
+        planRequire(sameWindow && (!raced || read != null || reboundGeneration != null), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-        val observation = Live(PlanFrame(pkg, target.version, mark, win.id, rebound?.generation ?: generation, items,
+        val observation = Live(PlanFrame(pkg, target.version, mark, win.id, reboundGeneration ?: generation, items,
             foreground = child, nodeCount = entries.size, visualGate = gate, loadingIndicator = loadingIndicator, boundDisplay = displayId,
             localTitleDigest = if (gate == VisualGate.ELIGIBLE) {
                 val title = latest.title
@@ -722,7 +726,17 @@ internal class V2PlanScreen(
             }
             currentCoroutineContext().ensureActive()
             checkLease()
-            val native = withNodes { inspect(visualRead = true).frame }
+            // This one read can only return passive L1 labels. Every visual capture and
+            // action rebind below must independently pass the original public-anchor gate.
+            val passiveRead = !rebind && !settleAfterAction && samples == 0 && fence != null &&
+                refreshAllowed?.invoke() == true && V36NativeRead.passive(expected.items) &&
+                fence.matches(app.cloud.screenIdentity(), service.cloudConnection, GuardedMainDisplay.guardedEpoch(),
+                    app.appAccess.current().revision, expected.localTitleDigest)
+            val native = withNodes { inspect(visualRead = true, passivePlanningRead = passiveRead).frame }
+            if (passiveRead) planRequire(native.localTitleDigest == expected.localTitleDigest &&
+                refreshAllowed?.invoke() == true && fence?.matches(app.cloud.screenIdentity(), service.cloudConnection,
+                    GuardedMainDisplay.guardedEpoch(), app.appAccess.current().revision, native.localTitleDigest) == true,
+                "STALE_FRAME", "任务或窗口已变化。")
             fun principalMatches() = fence != null && refreshAllowed?.invoke() == true &&
                 fence.matches(app.cloud.screenIdentity(), service.cloudConnection,
                     GuardedMainDisplay.guardedEpoch(), app.appAccess.current().revision, native.localTitleDigest)

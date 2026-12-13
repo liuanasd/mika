@@ -281,7 +281,25 @@ internal object V33VisualWindow {
 
     fun inspect(service:ScreenAccessibility, expected:String?, window:Int?, crop:Rect?, lease:()->Boolean,
                 allowOwnForVoice:Boolean=false,audit:V33DevPerception?=null,
-                baseGeneration:Long?=null):Bound {
+                baseGeneration:Long?=null):Bound =
+        (inspectWindow(service,expected,window,crop,lease,allowOwnForVoice,audit,baseGeneration,null)
+            as Checked.Visual).bound
+
+    // A title-only native page may lack the public pixel anchor required for a screenshot.
+    // The read path proves only which journal generation was safe: it cannot yield a Bound,
+    // image, coordinates, labels, cached controls or permission to execute an action.
+    private sealed interface Checked {
+        class Visual(val bound:Bound) : Checked
+        class NativeRead(val generation:Long) : Checked
+    }
+    fun attestNativeRead(service:ScreenAccessibility, expected:String, window:Int, bounds:Rect,
+                         lease:()->Boolean, audit:V33DevPerception?, baseGeneration:Long):Long =
+        (inspectWindow(service,expected,window,null,lease,false,audit,baseGeneration,box(bounds))
+            as Checked.NativeRead).generation
+
+    private fun inspectWindow(service:ScreenAccessibility, expected:String?, window:Int?, crop:Rect?,
+                              lease:()->Boolean, allowOwnForVoice:Boolean, audit:V33DevPerception?,
+                              baseGeneration:Long?, nativeBounds:VisualWindowEvents.Box?):Checked {
         if (Build.VERSION.SDK_INT < 30) refuse("CAPTURE_UNAVAILABLE")
         val app = service.applicationContext as? MikaApp ?: refuse("CAPTURE_UNAVAILABLE")
         ensureLive(service,app,lease)
@@ -518,7 +536,8 @@ internal object V33VisualWindow {
                     }
                 }
                 visit(root,0)
-                if(!publicAnchor && controls.isEmpty() && pkg !in policy.shareAllowed) uncertain(CaptureDetail.NO_PUBLIC_ANCHOR)
+                if(nativeBounds == null && !publicAnchor && controls.isEmpty() && pkg !in policy.shareAllowed)
+                    uncertain(CaptureDetail.NO_PUBLIC_ANCHOR)
                 if(epoch()!=startEpoch) changed(CaptureDetail.DISPLAY_EPOCH_CHANGED)
                 if(app.cloud.screenIdentity() !== identity) changed(CaptureDetail.IDENTITY_CHANGED)
                 if(service.cloudConnection!==connection) changed(CaptureDetail.CONNECTION_CHANGED)
@@ -530,9 +549,14 @@ internal object V33VisualWindow {
                 if(verdict!=VisualWindowEvents.Check.CLEAN) audit?.eventCheck(verdict)
                 if(!stableEvent(verdict)) changed(CaptureDetail.GENERATION_CHANGED)
                 ensureLive(service,app,lease)
-                return Bound(service,pkg,version,w.id,display,win,area,masks,controls,last,startEpoch,stamp,identity,
+                if(nativeBounds != null) {
+                    if(!V36NativeRead.matches(verdict, focus, nativeBounds, box(win), baseGeneration, last,
+                            ScreenAccessibility.windowGeneration())) changed(CaptureDetail.GENERATION_CHANGED)
+                    return Checked.NativeRead(last)
+                }
+                return Checked.Visual(Bound(service,pkg,version,w.id,display,win,area,masks,controls,last,startEpoch,stamp,identity,
                     policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect),ownMasks,
-                    croppedIsland.toSet(),edgeBars.toSet(),focus,border)
+                    croppedIsland.toSet(),edgeBars.toSet(),focus,border))
             } finally { root.recycle() }
         } finally { windows.forEach { it.recycle() } }
     }
