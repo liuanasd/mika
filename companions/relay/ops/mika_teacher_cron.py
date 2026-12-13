@@ -45,16 +45,34 @@ def pages(request, route, filters):
     raise ValueError("incomplete scan")
 
 
-def daily(profile, request, submit=False):
+def proposal(profile, kind, obstacle):
+    if kind == "knowledge":
+        extra = dict(hint=HINTS[obstacle])
+    elif kind == "strategies" and obstacle == "model":
+        # Route selection remains bounded by Relay's existing model pool.
+        # Never name a custom endpoint, override configured backoff or change step caps.
+        extra = dict(hint="verify_detail", route="adaptive")
+    else:
+        raise ValueError("unsupported proposal")
+    card = dict(profile, intent="recovery", version=1, status="pending_review", **extra)
+    fingerprint = hashlib.sha256(json.dumps(card, sort_keys=True).encode()).hexdigest()
+    card["asset_id"] = "daily_" + fingerprint[:24]
+    return card
+
+
+def daily(profile, request, submit=False, kind="knowledge"):
+    if kind not in ("knowledge", "strategies"):
+        raise ValueError("invalid kind")
+    obstacles = HINTS if kind == "knowledge" else {"model": "adaptive"}
     filters = {name: profile[name] for name in ("package_name", "rom_family")}
-    result = {"dry_run": not submit, "eligible_knowledge": 0, "regressions": 0,
-              "page_cycle": 0, "no_change": 0, "outcome": "insufficient_evidence"}
-    for page in pages(request, "metrics", dict(filters, kind="knowledge")):
-        eligible = page["eligible_by_kind"].get("knowledge", 0)
+    result = {"dry_run": not submit, "eligible_" + kind: 0, "regressions": 0,
+              "outcome": "insufficient_evidence", **dict.fromkeys(obstacles, 0)}
+    for page in pages(request, "metrics", dict(filters, kind=kind)):
+        eligible = page["eligible_by_kind"].get(kind, 0)
         regressions = [row["regressions"] for row in page["metrics"]]
         if any(type(n) is not int or n < 0 for n in [eligible, *regressions]) or sum(regressions) > eligible:
             raise ValueError("invalid counters")
-        result["eligible_knowledge"] += eligible
+        result["eligible_" + kind] += eligible
         result["regressions"] += sum(regressions)
 
     # The API has no timestamp or cleartext intent in trajectories. Count
@@ -70,20 +88,20 @@ def daily(profile, request, submit=False):
             ref, obstacle = row["trajectory_id"], row["obstacle_type"]
             if not re.fullmatch(r"[a-f0-9]{32}", ref):
                 raise ValueError("invalid trajectory reference")
-            if ref not in seen and obstacle in HINTS:
+            if ref not in seen and obstacle in obstacles:
                 counts[obstacle] += 1
             seen.add(ref)
     result.update(counts)
-    obstacle = max(HINTS, key=lambda name: counts[name])
+    obstacle = max(obstacles, key=lambda name: counts[name])
     if counts[obstacle] < 2:
         return result
 
-    card = dict(profile, intent="recovery", hint=HINTS[obstacle], version=1, status="pending_review")
-    fingerprint = hashlib.sha256(json.dumps(card, sort_keys=True).encode()).hexdigest()
-    card["asset_id"] = "daily_" + fingerprint[:24]
+    card = proposal(profile, kind, obstacle)
     result.update(outcome="draft_ready", hint=card["hint"])
+    if kind == "strategies":
+        result["route"] = card["route"]
     if submit:
-        status, raw = request("knowledge", data=card)
+        status, raw = request(kind, data=card)
         if status not in (200, 201):
             raise ValueError("review submission failed")
         reply = json.loads(raw)
@@ -108,6 +126,7 @@ def main():
     parser.add_argument("--android-api", type=int, required=True)
     parser.add_argument("--app-version", required=True)
     parser.add_argument("--scope", choices=("system", "third_party"), required=True)
+    parser.add_argument("--kind", choices=("knowledge", "strategies"), default="knowledge")
     parser.add_argument("--submit", action="store_true", help="submit at most one pending draft")
     args = parser.parse_args()
     if (not HOST.fullmatch(args.host) or not 1 <= args.port <= 65535
@@ -122,7 +141,7 @@ def main():
     def request(route, **kwargs):
         return exchange(args.host, args.port, route, key, **kwargs)
 
-    print(json.dumps(daily(profile, request, args.submit), sort_keys=True))
+    print(json.dumps(daily(profile, request, args.submit, args.kind), sort_keys=True))
 
 
 if __name__ == "__main__":

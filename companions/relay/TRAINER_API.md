@@ -37,6 +37,36 @@ python3 ops/mika_teacher_cron.py --host relay.example \
 
 The worker accepts only a protected submitter credential. It follows up to 64 pages per read, including empty windows. The metrics counters cover the package and ROM. Failure evidence additionally matches the API and app version. These are current eligible records across retained history, since the trajectory contract provides no date filter. At least two distinct failures with the same navigation obstacle yield one recovery hypothesis. Only an explicit `--submit` can send it to `knowledge` as `pending_review`. The deterministic ID reconciles retries and preserves rejected decisions. An incomplete scan stops before submission. An interrupted submission requires checking the private review queue before retry. Scheduling and reviewer decisions remain external.
 
+#### Human and independent review, not installed automatically
+
+For a strategy candidate, run the producer separately with `--kind strategies`.
+Two distinct eligible failures classified as `model` produce only an adaptive
+routing hypothesis. It cannot change the upstream address, grant a step cap,
+or override provider backoff. The default `--kind knowledge` still covers the
+two navigation obstacles. Each run can submit at most one pending candidate.
+
+Run `ops/mika_teacher_review.py` separately, under the review account, with
+`--host <primary-host> --reviewer-token-file <private-review-only-file>`.
+With no selection, it prints up to 24 daily candidates, aggregate counters and
+opaque content-bound tickets. Counts describe eligible history for the same
+package/ROM/kind, not a daily or version-specific success rate. The digest
+contains no package names, trajectory IDs, task text, keys or screenshots.
+A full page with `truncated:true` needs another read once entries are decided.
+
+- Human: append `--approve <ticket>` or `--reject <ticket>`.
+- Independent reviewer: pass the restricted digest to the separately configured
+  reviewer, never the credentials. With `--decision-stdin`, feed only a single
+  JSON object, `{"ticket":"<64 lower-case hex>","operation":"approve"}` (or
+  `reject`). The script never contacts a model or installs a scheduled job.
+  An independent reviewer must be separately configured; having the script is
+  not evidence that such a reviewer is running.
+- Both flows preview only, unless `--apply` is explicitly set. The client
+  re-reads the immutable pending version, matches the entire content and
+  timestamp, and only then attempts one decision. It never turns a draft
+  directly active. Busy, interrupted, conflicting or already decided writes
+  require a fresh queue check; the helper never retries an uncertain mutation.
+  Non-daily drafts remain available only through the normal operator process.
+
 ### Device preference (V2 anonymous experience)
 
 The authenticated device negotiates `X-Mika-Experience: v1-on` or `v1-off` on V2 steps and state calls. Omitted header preserves the older protocol. An eligible current client starts on by default. `GET /api/v1/auth/device` returns `experience_enabled`; authenticated `POST /api/v1/telemetry/feedback` with `X-Mika-Experience-Policy: v1` accepts only `{"enabled":boolean}`. No per-task or revision signature is required for this lane. The preference is device/tenant bound, not shared between devices.
