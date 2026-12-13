@@ -335,8 +335,12 @@ internal class V2PlanEngine(
             Log.i("MikaPerception", "task_id=$taskId step=$index route=$trigger gate=${native.visualGate.name}" +
                 " controls=" + native.items.size + " waits=" + waitingOnPage)
         }
+        val revisionAtRead = revision
         val observation = if (proof.isNotEmpty()) V33Observation(source)
-            else screen.observe(source, force, visionAvailable)
+            else screen.observe(source, force, visionAvailable, refreshAllowed = {
+                running() && !issued && revision == revisionAtRead && step == index &&
+                    recovery.note.isEmpty() && proof.isEmpty()
+            })
         observation.use {
             val frame = it.frame
             val image = proof.isEmpty() && visionAvailable && it.hasImage && lastVisual?.same(frame) != true

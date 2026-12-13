@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
  * strings or timestamps. Capture admission never depends on diagnostic I/O. */
 internal class V33DevPerception private constructor(private val app: Context) {
     enum class Root { UNCHECKED, MISSING, MISMATCH, HIDDEN, FOCUSED, EDITABLE, PRIVATE, EMPTY, OUTSIDE, OK }
+    enum class Stage { INSPECT_RECHECK, POST_HARDWARE, POST_OCR, FRESH_READ }
     enum class Level { L1, L2, L3, DOWNGRADE_L3 }
     private val rows = ArrayDeque<String>()
     private var step = 0
@@ -37,6 +38,7 @@ internal class V33DevPerception private constructor(private val app: Context) {
         record("capture_status=$key")
     }
 
+    fun stage(stage: Stage) = record("capture_stage=$stage")
     fun bottom(result: V33SystemOverlap.Bottom) = record("bottom=$result")
     fun triplet(result: V33SystemOverlap.Triplet) = record("triplet=$result")
     fun detail(detail: CaptureDetail) = record("capture_detail=$detail")

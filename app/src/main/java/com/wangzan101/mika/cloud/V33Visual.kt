@@ -40,6 +40,7 @@ internal object V33Visual {
 
     sealed interface Result : Closeable {
         val status:String
+        val detail:CaptureDetail?
         val pkg:String?
         val appPackage:String? get() = pkg
         val appVersion:Long?
@@ -59,6 +60,7 @@ internal object V33Visual {
         jpeg:ByteArray?=null,
         override val width:Int=0, override val height:Int=0,
         val minted:Long=SystemClock.elapsedRealtime(),
+        override val detail:CaptureDetail?=null,
     ):Result {
         private val open=AtomicBoolean(true)
         @Volatile var bound:V33VisualWindow.Bound? = source
@@ -140,7 +142,9 @@ internal object V33Visual {
                         audit:V33DevPerception?=null):Result {
         // Preserve the public status. The Dev log is a fixed enum, never a platform
         // message, identifier, view property, recognized string, coordinate or bitmap.
+        var stage=V33DevPerception.Stage.INSPECT_RECHECK
         fun diagnostic(status:String, detail:CaptureDetail?):String {
+            if(status=="WINDOW_CHANGED") audit?.stage(stage)
             if(detail!=null) audit?.detail(detail)
             if(detail!=null && com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
                 android.util.Log.i("MikaPerception", "capture_detail=" + detail.name)
@@ -165,8 +169,9 @@ internal object V33Visual {
                     val dims=V33VisualPolicy.size(b.area.width(),b.area.height())
                         ?: return@withContext Issued(uncertain(CaptureDetail.INVALID_PROJECTION_SIZE))
                     lastRequest=SystemClock.elapsedRealtime()
+                    stage=V33DevPerception.Stage.POST_HARDWARE
                     val shot=native(service,b,dims,leaseValid)
-                    val frame=shot.bitmap ?: return@withContext Issued(diagnostic(shot.status,shot.detail))
+                    val frame=shot.bitmap ?: return@withContext Issued(diagnostic(shot.status,shot.detail),detail=shot.detail)
                     try {
                         if(uniform(frame)) return@withContext Issued(uncertain(CaptureDetail.UNIFORM_BITMAP))
                         val recognized = try {
@@ -215,8 +220,9 @@ internal object V33Visual {
                             if(V33VisualPolicy.publicToken(txt) || same && txt.length<=40) keep.add(local)
                             if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued(uncertain(CaptureDetail.OCR_OUTPUT_LIMIT))
                         }
+                        stage=V33DevPerception.Stage.POST_OCR
                         if(!b.same(V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid,audit=audit))) {
-                            return@withContext Issued("WINDOW_CHANGED")
+                            return@withContext Issued(diagnostic("WINDOW_CHANGED",CaptureDetail.FRAME_MISMATCH))
                         }
                         if(refs.isEmpty()) return@withContext Issued(diagnostic("OCR_EMPTY",
                             if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES))
@@ -227,7 +233,7 @@ internal object V33Visual {
                         return@withContext result
                     } finally { frame.recycle() }
                 } catch(e:CancellationException){ throw e }
-                catch(e:V33VisualWindow.Refusal){ Issued(diagnostic(e.code,e.detail)) }
+                catch(e:V33VisualWindow.Refusal){ Issued(diagnostic(e.code,e.detail),detail=e.detail) }
                 catch(_:SecurityException){ Issued(diagnostic("CAPTURE_UNAVAILABLE", CaptureDetail.ACCESS_DENIED)) }
                 catch(_:Exception){ Issued(uncertain(CaptureDetail.CAPTURE_FAILURE)) }
                 }
@@ -251,8 +257,10 @@ internal object V33Visual {
                     val out=try {
                         snap.hardwareBuffer.use { buf ->
                             // Stop stale callbacks before converting any pixels; the hardware buffer is closed even then.
-                            if(!live() || !b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.requestedCrop,lease)) || !live())
-                                return@use Shot("WINDOW_CHANGED")
+                            if(!live()) return@use Shot("WINDOW_CHANGED",detail=CaptureDetail.CALLBACK_EXPIRED)
+                            if(!b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.requestedCrop,lease)))
+                                return@use Shot("WINDOW_CHANGED",detail=CaptureDetail.FRAME_MISMATCH)
+                            if(!live()) return@use Shot("WINDOW_CHANGED",detail=CaptureDetail.CALLBACK_EXPIRED)
                             val hw=Bitmap.wrapHardwareBuffer(buf,snap.colorSpace) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_UNSUPPORTED)
                             try {
                                 val coord=when {

@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
@@ -87,6 +88,7 @@ internal class PlanFrame(
     val visualGate: VisualGate = VisualGate.DASHBOARD,
     val region: Rect? = null,
     val nativeSource: PlanFrame? = null,
+    val localTitleDigest: String? = null,
 ) {
     val visualEligible: Boolean get() = visualGate == VisualGate.ELIGIBLE
     val nativeReady: Boolean get() = items.size > 2 && items.any { it.clickable || it.scrollable }
@@ -586,7 +588,15 @@ internal class V2PlanScreen(
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         val observation = Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
-            foreground = child, nodeCount = entries.size, visualGate = gate), live, taps,
+            foreground = child, nodeCount = entries.size, visualGate = gate,
+            localTitleDigest = if (gate == VisualGate.ELIGIBLE) {
+                val title = latest.title
+                when {
+                    title == null -> "absent"
+                    title.length > 512 -> null
+                    else -> planHash(title.toString().toByteArray())
+                }
+            } else null), live, taps,
             entries.filter { it.directlyBlocked }.map { Rect().also(it.node::getBoundsInScreen) })
         if (read != null && (raced || read.recheck)) {
             planRequire(sameNavigationSurface(read, observation, win, latest), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
@@ -612,6 +622,7 @@ internal class V2PlanScreen(
      * Only the scrubbed, bounded OCR projection may survive a request. */
     suspend fun observe(
         frame: PlanFrame, force: Boolean, wantImage: Boolean, rebind: Boolean = false,
+        refreshAllowed: (() -> Boolean)? = null,
     ): V33Observation {
         val expected = frame.nativeSource ?: frame
         if (!expected.visualEligible || expected.obscured || expected.pkg == app.packageName ||
@@ -619,45 +630,76 @@ internal class V2PlanScreen(
             planRequire(!rebind, "STALE_FRAME", "屏幕内容已失效。")
             return V33Observation(expected)
         }
-        currentCoroutineContext().ensureActive()
-        checkLease()
-        val native = withNodes { inspect().frame }
-        planRequire(native.same(expected), "STALE_FRAME", "视觉识别前页面已发生变化。")
-        fun sameLease() = visualLease(native)
-        suspend fun validate() {
-            val now = withNodes { inspect().frame }
-            planRequire(sameLease() && now.same(native), "STALE_FRAME", "视觉识别期间页面已发生变化。")
-        }
-        planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
-        val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
-            wantImage = wantImage, leaseValid = ::sameLease, audit = devPerception)
-        var retained = false
-        try {
+        val fence = if (!rebind && frame.region == null && refreshAllowed?.invoke() == true)
+            V33ReadFence(app.cloud.screenIdentity(), service.cloudConnection, GuardedMainDisplay.guardedEpoch(),
+                app.appAccess.current().revision, expected.localTitleDigest) else null
+        var retrying = false
+        while (true) {
+            if (retrying) {
+                devPerception?.stage(V33DevPerception.Stage.FRESH_READ)
+                delay(120L)
+                planRequire(refreshAllowed?.invoke() == true, "STALE_FRAME", "任务已变化。")
+            }
             currentCoroutineContext().ensureActive()
             checkLease()
-            captureAudit(visual.status)
-            when (visual.status) {
-                "STOP_PRIVATE_SURFACE" -> throw PlanHalt("STOP_PRIVATE_SURFACE", "当前页面涉及隐私，请亲自处理。")
-                "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。")
-                "WINDOW_CHANGED" -> throw PlanHalt("STALE_FRAME", "识别期间窗口已变化。")
+            val native = withNodes { inspect().frame }
+            planRequire(native.same(expected), "STALE_FRAME", "视觉识别前页面已发生变化。")
+            fun principalMatches() = fence != null && refreshAllowed?.invoke() == true &&
+                fence.matches(app.cloud.screenIdentity(), service.cloudConnection,
+                    GuardedMainDisplay.guardedEpoch(), app.appAccess.current().revision, native.localTitleDigest)
+            fun sameLease() = visualLease(native) && (!retrying || principalMatches())
+            fun captureLease(): Boolean {
+                if (sameLease()) return true
+                if (current() && service === ScreenAccessibility.instance.value && !app.appAccess.sensitiveUi &&
+                    !app.phone.smsLogin.privateLoginActive && app.appAccess.current().canShare(native.pkg) &&
+                    native.generation != ScreenAccessibility.windowGeneration())
+                    throw V33VisualWindow.Refusal("WINDOW_CHANGED", CaptureDetail.GENERATION_CHANGED)
+                return false
             }
-            if (visual.status == "OK") {
-                validate()
-                planRequire(V33Visual.current(service, visual, ::sameLease),
-                    "STALE_FRAME", "屏幕内容已改变，正在重新识别。")
-                val projected = V33PlanProjection.project(native, visual)
-                if (projected != null) {
-                    if (rebind) planRequire(frame.same(projected), "STALE_FRAME", "当前画面与规划时已不同。")
-                    retained = true
-                    return V33Observation(projected, visual)
+            suspend fun validate() {
+                val now = withNodes { inspect().frame }
+                planRequire(sameLease() && now.same(native) &&
+                    (!retrying || now.localTitleDigest == native.localTitleDigest), "STALE_FRAME", "视觉识别期间页面已发生变化。")
+            }
+            planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
+            val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
+                wantImage = wantImage, leaseValid = ::captureLease, audit = devPerception)
+            var retained = false
+            try {
+                currentCoroutineContext().ensureActive()
+                checkLease()
+                captureAudit(visual.status)
+                when (visual.status) {
+                    "STOP_PRIVATE_SURFACE" -> throw PlanHalt("STOP_PRIVATE_SURFACE", "当前页面涉及隐私，请亲自处理。")
+                    "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。")
+                    "WINDOW_CHANGED" -> {
+                        if (fence?.retry(visual.detail, principalMatches(),
+                                native.generation != ScreenAccessibility.windowGeneration()) == true) {
+                            // finally closes the old result before any delay or new capture.
+                            retrying = true
+                            continue
+                        }
+                        throw PlanHalt("STALE_FRAME", "识别期间窗口已变化。")
+                    }
                 }
-                captureAudit("PROJECTION_REJECTED")
+                if (visual.status == "OK") {
+                    validate()
+                    planRequire(V33Visual.current(service, visual, ::sameLease),
+                        "STALE_FRAME", "屏幕内容已改变，正在重新识别。")
+                    val projected = V33PlanProjection.project(native, visual)
+                    if (projected != null) {
+                        if (rebind) planRequire(frame.same(projected), "STALE_FRAME", "当前画面与规划时已不同。")
+                        retained = true
+                        return V33Observation(projected, visual)
+                    }
+                    captureAudit("PROJECTION_REJECTED")
+                }
+                if (rebind) throw PlanHalt("STALE_FRAME", "无法再次确认原来的屏幕目标。")
+                if (native.items.isEmpty()) throw PlanHalt("NO_SAFE_SURFACE", "没有可核验的屏幕内容，请接管后继续。", "HELD")
+                return V33Observation(native)
+            } finally {
+                if (!retained) visual.close()
             }
-            if (rebind) throw PlanHalt("STALE_FRAME", "无法再次确认原来的屏幕目标。")
-            if (native.items.isEmpty()) throw PlanHalt("NO_SAFE_SURFACE", "没有可核验的屏幕内容，请接管后继续。", "HELD")
-            return V33Observation(native)
-        } finally {
-            if (!retained) visual.close()
         }
     }
 

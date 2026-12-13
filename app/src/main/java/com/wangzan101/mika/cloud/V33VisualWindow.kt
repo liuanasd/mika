@@ -41,6 +41,8 @@ internal enum class CaptureDetail {
     BUFFER_UNSUPPORTED, BUFFER_SHAPE, BUFFER_CROP, BUFFER_LIMIT, BUFFER_COPY, CALLBACK_FAILURE,
     ACCESS_DENIED, CAPTURE_FAILURE, NATIVE_UNSUPPORTED, NATIVE_RATE_LIMIT, NATIVE_FAILURE, CALLBACK_TIMEOUT,
     NO_RECOGNITION, NO_ALLOWED_LINES,
+    GENERATION_CHANGED, DISPLAY_EPOCH_CHANGED, SERVICE_CHANGED, LEASE_CHANGED, IDENTITY_CHANGED,
+    CONNECTION_CHANGED, POLICY_CHANGED, TARGET_CHANGED, OWNER_CHANGED, CALLBACK_EXPIRED, FRAME_MISMATCH,
 }
 
 /** Metadata only. Never traverses other applications or stores the text of a private node. */
@@ -67,6 +69,7 @@ internal object V33VisualWindow {
             (!checkGeneration || generation == other.generation)
     }
     private fun refuse(s:String):Nothing = throw Refusal(s)
+    private fun changed(detail:CaptureDetail):Nothing = throw Refusal("WINDOW_CHANGED",detail)
     private fun uncertain(detail:CaptureDetail):Nothing = throw Refusal("CAPTURE_UNCERTAIN", detail)
 
     // Inspect only the geometry of extra app windows, never their roots. Classification
@@ -228,10 +231,11 @@ internal object V33VisualWindow {
     private val editableRole = Regex("""(?i)(?:EditText|TextInputEditText|AutoCompleteTextView)$""")
     private fun epoch():Pair<Boolean,Long> {
         GuardedMainDisplay.guardedEpoch()?.let { return true to it }
-        return false to (GuardedMainDisplay.standaloneEpoch() ?: refuse("WINDOW_CHANGED"))
+        return false to (GuardedMainDisplay.standaloneEpoch() ?: changed(CaptureDetail.DISPLAY_EPOCH_CHANGED))
     }
     private fun ensureLive(service:ScreenAccessibility,app:MikaApp,lease:()->Boolean) {
-        if (service !== ScreenAccessibility.instance.value || !lease()) refuse("WINDOW_CHANGED")
+        if (service !== ScreenAccessibility.instance.value) changed(CaptureDetail.SERVICE_CHANGED)
+        if (!lease()) changed(CaptureDetail.LEASE_CHANGED)
         val power = service.getSystemService(PowerManager::class.java) ?: uncertain(CaptureDetail.POWER_UNAVAILABLE)
         val keyguard = service.getSystemService(KeyguardManager::class.java) ?: uncertain(CaptureDetail.KEYGUARD_UNAVAILABLE)
         if (!power.isInteractive || keyguard.isKeyguardLocked || keyguard.isDeviceLocked) uncertain(CaptureDetail.SCREEN_LOCKED)
@@ -244,8 +248,8 @@ internal object V33VisualWindow {
         val app = service.applicationContext as? MikaApp ?: refuse("CAPTURE_UNAVAILABLE")
         ensureLive(service,app,lease)
         val identity=app.cloud.screenIdentity()
-        if(identity==null && !allowOwnForVoice) refuse("WINDOW_CHANGED")
-        val connection=service.cloudConnection ?: refuse("WINDOW_CHANGED")
+        if(identity==null && !allowOwnForVoice) changed(CaptureDetail.IDENTITY_CHANGED)
+        val connection=service.cloudConnection ?: changed(CaptureDetail.CONNECTION_CHANGED)
         val policy=app.appAccess.current()
         val startEpoch=epoch()
         val gen=ScreenAccessibility.windowGeneration()
@@ -254,12 +258,12 @@ internal object V33VisualWindow {
             val apps=windows.filter { it.type==AccessibilityWindowInfo.TYPE_APPLICATION }
             // No split-screen, PiP, overlapping dialogs, keyboards, notification shade or app switcher.
             val w=singleApp(apps)
-            if (w.isInPictureInPictureMode || window!=null && w.id!=window) refuse("WINDOW_CHANGED")
+            if (w.isInPictureInPictureMode || window!=null && w.id!=window) changed(CaptureDetail.TARGET_CHANGED)
             if (windows.any { it.type==AccessibilityWindowInfo.TYPE_INPUT_METHOD }) uncertain(CaptureDetail.IME_PRESENT)
             val root=w.root ?: uncertain(CaptureDetail.NO_ROOT)
             try {
                 val pkg=root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: uncertain(CaptureDetail.NO_OWNER)
-                if (root.windowId!=w.id || expected!=null && pkg!=expected) refuse("WINDOW_CHANGED")
+                if (root.windowId!=w.id || expected!=null && pkg!=expected) changed(CaptureDetail.OWNER_CHANGED)
                 if (pkg==app.packageName && !allowOwnForVoice || privatePkg.containsMatchIn(pkg) ||
                     PlanApplications.sensitivePackage(app,pkg) || app.phone.smsLogin.isPrivate(pkg) ||
                     DevPrivacyFence.privateApp(pkg) || policy.denial(pkg)!=null) refuse("STOP_PRIVATE_SURFACE")
@@ -414,10 +418,11 @@ internal object V33VisualWindow {
                 }
                 visit(root,0)
                 if(!publicAnchor && controls.isEmpty() && pkg !in policy.shareAllowed) uncertain(CaptureDetail.NO_PUBLIC_ANCHOR)
-                if(gen!=ScreenAccessibility.windowGeneration() || epoch()!=startEpoch) refuse("WINDOW_CHANGED")
-                if(app.cloud.screenIdentity() !== identity || service.cloudConnection!==connection ||
-                    app.appAccess.current().revision!=policy.revision)
-                    refuse("WINDOW_CHANGED")
+                if(epoch()!=startEpoch) changed(CaptureDetail.DISPLAY_EPOCH_CHANGED)
+                if(app.cloud.screenIdentity() !== identity) changed(CaptureDetail.IDENTITY_CHANGED)
+                if(service.cloudConnection!==connection) changed(CaptureDetail.CONNECTION_CHANGED)
+                if(app.appAccess.current().revision!=policy.revision) changed(CaptureDetail.POLICY_CHANGED)
+                if(gen!=ScreenAccessibility.windowGeneration()) changed(CaptureDetail.GENERATION_CHANGED)
                 ensureLive(service,app,lease)
                 return Bound(service,pkg,version,w.id,display,win,area,masks,controls,gen,startEpoch,stamp,identity,
                     policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect))
