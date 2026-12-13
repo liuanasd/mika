@@ -121,7 +121,22 @@ func (s modelRequest) planV2EmptyRetry(run *planV2Run, res modelResponse, cause 
 	normal := s
 	normal.outputTier = 0
 	p, ok := s.routes.profile(s.Model)
-	if !ok || len(s.Messages) != 2 || run.Offered == nil {
+	if !ok {
+		return normal
+	}
+	cap := s.planV2OutputLimit(p)
+	atLimit := errors.Is(cause, errEmptyLength) ||
+		(cap > 0 && res.Usage.Completion >= cap && res.Usage.Completion <= p.window)
+	if atLimit {
+		normal.outputTier = min(2, s.outputTier+1)
+	}
+	return normal.planV2Compact(run, last, true)
+}
+
+func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelRequest {
+	normal := s
+	normal.outputTier = 0
+	if len(s.Messages) != 2 || run.Offered == nil {
 		return normal
 	}
 	var body string
@@ -129,14 +144,8 @@ func (s modelRequest) planV2EmptyRetry(run *planV2Run, res modelResponse, cause 
 	if json.Unmarshal(s.Messages[1].Content, &body) != nil || json.Unmarshal([]byte(body), &data) != nil {
 		return normal
 	}
-	cap := s.planV2OutputLimit(p)
-	atLimit := errors.Is(cause, errEmptyLength) ||
-		(cap > 0 && res.Usage.Completion >= cap && res.Usage.Completion <= p.window)
-	retry := normal
+	retry := s
 	retry.compact = min(2, s.compact+1)
-	if atLimit {
-		retry.outputTier = min(2, s.outputTier+1)
-	}
 
 	// Omit only advisory and redundant material. Keep the complete
 	// merged goal, denials, live apps, controls, refs, latest outcome,
@@ -173,7 +182,9 @@ func (s modelRequest) planV2EmptyRetry(run *planV2Run, res modelResponse, cause 
 	}
 	// The old uncompressed prompt is not the fallback eligibility test.
 	// Only a configured, compatible route that fits the compact view wins.
-	retry, _ = retry.planV2Alternate()
+	if alternate {
+		retry, _ = retry.planV2Alternate()
+	}
 	next, ok := retry.routes.profile(retry.Model)
 	if !ok {
 		return normal

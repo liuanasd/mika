@@ -75,13 +75,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				return empty, e
 			}
 		}
-		callUntil := cutoff
-		// Slow models get the full remaining budget except for a small
-		// reserve for each available recovery slot (no old 15s timer).
-		reserve := time.Duration(planV2MaxCalls-1-round) * 4 * time.Second
-		if time.Until(cutoff) > reserve+minRetryWindow {
-			callUntil = cutoff.Add(-reserve)
-		}
+		callUntil := spec.planV2CallDeadline(cutoff, round)
 		calls := 0
 		if meter != nil {
 			calls = len(meter.Calls)
@@ -125,6 +119,11 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				if e := planV2BuildContext(&spec, in, run); e != nil {
 					return empty, e
 				}
+				if run.Trace.reusedWeb {
+					// No new facts to process. Keep the same route and cap;
+					// the next call needs a native decision, not another search.
+					spec = spec.planV2Compact(run, false, false)
+				}
 				continue
 			}
 		}
@@ -141,7 +140,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			if errors.Is(err, errEmptyOutput) {
 				// Compact before checking alternate fit. A cap lift requires
 				// evidence from this specific empty attempt, never an outage.
-				last := round+2 >= planV2MaxCalls || allowedAttempts+2 >= planV2MaxCalls
+				last := round+2 >= planV2MaxCalls || allowedAttempts+1 >= planV2MaxCalls
 				spec = spec.planV2EmptyRetry(run, response, err, last)
 				replyCorrection = true
 				continue

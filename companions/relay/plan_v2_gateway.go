@@ -143,6 +143,28 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
+// After a web call, a second primary can otherwise leave only 4s for the
+// alternate. Keep up to 15s plus retry pacing for it, without extending
+// the shared deadline or starving the primary on an already busy step.
+func (s modelRequest) planV2CallDeadline(cutoff time.Time, round int) time.Time {
+	left := time.Until(cutoff)
+	remaining := planV2MaxCalls - 1 - round
+	if remaining <= 0 {
+		return cutoff
+	}
+	reserve := time.Duration(remaining) * 4 * time.Second
+	if s.recoveryModel != "" && s.Model != s.recoveryModel {
+		reserve = min(15500*time.Millisecond, left*3/5)
+	} else if round > 0 && s.Model == s.recoveryModel && left-reserve < 15*time.Second {
+		// Do not cut the first backup short for a speculative third call.
+		return cutoff
+	}
+	if left-reserve < minRetryWindow || reserve < minRetryWindow {
+		return cutoff
+	}
+	return cutoff.Add(-reserve)
+}
+
 // Exactly one physical attempt. All retries (including a cold-plan or ref
 // correction) share one budget and request fence in proposeV2.
 func (u *stepUpstream) planV2Chat(ctx context.Context, spec modelRequest, cutoff time.Time) (modelResponse, error) {

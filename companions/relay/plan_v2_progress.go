@@ -31,6 +31,8 @@ func signalPlanV2Web(ctx context.Context, status string) {
 		planV2Signal{"查阅资料", "正在查看公开资料，核实可用的方法。", status}.emit(ctx)
 	case "found":
 		planV2Signal{"核对资料", "找到了参考资料，正在结合当前页面核对。", status}.emit(ctx)
+	case "reused":
+		planV2Signal{"核对资料", "正在用已有的参考资料核对当前页面。", "found"}.emit(ctx)
 	case "unavailable":
 		planV2Signal{"继续探索", "暂时没有查到可用资料，正在尝试其他办法。", status}.emit(ctx)
 	}

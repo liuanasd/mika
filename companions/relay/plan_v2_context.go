@@ -29,11 +29,7 @@ func planV2GrammarWithSyntax(in *planV2Input, t planV2Trace, syntax string) stri
 	out.WriteString(planV2Instruction)
 	out.WriteString(syntax)
 	if t.webOffered {
-		if t.webConfig.backend == "android_help" {
-			out.WriteString(planV2WebGrammar)
-		} else {
-			out.WriteString(planV2TechGrammar)
-		}
+		out.WriteString(t.planV2SearchGrammar())
 	}
 	var tap, edit, scroll, proof, launch bool
 	if t.Durable {
