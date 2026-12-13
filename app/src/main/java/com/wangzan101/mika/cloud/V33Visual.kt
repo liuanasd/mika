@@ -256,7 +256,7 @@ internal object V33Visual {
                             if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES),
                             loadingHint=loading)
                         val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && (keep.isNotEmpty() || glyphs.isNotEmpty()))
-                            project(frame.width,frame.height,keep,glyphs) else null
+                            project(frame.width,frame.height,keep,glyphs,audit) else null
                         // No image means no icon authority (except the gesture's local rebind).
                         if(jpeg==null && !rebindIcons) refs.removeAll { it.glyph!=null }
                         if(refs.isEmpty()) return@withContext Issued("OCR_EMPTY",loadingHint=loading)
@@ -393,7 +393,8 @@ internal object V33Visual {
     }
     // A source Bitmap is deliberately not an argument. Only spatial layout, vetted text and
     // known line art can reach this sink. The local frame seal is never painted or encoded.
-    private fun project(width:Int,height:Int,tiles:List<Pair<Rect,String>>,glyphs:List<V36Glyphs.Mark>):ByteArray? {
+    private fun project(width:Int,height:Int,tiles:List<Pair<Rect,String>>,glyphs:List<V36Glyphs.Mark>,
+                        audit:V33DevPerception?):ByteArray? {
         val out=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
         try {
             val c=Canvas(out)
@@ -421,10 +422,20 @@ internal object V33Visual {
                     c.drawLine(x+line.x,y+line.y,x+line.endX,y+line.endY,p)
                 c.restore()
             }
-            for(q in listOf(76,60,42,28)) {
-                val stream=ByteArrayOutputStream()
-                if(out.compress(Bitmap.CompressFormat.JPEG,q,stream) && stream.size() in 1..V33VisualPolicy.MAX_BYTES)
-                    return stream.toByteArray()
+            val stream = object : ByteArrayOutputStream() {
+                fun scrub() { buf.fill(0); reset() }
+            }
+            for (quality in listOf(76, 60, 42, 28)) {
+                try {
+                    if (!out.compress(Bitmap.CompressFormat.JPEG, quality, stream)) continue
+                    val encoded = stream.toByteArray()
+                    try {
+                        val length = VisualJpeg.stripMetadata(encoded) ?: return null
+                        if (length > V33VisualPolicy.MAX_BYTES) continue
+                        audit?.projection(width, height, length, encoded.size - length)
+                        return encoded.copyOf(length)
+                    } finally { encoded.fill(0) }
+                } finally { stream.scrub() }
             }
             return null
         } finally { out.recycle() }

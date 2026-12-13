@@ -370,6 +370,20 @@ internal class V2PlanScreen(
         } else null
         if (launched != null && pkg != launched && child == null)
             throw PlanHalt("LAUNCH_PENDING", "目标应用尚未进入前台。")
+        if (launched != null && displayId == Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT >= 30) {
+            // During the launch animation Android can expose a stable root twice
+            // while its containing window is still translated off the display.
+            // Wait in the bounded launch loop, never clip an off-screen target.
+            val panel = service.getSystemService(android.hardware.display.DisplayManager::class.java)
+                ?.getDisplay(displayId) ?: throw PlanHalt("NO_WINDOW", "屏幕尚未准备好。")
+            val manager = service.createDisplayContext(panel)
+                .createWindowContext(android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
+                .getSystemService(android.view.WindowManager::class.java)
+            val bounds = Rect().also(win::getBoundsInScreen)
+            planRequire(win.isActive && win.isFocused && !bounds.isEmpty &&
+                manager?.maximumWindowMetrics?.bounds?.contains(bounds) == true,
+                "WINDOW_TRANSITION", "目标应用窗口正在进入屏幕。")
+        }
         if (pkg == app.packageName) {
             // Never collect this app's own text. Report only the root's child count for diagnosis.
             return Live(PlanFrame(pkg, BuildConfig.VERSION_CODE.toString(), "entry", win.id, generation,

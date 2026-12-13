@@ -9,6 +9,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 /** Only the most recent Dev plan. No identifiers, window titles, pixels, free-form
  * strings or timestamps. Capture admission never depends on diagnostic I/O. */
@@ -61,6 +65,8 @@ internal class V33DevPerception private constructor(private val app: Context) {
 
     fun detail(detail: CaptureDetail) = record("capture_detail=$detail")
     fun level(level: Level) = record("level=$level")
+    fun projection(width: Int, height: Int, bytes: Int, removed: Int) =
+        record("jpeg_width=$width jpeg_height=$height jpeg_bytes=$bytes metadata_removed=$removed")
     fun overlap(shape: V33SystemOverlap.Shape, layer: V33SystemOverlap.Layer, owner: V33SystemOverlap.Owner,
                 touch: V33SystemOverlap.Touch, exclusive: Boolean, passive: Boolean, covered: Boolean,
                 trust: V33SystemOverlap.Trust, role: V33SystemOverlap.BarRole, root: Root,
@@ -78,6 +84,28 @@ internal class V33DevPerception private constructor(private val app: Context) {
     }
 
     companion object {
+        /** Dev-only fault injection for a single unavailable image transport. A zero-byte
+         * marker in the app's own cache expires in two minutes. No image, task, token,
+         * destination, result or action can be selected by the marker. */
+        fun withImageOutageProbe(context: Context, http: OkHttpClient): OkHttpClient {
+            if (!BuildConfig.DEBUG || BuildConfig.APPLICATION_ID != "com.wangzan101.mika.dev" ||
+                context.packageName != BuildConfig.APPLICATION_ID) return http
+            val marker = File(context.cacheDir, "qa-image-offline-once")
+            return http.newBuilder().addInterceptor { chain ->
+                val request = chain.request()
+                if (request.url.encodedPath != "/api/v1/agent/step" || request.header("X-Mika-Perception") != "L2" ||
+                    !marker.isFile || marker.length() != 0L ||
+                    System.currentTimeMillis() - marker.lastModified() !in 0L..120_000L || !marker.delete()) {
+                    return@addInterceptor chain.proceed(request)
+                }
+                android.util.Log.i("MikaPerception", "qa_image_outage=LOCAL_PRE_SEND")
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(409).message("Image transport unavailable")
+                    .header("Content-Type", "application/json")
+                    .body("""{"code":"OCR_NEEDED"}""".toResponseBody()).build()
+            }.build()
+        }
+
         private var latest: V33DevPerception? = null
         @Synchronized fun start(context: Context): V33DevPerception? {
             if (!BuildConfig.APPLICATION_ID.endsWith(".dev") || context.packageName != BuildConfig.APPLICATION_ID ||

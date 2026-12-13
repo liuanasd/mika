@@ -5,10 +5,11 @@ import org.junit.Test
 
 class V33VisualPolicyTest {
     @Test fun areaBoundsAreSymmetricAndNeverEnlarged() {
-        assertEquals(720 to 1600,V33VisualPolicy.size(1080,2400))
-        assertEquals(1600 to 720,V33VisualPolicy.size(2400,1080))
+        assertEquals(576 to 1280,V33VisualPolicy.size(1080,2400))
+        assertEquals(1280 to 576,V33VisualPolicy.size(2400,1080))
+        assertEquals(720 to 1280,V33VisualPolicy.size(1440,2560))
         assertEquals(320 to 100,V33VisualPolicy.size(320,100))
-        assertEquals(2048 to 64,V33VisualPolicy.size(8192,256))
+        assertEquals(1280 to 40,V33VisualPolicy.size(8192,256))
         assertNull(V33VisualPolicy.size(1,720))
         assertNull(V33VisualPolicy.size(30000,1))
         assertNull(V33VisualPolicy.size(4097,4097))

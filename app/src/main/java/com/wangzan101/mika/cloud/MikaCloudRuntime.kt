@@ -161,7 +161,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
     @Volatile private var deviceToken: String? = null
     internal val api by lazy {
-        CloudApi(fingerprint, BuildConfig.VERSION_CODE, { deviceToken }, http = NetProxy.shared.client(),
+        CloudApi(fingerprint, BuildConfig.VERSION_CODE, { deviceToken },
+            http = V33DevPerception.withImageOutageProbe(app, NetProxy.shared.client()),
             experienceEnabled = { experienceSetting.value?.active == true })
     }
 

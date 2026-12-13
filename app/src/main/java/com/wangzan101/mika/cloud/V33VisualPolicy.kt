@@ -9,7 +9,7 @@ import kotlin.math.min
 internal object V33VisualPolicy {
     const val MAX_BYTES = 120 * 1024
     const val MAX_SHORT = 720
-    const val MAX_LONG = 2048
+    const val MAX_LONG = 1280
     const val INTERVAL_MS = 550L
     const val MAX_LINES = 80
     const val PREVIEW_LIFETIME_MS = 90_000L

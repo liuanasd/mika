@@ -28,7 +28,16 @@ internal object V2PlanPublicAudit {
     fun record(task: String, event: PlanProgress) {
         val prefix = "task_id=$task step_index=${event.step} stage_label=${event.stageLabel}"
         if (event.goalStatus.isEmpty()) {
-            if (event.webSearchStatus.isNotEmpty() || event.modelSummary) {
+            if (event.stageLabel == "深度探索" && !event.modelSummary) {
+                // PlanStream admits only three exact Relay-owned envelopes here.
+                val phase = when (event.webSearchStatus) {
+                    "searching" -> 1
+                    "fetching" -> 2
+                    "" -> 3
+                    else -> return
+                }
+                Log.i("MikaPlanStream", "task_id=$task step_index=${event.step} event=progress research_phase=$phase")
+            } else if (event.webSearchStatus.isNotEmpty() || event.modelSummary) {
                 Log.i("MikaPlanStream", "task_id=" + task + " step_index=" + event.step +
                     " event=progress web_search_status=" + event.webSearchStatus.ifBlank { "none" } +
                     " summary_source=" + if (event.modelSummary) "model" else "relay")
