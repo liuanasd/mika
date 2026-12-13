@@ -428,7 +428,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
     /** Explicitly submitted, already redacted preview. No action, task or
      * training submission can originate from a screen question. */
-    internal suspend fun askScreen(question: String, screen: V33Visual.Result): String? = withContext(Dispatchers.IO) {
+    internal suspend fun askScreen(
+        question: String,
+        screen: V33Visual.Result,
+        selection: InputSelection,
+    ): String? = withContext(Dispatchers.IO) {
         val text = question.trim()
         if (!devicePlanner || text.codePointCount(0, text.length) > 320 || !PlanPrivacy.validGoal(text) ||
             !askingScreen.compareAndSet(false, true)) return@withContext null
@@ -440,7 +444,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             val appPackage = screen.appPackage ?: return@withContext null
             val version = screen.appVersion?.toString() ?: return@withContext null
             fun live(): Boolean = synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) } &&
-                devicePlanner && !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+                devicePlanner && selection.canStart(plans.selection.value) &&
+                !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
                 V33Visual.fresh(app, screen)
             if (!live()) return@withContext null
             val crop = screen.region ?: android.graphics.Rect(0, 0, screen.width, screen.height)

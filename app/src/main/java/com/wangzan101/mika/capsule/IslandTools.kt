@@ -12,6 +12,7 @@ import androidx.compose.runtime.setValue
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.OverlayWindow
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cloud.InputSelection
 import com.wangzan101.mika.cloud.PlanPrivacy
 import com.wangzan101.mika.cloud.PlanStatus
 import com.wangzan101.mika.cloud.V33Visual
@@ -22,6 +23,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -73,6 +76,7 @@ internal class IslandTools(
         private set
     val active get() = typing || asking || listening
     private var sourceWindow: Int? = null
+    private var questionSelection: InputSelection? = null
     private var questionJob: Job? = null
     private var timeout: Job? = null
     private var voiceJob: Job? = null
@@ -89,6 +93,7 @@ internal class IslandTools(
         connection === service.cloudConnection
 
     fun validFor(status: PlanStatus?): Boolean = when {
+        asking && questionSelection?.canStart(plans.selection.value) != true -> false
         owner == null || identity == null || connection == null || !sameSession() -> false
         seed == null -> !plans.busy && status?.running != true && status?.held != true && status?.state != "STOPPING"
         else -> seed.taskId == status?.taskId && status.scope == owner &&
@@ -144,19 +149,25 @@ internal class IslandTools(
             return
         }
         if (active && !typing) return
-        if (!plans.selection.value.mode.permitsDevice) { notice = "仅对话模式不读取屏幕。"; return }
+        val selection = plans.selection.value
+        if (!selection.mode.permitsDevice) { notice = "仅对话模式不读取屏幕。"; return }
         if (!prepare()) { notice = "请先回 Mika 确认连接。"; return }
         ControlBorder.retireForLegacyCapture()
         val id = applicationWindow()
         focus(false)
         typing = false
         notice = ""
+        questionSelection = selection
         asking = true
         if (id == null) { fail("CAPTURE_UNCERTAIN"); return }
         sourceWindow = id
         val epoch = ++questionEpoch
         timeout = scope.launch {
-            delay(V33VisualPolicy.PREVIEW_LIFETIME_MS)
+            // A mode change also retires the in-flight crop, frame and answer.
+            // Object identity closes the Auto → Talk → Auto race.
+            withTimeoutOrNull(V33VisualPolicy.PREVIEW_LIFETIME_MS) {
+                plans.selection.first { it !== selection }
+            }
             if (epoch == questionEpoch) collapse()
         }
         if (region) {
@@ -248,6 +259,7 @@ internal class IslandTools(
     }
 
     fun submitQuestion(question: String): Boolean {
+        val selection = questionSelection ?: return false
         val result = preview ?: return false
         val id = sourceWindow ?: return false
         val overlay = card() ?: return false
@@ -269,7 +281,7 @@ internal class IslandTools(
                     val checked = V33Visual.refreshPreview(service, result, ::leased) ?: return@behindCard null
                     try {
                         current = leased() && V33Visual.current(service, checked, ::leased)
-                        if (!current) null else app.cloud.askScreen(question, checked)
+                        if (!current) null else app.cloud.askScreen(question, checked, selection)
                     } finally {
                         checked.close()
                     }
@@ -381,6 +393,7 @@ internal class IslandTools(
         typing = false
         selectionBounds = null
         sourceWindow = null
+        questionSelection = null
         notice = ""
         answer = ""
         waiting = false
