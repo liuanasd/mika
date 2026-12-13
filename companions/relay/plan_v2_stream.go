@@ -120,7 +120,7 @@ func (p planV2ReplyWriter) withProgress(ctx context.Context, disconnect context.
 	// A single writer owns the response for the duration of inference. The
 	// gateway never waits on socket I/O. Join before the issue transaction:
 	// a broken stream can abandon an inference, never re-arm a native action.
-	updates := make(chan planV2Signal, 5*planV2MaxCalls)
+	updates := make(chan planV2Signal, 8*planV2MaxCalls)
 	ctx = context.WithValue(ctx, planV2ProgressKey{}, updates)
 	finished := make(chan struct{})
 	done := make(chan struct{})

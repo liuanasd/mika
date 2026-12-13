@@ -163,7 +163,13 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				fence := &stepKnowledgeFence{db: c.store.db, current: func(q context.Context, tx *sql.Tx) bool {
 					return c.currentPlanV2(q, tx, r, id, in, run)
 				}}
-				c.upstream.web.lookup(ctx, cutoff, fence, &run.Trace, in.Step, topic)
+				// The independent researcher may spend the middle call only.
+				// Leave the final attempt to the executor on this live frame.
+				allow := round+2 < planV2MaxCalls && allowedAttempts+1 < planV2MaxCalls
+				deep := run.Trace.PagePeriod != 0 || run.Trace.Unchanged || complexPublicLookup.MatchString(run.Offered.Goal)
+				if c.upstream.research(ctx, cutoff, fence, &run.Trace, in.Step, topic, spec, allow, deep) {
+					round++
+				}
 				if e := planV2BuildContext(&spec, in, run); e != nil {
 					return empty, e
 				}

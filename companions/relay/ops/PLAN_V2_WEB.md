@@ -1,16 +1,16 @@
-# Phase 3 | Public technical lookup
+# v3.6 | Public technical lookup and bounded cross-checks
 
 This is a bounded server-side reference tool, **not** a phone action or proof of task completion. The planner may request `web_search` using composable public vocabulary. The Relay automatically runs `web_fetch` on a matched reference and re-plans on the original frame. No browser is opened on the phone.
 
 ## Enablement and rollback
 
-Linux only. The operator may place a small `plan-v2-web.json` beside the configured `-model-key-file`. No new service or API key is required. For keyless technical search:
+Linux only. In the trusted directory beside the configured `-model-key-file`, an absent `plan-v2-web.json` now defaults to keyless public technical lookup. No new service or API key is required. The equivalent explicit configuration is:
 
 ```json
 {"version":2,"backend":"public_tech"}
 ```
 
-The gateway's existing trusted-path checks apply: root/service owner, no world/group-writable parent directories or symlinks, a single regular file with mode 0600 or 0640, at most 8 KiB. Replace atomically. Remove the optional file to disable subsequent requests. Missing, malformed, inaccessible or unknown configurations disable it, without reusing previously valid settings. No gateway key, search credential, arbitrary endpoint, daemon, Caddy change or new SQLite table is required. Requests already sent cannot be recalled.
+The gateway's existing trusted-path checks apply: root/service owner, no world/group-writable parent directories or symlinks, a single regular file with mode 0600 or 0640, at most 8 KiB. Replace atomically. To disable, atomically set `{"version":2,"backend":"off"}`. Do **not** delete the file to disable lookup: absence now means the default. Malformed, inaccessible or unknown configurations still disable it without reusing previously valid settings. No gateway key, search credential, arbitrary endpoint, daemon, Caddy change or new SQLite table is required. Requests already sent cannot be recalled.
 
 ## Backends
 
@@ -25,8 +25,16 @@ The gateway's existing trusted-path checks apply: root/service owner, no world/g
 - HTTPS only. Reject private, special or mixed DNS answers across IPv4 and IPv6. Dial a checked address, validate the original TLS hostname, revalidate configuration and live task. Refuse every redirect, including login and challenge pages. No proxy, ambient credentials or bypass attempts.
 - Official reference roots: [Android Help](https://support.google.com/android/?hl=en), [Android Accessibility Help](https://support.google.com/accessibility/android/?hl=en), [Files by Google](https://support.google.com/files/?hl=en). This is **not** open-web search: other apps, OEM-specific documentation, arbitrary error codes, other languages or unsupported HTML can miss. Never fall back to sending a private query. Normal on-device exploration remains available.
 - No raw document, model-authored query or URL is echoed into the planner. Extract recognized public UI terms only from the matching article. These are dated, untrusted research observations; always check the current app, user restrictions and actual terminal evidence. The provider's advice does not select an Android action.
-- At most one lookup per planning attempt, three ledgered attempts per task, no repeat of a recorded query, one in-flight lookup per process and a two-second minimum cooldown. A public 429/503 sets a separate cooldown of at least one minute and honors longer Retry-After. At most 4.5 seconds for technical search plus fetch, seven seconds including fallback within the existing model-step deadline. JSON is limited to 128 KiB per response, SearXNG result pages to 384 KiB and Android Help pages to 3 MiB streamed via a 32 KiB reader. A missing or oversized result is not success. No retry loop, no automatic publishing or training.
+- At most one lookup group per planning attempt, three ledgered lookups total per task, no repeat of a recorded query, one in-flight group per process and a two-second minimum cooldown between groups. A public 429/503 sets a separate cooldown of at least one minute and honors longer Retry-After. At most 4.5 seconds for technical search plus fetch, seven seconds including fallback within the existing model-step deadline. JSON is limited to 128 KiB per response, SearXNG result pages to 384 KiB and Android Help pages to 3 MiB streamed via a 32 KiB reader. A missing or oversized result is not success. No retry loop, no automatic publishing or training.
 - `progress.web_search_status` transitions: searching, fetching, found or unavailable. The only phone output is a user-facing progress summary followed by the normal step result. `control_plan_v2.trace_json` carries `Web` entries with Step, At (Unix seconds), Topic, canonical local Query, Status, index/source URLs, SHA-256 of each completed decoded response body and matched public Labels when present. Session context reconstructs bounded hints separately from provider content. Loss of network, disabled configuration, a changed page or absent matching reference cannot independently cause a native action.
+
+## Planner → Researcher → Executor
+
+Only an admitted `web_search` can initiate this path. A simple hit requires no researcher. The planner can split a complex request into the main public topic and one or two additional topic IDs under `subgoals`. A miss, a less-specific fallback, a stuck page or a request for cross-checking can trigger the isolated research role even when no subgoals were supplied. It sees **only** canonical terms, public labels and bounded option numbers, never a screenshot, raw device context, URL, user text or previous model output. Its only result is a checked ranking of one or two verification options. No arbitrary tool or command from this role is parsed.
+
+The same typed adapters fetch the selected public references one by one. A host count is not a truth claim. Only vocabulary terms evidenced on two distinct hosts enter the shared-label summary. Planner synthesis and Executor choice share the final request on the original frame. No role can prove an effect or trigger a new device operation. All roles share the original three physical requests, 35 s deadline, per-call authority fence and provider backoff. The researcher has at most seven seconds and reserves the final executor slot. All planning, screen questions and conversation calls share a two-request concurrency cap. Research is sequential; an unavailable source, time pressure or a throttle may leave a single or missing reference. No background poller or document cache.
+
+Progress uses the existing device SSE `progress` envelope with `stage_label=深度探索` and numbered public status text, not raw model output. The separate JSON conversation route takes optional `chat_only:true`; it never returns `DEVICE_REQUIRED` when set. Current and prior user no-web constraints also remove the public tool there.
 
 ## Evidence
 
@@ -38,7 +46,7 @@ SELECT json_extract(w.value,'$.Step'), json_extract(w.value,'$.Backend'),
        json_extract(w.value,'$.SearchSHA256'), json_extract(w.value,'$.Fallback'),
        json_extract(w.value,'$.Question'), json_extract(w.value,'$.Source'),
        json_extract(w.value,'$.SourceSHA256'), json_extract(w.value,'$.Labels'),
-       json_extract(w.value,'$.Status')
+       json_extract(w.value,'$.Status'), json_extract(w.value,'$.Research')
 FROM control_plan_v2 AS p, json_each(p.trace_json,'$.Web') AS w
 WHERE p.task_id = :task_id;
 ```

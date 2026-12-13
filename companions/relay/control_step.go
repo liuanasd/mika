@@ -30,6 +30,8 @@ type stepUpstream struct {
 	retryAfter      time.Time
 	nextPlanRequest time.Time
 	rateBackoff     uint8
+	lanesOnce       sync.Once
+	lanes           chan struct{}
 }
 
 // A Retry-After from our single gateway applies across routes. Do not
@@ -263,6 +265,15 @@ func (c *controlPlane) selectStepAdvice(ctx context.Context, tx *sql.Tx, r *http
 
 func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelResponse, error) {
 	var normalized modelResponse
+	// All inference roles, including chat, private screen questions and
+	// cross-checks, share one upstream. Wait before allocating a wire body.
+	u.lanesOnce.Do(func() { u.lanes = make(chan struct{}, 2) })
+	select {
+	case u.lanes <- struct{}{}:
+		defer func() { <-u.lanes }()
+	case <-ctx.Done():
+		return normalized, ctx.Err()
+	}
 	if u.inCooldown() {
 		return normalized, errUpstreamRateLimit
 	}

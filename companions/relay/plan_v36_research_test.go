@@ -1,0 +1,142 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func responseV36(t *testing.T, content string) modelResponse {
+	t.Helper()
+	var r modelResponse
+	raw, _ := json.Marshal(content)
+	if e := json.Unmarshal([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":`+string(raw)+`}}]}`), &r); e != nil {
+		t.Fatal(e)
+	}
+	return r
+}
+
+func TestV36TypedWebAndChatOnly(t *testing.T) {
+	m := conversationInput{Question: "帮我确认手机存储", ChatOnly: true}
+	r := responseV36(t, `{"goal_status":"DEVICE_REQUIRED"}`)
+	if s, a, ok := m.reply(r); !ok || s != "COMPLETED" || a == "" {
+		t.Fatal("chat escaped into execution")
+	}
+	m.ChatOnly = false
+	if s, _, ok := m.reply(r); !ok || s != "DEVICE_REQUIRED" {
+		t.Fatal("auto handoff changed")
+	}
+	m.History = []conversationTurn{{"user", "不要联网查找"}}
+	if m.allowWeb() {
+		t.Fatal("forgot no-web instruction")
+	}
+	m.History = nil
+	if !m.allowWeb() {
+		t.Fatal("lost normal lookup")
+	}
+	for _, extra := range []string{`"subgoals":["storage","storage"]`, `"subgoals":["theme"]`, `"subgoals":["storage","battery","wifi"]`, `"subgoals":["untrusted"]`, `"q":"phone-number"`, `"url":"https://localhost"`, `"platform":"private"`, `"subgoals":[]`, `"subgoals":null`} {
+		q, requested := planV2WebRequest(responseV36(t, `{"action_type":"web_search","topic":"theme",`+extra+"}"))
+		if !requested || q.terms() != "" {
+			t.Fatalf("bad outbound slot: %+v", q)
+		}
+	}
+	q, ok := planV2WebRequest(responseV36(t, `{"action_type":"web_search","topic":"storage","platform":"android","subgoals":["file_manager","downloads"]}`))
+	if !ok || q.terms() != "android storage space" || len(q.subgoals) != 2 {
+		t.Fatal(q)
+	}
+	for _, raw := range []string{`{"checks":[0]}`, `{"checks":[2,2]}`, `{"checks":[4]}`, `{"checks":[1],"command":"tap"}`, `{"checks":[1],"checks":[2]}`, `{"checks":[1,2,3]}`} {
+		if researchOrder(responseV36(t, raw), 3) != nil {
+			t.Fatal("untrusted ranking accepted")
+		}
+	}
+	for _, addr := range []string{"http://support.google.com/android/answer/1234", "https://127.0.0.1/search", "https://internal.local/search", "https://api.stackexchange.com@127.0.0.1/2.3/search/advanced", "https://support.google.com/redirect?url=bad", "https://support.google.com/android/answer/1234?hl=en&pii=private"} {
+		u, _ := url.Parse(addr)
+		if (planV2WebConfig{backend: "public_tech"}).permits(u) || planV2SearchEndpoint(addr) {
+			t.Fatal("unsafe public destination")
+		}
+	}
+}
+
+func TestV36ResearchMeterAndProgress(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var fenced, modelCalls int
+	fence := &stepKnowledgeFence{db: db, current: func(context.Context, *sql.Tx) bool { fenced++; return true }}
+	parent := modelRequest{planV2: true, planStep: 7, Model: "main", routes: &planV2Routes{primary: planV2Capabilities{name: "main", window: 8192, output: 1024}},
+		knowledge: fence, visionFrame: "private-frame", Messages: []modelMessage{stringMessage("system", "private-system"), stringMessage("user", "private-goal")}}
+	up := &stepUpstream{url: localModelEndpoint, client: &http.Client{Transport: v33ReplyTransport(func(r *http.Request) (*http.Response, error) {
+		modelCalls++
+		raw, e := io.ReadAll(r.Body)
+		if e != nil || strings.Contains(string(raw), "private-") || strings.Contains(string(raw), "image_url") || strings.Contains(string(raw), "https:") || !strings.Contains(string(raw), "Researcher") {
+			t.Fatal("unsafe or missing research role")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"{\"checks\":[1,2]}"}}]}`))}, nil
+	})}}
+	topic := planV2TechQuery{topic: "storage", platform: "android", subgoals: []string{"downloads"}}
+	trace := planV2Trace{Revision: 1, webConfig: planV2WebConfig{backend: "public_tech"}}
+	meter := &planV2Metrics{}
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), planV2MeterKey{}, meter), 25*time.Second)
+	defer cancel()
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/", nil)
+	req.Header.Set("Accept", "text/event-stream")
+	stream := newPlanV2ReplyWriter(w, req, 7)
+	lookup := func(c publicCheck, _ time.Time) bool {
+		host := "android.stackexchange.com"
+		if c.publisher {
+			host = "support.google.com"
+		}
+		trace.Web = append(trace.Web, planV2WebEvidence{Topic: c.q.topic, Backend: "public_tech", Status: "found", Source: "https://" + host + "/example", SourceSHA256: strings.Repeat("a", 64), Labels: []string{"Storage", "private-person"}})
+		return true
+	}
+	_, _ = stream.withProgress(ctx, cancel, &trace, func(call context.Context) (planV2Action, error) {
+		if !up.researchGroup(call, time.Now().Add(25*time.Second), &trace, topic, parent, true, false, lookup) {
+			t.Error("research skipped")
+		}
+		return planV2Action{}, nil
+	})
+	if len(trace.Web) != 3 || modelCalls != 1 || fenced != 1 || len(meter.Calls) != 1 || meter.Calls[0].DecisionAdmission != "research_selected" {
+		t.Fatalf("call/fence mismatch: %#v %#v", trace.Web, meter)
+	}
+	report := trace.Web[0].Research
+	if report == nil || report.Subgoals != 3 || report.Sources != 2 || strings.Join(report.Shared, ",") != "Storage" {
+		t.Fatalf("bad corroboration: %+v", report)
+	}
+	got := strings.Join(trace.planV2WebMemory(), " ")
+	if !strings.Contains(got, "shared public hints: Storage") || strings.Contains(got, "private-") || len(got) > 129 {
+		t.Fatal("invalid context projection")
+	}
+	raw := w.Body.String()
+	for _, marker := range []string{"（1/3）", "（2/3）", "（3/3）"} {
+		if !strings.Contains(raw, marker) {
+			t.Fatalf("missing %s", marker)
+		}
+	}
+	if strings.Contains(raw, "private-") || strings.Contains(raw, "https:") || strings.Contains(raw, "android.stackexchange.com") {
+		t.Fatal("private data in SSE")
+	}
+	trace.Web = nil
+	topic.subgoals = nil
+	if up.researchGroup(ctx, time.Now().Add(25*time.Second), &trace, topic, parent, true, false, lookup) || modelCalls != 1 || len(trace.Web) != 1 {
+		t.Fatal("simple lookup expanded")
+	}
+	trace.Web = nil
+	if up.researchGroup(ctx, time.Now().Add(25*time.Second), &trace, topic, parent, false, true, lookup) || modelCalls != 1 {
+		t.Fatal("spent last executor slot")
+	}
+	trace.Web = nil
+	blocked := func(publicCheck, time.Time) bool { return false }
+	if up.researchGroup(ctx, time.Now().Add(25*time.Second), &trace, topic, parent, true, true, blocked) || len(trace.Web) > 0 {
+		t.Fatal("ignored cooldown")
+	}
+}

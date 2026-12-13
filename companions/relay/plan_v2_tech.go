@@ -17,7 +17,10 @@ import (
 
 // These are composable public vocabulary slots, never task classifiers or
 // action recipes. Missing terms only limit web references, not exploration.
-type planV2TechQuery struct{ topic, platform, app, issue string }
+type planV2TechQuery struct {
+	topic, platform, app, issue string
+	subgoals                    []string // optional additional public topics, never free-text objectives
+}
 
 func techVocabulary(keys string) map[string]string {
 	out := make(map[string]string)
