@@ -585,15 +585,15 @@ internal class V2PlanScreen(
         planRequire(sameWindow && (!raced || read != null), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-        val live = Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
+        val observation = Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
             foreground = child, nodeCount = entries.size, visualGate = gate), live, taps,
             entries.filter { it.directlyBlocked }.map { Rect().also(it.node::getBoundsInScreen) })
         if (read != null && (raced || read.recheck)) {
-            planRequire(sameNavigationSurface(read, live, win, latest), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
+            planRequire(sameNavigationSurface(read, observation, win, latest), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
             if (raced || ScreenAccessibility.windowGeneration() != generation)
                 throw NavigationReadRace(PlanHalt("SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。"))
         }
-        return live
+        return observation
     }
 
     private fun visualLease(frame: PlanFrame) = current() && service === ScreenAccessibility.instance.value &&
