@@ -281,7 +281,8 @@ func planV2ProviderError(resp *http.Response) error {
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests:
 		return errUpstreamRateLimit
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusNotFound, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return errPlanUnavailable
 	default:
 		return errors.New("model gateway rejected request")
