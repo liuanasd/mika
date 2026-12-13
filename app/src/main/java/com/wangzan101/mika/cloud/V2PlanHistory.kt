@@ -91,8 +91,12 @@ internal class V2PlanHistory(private val app: Context) {
         val next = synchronized(binding) {
             if (!current() || owner != scope) return
             val entry = status.copy(goal = status.goal.takeIf(PlanPrivacy::validGoal).orEmpty())
+            // Preserve complete task timelines rather than repeatedly serializing many
+            // hours of history and then slicing through older tasks at a byte boundary.
+            var steps = 0
             (listOf(entry) + mutable.value.filterNot { it.taskId == status.taskId })
-                .take(LIMIT).also { mutable.value = it }
+                .take(LIMIT).takeWhile { steps += it.timeline.size; steps <= 3_072 }
+                .also { mutable.value = it }
         }
         // A full disk or locked key cannot change the actual task disposition.
         runCatching {

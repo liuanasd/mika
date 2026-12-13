@@ -249,6 +249,7 @@ internal class V2PlanEngine(
     }
 
     private fun recovering() {
+        if (pendingReceipt?.result == "HELD") return
         label = "正在重连"
         summary = "正在核对上次进度，不会重复执行。"
         progress(summary)
@@ -344,6 +345,11 @@ internal class V2PlanEngine(
     private suspend fun reportHalt(live: CloudApi, r: PlanReceipt, message: String): PlanStatus {
         stage = "REPORT_TERMINAL"
         holdReason = r.reason
+        if (r.result == "HELD") {
+            // A slow acknowledgement must not keep the screen awake on a protected page.
+            render(status("PAUSED_FOR_HUMAN", message))
+            V2PlanService.release(taskId)
+        }
         val result = live.planV2(body(null, step, r), onProgress = { update ->
             if (app.packageName.endsWith(".dev") && running() && update.step == step)
                 V2PlanPublicAudit.record(taskId, update)
@@ -563,6 +569,9 @@ internal class V2PlanEngine(
         val target = a.targetRef.takeIf { it.isNotEmpty() }?.let(frame::target)
         val isEffect = when (a.type) {
             "open_app" -> {
+                val entry = apps.singleOrNull { it.pkg == a.packageName }
+                if (entry != null && (PlanPrivacy.prohibits(goal, entry.label) || PlanPrivacy.prohibits(goal, entry.pkg)))
+                    throw PlanHalt("USER_PROHIBITION", "已阻止打开你明确禁止的应用。", "HELD")
                 planRequire(apps.any { it.pkg == a.packageName } && a.packageName != frame.pkg,
                     "APP_NOT_REQUESTED", "没有授权打开该应用，或已在该应用中。")
                 false

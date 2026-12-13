@@ -251,7 +251,9 @@ internal class V2PlanScreen(
         val win = window()
         val root = own(win.root) ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
         val pkg = root.packageName?.toString() ?: throw PlanHalt("NO_PACKAGE", "无法确认当前应用。")
-        val direct = targets.singleOrNull { it.pkg == pkg }
+        val direct = targets.singleOrNull { it.pkg == pkg }?.takeUnless {
+            PlanPrivacy.prohibits(goal, it.label) || PlanPrivacy.prohibits(goal, it.pkg)
+        }
         if (pkg != app.packageName && PlanApplications.sensitivePackage(app, pkg))
             throw PlanHalt("PROTECTED_SCREEN", "涉及身份、资产或系统授权，请亲自处理。")
         val link = handoff?.takeIf { SystemClock.elapsedRealtime() < it.until }
@@ -660,6 +662,8 @@ internal class V2PlanScreen(
             val intent = if (proposal.type == "open_app") {
                 val dest = targets.singleOrNull { it.pkg == proposal.packageName }
                     ?: throw PlanHalt("APP_NOT_REQUESTED", "已阻止打开任务以外的应用。", "REJECTED")
+                if (PlanPrivacy.prohibits(goal, dest.label) || PlanPrivacy.prohibits(goal, dest.pkg))
+                    throw PlanHalt("USER_PROHIBITION", "已阻止打开你明确禁止的应用。", "HELD")
                 planRequire(PlanApplications.bind(app, dest.pkg, dest.label) == dest,
                     "APP_CHANGED", "目标应用已变化，未执行。")
                 dest.launchIntent()
