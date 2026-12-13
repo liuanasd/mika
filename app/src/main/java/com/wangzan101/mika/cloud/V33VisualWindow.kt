@@ -334,7 +334,7 @@ internal object V33VisualWindow {
                 val croppedIsland=mutableSetOf<Int>()
                 val edgeBars=mutableSetOf<Int>()
                 val focus=(if(w.isActive) 1 else 0) or (if(w.isFocused) 2 else 0)
-                val topHeight=minOf(display.height()/8,(104*app.resources.displayMetrics.density).toInt())
+                val topHeight=minOf(display.height()/8,(104*service.resources.displayMetrics.density).toInt())
                 val islandBand=Rect(display.left,display.top,display.right,display.top+topHeight)
                 // Only an owned, named, passive compact window entirely contained
                 // in a fixed top band may move inside that band. Tall/interactive
