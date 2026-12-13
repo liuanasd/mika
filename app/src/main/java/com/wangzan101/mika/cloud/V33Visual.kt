@@ -31,8 +31,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Local, bounded screen projection. No network, clipboard, cache, logs or media storage. */
+/** Local projection. No network, clipboard, cache, screen-content logs or media storage. */
 internal object V33Visual {
+    // Preserve the public status. The Dev log is a fixed enum, never a platform
+    // message, identifier, view property, recognized string, coordinate or bitmap.
+    private fun diagnostic(status:String, detail:CaptureDetail?):String {
+        if(detail!=null && com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
+            android.util.Log.i("MikaPerception", "capture_detail=" + detail.name)
+        return status
+    }
+    private fun uncertain(detail:CaptureDetail) = diagnostic("CAPTURE_UNCERTAIN", detail)
+
     class Line internal constructor(val text:String, bounds:Rect) {
         private val original = Rect(bounds)
         val bounds:Rect get() = Rect(original)
@@ -150,14 +159,14 @@ internal object V33Visual {
                     if(ocrBusy.get()) return@withContext Issued("OCR_UNAVAILABLE")
                     // Older callbacks do not report secure *window* status. Never export their pixels;
                     // for OCR require independent visible app metadata and reject uniform or ambiguous captures.
-                    if(Build.VERSION.SDK_INT<34 && b.controls.size<2) return@withContext Issued("CAPTURE_UNCERTAIN")
+                    if(Build.VERSION.SDK_INT<34 && b.controls.size<2) return@withContext Issued(uncertain(CaptureDetail.LEGACY_NO_CONTROL_PROOF))
                     val dims=V33VisualPolicy.size(b.area.width(),b.area.height())
-                        ?: return@withContext Issued("CAPTURE_UNCERTAIN")
+                        ?: return@withContext Issued(uncertain(CaptureDetail.INVALID_PROJECTION_SIZE))
                     lastRequest=SystemClock.elapsedRealtime()
                     val shot=native(service,b,dims,leaseValid)
-                    val frame=shot.bitmap ?: return@withContext Issued(shot.status)
+                    val frame=shot.bitmap ?: return@withContext Issued(diagnostic(shot.status,shot.detail))
                     try {
-                        if(uniform(frame)) return@withContext Issued("CAPTURE_UNCERTAIN")
+                        if(uniform(frame)) return@withContext Issued(uncertain(CaptureDetail.UNIFORM_BITMAP))
                         val recognized = try {
                             // PhoneOcr takes sole ownership of this copy until both bundled native models finish.
                             withTimeoutOrNull(7_000L) {
@@ -173,7 +182,7 @@ internal object V33Visual {
                         catch(_:Exception){ return@withContext Issued("OCR_UNAVAILABLE") }
                         val refs=ArrayList<Line>()
                         val keep=ArrayList<Rect>()
-                        if(recognized.size>320) return@withContext Issued("CAPTURE_UNCERTAIN")
+                        if(recognized.size>320) return@withContext Issued(uncertain(CaptureDetail.OCR_INPUT_LIMIT))
                         // Native Chinese and Latin recognizers finish independently. Deterministic reading
                         // order makes action references and explicit fresh-preview comparison repeatable.
                         if(recognized.any { V33VisualPolicy.privateText(it.text.trim()) })
@@ -202,12 +211,13 @@ internal object V33Visual {
                             // Real pixels are stricter than text: only exact OCR regions carrying independent
                             // native or generic public evidence; no original background, faces, avatars or media.
                             if(V33VisualPolicy.publicToken(txt) || same && txt.length<=40) keep.add(local)
-                            if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued("CAPTURE_UNCERTAIN")
+                            if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued(uncertain(CaptureDetail.OCR_OUTPUT_LIMIT))
                         }
                         if(!b.same(V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid))) {
                             return@withContext Issued("WINDOW_CHANGED")
                         }
-                        if(refs.isEmpty()) return@withContext Issued("OCR_EMPTY")
+                        if(refs.isEmpty()) return@withContext Issued(diagnostic("OCR_EMPTY",
+                            if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES))
                         val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && keep.isNotEmpty()) project(frame,keep) else null
                         val result=Issued("OK",b,refs,jpeg,frame.width,frame.height)
                         // Mark close ownership on cancellation while Dispatchers.Default returns the result.
@@ -215,9 +225,9 @@ internal object V33Visual {
                         return@withContext result
                     } finally { frame.recycle() }
                 } catch(e:CancellationException){ throw e }
-                catch(e:V33VisualWindow.Refusal){ Issued(e.code) }
-                catch(_:SecurityException){ Issued("CAPTURE_UNAVAILABLE") }
-                catch(_:Exception){ Issued("CAPTURE_UNCERTAIN") }
+                catch(e:V33VisualWindow.Refusal){ Issued(diagnostic(e.code,e.detail)) }
+                catch(_:SecurityException){ Issued(diagnostic("CAPTURE_UNAVAILABLE", CaptureDetail.ACCESS_DENIED)) }
+                catch(_:Exception){ Issued(uncertain(CaptureDetail.CAPTURE_FAILURE)) }
                 }
                 pending=null
                 received
@@ -225,10 +235,10 @@ internal object V33Visual {
         }
     }
 
-    private class Shot(val status:String,val bitmap:Bitmap?=null)
+    private class Shot(val status:String,val bitmap:Bitmap?=null,val detail:CaptureDetail?=null)
     private suspend fun native(s:ScreenAccessibility,b:V33VisualWindow.Bound,dims:Pair<Int,Int>,
                                lease:()->Boolean):Shot {
-        if(Build.VERSION.SDK_INT<30) return Shot("CAPTURE_UNAVAILABLE")
+        if(Build.VERSION.SDK_INT<30) return Shot("CAPTURE_UNAVAILABLE",detail=CaptureDetail.NATIVE_UNSUPPORTED)
         val waiting=AtomicBoolean(true)
         val deadline=SystemClock.elapsedRealtime()+4_000L
         val caller=currentCoroutineContext()[Job]
@@ -241,20 +251,22 @@ internal object V33Visual {
                             // Stop stale callbacks before converting any pixels; the hardware buffer is closed even then.
                             if(!live() || !b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.area,lease)) || !live())
                                 return@use Shot("WINDOW_CHANGED")
-                            val hw=Bitmap.wrapHardwareBuffer(buf,snap.colorSpace) ?: return@use Shot("CAPTURE_UNCERTAIN")
+                            val hw=Bitmap.wrapHardwareBuffer(buf,snap.colorSpace) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_UNSUPPORTED)
                             try {
                                 val coord=when {
                                     Build.VERSION.SDK_INT>=34 && hw.width==b.win.width() && hw.height==b.win.height() -> b.win
                                     hw.width==b.display.width() && hw.height==b.display.height() -> b.display
-                                    else -> return@use Shot("CAPTURE_UNCERTAIN")
+                                    else -> return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_SHAPE)
                                 }
-                                if(!coord.contains(b.area) || hw.width.toLong()*hw.height>16_777_216L)
-                                    return@use Shot("CAPTURE_UNCERTAIN")
+                                if(!coord.contains(b.area))
+                                    return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_CROP)
+                                if(hw.width.toLong()*hw.height>16_777_216L)
+                                    return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_LIMIT)
                                 val sx=b.area.left-coord.left
                                 val sy=b.area.top-coord.top
                                 val part=Bitmap.createBitmap(hw,sx,sy,b.area.width(),b.area.height())
                                 try {
-                                    val soft=part.copy(Bitmap.Config.ARGB_8888,false) ?: return@use Shot("CAPTURE_UNCERTAIN")
+                                    val soft=part.copy(Bitmap.Config.ARGB_8888,false) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_COPY)
                                     try {
                                         val projected=Bitmap.createBitmap(dims.first,dims.second,Bitmap.Config.ARGB_8888)
                                         try {
@@ -274,14 +286,20 @@ internal object V33Visual {
                                 } finally { if(part!==hw) part.recycle() }
                             } finally { hw.recycle() }
                         }
-                    } catch(e:V33VisualWindow.Refusal){Shot(e.code)}
-                      catch(_:Exception){Shot("CAPTURE_UNCERTAIN")}
+                    } catch(e:V33VisualWindow.Refusal){Shot(e.code,detail=e.detail)}
+                      catch(_:Exception){Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.CALLBACK_FAILURE)}
                     if(!done(out)) out.bitmap?.recycle()
                 }
                 override fun onFailure(errorCode:Int) {
                     val reason=if(Build.VERSION.SDK_INT>=34 &&
                         errorCode==AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) "SECURE_WINDOW" else "CAPTURE_UNAVAILABLE"
-                    done(Shot(reason))
+                    val detail=when {
+                        reason=="SECURE_WINDOW" -> null
+                        errorCode==AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> CaptureDetail.NATIVE_RATE_LIMIT
+                        errorCode==AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> CaptureDetail.ACCESS_DENIED
+                        else -> CaptureDetail.NATIVE_FAILURE
+                    }
+                    done(Shot(reason,detail=detail))
                 }
             }
             // Never fall back to the display after a per-window denial.
@@ -290,7 +308,7 @@ internal object V33Visual {
             if(Build.VERSION.SDK_INT>=34) s.takeScreenshotOfWindow(b.id,executor,cb)
             else s.takeScreenshot(Display.DEFAULT_DISPLAY,executor,cb)
         } } finally { waiting.set(false) }
-        return result ?: Shot("CAPTURE_UNAVAILABLE")
+        return result ?: Shot("CAPTURE_UNAVAILABLE",detail=CaptureDetail.CALLBACK_TIMEOUT)
     }
     private fun overlap(a:Rect,b:Rect):Double {
         val intersection=Rect(a)
