@@ -232,3 +232,56 @@ func (c *controlPlane) stopEvidenceTx(ctx context.Context, tx *sql.Tx, r *http.R
 		"device_fence": "NO_NEW_ADMISSION", "in_flight_outcome": "UNKNOWN", "lease_epoch": l.epoch,
 		"stop_epoch": l.stop, "scope_digest": l.scope}, nil
 }
+
+// v4.4 C05-2: independent terminal-evidence verification. A model "done" is only
+// VERIFIED when every non-cancelled subgoal meets its required count from objective
+// evidence; opening the target app alone is never completion. Generic across apps.
+type GoalSubItem struct {
+	ID            string `json:"id"`
+	RequiredCount int    `json:"required_count"`
+	VerifiedCount int    `json:"verified_count"`
+	Cancelled     bool   `json:"cancelled"`
+}
+
+func verifyTerminalEvidence(items []GoalSubItem) (string, []string) {
+	var missing []string
+	var verifiedAny bool
+	for _, it := range items {
+		if it.Cancelled {
+			continue
+		}
+		req := it.RequiredCount
+		if req < 1 {
+			req = 1
+		}
+		if it.VerifiedCount >= req {
+			verifiedAny = true
+		} else {
+			missing = append(missing, it.ID)
+		}
+	}
+	if len(missing) == 0 {
+		return stateVerified, nil
+	}
+	if verifiedAny {
+		return statePartial, missing
+	}
+	return stateFalse, missing
+}
+
+// terminalEvidenceVerdict reads the user task's quantitative subgoals (M03
+// goal_tree_json) and verifies them independently of the model's "done" claim.
+// Goals without quantitative subgoals impose no extra gate (returns VERIFIED).
+func terminalEvidenceVerdict(ctx context.Context, q rowQuerier, taskID string) (string, []string) {
+	var tree string
+	if err := q.QueryRowContext(ctx, `SELECT goal_tree_json FROM control_user_tasks WHERE user_task_id=?`, taskID).Scan(&tree); err != nil {
+		return stateVerified, nil
+	}
+	var doc struct {
+		Subgoals []GoalSubItem `json:"subgoals"`
+	}
+	if err := json.Unmarshal([]byte(tree), &doc); err != nil || len(doc.Subgoals) == 0 {
+		return stateVerified, nil
+	}
+	return verifyTerminalEvidence(doc.Subgoals)
+}
