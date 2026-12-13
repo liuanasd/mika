@@ -43,6 +43,10 @@ internal class V33DevPerception private constructor(private val app: Context) {
     fun triplet(result: V33SystemOverlap.Triplet) = record("triplet=$result")
     fun eventCheck(check: com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents.Check) =
         record("window_events=$check")
+    fun eventSource(meta: com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents.Diagnostic) =
+        record("window_type=${meta.type} own_island=${meta.island} cropped_bar=${meta.bar} " +
+            "change_types=${meta.changes} target_event=${meta.target}")
+
     fun detail(detail: CaptureDetail) = record("capture_detail=$detail")
     fun level(level: Level) = record("level=$level")
     fun overlap(shape: V33SystemOverlap.Shape, layer: V33SystemOverlap.Layer, owner: V33SystemOverlap.Owner,

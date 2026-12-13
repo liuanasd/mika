@@ -28,4 +28,25 @@ class VisualWindowEventsTest {
         assertEquals(VisualWindowEvents.Check.HISTORY_LOST,changes.check(1,5,own,bars))
         assertEquals(VisualWindowEvents.Check.MASKED_CHROME,changes.check(2,5,own,bars))
     }
+    @Test fun geometryNeedsKnownOwnerExactFlagsAndEventBoundsOutsideCrop() {
+        val bounds=VisualWindowEvents.Box(0,0,200,30)
+        val area=VisualWindowEvents.Box(0,31,200,300)
+        fun proof(id:Int,type:VisualWindowEvents.Type,island:Boolean,passive:Boolean,flags:Int,
+                  box:VisualWindowEvents.Box=bounds):VisualWindowEvents.Check {
+            changes.record(1,id,VisualWindowEvents.Kind.GEOMETRY,
+                VisualWindowEvents.Geometry(type,island,passive,box),flags)
+            return changes.check(0,1,own,bars,42,area,3)
+        }
+        val overlay=VisualWindowEvents.Type.ACCESSIBILITY_OVERLAY
+        val system=VisualWindowEvents.Type.SYSTEM
+        assertEquals(VisualWindowEvents.Check.MASKED_CHROME,proof(50,overlay,true,true,3))
+        assertEquals(VisualWindowEvents.Check.MASKED_CHROME,proof(51,system,false,true,2))
+        assertEquals(VisualWindowEvents.Check.OTHER_GEOMETRY,proof(99,overlay,true,true,1))
+        assertEquals(VisualWindowEvents.Check.ISLAND_EVENT,proof(50,overlay,false,true,1))
+        assertEquals(VisualWindowEvents.Check.ISLAND_EVENT,proof(50,overlay,true,true,5))
+        assertEquals(VisualWindowEvents.Check.ISLAND_EVENT,proof(50,overlay,true,true,1,
+            VisualWindowEvents.Box(0,25,200,60)))
+        assertEquals(VisualWindowEvents.Check.TARGET_EVENT,proof(42,system,false,true,1))
+        assertEquals(VisualWindowEvents.Check.BAR_EVENT,proof(51,system,false,false,1))
+    }
 }

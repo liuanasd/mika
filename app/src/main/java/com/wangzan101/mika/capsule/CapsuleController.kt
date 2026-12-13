@@ -233,7 +233,8 @@ class CapsuleController(
         tools = actions
         val attached = host.open(geometry.placement, onOutside = {
             if (!editing && !actions.active) collapse()
-        }, secure = true, onInsetsChanged = ::position) {
+        }, secure = true, onInsetsChanged = ::position,
+            windowTitle = com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents.ISLAND_TITLE) {
             val state = current?.takeUnless { it.taskId == dismissed }
             MikaTheme(reduceMotion = animationsOff(app)) {
                 when {

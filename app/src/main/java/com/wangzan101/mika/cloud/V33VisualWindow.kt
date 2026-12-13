@@ -62,6 +62,7 @@ internal object V33VisualWindow {
         val controls:List<PublicControl>, val generation:Long, val epoch:Pair<Boolean,Long>,
         val stamp:Int, val identity:Any?, val policyRevision:Long, val connection:Any, val knownPublicPage:Boolean,
         val layerProofs:List<LayerProof>, val requestedCrop:Rect?, val ownMasks:Map<Int,Rect>,
+        val croppedIsland:Set<Int>, val edgeBars:Set<Int>, val foregroundBits:Int,
     ) {
         fun same(other:Bound,checkGeneration:Boolean=true) =
             compare(other,checkGeneration)==null
@@ -71,7 +72,9 @@ internal object V33VisualWindow {
                 CaptureDetail.TARGET_CHANGED
             display != other.display || win != other.win || area != other.area || requestedCrop != other.requestedCrop ->
                 CaptureDetail.VISUAL_GEOMETRY_CHANGED
-            masks != other.masks || layerProofs != other.layerProofs || ownMasks != other.ownMasks ->
+            foregroundBits!=other.foregroundBits -> CaptureDetail.TARGET_CHANGED
+            masks != other.masks || layerProofs != other.layerProofs || ownMasks != other.ownMasks ||
+                croppedIsland!=other.croppedIsland || edgeBars!=other.edgeBars ->
                 CaptureDetail.VISUAL_LAYER_CHANGED
             stamp != other.stamp || knownPublicPage != other.knownPublicPage -> CaptureDetail.VISUAL_TREE_CHANGED
             epoch != other.epoch -> CaptureDetail.DISPLAY_EPOCH_CHANGED
@@ -79,10 +82,12 @@ internal object V33VisualWindow {
             connection !== other.connection -> CaptureDetail.CONNECTION_CHANGED
             policyRevision != other.policyRevision -> CaptureDetail.POLICY_CHANGED
             checkGeneration && !stableEvent(ScreenAccessibility.visualWindowChange(generation,other.generation,
-                ownMasks.keys, croppedBars(layerProofs))) -> CaptureDetail.GENERATION_CHANGED
+                ownMasks.keys+croppedIsland, croppedBars(layerProofs)+edgeBars, id, box(area))) -> CaptureDetail.GENERATION_CHANGED
             else -> null
         }
     }
+    private fun box(r:Rect)=VisualWindowEvents.Box(r.left,r.top,r.right,r.bottom)
+
     private fun croppedBars(proofs:List<LayerProof>) = proofs.asSequence()
         .filter { it.decision==Decision.CROP_STATUS || it.decision==Decision.CROP_GESTURE }
         .map { it.id }.toSet()
@@ -126,6 +131,17 @@ internal object V33VisualWindow {
                 else -> Trust.VERIFIED
             }
         } catch(_:Exception) { Trust.UNKNOWN }
+    }
+
+    internal fun geometrySystemBar(pm:PackageManager, w:AccessibilityWindowInfo):Boolean {
+        if(Build.VERSION.SDK_INT<34 || w.isActive || w.isFocused || w.isAccessibilityFocused ||
+            w.isInPictureInPictureMode || w.childCount!=0) return false
+        val node=w.getRoot(0) ?: return false
+        return try {
+            val owner=node.packageName?.toString() ?: return false
+            node.windowId==w.id && node.isVisibleToUser && !node.isEditable && !node.isPassword &&
+                !node.isFocused && !node.isAccessibilityDataSensitive && barAuthority(pm,owner)==Trust.VERIFIED
+        } finally { node.recycle() }
     }
 
     // API 34+ takes exactly the requested window, never the display. Reading an
@@ -314,12 +330,39 @@ internal object V33VisualWindow {
                 val layerProofs=ArrayList<LayerProof>()
                 val ownMasks=linkedMapOf<Int,Rect>()
                 val island=OverlayExclusion.currentRect()
+                val originalArea=Rect(area)
+                val croppedIsland=mutableSetOf<Int>()
+                val edgeBars=mutableSetOf<Int>()
+                val focus=(if(w.isActive) 1 else 0) or (if(w.isFocused) 2 else 0)
+                val topHeight=minOf(display.height()/8,(104*app.resources.displayMetrics.density).toInt())
+                val islandBand=Rect(display.left,display.top,display.right,display.top+topHeight)
+                // Only an owned, named, passive compact window entirely contained
+                // in a fixed top band may move inside that band. Tall/interactive
+                // cards still use exact masking and invalidate on layout changes.
+                if(Build.VERSION.SDK_INT>=34 && focus==3 && !allowOwnForVoice && topHeight>0) {
+                    for(other in windows) {
+                        if(other.id==w.id || other.type!=AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                            other.isActive || other.isFocused || other.isInPictureInPictureMode ||
+                            !other.title.contentEquals(VisualWindowEvents.ISLAND_TITLE)) continue
+                        val r=Rect().also(other::getBoundsInScreen)
+                        if(r.isEmpty || !islandBand.contains(r)) continue
+                        val node=other.root ?: continue
+                        try {
+                            if(node.windowId==other.id && node.packageName?.toString()==app.packageName &&
+                                !node.isFocused && !node.isEditable && !node.isPassword)
+                                croppedIsland.add(other.id)
+                        } finally { node.recycle() }
+                    }
+                    if(croppedIsland.isNotEmpty())
+                        area.top=maxOf(area.top,islandBand.bottom)
+                    if(area.isEmpty) uncertain(CaptureDetail.INVALID_AREA)
+                }
                 // Validate against the original region before applying any crop. A
                 // trusted edge must not hide a second, unauthorized overlay.
                 val interiorBars=Rect(display)
                 val edges=mutableSetOf<Edge>()
                 for (other in windows) {
-                    if(other.id==w.id) continue
+                    if(other.id==w.id || other.id in croppedIsland) continue
                     val bounds=Rect().also(other::getBoundsInScreen)
                     if (bounds.isEmpty) uncertain(when(other.type) {
                         AccessibilityWindowInfo.TYPE_SYSTEM -> CaptureDetail.EMPTY_SYSTEM_BOUNDS
@@ -327,7 +370,15 @@ internal object V33VisualWindow {
                         else -> CaptureDetail.EMPTY_OTHER_BOUNDS
                     })
                     val clipped=Rect(bounds)
-                    if (!clipped.intersect(area)) {
+                    if (!clipped.intersect(originalArea)) {
+                        if(Build.VERSION.SDK_INT>=34 && focus==3 && !allowOwnForVoice &&
+                            other.type==AccessibilityWindowInfo.TYPE_SYSTEM &&
+                            !other.isFocused && !other.isActive && !other.isInPictureInPictureMode) {
+                            val proof=runCatching { systemOverlap(app,w,other,bounds,Rect(bounds),
+                                island,false,display,metrics.windowInsets,null) }.getOrNull()
+                            if(proof?.decision==Decision.CROP_STATUS || proof?.decision==Decision.CROP_GESTURE)
+                                edgeBars.add(other.id)
+                        }
                         // A cropped-out island can still emit window-state events. Its
                         // identity must be re-attested, never inferred from package alone.
                         if(other.type==AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
@@ -463,12 +514,14 @@ internal object V33VisualWindow {
                 if(app.appAccess.current().revision!=policy.revision) changed(CaptureDetail.POLICY_CHANGED)
                 val last=ScreenAccessibility.windowGeneration()
                 val verdict=ScreenAccessibility.visualWindowChange(minOf(gen,baseGeneration ?: gen),
-                    last,ownMasks.keys,croppedBars(layerProofs),w.id)
+                    last,ownMasks.keys+croppedIsland,croppedBars(layerProofs)+edgeBars,w.id,box(area),
+                    diagnostic={ audit?.eventSource(it) })
                 if(verdict!=VisualWindowEvents.Check.CLEAN) audit?.eventCheck(verdict)
                 if(!stableEvent(verdict)) changed(CaptureDetail.GENERATION_CHANGED)
                 ensureLive(service,app,lease)
                 return Bound(service,pkg,version,w.id,display,win,area,masks,controls,last,startEpoch,stamp,identity,
-                    policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect),ownMasks)
+                    policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect),ownMasks,
+                    croppedIsland.toSet(),edgeBars.toSet(),focus)
             } finally { root.recycle() }
         } finally { windows.forEach { it.recycle() } }
     }

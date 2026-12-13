@@ -146,6 +146,7 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         secure: Boolean = false,
         allowOffscreen: Boolean = false,
         onInsetsChanged: (() -> Unit)? = null,
+        windowTitle: String? = null,
         content: @Composable () -> Unit,
     ): OverlayWindow? {
         val owners = OverlayOwners()
@@ -181,6 +182,7 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
             layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            windowTitle?.let(::setTitle)
             place(placement)
         }
         val window = OverlayWindow(this, frame, params, owners, touchable)

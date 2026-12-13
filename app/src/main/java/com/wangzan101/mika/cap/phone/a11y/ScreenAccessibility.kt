@@ -121,7 +121,11 @@ open class ScreenAccessibility : AccessibilityService() {
                 else -> VisualWindowEvents.Kind.STRUCTURAL
             }
             synchronized(visualWindowEvents) {
-                visualWindowEvents.record(windowGeneration.incrementAndGet(), event.windowId, kind)
+                val sequence=windowGeneration.incrementAndGet()
+                val detail=if(kind==VisualWindowEvents.Kind.GEOMETRY && android.os.Build.VERSION.SDK_INT>=34 &&
+                    event.displayId==Display.DEFAULT_DISPLAY) eventGeometry(event.windowId) else null
+                val flags=if(event.eventType==AccessibilityEvent.TYPE_WINDOWS_CHANGED) event.windowChanges else 0
+                visualWindowEvents.record(sequence,event.windowId,kind,detail,flags)
             }
         }
         val eventDisplayId = displayOf(event)
@@ -360,6 +364,37 @@ open class ScreenAccessibility : AccessibilityService() {
      * 事件所在的屏。API 33 起事件自带屏号;更早的系统按事件的窗口号去各屏窗口里找,
      * 找不到(如没有窗口号的通知类事件)就丢弃。
      */
+    private fun eventGeometry(id:Int): VisualWindowEvents.Geometry? {
+        if(id<0) return null
+        return runCatching {
+            val all=windowsOn(Display.DEFAULT_DISPLAY)
+            try {
+                val w=all.singleOrNull { it.id==id } ?: return null
+                val type=when(w.type) {
+                    AccessibilityWindowInfo.TYPE_APPLICATION -> VisualWindowEvents.Type.APP
+                    AccessibilityWindowInfo.TYPE_INPUT_METHOD -> VisualWindowEvents.Type.IME
+                    AccessibilityWindowInfo.TYPE_SYSTEM -> VisualWindowEvents.Type.SYSTEM
+                    AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> VisualWindowEvents.Type.ACCESSIBILITY_OVERLAY
+                    else -> VisualWindowEvents.Type.OTHER
+                }
+                val passive=!w.isFocused && !w.isActive && !w.isInPictureInPictureMode &&
+                    (type!=VisualWindowEvents.Type.SYSTEM ||
+                        com.wangzan101.mika.cloud.V33VisualWindow.geometrySystemBar(packageManager,w))
+                val box=android.graphics.Rect().also(w::getBoundsInScreen)
+                val island=passive && type==VisualWindowEvents.Type.ACCESSIBILITY_OVERLAY &&
+                    w.title.contentEquals(VisualWindowEvents.ISLAND_TITLE) && run {
+                        val root=w.root
+                        try {
+                            root!=null && root.windowId==id && root.packageName?.toString()==packageName &&
+                                !root.isPassword && !root.isEditable && !root.isFocused
+                        } finally { root?.recycle() }
+                    }
+                VisualWindowEvents.Geometry(type,island,passive,
+                    VisualWindowEvents.Box(box.left,box.top,box.right,box.bottom))
+            } finally { all.forEach { it.recycle() } }
+        }.getOrNull()
+    }
+
     private fun displayOf(event: AccessibilityEvent): Int {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return event.displayId
         val windowId = event.windowId
@@ -399,8 +434,13 @@ open class ScreenAccessibility : AccessibilityService() {
         private val visualWindowEvents = VisualWindowEvents()
 
         fun windowGeneration(): Long = windowGeneration.get()
-        internal fun visualWindowChange(from: Long, to: Long, own: Set<Int>, bars: Set<Int>, target: Int?=null) =
-            synchronized(visualWindowEvents) { visualWindowEvents.check(from, to, own, bars, target) }
+        internal fun visualWindowChange(from:Long,to:Long,own:Set<Int>,bars:Set<Int>,target:Int?=null,
+                                        crop:VisualWindowEvents.Box?=null,
+                                        diagnostic:((VisualWindowEvents.Diagnostic)->Unit)?=null) =
+            synchronized(visualWindowEvents) {
+                visualWindowEvents.check(from,to,own,bars,target,crop,
+                    AccessibilityEvent.WINDOWS_CHANGE_BOUNDS or AccessibilityEvent.WINDOWS_CHANGE_LAYER,diagnostic)
+            }
 
         /** 指定屏幕上最近一次无障碍界面事件的 uptimeMillis；尚未记录过返回 0L。 */
         fun lastEventUptimeMs(displayId: Int): Long = lastEventUptimeByDisplay[displayId] ?: 0L
