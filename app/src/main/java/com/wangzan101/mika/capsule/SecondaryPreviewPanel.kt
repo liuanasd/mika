@@ -119,3 +119,43 @@ internal fun SecondaryPreviewPanel(motion: State<Float>?) {
         }
     }
 }
+
+/** v4.4 C07-2: deterministic preview lifecycle. Default hidden (zero copy / zero
+ * polling) while the secondary task keeps running; expand binds the real Surface;
+ * collapse unbinds immediately without stopping the task; stop releases everything. */
+internal class SecondaryPreviewLifecycle {
+    var taskRunning: Boolean = false; private set
+    var previewVisible: Boolean = false; private set
+    var surfaceAttached: Boolean = false; private set
+    var pollingActive: Boolean = false; private set
+    var virtualDisplayAllocated: Boolean = false; private set
+
+    fun onTaskStarted() {
+        taskRunning = true
+        virtualDisplayAllocated = true
+        previewVisible = false
+        surfaceAttached = false
+        pollingActive = false
+    }
+
+    fun onExpandPreview() {
+        if (!taskRunning) return
+        previewVisible = true
+        surfaceAttached = true
+        pollingActive = false
+    }
+
+    fun onCollapsePreview() {
+        previewVisible = false
+        surfaceAttached = false
+        pollingActive = false
+    }
+
+    fun onTaskStopped() {
+        previewVisible = false
+        surfaceAttached = false
+        pollingActive = false
+        taskRunning = false
+        virtualDisplayAllocated = false
+    }
+}

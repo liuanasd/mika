@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
+import com.wangzan101.mika.capsule.SecondaryPreviewLifecycle
 
 /**
  * A non-secure, own-content-only VD will never mirror the default display or present
@@ -25,6 +26,8 @@ internal class SecondaryOutput(
     private val verify: () -> SecondaryPolicy.Proof?,
     private val constrained: () -> Boolean,
 ) : AutoCloseable {
+    // v4.4 C07-2: preview lifecycle (collapse never stops the secondary task).
+    val previewLifecycle = SecondaryPreviewLifecycle()
     private fun sink() = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2,
         HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
     private var reader = sink()
@@ -73,6 +76,8 @@ internal class SecondaryOutput(
      * Old surfaces, reader references and frames cannot move between preview sessions. */
     @Synchronized fun attach(target: Surface, install: (Surface) -> Boolean) {
         if (closed || stopped || !target.isValid) return
+        if (!previewLifecycle.taskRunning) previewLifecycle.onTaskStarted()
+        previewLifecycle.onExpandPreview()
         noteFoldedInterval()
         view?.let { vote(it, 0) }
         clear()
@@ -107,6 +112,7 @@ internal class SecondaryOutput(
 
     @Synchronized fun detach(target: Surface? = null) {
         if (target != null && view !== target) return
+        previewLifecycle.onCollapsePreview()
         val current = view ?: return
         preview.detach()
         vote(current, 0)
@@ -133,6 +139,7 @@ internal class SecondaryOutput(
 
     @Synchronized fun stop() {
         if (stopped) return
+        previewLifecycle.onTaskStopped()
         noteFoldedInterval()
         stopped = true
         detach()

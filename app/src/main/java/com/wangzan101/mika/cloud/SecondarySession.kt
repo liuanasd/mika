@@ -223,6 +223,15 @@ internal class SecondarySession(
         return app.createDisplayContext(display).resources.displayMetrics
     }
 
+    /** v4.4 C07-1: hard block — a secondary action whose target display differs from
+     * the bound display (or falls back to main display 0) is rejected, never injected. */
+    private fun assertDisplayIsolation(expectedDisplayId: Int, actionDisplayId: Int) {
+        if (!SecondaryGuard.verifyActionDisplay(expectedDisplayId, actionDisplayId)) {
+            revoke()
+            throw PlanHalt("DISPLAY_ISOLATION_VIOLATION", "副屏动作目标屏幕不一致，已拦截，未注入主屏。", "HELD")
+        }
+    }
+
     fun back(expectedWindow: Int): Boolean {
         fun hold(): Nothing {
             revoke()
@@ -233,6 +242,8 @@ internal class SecondarySession(
             @Suppress("DEPRECATION")
             val uid = app.packageManager.getApplicationInfo(r.target.pkg, 0).uid
             val win = candidateWindow(r)?.takeIf { it.id == expectedWindow } ?: hold()
+            // v4.4 C07-1: a secondary action must never leak to the main display.
+            assertDisplayIsolation(r.displayId, win.displayId)
             verifyWindow(win)
             if (route.get() !== r || !authorized(r.helper) ||
                 !r.helper.backIslandApp(r.displayId, r.task, r.target.pkg, uid)) hold()
@@ -358,4 +369,26 @@ internal class SecondarySession(
 
         fun unbindPreview(surface: Surface) { owner.get()?.route?.get()?.output?.detach(surface) }
     }
+}
+
+/** v4.4 C07-1: honest secondary-display support probe + hard cross-screen isolation.
+ * Unsupported devices are reported truthfully (never faked) with a main-screen fallback. */
+internal sealed interface SecondarySupportResult {
+    data object Supported : SecondarySupportResult
+    data class Unsupported(val code: String, val fallbackHint: String) : SecondarySupportResult
+}
+
+internal object SecondaryGuard {
+    fun checkSupport(sdkInt: Int, helperReady: Boolean): SecondarySupportResult {
+        if (sdkInt < 30) {
+            return SecondarySupportResult.Unsupported("SDK_TOO_OLD", "当前 Android 版本不支持独立虚拟副屏，可切换为主屏执行。")
+        }
+        if (!helperReady) {
+            return SecondarySupportResult.Unsupported("SHELL_HELPER_UNAVAILABLE", "未启用副屏执行通道，请完成无线调试授权或切换为主屏执行。")
+        }
+        return SecondarySupportResult.Supported
+    }
+
+    fun verifyActionDisplay(boundDisplayId: Int, actionDisplayId: Int): Boolean =
+        boundDisplayId > 0 && boundDisplayId == actionDisplayId
 }

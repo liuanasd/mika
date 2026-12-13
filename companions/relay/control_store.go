@@ -245,6 +245,18 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 ) WITHOUT ROWID`); err != nil {
 		return fail(err)
 	}
+	// v4.4 C09-2: cross-step research state (card M04 control_research_state) so a
+	// step that hits its token budget yields resumable progress. Additive.
+	if _, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS control_research_state (
+ user_task_id TEXT NOT NULL, phase_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
+ subgoals_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(subgoals_json)),
+ findings_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(findings_json)),
+ citations_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(citations_json)),
+ tokens_used INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+ PRIMARY KEY (user_task_id, phase_id)
+) WITHOUT ROWID`); err != nil {
+		return fail(err)
+	}
 	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
 		return fail(err)
 	}

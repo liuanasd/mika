@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -422,4 +423,108 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 	e.Labels = doc.labels
 	e.Status, status = "found", "found"
 	return
+}
+
+// v4.4 C09-1: configurable, key-free general web search. Responses are strictly
+// bounded to 64 KiB (VPS 64 MiB red line) and every snippet is wrapped as untrusted
+// data so web content can never inject planner instructions or device actions.
+const maxWebDecodeBytes = 64 * 1024
+
+type WebResult struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet"`
+}
+
+type WebSearchBackend interface {
+	Search(ctx context.Context, query string, maxResults int) ([]WebResult, error)
+}
+
+func decodeBoundedWebBody(r io.Reader) ([]byte, error) {
+	lr := io.LimitReader(r, maxWebDecodeBytes+1)
+	b, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxWebDecodeBytes {
+		return b[:maxWebDecodeBytes], nil
+	}
+	return b, nil
+}
+
+func sanitizeUntrustedWebSnippet(raw string) string {
+	clean := strings.ReplaceAll(raw, "\r", " ")
+	clean = strings.ReplaceAll(clean, "\n", " ")
+	if len(clean) > 600 {
+		clean = clean[:600]
+	}
+	return "[UNTRUSTED_WEB_DATA] " + strings.TrimSpace(clean) + " [/UNTRUSTED_WEB_DATA]"
+}
+
+// httpSearchBackend is a key-free configurable adapter (DuckDuckGo HTML / SearXNG
+// JSON endpoint). It reuses the existing free source configured on the VPS; no paid
+// API is introduced. The endpoint template must contain a {query} placeholder.
+type httpSearchBackend struct {
+	endpoint string
+	client   *http.Client
+}
+
+func (b httpSearchBackend) Search(ctx context.Context, query string, maxResults int) ([]WebResult, error) {
+	if b.endpoint == "" {
+		return nil, errors.New("WEB_SEARCH_UNCONFIGURED")
+	}
+	url := strings.ReplaceAll(b.endpoint, "{query}", urlQueryEscape(query))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := b.client
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("WEB_SEARCH_TIMEOUT")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, errors.New("WEB_SEARCH_RATE_LIMITED")
+	}
+	body, err := decodeBoundedWebBody(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Results []WebResult `json:"results"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	if maxResults > 0 && len(doc.Results) > maxResults {
+		doc.Results = doc.Results[:maxResults]
+	}
+	for i := range doc.Results {
+		doc.Results[i].Snippet = sanitizeUntrustedWebSnippet(doc.Results[i].Snippet)
+	}
+	return doc.Results, nil
+}
+
+func urlQueryEscape(s string) string {
+	var out strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.', r == '~':
+			out.WriteRune(r)
+		case r == ' ':
+			out.WriteByte('+')
+		default:
+			for _, b := range []byte(string(r)) {
+				const hex = "0123456789ABCDEF"
+				out.WriteByte('%')
+				out.WriteByte(hex[b>>4])
+				out.WriteByte(hex[b&0xf])
+			}
+		}
+	}
+	return out.String()
 }

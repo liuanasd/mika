@@ -61,8 +61,8 @@ internal object VisualJpeg {
     fun encodeBounded(source: Bitmap, maxBytes: Int = 81_920): ByteArray? {
         var scale = 1.0f
         while (scale >= 0.2f) {
-            val w = max(1, (source.width * scale).toInt())
-            val h = max(1, (source.height * scale).toInt())
+            val w = maxOf(1, (source.width * scale).toInt())
+            val h = maxOf(1, (source.height * scale).toInt())
             val scaled = if (scale == 1.0f) source else Bitmap.createScaledBitmap(source, w, h, true)
             val owned = scaled !== source
             try {

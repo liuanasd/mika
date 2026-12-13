@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -197,4 +199,31 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 	mergePublicChecks(t.Web[start:], report)
 	planV2Signal{"深度探索", "云端深度探索中（3/3），正在汇总可用线索。", ""}.emit(ctx)
 	return true
+}
+
+// v4.4 C09-2: four independent budget tiers (user task / research phase / single
+// step / per-request timeout) so a single step exhausting its budget yields and
+// persists state for continuation instead of masking resource limits.
+type FourTierBudget struct {
+	UserTaskMaxTokens      int
+	ResearchPhaseMaxTokens int
+	StepMaxTokens          int
+	RequestTimeout         time.Duration
+}
+
+// validateDistinctModels forbids impersonating multi-AI review by renaming one model.
+func validateDistinctModels(primaryModelID, reviewerModelID string) error {
+	p := strings.TrimSpace(primaryModelID)
+	r := strings.TrimSpace(reviewerModelID)
+	if p == "" || r == "" {
+		return errors.New("MODEL_ID_MISSING")
+	}
+	if strings.EqualFold(p, r) {
+		return errors.New("DUPLICATE_MODEL_IMPERSONATION_FORBIDDEN")
+	}
+	return nil
+}
+
+func shouldSaveAndYieldStep(stepUsedTokens, stepBudgetTokens int) bool {
+	return stepBudgetTokens > 0 && stepUsedTokens >= stepBudgetTokens
 }
