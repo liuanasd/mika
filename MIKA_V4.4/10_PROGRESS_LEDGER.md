@@ -19,3 +19,4 @@
 - 护栏：`TEST_RUNNER_GUARDS.sh go ./companions/relay '^TestCancelTaskAtomic(Idempotent|GenerationConflict)$' 2` → GUARD_OK 2/2；另含第三测试 TestCancelIdempotencyStoreAndConflictBody（3/3）。
 - 基线债清理（非本卡引入，基线 35c98383 即 16 红）：修通 invites/topup 退役后的旧集成测试（seedDeviceV44）、429 单备模型恢复（R6/C09-2：cooldown 只挡新准入不挡单次契约恢复）、free-pool 轮询测试迁移为单备恢复、settings 只读 scope 夹具、observed issue/claim epoch 夹具。全量 16 红→7 红。
 - 剩余 7 红归属（基线遗留，DAG 后续卡修通，禁 BLOCKED）：C04（step 重放/parent 推进语义：TestRecoveryReservationQuotaAndReplay、TestTenantL3IsolationAndParentNeedHuman）；C05/C06（R7 知识治理链 seeding：TestFlywheelSelectionAndBudget、TestGoldenTrajectoryAdvice、TestDriftGuardDemotionOnly、TestGoldenFastHitAndMiss、TestControlPlaneLifecycle 的 candidate 断言）。
+- C02-1 纠偏（2026-12-14）：BetaHome.kt 并非零引用死代码——MikaTaskDashboard/SettingsScreen 仍引用 CloudAccessSettings/requiresUpgrade/cloudError（Run B 49161916397 编译断点证实）。该文件不含邀请码/额度/底栏/悬浮球残留，整文件自基线恢复；C02-1 的退役清单结论不变。
