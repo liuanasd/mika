@@ -6,7 +6,6 @@ import androidx.compose.animation.core.snap
 import com.wangzan101.mika.ui.components.ambientPhase
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -264,7 +263,7 @@ private fun TimelineSection(
                 }
             } else if (open || replay) Icon(MikaIcons.ListChecks, null, tint = Link, modifier = Modifier.size(18.dp))
             Column(Modifier.weight(1f, fill = open || replay)) {
-                if (replay) Text(CloudDisplay.text(steps.first().stageLabel, "步骤记录"), color = Ink,
+                if (replay) Text(CloudDisplay.text(steps.firstOrNull()?.stageLabel.orEmpty(), "步骤记录"), color = Ink,
                     fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(label, color = if (current != null) Ink else Grey, fontSize = if (current != null) 15.sp else 13.sp,
                     lineHeight = 20.sp, fontWeight = if (current != null) FontWeight.SemiBold else FontWeight.Medium)
@@ -275,7 +274,7 @@ private fun TimelineSection(
         }
         if (open) {
             Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 4.dp)) {
-                steps.forEachIndexed { index, step -> TimelineNode(step, last = index == steps.lastIndex && current == null) }
+                steps.forEachIndexed { index, step -> TimelineNode(step, last = index == steps.lastIndex && current == null, replay = replay) }
                 if (current != null) ActiveThought(current)
             }
         }
@@ -283,7 +282,7 @@ private fun TimelineSection(
 }
 
 @Composable
-private fun TimelineNode(step: PlanTimelineStep, last: Boolean) {
+private fun TimelineNode(step: PlanTimelineStep, last: Boolean, replay: Boolean) {
     val web = step.webLabel()
     val success = step.result == "已执行" || step.result == "手机已复核"
     val divider = canvasColors.divider
@@ -306,7 +305,7 @@ private fun TimelineNode(step: PlanTimelineStep, last: Boolean) {
             Text(summary, color = Ink, fontSize = 15.sp, lineHeight = 22.sp)
             val details = listOfNotNull("第 ${step.step} 步", web, step.action, step.result)
                 .map { CloudDisplay.text(it, "") }.filter { it.isNotBlank() && it != summary }.distinct()
-            if (web != null || !success && step.result.isNotBlank())
+            if (replay || web != null || !success && step.result.isNotBlank())
                 Text(details.joinToString(" · "), color = Grey, fontSize = 12.sp, lineHeight = 18.sp,
                     modifier = Modifier.padding(top = 3.dp))
         }
@@ -351,7 +350,7 @@ private fun ActiveThought(plan: PlanStatus) {
                 x - half, x + half))
         }
         if (web != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-             Icon(MikaIcons.Globe, null, tint = Link, modifier = Modifier.size(15.dp))
+            Icon(MikaIcons.Globe, null, tint = Link, modifier = Modifier.size(15.dp))
             Text(web, color = Grey, fontSize = 13.sp, lineHeight = 18.sp)
         }
     }
