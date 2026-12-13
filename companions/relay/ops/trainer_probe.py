@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -14,9 +15,8 @@ ROUTES = {"trajectories": "GET", "metrics": "GET", "knowledge": "POST",
           "strategies": "POST", "evaluations": "POST"}
 
 def load_key(path):
-    flags = __import__("os")
-    fd = flags.open(path, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK)
-    with flags.fdopen(fd, "rb") as f:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
         info = flags.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) not in (0o600, 0o640):
             raise ValueError("unsafe mode")
