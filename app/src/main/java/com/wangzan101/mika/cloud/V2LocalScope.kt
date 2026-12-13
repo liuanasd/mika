@@ -189,6 +189,16 @@ internal object PlanPrivacy {
     private val navigationId = Regex("""(?:^|[_.-])(?:search|filter|breadcrumb|navigation|nav|tab|back)(?:$|[_.-])""")
     private val navigationRole = setOf("TabView", "Tab", "NavigationBarItemView", "SearchView")
 
+    /** A learned tap is narrower than an ordinary tap. Check each native row
+     * label and parent resource separately (no history or search exception). */
+    fun safeNavigationPart(value: String): Boolean {
+        if (value.isBlank()) return true
+        val name = PlanApplications.folded(value)
+        return safeLabel(value, 160) && !protected(value) && !actionId.containsMatchIn(leaf(value)) &&
+            !commit.matches(name) && !outbound.containsMatchIn(name) && !destructive.containsMatchIn(name) &&
+            !mutate.containsMatchIn(name) && IrreversibleDetector.matchName(value) == null
+    }
+
     /** Ledger classification only. Talk-back labels from a whole search row can
      * mention settings changes while the native action merely opens the result. */
     fun navigationTap(item: PlanControl): Boolean {

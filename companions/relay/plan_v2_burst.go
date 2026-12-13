@@ -7,17 +7,21 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // A two-action plan: model-selected launch + one navigation descriptor.
 // The descriptor is not executable. It must be redeemed with the actual
 // post-launch observation before issuing the ordinary, single-use preflight.
 type burstObservation struct {
-	Page       string   `json:"page"`
-	Navigation []string `json:"navigation,omitempty"`
-	Ticket     string   `json:"ticket,omitempty"`
+	ExactText      bool     `json:"exact_text,omitempty"`
+	NavigationText []string `json:"navigation_text,omitempty"`
+	Page           string   `json:"page"`
+	Navigation     []string `json:"navigation,omitempty"`
+	Ticket         string   `json:"ticket,omitempty"`
 }
 type burstWire struct {
+	ExactText bool   `json:"exact_text,omitempty"`
 	Position  int    `json:"position"`
 	Ticket    string `json:"ticket"`
 	Page      string `json:"page"`
@@ -26,6 +30,7 @@ type burstWire struct {
 	Direction string `json:"direction,omitempty"`
 }
 type burstEdge struct {
+	ExactText                                             bool `json:",omitempty"`
 	Page, BeforeMAC, TargetMAC, Type, Direction, AfterMAC string
 	Index, Slot                                           int
 }
@@ -103,12 +108,46 @@ func (c *controlPlane) burstPage(in *planV2Input) string {
 	return c.planV2MAC("navigation-page", in.Package, in.Version, in.Burst.Page, in.Controls)
 }
 
+// For exact navigation, dynamic values in unrelated rows are not part
+// of the target. Bind both ends to app identity and the structural page;
+// exact target content and the current safety state are checked separately.
+func (c *controlPlane) exactPage(in *planV2Input) string {
+	if in.Burst == nil || !in.Burst.ExactText || !validDigest(in.Burst.Page) {
+		return ""
+	}
+	return c.planV2MAC("navigation-structure-v2", in.Package, in.Version, in.Burst.Page)
+}
+
+// The device independently attests a guarded, visible navigation control.
+// A text hint never supplies a label: it contains only refs in the current
+// projection. Reject ambiguity even when only one duplicate is actionable.
+func (c *controlPlane) exactNavigationMAC(in *planV2Input, n planV2Node) string {
+	if !in.Burst.ExactText || !n.Clickable || n.Checked != nil || n.Editable || n.Scrollable ||
+		planV2Resource(in.Package, n.Resource) == "" || n.Surface == "disabled" || n.Surface == "heading" || !slices.Contains(in.Burst.NavigationText, n.Ref) {
+		return ""
+	}
+	label := strings.Join(strings.Fields(n.Text), " ")
+	if label == "" || !planV2Public(label, 160) || planV2Protected.MatchString(label+" "+n.Resource) {
+		return ""
+	}
+	for _, other := range in.Controls {
+		if other.Ref != n.Ref && strings.Join(strings.Fields(other.Text), " ") == label {
+			return ""
+		}
+	}
+	// Preserve case, punctuation and numbers. No plaintext (or unkeyed
+	// digest of a short label) crosses the persistent learning boundary.
+	n.Text = label
+	n.Ref = ""
+	return c.planV2MAC("navigation-exact-v2", in.Package, in.Version, n)
+}
+
 func (c *controlPlane) navEdge(in *planV2Input, a planV2Action) *burstEdge {
 	if c.burstPage(in) == "" || (a.Type != "scroll" && a.Type != "tap") || !slices.Contains(in.Capabilities, a.Type) {
 		return nil
 	}
 	for i, n := range in.Controls {
-		if n.Ref != a.Ref || n.Checked != nil || n.Editable || !slices.Contains(in.Burst.Navigation, n.Ref) {
+		if n.Ref != a.Ref || n.Checked != nil || n.Editable || !planV2Ref.MatchString(n.Ref) {
 			continue
 		}
 		if a.Type == "tap" && (!n.Clickable || n.Scrollable) || a.Type == "scroll" && !n.Scrollable {
@@ -116,6 +155,16 @@ func (c *controlPlane) navEdge(in *planV2Input, a planV2Action) *burstEdge {
 		}
 		slot, err := strconv.Atoi(n.Ref[1:])
 		if err != nil || slot <= 0 {
+			return nil
+		}
+		if a.Type == "tap" && in.Burst.ExactText {
+			mac := c.exactNavigationMAC(in, n)
+			if mac == "" {
+				return nil
+			}
+			return &burstEdge{ExactText: true, Page: in.Burst.Page, BeforeMAC: c.exactPage(in), Index: i, Slot: slot - 1, TargetMAC: mac, Type: a.Type}
+		}
+		if !slices.Contains(in.Burst.Navigation, n.Ref) {
 			return nil
 		}
 		n.Ref = ""
@@ -197,7 +246,7 @@ func (c *controlPlane) issueBurst(ctx context.Context, tx *sql.Tx, in *planV2Inp
 				continue
 			}
 			e, ok := c.burstHistory(ctx, tx, t, h, app.Signer)
-			if !ok {
+			if !ok || e.Type == "tap" && e.ExactText != in.Burst.ExactText {
 				continue
 			}
 			t.BurstRoute = &burstRoute{Edge: e, Asset: h.ID, Version: h.Version, Signer: h.Signer, LaunchID: run.Pending.ID, Deadline: c.now().Add(planV2TTL).UnixMilli()}
@@ -217,7 +266,15 @@ func (c *controlPlane) issueBurst(ctx context.Context, tx *sql.Tx, in *planV2Inp
 	}
 	if b := t.BurstRoute; b != nil {
 		e := b.Edge
-		out.Burst = &burstWire{Position: in.Step, Ticket: c.burstTicket(t), Page: e.Page, Index: e.Slot, Type: e.Type, Direction: e.Direction}
+		slot := e.Slot
+		if e.ExactText {
+			// Never advertise a historical slot as an executable reference.
+			slot = -1
+			if in.Step == 2 && t.BurstSample != nil {
+				slot = t.BurstSample.Slot
+			}
+		}
+		out.Burst = &burstWire{ExactText: e.ExactText, Position: in.Step, Ticket: c.burstTicket(t), Page: e.Page, Index: slot, Type: e.Type, Direction: e.Direction}
 	}
 }
 
@@ -237,6 +294,9 @@ func (c *controlPlane) receiveBurst(in *planV2Input, run *planV2Run) {
 		return
 	}
 	after := c.burstPage(in)
+	if t.BurstSample != nil && t.BurstSample.ExactText {
+		after = c.exactPage(in)
+	}
 	if t.BurstSample == nil || after == "" || after == t.BurstSample.BeforeMAC {
 		t.breakBurst()
 		return

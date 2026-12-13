@@ -13,12 +13,32 @@ internal class V2Burst {
     private var launched = ""
     private var allowContinuation = false
     private var matching = false
+    // Bounded by this one projected frame, never serialized, logged or reused after reset.
+    private var textRows = emptyMap<String, PlanControl>()
+
+    companion object {
+        private val whitespace = Regex("""[\p{Z}\s\u0085]+""")
+        fun normalized(text: String) = whitespace.replace(text, " ").trim()
+
+        fun exactRow(frame: PlanFrame, item: PlanControl, goal: String): Boolean {
+            if (frame.obscured || item.navigationOwner.isBlank() || item.surface != "row_action" ||
+                !item.clickable || item.editable || item.scrollable || item.checked != null || item.protectedParent ||
+                !item.resource.startsWith(frame.pkg + ":id/") || item.resource.substringAfterLast('/').isBlank() ||
+                !PlanPrivacy.safeNavigationPart(item.resource.substringAfterLast('/')) ||
+                !PlanPrivacy.safeNavigationPart(item.text) || PlanPrivacy.recordSurface(item.text, item.role, item.resource))
+                return false
+            val name = normalized(item.text)
+            if (name.isEmpty() || frame.items.any { it.ref != item.ref && normalized(it.text) == name }) return false
+            return try { !PlanPrivacy.guard(goal, item, null) } catch (_: PlanHalt) { false }
+        }
+    }
 
     fun clear() {
         offer = null
         launched = ""
         allowContinuation = false
         matching = false
+        textRows = emptyMap()
     }
 
     private fun page(frame: PlanFrame) = planHash(buildString {
@@ -35,6 +55,15 @@ internal class V2Burst {
     private fun matches(frame: PlanFrame, goal: String, hint: JsonObject, proposal: PlanProposal? = null): Boolean {
         if (frame.obscured || frame.pkg != launched || hint["page"] != JsonPrimitive(page(frame))) return false
         val slot = (hint["index"] as? JsonPrimitive)?.content?.toIntOrNull() ?: return false
+        if (hint["exact_text"] == JsonPrimitive(true)) {
+            if (hint["action_type"] != JsonPrimitive("tap") || "direction" in hint) return false
+            // The launch ticket has no executable slot. Relay must validate its
+            // HMAC against this fresh candidate set before it can name a live ref.
+            if (proposal == null) return slot == -1 && textRows.isNotEmpty()
+            val item = frame.items.getOrNull(slot) ?: return false
+            return proposal.exactNavigation && proposal.type == "tap" && proposal.targetRef == item.ref &&
+                item == textRows[item.ref] && exactRow(frame, item, goal)
+        }
         val item = frame.items.getOrNull(slot) ?: return false
         if (!navigable(item, goal)) return false
         val type = if (item.scrollable) "scroll" else "tap"
@@ -46,9 +75,13 @@ internal class V2Burst {
 
     fun observe(frame: PlanFrame, goal: String, step: Int, applied: Boolean) = buildJsonObject {
         put("page", page(frame))
+        put("exact_text", true)
+        textRows = emptyMap()
         allowContinuation = false
         if (step == 2 && applied) {
             put("navigation", JsonArray(frame.items.filter { navigable(it, goal) }.map { JsonPrimitive(it.ref) }))
+            textRows = frame.items.filter { exactRow(frame, it, goal) }.associateBy { it.ref }
+            put("navigation_text", JsonArray(textRows.keys.map { JsonPrimitive(it) }))
             val hint = offer
             if (hint != null && matches(frame, goal, hint)) {
                 put("ticket", requireNotNull(hint["ticket"]))
@@ -70,8 +103,10 @@ internal class V2Burst {
             offer = hint
             launched = proposal.packageName
         } else {
+            val changed = if (proposal.exactNavigation) setOf("position", "index") else setOf("position")
             matching = step == 2 && hint["position"] == JsonPrimitive(2) &&
-                allowContinuation && offer?.minus("position") == hint.minus("position")
+                allowContinuation && offer?.minus(changed) == hint.minus(changed)
+            if (matching) offer = hint
         }
     }
 

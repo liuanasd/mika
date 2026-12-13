@@ -78,7 +78,7 @@ fail: reason (one of MISSING_CAPABILITY, NO_SAFE_PATH, EVIDENCE_MISSING, USER_IN
 	} else {
 		out.WriteString("\nthought_summary must be a JSON array of exactly three independent public progress strings, not one string.")
 	}
-	out.WriteString(" Each string is 6-10 Chinese characters only, no punctuation or numbers. Vary wording. No copied character pairs from goal, screen, history, action or answer; no names, labels, private data, reasoning or claims.")
+	out.WriteString(" Each string is 6-10 Chinese characters only, no punctuation or numbers. Describe the ongoing purpose with distinct verbs, not the action itself. Omit source, target and action text. Use no adjacent pair from the action text, answer, goal, screen or history. No names, labels, private data, reasoning or claims.")
 	return out.String()
 }
 

@@ -29,6 +29,7 @@ private fun JsonObject.string(name: String): String {
 
 internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, step: Int) {
     val inBurst = "burst" in reply
+    val exactNavigation = (reply["burst"] as? JsonObject)?.get("exact_text") == JsonPrimitive(true)
     val id = reply.string("action_id")
     val type = reply.string("action_type")
     val targetRef = reply.string("target_ref")

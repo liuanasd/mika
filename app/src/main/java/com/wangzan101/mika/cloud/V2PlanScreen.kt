@@ -43,6 +43,8 @@ internal data class PlanControl(
     val hint: String, val checked: Boolean?, val search: Boolean, val path: String,
     val protectedParent: Boolean, val actionLabel: String,
     val surface: String = "",
+    // Local only: current native owner of a unique visible list label. Never serialized.
+    val navigationOwner: String = "",
 ) {
     // checked is projected only from a real checkable node, its labelled row or a
     // single verified selection container. No package or resource-name test.
@@ -286,7 +288,12 @@ internal class V2PlanScreen(
         }
         if (direct != null) planRequire(PlanApplications.bind(app, pkg, direct.label) == direct,
             "APP_CHANGED", "目标应用的签名或版本已变化。")
-        val entries = rows(root, pkg, win.id).filter { it.node.isVisibleToUser }
+        val tree = rows(root, pkg, win.id)
+        val complete = tree.size < 960 && tree.none { it.node.childCount > 480 }
+        val entries = tree.filter { it.node.isVisibleToUser }
+        // Count before projection limits, so a duplicate past the wire budget
+        // cannot turn an ambiguous label into a learned tap.
+        val visibleLabels = mutableMapOf<String, Int>()
         // An outer header containing a toolbar action is not the tap owner of
         // its passive title. Walk independently of label collection: an icon
         // can be actionable without having a text label.
@@ -323,6 +330,10 @@ internal class V2PlanScreen(
                 "STOP_PRIVATE_SURFACE", "已在涉及身份、财产或安全验证的页面暂停，未上传该页。")
             val name = if (n.isEditable) raw.takeUnless { n.isShowingHintText }.orEmpty()
                 else raw.ifBlank { desc }.trim()
+            if (!n.isEditable && name.isNotBlank()) {
+                val key = V2Burst.normalized(name)
+                visibleLabels[key] = (visibleLabels[key] ?: 0) + 1
+            }
             val placeholder = if (n.isEditable) hint.ifBlank { desc }.trim().take(96) else ""
             val className = n.className.toString().substringAfterLast('.')
             val mark = listOf(row.path, resource, className, box.flattenToString(), n.isClickable, n.isEnabled,
@@ -380,6 +391,27 @@ internal class V2PlanScreen(
         fun toolbar(row: Row) = row.inChrome || generateSequence(row.parent) { it.parent }.take(3)
             .takeWhile { !it.node.isScrollable && !it.node.isEditable }
             .any { it in titleAreas && it.nestedAction }
+        val windowBounds = Rect().also(win::getBoundsInScreen)
+        fun exactOwner(row: Row, owner: Row?, text: String): String {
+            if (!complete || owner == null || owner === row || owner.nestedAction || owner.dangerous ||
+                owner.switch != null || owner.radioCount != 0 || owner.node.isCheckable ||
+                owner.descendants != owner.labels.size || row.node.isClickable || row.node.isHeading ||
+                row.node.text?.toString()?.trim() != text || visibleLabels[V2Burst.normalized(text)] != 1) return ""
+            val parents = generateSequence(row.parent) { it.parent }.takeWhile { !it.node.isScrollable }
+            if (parents.filter { it.node.isClickable }.singleOrNull() !== owner) return ""
+            if (owner.node.collectionItemInfo == null && generateSequence(owner.parent) { it.parent }
+                    .none { it.node.isScrollable || it.node.collectionInfo != null }) return ""
+            val titleBox = Rect().also(row.node::getBoundsInScreen)
+            val rowBox = Rect().also(owner.node::getBoundsInScreen)
+            val x = titleBox.centerX()
+            val y = titleBox.centerY()
+            if (!windowBounds.contains(x, y) || !rowBox.contains(x, y) ||
+                x !in 0 until display.widthPixels || y !in 0 until display.heightPixels) return ""
+            val labels = owner.labels + listOf(owner.node.text, owner.node.contentDescription,
+                row.node.contentDescription, owner.node.viewIdResourceName?.substringAfterLast('/'))
+                .map { it?.take(161)?.toString().orEmpty() }
+            return if (labels.all(PlanPrivacy::safeNavigationPart)) owner.path else ""
+        }
         val ordered = entries.filter { it in names }.sortedByDescending {
             when {
                 it.node.isClickable && toolbar(it) || heading(it) -> 5
@@ -439,7 +471,8 @@ internal class V2PlanScreen(
                     clickable && toolbar(row) -> "toolbar_action"
                     clickable && click != null && click !== row -> "row_action"
                     else -> ""
-                })
+                }, navigationOwner = if (clickable && checked == null && resource.isNotBlank() &&
+                    !toolbar(row) && name.isNotBlank()) exactOwner(row, click, name) else "")
             val cost = control.projected().toString().toByteArray().size + 1
             if (budget + cost > 33_000) continue
             budget += cost
@@ -558,6 +591,18 @@ internal class V2PlanScreen(
         }
         val target = requireNotNull(live.taps[proposal.targetRef])
         var next = live
+        if (proposal.exactNavigation) {
+            // inspect() rebuilt this frame, including duplicate count and owner,
+            // immediately before dispatch. Never fall back to a child or gesture.
+            val owner = clickableParent(target)
+            planRequire(owner != null && owner.path == control.navigationOwner &&
+                V2Burst.exactRow(frame, control, goal), "STALE_FRAME", "导航行已变化，重新识别当前页面。")
+            val parent = requireNotNull(owner)
+            val actual = control.copy(actionLabel = listOf(control.actionLabel,
+                parent.node.viewIdResourceName.orEmpty(), parent.labels.joinToString(" ")).joinToString(" "))
+            planRequire(!PlanPrivacy.guard(goal, actual, null), "NO_ACTION_SUPPORT", "导航控件已改变。")
+            return issueNative(parent, live, "parent")
+        }
         if (clickableRow(target, target)) {
             accepted = issueNative(target, live, "node")
             if (proposal.inBurst) return accepted
