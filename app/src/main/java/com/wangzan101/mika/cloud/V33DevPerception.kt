@@ -20,6 +20,7 @@ internal class V33DevPerception private constructor(private val app: Context) {
     enum class Root { UNCHECKED, MISSING, MISMATCH, HIDDEN, FOCUSED, EDITABLE, PRIVATE, EMPTY, OUTSIDE, OK }
     enum class Stage { INSPECT_RECHECK, POST_HARDWARE, POST_OCR, FRESH_READ }
     enum class Level { L1, L2, L3, DOWNGRADE_L3 }
+    enum class ResearchPhase(val number: Int) { PLAN(1), CHECK(2), SUMMARIZE(3) }
     private val rows = ArrayDeque<String>()
     private var step = 0
 
@@ -65,6 +66,7 @@ internal class V33DevPerception private constructor(private val app: Context) {
 
     fun detail(detail: CaptureDetail) = record("capture_detail=$detail")
     fun level(level: Level) = record("level=$level")
+    fun research(phase: ResearchPhase) = record("research_phase=${phase.number}")
     fun projection(width: Int, height: Int, bytes: Int, removed: Int) =
         record("jpeg_width=$width jpeg_height=$height jpeg_bytes=$bytes metadata_removed=$removed")
     fun overlap(shape: V33SystemOverlap.Shape, layer: V33SystemOverlap.Layer, owner: V33SystemOverlap.Owner,

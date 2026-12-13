@@ -220,7 +220,7 @@ internal class V2PlanEngine(
 
     private fun streamed(update: PlanProgress) {
         if (!running() || update.step != step) return
-        if (app.packageName.endsWith(".dev")) V2PlanPublicAudit.record(taskId, update)
+        if (app.packageName.endsWith(".dev")) V2PlanPublicAudit.record(taskId, update, devPerception)
         // No terminal indication is presented until PlanProposal / planState
         // and the independent native evidence checks below have succeeded.
         if (update.goalStatus.isNotEmpty()) return
@@ -489,7 +489,7 @@ internal class V2PlanEngine(
         }
         val result = live.planV2(body(null, step, r), onProgress = { update ->
             if (app.packageName.endsWith(".dev") && running() && update.step == step)
-                V2PlanPublicAudit.record(taskId, update)
+                V2PlanPublicAudit.record(taskId, update, devPerception)
         })
         val state = planState(result, taskId, step)
         return status(if (state == "UNKNOWN" && !touched) "FAILED" else state, message)

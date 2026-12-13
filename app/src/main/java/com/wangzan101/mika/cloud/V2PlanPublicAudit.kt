@@ -25,18 +25,20 @@ internal object V2PlanPublicAudit {
     private val results = setOf("打开应用", "点击控件", "滚动页面", "输入内容", "返回上页", "等待页面",
         "查看页面", "确认结果", "未能完成", "任务完成", "等待接管", "任务停止")
 
-    fun record(task: String, event: PlanProgress) {
+    fun record(task: String, event: PlanProgress, diagnostic: V33DevPerception?) {
         val prefix = "task_id=$task step_index=${event.step} stage_label=${event.stageLabel}"
         if (event.goalStatus.isEmpty()) {
             if (event.stageLabel == "深度探索" && !event.modelSummary) {
                 // PlanStream admits only three exact Relay-owned envelopes here.
                 val phase = when (event.webSearchStatus) {
-                    "searching" -> 1
-                    "fetching" -> 2
-                    "" -> 3
+                    "searching" -> V33DevPerception.ResearchPhase.PLAN
+                    "fetching" -> V33DevPerception.ResearchPhase.CHECK
+                    "" -> V33DevPerception.ResearchPhase.SUMMARIZE
                     else -> return
                 }
-                Log.i("MikaPlanStream", "task_id=$task step_index=${event.step} event=progress research_phase=$phase")
+                // Same bounded Dev ring as perception, including on ROMs that drop logcat.
+                diagnostic?.research(phase)
+                Log.i("MikaPlanStream", "step_index=${event.step} event=progress research_phase=${phase.number}")
             } else if (event.webSearchStatus.isNotEmpty() || event.modelSummary) {
                 Log.i("MikaPlanStream", "task_id=" + task + " step_index=" + event.step +
                     " event=progress web_search_status=" + event.webSearchStatus.ifBlank { "none" } +
