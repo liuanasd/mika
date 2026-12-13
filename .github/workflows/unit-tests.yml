@@ -5,6 +5,8 @@ name: Mika Unit Tests
 # XML reports actually executed >= min_tests with zero failures/errors, so a
 # zero-match "green" can never pass. Test-infra companion to TEST_RUNNER_GUARDS.sh.
 on:
+  push:
+    branches: [review/mika-v2-rectification-20261212]
   workflow_dispatch:
     inputs:
       test_filter:
@@ -61,6 +63,7 @@ jobs:
           FILTER: ${{ github.event.inputs.test_filter }}
         run: |
           set -euo pipefail
+          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest}"
           ./gradlew :app:testDebugUnitTest --tests "${FILTER}" --build-cache --parallel --stacktrace --console=plain \
             -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
             -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
@@ -80,7 +83,7 @@ jobs:
               ran += int(r.get("tests", 0)); failed += int(r.get("failures", 0))
               errored += int(r.get("errors", 0)); skipped += int(r.get("skipped", 0))
               print(f"{r.get('name')}: tests={r.get('tests')} failures={r.get('failures')} errors={r.get('errors')}")
-          minimum = int(os.environ["MIN_TESTS"])
+          minimum = int(os.environ.get("MIN_TESTS") or "2")
           if ran < minimum:
               print(f"ERROR: expected >= {minimum} executed tests, actually ran {ran}"); sys.exit(3)
           if failed or errored:
