@@ -45,7 +45,8 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	run.Trace.webConfig = c.upstream.web.config()
 	run.Trace.webOffered = len(run.Trace.Web) < planV2WebLimit && run.Trace.webConfig.backend != ""
 	spec := modelRequest{
-		routes: routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
+		planStep: in.Step,
+		routes:   routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
 		knowledge: guard, planV2: true,
 	}
 	if err := planV2BuildContext(&spec, in, run); err != nil {
@@ -137,10 +138,19 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		badReply := errors.Is(err, errEmptyOutput) || errors.Is(err, errPlanReply)
 		temporary := retryableUpstream(err) || errors.Is(err, errPlanUnavailable) || errors.Is(err, context.DeadlineExceeded)
 		if canRetry && (badReply || temporary) && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+			if errors.Is(err, errEmptyOutput) {
+				// Compact before checking alternate fit. A cap lift requires
+				// evidence from this specific empty attempt, never an outage.
+				last := round+2 >= planV2MaxCalls || allowedAttempts+2 >= planV2MaxCalls
+				spec = spec.planV2EmptyRetry(run, response, err, last)
+				replyCorrection = true
+				continue
+			}
+			spec.outputTier = 0
 			// Never switch on denial, exhausted quota, context overflow,
 			// local validation or refusal. No fallback if the observation
 			// won't fit; retry the same route within the same hard bound.
-			if temporary || errors.Is(err, errEmptyOutput) || round > 0 {
+			if temporary || round > 0 {
 				spec, _ = spec.planV2Alternate()
 			}
 			if badReply {
@@ -189,6 +199,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		code := c.checkPlanV2Action(in, run, a)
 		if code == "UNKNOWN_TARGET_REF" && canRetry && !refCorrected {
+			spec.outputTier = 0
 			if retry, ok := planV2RefCorrection(spec, run); ok && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
 				refCorrection, refCorrected = true, true
 				spec = retry

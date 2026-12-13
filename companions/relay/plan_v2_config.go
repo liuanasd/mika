@@ -138,6 +138,14 @@ func decodePlanV2Profile(d *json.Decoder, p *planV2Capabilities) error {
 		"format": &format, "output_field": &field, "reasoning": &p.reasoning, "vision": &p.vision,
 	}
 	err := readRunObject(d, func(key string) error {
+		// This field is optional, but never inherited or implicitly enabled.
+		// Reading a positive integer also rejects null and non-integers.
+		if key == "empty_retry_output_tokens" {
+			if d.Decode(&p.emptyRetryOutput) != nil || p.emptyRetryOutput < 128 || p.emptyRetryOutput > 2048 {
+				return errPlanCapability
+			}
+			return nil
+		}
 		dst, ok := fields[key]
 		var value json.RawMessage
 		if !ok || d.Decode(&value) != nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
@@ -149,6 +157,7 @@ func decodePlanV2Profile(d *json.Decoder, p *planV2Capabilities) error {
 	if err != nil || len(fields) != 0 || !planV2ModelAlias.MatchString(p.name) || strings.Contains(p.name, "//") ||
 		strings.HasPrefix(strings.ToLower(p.name), "sk-") || p.window < 1024 || p.window > 65536 ||
 		p.output < 128 || p.output > 1024 || p.output >= p.window ||
+		(p.emptyRetryOutput != 0 && (p.emptyRetryOutput < p.output || p.emptyRetryOutput >= p.window)) ||
 		(format != "text" && format != "json_object") ||
 		(field != "max_tokens" && field != "max_completion_tokens") {
 		return errPlanCapability

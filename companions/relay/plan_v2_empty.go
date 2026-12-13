@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+)
+
+// The normal route remains at its original cap. A larger ceiling is an
+// operator opt-in per profile, not permission from a model or handset.
+func (p planV2Capabilities) outputFor(tier uint8) int {
+	if tier == 0 || p.emptyRetryOutput <= p.output {
+		return p.output
+	}
+	return min(2048, p.emptyRetryOutput, p.output+512*int(min(tier, 2)))
+}
+
+func (s modelRequest) planV2OutputLimit(p planV2Capabilities) int {
+	return min(s.MaxTokens, p.outputFor(s.outputTier), p.window-planV2InputTokens(s.Messages))
+}
+
+func (s modelRequest) planV2CallMetadata() planV2Call {
+	p, _ := s.routes.profile(s.Model)
+	call := planV2Call{Step: s.planStep, Route: "primary", Cap: s.planV2OutputLimit(p), Compact: s.compact}
+	if s.Model == s.routes.backup.name {
+		call.Fast, call.Route = true, "backup"
+	}
+	return call
+}
+
+// Only reported non-negative integers survive. Unknown and explicit zero
+// must remain distinguishable; never estimate reasoning from completion.
+func reportedPlanV2Tokens(raw json.RawMessage) *int {
+	var n *int
+	if len(raw) == 0 || json.Unmarshal(raw, &n) != nil || n == nil || *n < 0 || *n > 1<<24 {
+		return nil
+	}
+	return n
+}
+
+// Do not decode model analysis or keep free-form response fields. Reject
+// even HTTP 200 error/refusal envelopes before any empty-output retry.
+func (m *planV2Call) observePlanReply(wire []byte, res modelResponse) error {
+	var envelope struct {
+		Error   json.RawMessage `json:"error"`
+		Refusal json.RawMessage `json:"refusal"`
+		Usage   struct {
+			Completion json.RawMessage `json:"completion_tokens"`
+			Reasoning  json.RawMessage `json:"reasoning_tokens"`
+			Details    json.RawMessage `json:"completion_tokens_details"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(wire, &envelope) != nil {
+		m.Output = "malformed"
+		return errors.New("invalid gateway envelope")
+	}
+	m.Completion = reportedPlanV2Tokens(envelope.Usage.Completion)
+	var details struct {
+		Reasoning json.RawMessage `json:"reasoning_tokens"`
+	}
+	if json.Unmarshal(envelope.Usage.Details, &details) == nil {
+		m.Reasoning = reportedPlanV2Tokens(details.Reasoning)
+	}
+	if m.Reasoning == nil {
+		m.Reasoning = reportedPlanV2Tokens(envelope.Usage.Reasoning)
+	}
+	if v := bytes.TrimSpace(envelope.Error); len(v) > 0 && !bytes.Equal(v, []byte("null")) {
+		m.Output = "error_envelope"
+		if e := planV2KnownProviderError(wire); e != nil {
+			return e
+		}
+		return errors.New("gateway rejected inference")
+	}
+	if v := bytes.TrimSpace(envelope.Refusal); len(v) > 0 && !bytes.Equal(v, []byte("null")) && !bytes.Equal(v, []byte(`""`)) {
+		m.Output = "refused"
+		return errPreEvidenceRefused
+	}
+	if len(res.Choices) == 0 {
+		m.Output = "no_choices"
+		return nil
+	}
+	if len(res.Choices) != 1 {
+		m.Output = "multiple_choices"
+		return nil
+	}
+	c := res.Choices[0]
+	switch c.Finish {
+	case "stop", "length", "tool_calls", "function_call", "content_filter", "":
+		m.Finish = c.Finish
+	case "safety", "refusal", "blocked", "error":
+		m.Finish, m.Output = "rejected", "refused"
+		return errPreEvidenceRefused
+	default:
+		m.Finish = "other"
+	}
+	switch {
+	case c.Finish == "content_filter" || providerRefused(wire):
+		m.Output = "refused"
+		return errPreEvidenceRefused
+	case len(c.Message.ToolCalls) > 0:
+		m.Output = "tool_calls"
+	case len(c.Message.Content) == 0:
+		m.Output = "missing_content"
+	case bytes.Equal(c.Message.Content, []byte("null")):
+		m.Output = "null_content"
+	case c.Message.Content[0] != '"':
+		m.Output = "non_text"
+	case visibleResponseText(c.Message.Content):
+		m.Output = "visible"
+	default:
+		m.Output = "blank_content"
+	}
+	return nil
+}
+
+// Recover only from the exact JSON view that was actually sent. Never
+// expand it from a stale screen, put a failed response into a new prompt,
+// or alter the native observation, ledger, references, or task facts.
+func (s modelRequest) planV2EmptyRetry(run *planV2Run, res modelResponse, cause error, last bool) modelRequest {
+	normal := s
+	normal.outputTier = 0
+	p, ok := s.routes.profile(s.Model)
+	if !ok || len(s.Messages) != 2 || run.Offered == nil {
+		return normal
+	}
+	var body string
+	var data planV2ContextData
+	if json.Unmarshal(s.Messages[1].Content, &body) != nil || json.Unmarshal([]byte(body), &data) != nil {
+		return normal
+	}
+	cap := s.planV2OutputLimit(p)
+	atLimit := errors.Is(cause, errEmptyLength) ||
+		(cap > 0 && res.Usage.Completion >= cap && res.Usage.Completion <= p.window)
+	retry := normal
+	retry.compact = min(2, s.compact+1)
+	if atLimit {
+		retry.outputTier = min(2, s.outputTier+1)
+	}
+
+	// Omit only advisory and redundant material. Keep the complete
+	// merged goal, denials, live apps, controls, refs, latest outcome,
+	// revision, current branch, facts and public findings.
+	data.Advice = ""
+	data.Older = nil
+	if len(data.Recent) > 1 {
+		data.Recent = data.Recent[len(data.Recent)-1:]
+	}
+	if data.Working != nil {
+		data.Working.Stages = nil
+	}
+	for i := range data.Controls {
+		node := &data.Controls[i]
+		if node.Hint == node.Text {
+			node.Hint = ""
+		}
+		node.Resource = strings.TrimPrefix(node.Resource, data.Package+":id/")
+	}
+	var compact strings.Builder
+	enc := json.NewEncoder(&compact)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(data) != nil {
+		return normal
+	}
+	t := run.Trace
+	if last {
+		t.webOffered = false
+	}
+	const syntax = `No action ran. Return ONE nonempty JSON object now: action_type and only its listed keys plus thought_summary. No prose, coordinates or prompts. Copy target_ref exactly from the current controls and valid_target_refs for that action. T=tap,E=edit,S=scroll,+=checked,-=unchecked.`
+	retry.Messages = []modelMessage{
+		stringMessage("system", planV2GrammarWithSyntax(run.Offered, t, syntax)),
+		stringMessage("user", strings.TrimSuffix(compact.String(), "\n")),
+	}
+	// The old uncompressed prompt is not the fallback eligibility test.
+	// Only a configured, compatible route that fits the compact view wins.
+	retry, _ = retry.planV2Alternate()
+	next, ok := retry.routes.profile(retry.Model)
+	if !ok {
+		return normal
+	}
+	retry.MaxTokens = min(next.outputFor(retry.outputTier), next.window-planV2InputTokens(retry.Messages))
+	if retry.MaxTokens < 128 {
+		return normal
+	}
+	run.Trace.webOffered = t.webOffered
+	run.Hint, run.Pending.ExternalSeedRelease = "", ""
+	return retry
+}

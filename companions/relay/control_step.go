@@ -115,11 +115,13 @@ type stepInput struct {
 }
 
 type modelRequest struct {
-	routes     *planV2Routes    // immutable V2 snapshot, pinned for this decision and all its retries
-	planV2     bool             // server-only; native v2 accepts a single structured proposal
-	entryUsage *generalEntryUse // server metadata, never sent to phone or model
-	stepScope  stepScope
-	knowledge  *stepKnowledgeFence
+	planStep            int
+	compact, outputTier uint8            // server-only, not a client or provider override
+	routes              *planV2Routes    // immutable V2 snapshot, pinned for this decision and all its retries
+	planV2              bool             // server-only; native v2 accepts a single structured proposal
+	entryUsage          *generalEntryUse // server metadata, never sent to phone or model
+	stepScope           stepScope
+	knowledge           *stepKnowledgeFence
 	// Server-only selection from the existing signed workflow, never marshaled.
 	generalScoped         bool
 	generalPackage        string
@@ -303,12 +305,15 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	var status int
 	var overflow bool
 	var usage int
+	var detail planV2Call
 	if spec.planV2 {
+		detail = spec.planV2CallMetadata()
 		start := time.Now()
 		defer func() {
 			// Count transport attempts, never local preflight failures.
 			// A missing HTTP response has status 0, not an invented 5xx.
-			recordPlanV2Call(ctx, time.Since(start), status, usage, overflow, spec.routes != nil && spec.Model == spec.routes.backup.name)
+			detail.Status, detail.Tokens, detail.Overflow = status, usage, overflow
+			recordPlanV2Call(ctx, time.Since(start), detail)
 		}()
 	}
 	response, err := u.client.Do(req)
@@ -363,9 +368,11 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 		return normalized, errors.New("inference reply too large")
 	}
 	if spec.planV2 && len(bytes.TrimSpace(wire)) == 0 {
+		detail.Output = "empty_body"
 		return normalized, errEmptyOutput
 	}
 	if err := json.Unmarshal(wire, &normalized); err != nil {
+		detail.Output = "malformed"
 		if spec.planV2 && !json.Valid(wire) {
 			return normalized, errPlanReply
 		}
@@ -373,6 +380,15 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	}
 	if n := normalized.Usage.Total; n > 0 && n <= 1<<24 {
 		usage = n
+	}
+	if spec.planV2 {
+		if e := detail.observePlanReply(wire, normalized); e != nil {
+			if errors.Is(e, errUpstreamRateLimit) {
+				u.noteRetryAfter(retryAfter)
+			}
+			overflow = errors.Is(e, errPlanContext)
+			return normalized, e
+		}
 	}
 	if len(normalized.Choices) != 1 {
 		// A null/empty choices field is distinct from a provider error
@@ -397,9 +413,6 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	u.cooldownMu.Unlock()
 	message := &normalized.Choices[0].Message
 	if spec.planV2 {
-		if providerRefused(wire) || normalized.Choices[0].Finish == "content_filter" {
-			return normalized, errPreEvidenceRefused
-		}
 		if len(message.ToolCalls) != 0 {
 			return normalized, errGeneralAction
 		}

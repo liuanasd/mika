@@ -26,12 +26,13 @@ var (
 // These are local policy ceilings, not claims about an upstream tokenizer or
 // the current size of an account's quota. Only the server selects profiles.
 type planV2Capabilities struct {
-	name           string
-	window, output int
-	jsonObject     bool
-	completionOnly bool
-	reasoning      bool
-	vision         bool
+	name             string
+	window, output   int
+	emptyRetryOutput int // optional per-route ceiling; zero keeps ordinary output
+	jsonObject       bool
+	completionOnly   bool
+	reasoning        bool
+	vision           bool
 }
 
 func planV2DefaultProfile(model string) (planV2Capabilities, bool) {
@@ -114,7 +115,7 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 			return nil, errPlanCapability
 		}
 	}
-	cap := min(spec.MaxTokens, p.output, p.window-planV2InputTokens(spec.Messages))
+	cap := spec.planV2OutputLimit(p)
 	if cap < 128 {
 		return nil, errPlanBudget
 	}
@@ -246,17 +247,34 @@ func (u *stepUpstream) planV2RetryAfterSeconds() int {
 // message (which may echo prompts, credentials or page data). No substring
 // inference that a generic 400/413 or an empty reply meant context overflow.
 func planV2ProviderError(resp *http.Response) error {
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return errPlanAccess
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err == nil && len(raw) <= 8192 {
+		if e := planV2KnownProviderError(raw); e != nil {
+			return e
+		}
+	}
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		return errUpstreamRateLimit
+	case http.StatusNotFound, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return errPlanUnavailable
+	default:
+		return errors.New("model gateway rejected request")
+	}
+}
+
+func planV2KnownProviderError(raw []byte) error {
 	var envelope struct {
 		Error struct {
 			Code string `json:"code"`
 			Type string `json:"type"`
 		} `json:"error"`
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return errPlanAccess
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
-	if err == nil && len(raw) <= 8192 && json.Unmarshal(raw, &envelope) == nil {
+	if json.Unmarshal(raw, &envelope) == nil {
 		rateLimit := false
 		for _, class := range []string{envelope.Error.Code, envelope.Error.Type} {
 			switch strings.ToLower(class) {
@@ -278,13 +296,5 @@ func planV2ProviderError(resp *http.Response) error {
 			return errUpstreamRateLimit
 		}
 	}
-	switch resp.StatusCode {
-	case http.StatusTooManyRequests:
-		return errUpstreamRateLimit
-	case http.StatusNotFound, http.StatusInternalServerError, http.StatusBadGateway,
-		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return errPlanUnavailable
-	default:
-		return errors.New("model gateway rejected request")
-	}
+	return nil
 }

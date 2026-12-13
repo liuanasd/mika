@@ -22,11 +22,19 @@ type planV2Checkpoint struct {
 }
 
 type planV2Call struct {
-	Millis   int64 `json:"ms"`
-	Status   int   `json:"http"`             // zero means no HTTP reply
-	Tokens   int   `json:"tokens,omitempty"` // missing provider usage != zero
-	Overflow bool  `json:"overflow,omitempty"`
-	Fast     bool  `json:"fast,omitempty"` // alternate logical route, not provider identity
+	Step       int    `json:"step,omitempty"`
+	Route      string `json:"route,omitempty"`
+	Compact    uint8  `json:"compact,omitempty"`
+	Cap        int    `json:"output_cap,omitempty"`
+	Finish     string `json:"finish_reason,omitempty"`
+	Output     string `json:"output,omitempty"`
+	Completion *int   `json:"completion_tokens,omitempty"`
+	Reasoning  *int   `json:"reasoning_tokens,omitempty"`
+	Millis     int64  `json:"ms"`
+	Status     int    `json:"http"`             // zero means no HTTP reply
+	Tokens     int    `json:"tokens,omitempty"` // missing provider usage != zero
+	Overflow   bool   `json:"overflow,omitempty"`
+	Fast       bool   `json:"fast,omitempty"` // alternate logical route, not provider identity
 }
 
 type planV2Metrics struct {
@@ -46,7 +54,7 @@ type planV2MeterKey struct{}
 // Gateway invokes this once per actual outbound call, including failures,
 // never for a cooldown, internal rejection or cache hit. V2 calls for a
 // reservation are synchronous and sequential; no process-global map.
-func recordPlanV2Call(ctx context.Context, elapsed time.Duration, status int, usageTotal int, contextOverflow, fast bool) {
+func recordPlanV2Call(ctx context.Context, elapsed time.Duration, detail planV2Call) {
 	m, _ := ctx.Value(planV2MeterKey{}).(*planV2Metrics)
 	if m == nil {
 		return
@@ -55,10 +63,11 @@ func recordPlanV2Call(ctx context.Context, elapsed time.Duration, status int, us
 		m.Incomplete = true
 		return
 	}
-	if usageTotal < 0 || usageTotal > 1<<30 {
-		usageTotal = 0
+	if detail.Tokens < 0 || detail.Tokens > 1<<30 {
+		detail.Tokens = 0
 	}
-	m.Calls = append(m.Calls, planV2Call{max(int64(0), elapsed.Milliseconds()), status, usageTotal, contextOverflow, fast})
+	detail.Millis = max(int64(0), elapsed.Milliseconds())
+	m.Calls = append(m.Calls, detail)
 }
 
 func (run *planV2Run) planV2Live(now time.Time) bool {
