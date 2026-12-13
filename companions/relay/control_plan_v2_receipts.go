@@ -259,6 +259,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 					t.HadHold = true
 					t.CanLeaveHold = planV2HoldMayResume(reason, p)
 					t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
+					t.disableAnonymousExperience()
 				}
 			}
 			var err error

@@ -152,6 +152,7 @@ func (j *planLearningJob) source(ctx context.Context, tx *sql.Tx) (planV2Trace, 
 	   AND f.worker_status='v2_recorded' AND f.package_name=l.app_package AND f.target_app_version=l.app_version
 	  JOIN control_general_routes r ON r.task_id=t.id AND r.guard_violations=0 AND r.human_holds=0
 	  WHERE j.task_id=? AND j.receipt_id=? AND j.status='pending' AND t.terminal_source='device_terminal_feedback'
+	  AND NOT EXISTS(SELECT 1 FROM control_device_experience x WHERE x.device_id=t.device_id AND x.tenant_id=t.tenant_id)
 	  AND t.step_count BETWEEN 1 AND 30 AND length(f.report)<=4096 AND length(v.trace_json)<=32768
 	  AND NOT EXISTS(SELECT 1 FROM control_general_guard_audit WHERE task_id=t.id)
 	  AND NOT EXISTS(SELECT 1 FROM control_task_user_ratings WHERE task_id=t.id AND rating='not_as_expected')

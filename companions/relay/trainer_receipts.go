@@ -8,7 +8,7 @@ import (
 // Called after saving the authenticated terminal trace, within the same tx.
 // Optional telemetry failures must not turn a completed task into a retry.
 func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2Trace, source string) error {
-	if t.TrainerContext == nil || !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 ||
+	if t.TrainerContext == nil || (!t.LearningAllowed && !t.ExperienceOn) || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 ||
 		(t.State != stateVerified && t.State != stateFailed && t.State != stateCancelled) || !c.trainerConsent(ctx, tx, t, "distill") {
 		return nil
 	}
@@ -44,7 +44,10 @@ func (c *controlPlane) trainerWrite(ctx context.Context, tx *sql.Tx, t *planV2Tr
 			}
 		}
 		hit := h.ID != ""
-		regression := hit && (broken || t.State == stateFailed && (t.FailureCode == "UNVERIFIED" || t.FailureCode == "STEP_LIMIT"))
+		// A person's stop is not evidence against the experience. Replanning
+		// still records an interrupted burst but never penalizes that choice.
+		regression := hit && t.State != stateCancelled &&
+			(kind == "knowledge" && broken || t.State == stateFailed && (t.FailureCode == "UNVERIFIED" || t.FailureCode == "STEP_LIMIT"))
 		_, e := tx.ExecContext(ctx, `INSERT INTO control_trainer_runs(task_id,asset_id,version,kind,package_name,rom_family,android_api,app_version,hit,
  outcome,burst_executed,burst_broken,regression,tenant_id,device_id,signing_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			t.TaskID, h.ID, h.Version, kind, t.EntryPackage, m.ROM, m.AndroidAPI, t.EntryVersion, hit, t.State, burst, broken, regression, t.TenantID, t.DeviceID, t.EntrySigningDigest)

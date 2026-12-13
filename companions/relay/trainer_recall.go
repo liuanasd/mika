@@ -65,7 +65,21 @@ type trainerHit struct {
 }
 
 func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2Trace, purpose string) bool {
-	if t == nil || t.LearningEpoch <= 0 || t.Revision < 1 || !(purpose == "distill" && t.LearningAllowed || purpose == "private_reuse" && t.ReuseAllowed) {
+	if t == nil || t.Revision < 1 || (purpose != "distill" && purpose != "private_reuse") {
+		return false
+	}
+	on, epoch, err := experiencePreference(ctx, tx, t.TenantID, t.DeviceID)
+	if err != nil || !on {
+		return false
+	}
+	if t.ExperienceV1 {
+		var live bool
+		return t.ExperienceOn && epoch == t.ExperienceEpoch &&
+			tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_devices d
+ WHERE d.id=? AND d.tenant_id=? AND d.revoked=0) AND `+planLearningEnabled+` AND `+knowledgeHeadOK,
+				t.DeviceID, t.TenantID).Scan(&live) == nil && live
+	}
+	if epoch != 0 || t.LearningEpoch <= 0 || !(purpose == "distill" && t.LearningAllowed || purpose == "private_reuse" && t.ReuseAllowed) {
 		return false
 	}
 	var live bool
@@ -76,10 +90,14 @@ func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2
 
 // Count a suffix, never a lifetime total. Revoked/expired evidence interrupts it.
 func trainerStreak(ctx context.Context, tx *sql.Tx, h trainerHit) int {
-	rows, e := tx.QueryContext(ctx, `SELECT r.outcome,r.burst_broken,EXISTS(SELECT 1 FROM control_plan_learning_live l
- WHERE l.task_id=r.task_id AND l.purpose='distill' AND l.app_signer=r.signing_digest AND l.app_version=r.app_version AND l.app_package=r.package_name)
- FROM control_trainer_runs r WHERE asset_id=? AND version=? AND kind=? AND tenant_id=? AND device_id=? AND signing_digest=? AND rom_family=?
- AND android_api=? AND package_name=? AND app_version=? AND hit=1 ORDER BY r.rowid DESC LIMIT 5`,
+	rows, e := tx.QueryContext(ctx, `SELECT r.outcome,r.burst_broken,
+ (p.invalidated=0 AND r.hit=1 AND `+trainerPreferenceOn+` AND ((`+trainerAnonymousSource+`) OR
+ (COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=0 AND `+trainerLegacyUntouched+` AND EXISTS(SELECT 1 FROM control_plan_learning_live l
+ WHERE l.task_id=r.task_id AND l.purpose='distill' AND l.app_signer=r.signing_digest
+ AND l.app_version=r.app_version AND l.app_package=r.package_name AND l.device_id=r.device_id AND l.tenant_id=r.tenant_id))))
+ FROM control_trainer_runs r JOIN control_plan_v2 p ON p.task_id=r.task_id
+ WHERE r.asset_id=? AND r.version=? AND r.kind=? AND r.tenant_id=? AND r.device_id=? AND r.signing_digest=? AND r.rom_family=?
+ AND r.android_api=? AND r.package_name=? AND r.app_version=? ORDER BY r.rowid DESC LIMIT 5`,
 		h.ID, h.Version, h.Kind, h.Tenant, h.Device, h.Signer, h.ROM, h.AndroidAPI, h.Package, h.AppVersion)
 	if e != nil {
 		return 0
@@ -155,7 +173,7 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 	if !trainerCheckProfile(in, t) {
 		return ""
 	}
-	if !t.ReuseAllowed && !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 || t.ExternalSeedEligible ||
+	if !t.ReuseAllowed && !t.LearningAllowed && !t.ExperienceOn || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 || t.ExternalSeedEligible ||
 		!trainerROM(in.ROMFamily) || in.AndroidAPI < 23 || in.AndroidAPI > 100 || !trainerVersion.MatchString(t.EntryVersion) {
 		t.TrainerHits = nil
 		t.TrainerContext = nil

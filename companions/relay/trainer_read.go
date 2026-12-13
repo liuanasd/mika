@@ -118,6 +118,7 @@ type trainerSample struct {
 	id, pkg, rom, appVersion, kind, asset, status       string
 	row, elapsed                                        int64
 	api, version, steps, hit, burst, broken, regression int
+	metricCalls, metricMetered                          int
 	trace                                               planV2Trace
 }
 
@@ -130,7 +131,7 @@ func (c *controlPlane) trainerProjection(s *trainerSample) trainerTrajectory {
 		Web: len(t.Web) != 0, Steered: t.Revision > 1, Obstacle: trainerObstacle(t), Actions: []trainerAction{},
 	}
 	anchor := func(a string) string {
-		if a == "" {
+		if a == "" || t.ExperienceV1 {
 			return ""
 		}
 		return c.planV2MAC("trainer-page", t.TenantID, s.pkg, s.appVersion, s.rom, a)[:24]
@@ -154,17 +155,26 @@ const trainerReadSQL = `WITH recent AS MATERIALIZED (
 )
 SELECT r.seq,r.task_id,r.package_name,r.rom_family,r.android_api,r.app_version,r.kind,
  r.asset_id,r.version,r.hit,r.outcome,r.burst_executed,r.burst_broken,r.regression,
- t.terminal_at-t.created_at,COALESCE(cp.step_no,p.step_no_v2,p.step_no),p.trace_json
+ t.terminal_at-t.created_at,COALESCE(cp.step_no,p.step_no_v2,p.step_no),
+ COALESCE(json_array_length(p.trace_json,'$.Metrics.Calls'),0),
+ CASE WHEN json_type(p.trace_json,'$.Metrics')='object' AND COALESCE(json_extract(p.trace_json,'$.Metrics.Incomplete'),0)=0 THEN 1 ELSE 0 END,
+ CASE WHEN ? THEN json_object(
+ 'TaskID',p.task_id,'State',p.state,
+ 'Confirmed',json(CASE WHEN json_extract(p.trace_json,'$.Confirmed')=1 THEN 'true' ELSE 'false' END),
+ 'ExperienceOn',json(CASE WHEN json_extract(p.trace_json,'$.ExperienceOn')=1 THEN 'true' ELSE 'false' END),
+ 'LearningAllowed',json(CASE WHEN json_extract(p.trace_json,'$.LearningAllowed')=1 THEN 'true' ELSE 'false' END))
+ ELSE p.trace_json END
 FROM recent r
 JOIN control_tasks t ON t.id=r.task_id AND t.device_id=r.device_id AND t.tenant_id=r.tenant_id
  AND t.status=r.outcome AND t.terminal_at>=t.created_at
 JOIN control_plan_v2 p ON p.task_id=t.id AND p.invalidated=0 AND p.state=t.status
  AND length(p.trace_json)<=32768 AND json_extract(p.trace_json,'$.Guarded')=0 AND COALESCE(json_extract(p.trace_json,'$.HadHold'),0)=0
 LEFT JOIN control_plan_v2_checkpoint cp ON cp.task_id=t.id
-WHERE EXISTS (SELECT 1 FROM control_plan_learning_live l
+WHERE ` + trainerPreferenceOn + ` AND ((` + trainerAnonymousSource + `) OR
+ (COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=0 AND ` + trainerLegacyUntouched + ` AND EXISTS (SELECT 1 FROM control_plan_learning_live l
  WHERE l.task_id=t.id AND l.device_id=t.device_id AND l.tenant_id=t.tenant_id
  AND l.purpose='distill' AND l.app_package=r.package_name AND l.app_version=r.app_version
- AND l.app_signer=r.signing_digest)
+ AND l.app_signer=r.signing_digest)))
  AND ` + planLearningEnabled + `
  AND (? OR r.kind='knowledge' OR NOT EXISTS (
  SELECT 1 FROM control_trainer_runs k WHERE k.task_id=r.task_id AND k.kind='knowledge'))
@@ -173,13 +183,13 @@ ORDER BY r.seq DESC`
 func (s *trainerSample) read(rows *sql.Rows) error {
 	var raw []byte
 	if e := rows.Scan(&s.row, &s.id, &s.pkg, &s.rom, &s.api, &s.appVersion, &s.kind, &s.asset, &s.version,
-		&s.hit, &s.status, &s.burst, &s.broken, &s.regression, &s.elapsed, &s.steps, &raw); e != nil {
+		&s.hit, &s.status, &s.burst, &s.broken, &s.regression, &s.elapsed, &s.steps, &s.metricCalls, &s.metricMetered, &raw); e != nil {
 		return e
 	}
 	if !planV2TaskID.MatchString(s.id) || !slices.Contains(trainerReadROM, s.rom) || !planKnowledgeVersion.MatchString(s.appVersion) ||
 		!slices.Contains(trainerReadStatus, s.status) || s.kind != "knowledge" && s.kind != "strategies" ||
 		s.asset != "" && !trainerAssetFilter.MatchString(s.asset) || json.Unmarshal(raw, &s.trace) != nil ||
-		s.trace.TaskID != s.id || s.trace.State != s.status || !s.trace.LearningAllowed || s.trace.Guarded || s.trace.HadHold {
+		s.trace.TaskID != s.id || s.trace.State != s.status || (!s.trace.LearningAllowed && !s.trace.ExperienceOn) || s.trace.Guarded || s.trace.HadHold {
 		return errors.New("invalid trainer source")
 	}
 	return nil
@@ -209,7 +219,7 @@ func (c *controlPlane) trainerRead(ctx context.Context, kind string, q url.Value
  (SELECT rowid FROM control_trainer_runs WHERE rowid<? ORDER BY rowid DESC LIMIT ?)`, scan, cursor, scan+1).Scan(&more); e != nil {
 		return nil, e
 	}
-	rows, e := tx.QueryContext(ctx, trainerReadSQL, cursor, scan, kind == "metrics")
+	rows, e := tx.QueryContext(ctx, trainerReadSQL, cursor, scan, kind == "metrics", kind == "metrics")
 	if e != nil {
 		return nil, e
 	}
@@ -296,9 +306,9 @@ func (m *trainerTotals) add(s *trainerSample) {
 	}
 	m.steps += s.steps
 	m.seconds += s.elapsed
-	if s.trace.Metrics != nil && !s.trace.Metrics.Incomplete {
+	if s.metricMetered == 1 {
 		m.metered++
-		m.calls += len(s.trace.Metrics.Calls)
+		m.calls += s.metricCalls
 	}
 	m.bursts += max(s.burst, s.broken)
 	m.breaks += s.broken

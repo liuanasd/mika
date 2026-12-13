@@ -40,6 +40,9 @@ func (c *controlPlane) planGrantDigest(id controlIdentity, p knowledgePrincipal,
 
 func (c *controlPlane) planChallengeTx(ctx context.Context, tx *sql.Tx, id controlIdentity, p knowledgePrincipal, d knowledgeWire, now int64) (map[string]any, error) {
 	no := errKnowledgeDecisionDenied
+	if on, epoch, err := experiencePreference(ctx, tx, id.tenant, id.id); err != nil || !on || epoch != 0 {
+		return nil, no
+	}
 	if !d.plan.valid(d.taskID) || d.plan.epoch/1000 < now-180 || d.plan.epoch/1000 > now+30 || p.expiresAt < now+knowledgeApprovalSeconds {
 		return nil, no
 	}
@@ -89,6 +92,9 @@ func planV2Consent(ctx context.Context, tx *sql.Tx, c *controlPlane, r *http.Req
 	learn, reuse := t.LearningAllowed, t.ReuseAllowed
 	t.LearningAllowed, t.ReuseAllowed = false, false
 	if !learn && !reuse {
+		return nil
+	}
+	if on, epoch, err := experiencePreference(ctx, tx, t.TenantID, t.DeviceID); err != nil || !on || epoch != 0 {
 		return nil
 	}
 	g := &planGrantScope{t.EntryPackage, t.EntryVersion, t.EntrySigningDigest, goalDigest, t.LearningEpoch}

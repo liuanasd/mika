@@ -98,6 +98,7 @@ func (c *controlPlane) observePlanV2Foreground(in *planV2Input, t *planV2Trace) 
 			}
 			t.LinkedPins[a.Package] = pin
 			t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible = false, false, false
+			t.disableAnonymousExperience()
 			t.LearningEpoch = 0
 		}
 		t.SigningDigest = a.Signer

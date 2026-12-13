@@ -356,6 +356,7 @@ func (c *controlPlane) advancePlanV2Session(ctx context.Context, tx *sql.Tx, in 
 	if t.HadHold || in.Step > planV2MaxSteps {
 		// A renewed grant never overrides a protected hold or extends the evidence window.
 		t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
+		t.disableAnonymousExperience()
 	}
 	if in.Receipt == nil && run.Step > 0 {
 		if err := c.observePlanV2Foreground(in, t); err != nil {

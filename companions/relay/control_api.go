@@ -215,6 +215,10 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 			controlError(w, http.StatusServiceUnavailable, "MODEL_STEP_BUSY")
 		}
 	case "/api/v1/telemetry/feedback":
+		if len(r.Header.Values(experiencePolicyHeader)) != 0 {
+			c.setDeviceExperience(w, r, identity)
+			return
+		}
 		c.feedbackIngress.serve(w, r, feedbackBodyMax, func() { c.feedback(w, r, identity) })
 	case "/api/v1/telemetry/runs":
 		c.runIngress.serve(w, r, runUploadBodyMax, func() { c.uploadRun(w, r, identity) })
@@ -338,6 +342,11 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 
 func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
 	projection := map[string]any{"device_id": identity.id, "unlimited": true}
+	if identity.version >= scopedGeneralMin && identity.general {
+		if enabled, _, err := experiencePreference(r.Context(), c.store.db, identity.tenant, identity.id); err == nil {
+			projection["experience_enabled"] = enabled
+		}
+	}
 	if c.knowledgeCapable(r, identity) {
 		projection["knowledge_capability"] = true
 	}

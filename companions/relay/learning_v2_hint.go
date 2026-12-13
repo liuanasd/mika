@@ -29,6 +29,9 @@ func planV2HintTx(ctx context.Context, tx *sql.Tx, t planV2Trace) string {
 		!validDigest(t.EntrySigningDigest) || !planKnowledgeVersion.MatchString(t.EntryVersion) {
 		return ""
 	}
+	if on, epoch, err := experiencePreference(ctx, tx, t.TenantID, t.DeviceID); err != nil || !on || epoch != 0 {
+		return ""
+	}
 	entry := len(t.Steps) == 0 && planV2Dashboard(t.AppPackage)
 	if !entry && (t.AppPackage != t.EntryPackage || t.SigningDigest != t.EntrySigningDigest ||
 		t.AppVersion != t.EntryVersion || !planLearnAnchor(t.AppPackage, t.PageAnchor)) {

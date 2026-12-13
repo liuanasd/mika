@@ -70,8 +70,10 @@ func (c *controlPlane) burstHistory(ctx context.Context, tx *sql.Tx, t *planV2Tr
  AND json_extract(p.trace_json,'$.TaskKey')=? AND json_extract(p.trace_json,'$.Revision')=1
  AND json_extract(p.trace_json,'$.Confirmed')=1 AND json_extract(p.trace_json,'$.Guarded')=0
  AND json_extract(p.trace_json,'$.Unresolved')=0 AND coalesce(json_extract(p.trace_json,'$.HadHold'),0)=0
- AND EXISTS (SELECT 1 FROM control_plan_learning_live d WHERE d.task_id=r.task_id AND d.purpose='distill'
-  AND d.app_signer=r.signing_digest AND d.tenant_id=r.tenant_id AND d.device_id=r.device_id)
+ AND `+trainerPreferenceOn+` AND ((`+trainerAnonymousSource+`) OR
+ (COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=0 AND `+trainerLegacyUntouched+` AND EXISTS
+ (SELECT 1 FROM control_plan_learning_live d WHERE d.task_id=r.task_id AND d.purpose='distill'
+  AND d.app_signer=r.signing_digest AND d.tenant_id=r.tenant_id AND d.device_id=r.device_id)))
  THEN json_extract(p.trace_json,'$.BurstSample') END
  FROM control_trainer_runs r LEFT JOIN control_plan_v2 p ON p.task_id=r.task_id
  WHERE r.asset_id=? AND r.version=? AND r.kind='knowledge' AND r.package_name=? AND r.rom_family=? AND r.android_api=?

@@ -45,7 +45,7 @@ CREATE TRIGGER IF NOT EXISTS control_plan_v2_task_fence
   OR OLD.workflow_version IS NOT NEW.workflow_version OR OLD.claim_id IS NOT NEW.claim_id
   OR OLD.claimed_at IS NOT NEW.claimed_at
  BEGIN UPDATE control_plan_v2 SET invalidated=1 WHERE task_id=OLD.id; END;
-` + planV2SessionSchema + trainerSchema
+` + planV2SessionSchema + trainerSchema + experienceSchema
 
 // The prior screenshot/tree is not retained. A keyed digest of the app/UI
 // object and value is sufficient to check the next independent device read.
@@ -175,9 +175,10 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	}
 	t.Metrics = &planV2Metrics{Version: 1}
 	t.State = stateRunning
+	c.startExperience(ctx, tx, r, t)
 	// Keep private consent and external aggregate evaluation disjoint even
 	// if enrollment fails or a device withdraws part way through the run.
-	t.ExternalSeedEligible = seedPublicDir != "" && !in.Learn && !in.Reuse
+	t.ExternalSeedEligible = seedPublicDir != "" && !t.ExperienceV1 && !in.Learn && !in.Reuse
 	t.TaskKey = "ge_" + c.planV2MAC("intent", id.tenant, normalizeAlias(in.Goal))[:24]
 	t.AppPackage = in.Package
 	t.AppVersion = in.Version
@@ -205,7 +206,7 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	}
 	// Failure of the optional signed learning enrollment never manufactures
 	// consent, and never prevents the cold route from planning a fresh task.
-	if len(in.Apps) == 1 && (in.Learn || in.Reuse) {
+	if !t.ExperienceV1 && len(in.Apps) == 1 && (in.Learn || in.Reuse) {
 		if _, err = tx.ExecContext(ctx, "SAVEPOINT v2_consent"); err != nil {
 			return err
 		}
@@ -251,6 +252,7 @@ func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Reque
 		}
 		run.Trace.State = state
 	}
+	c.refreshExperience(ctx, tx, r, &run.Trace)
 	if run.Trace.Durable {
 		if err = run.loadPlanV2Session(ctx, tx, scope); err != nil {
 			return "", err

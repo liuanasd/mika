@@ -27,7 +27,7 @@ func TestTrainerROMIsolationSQLite(t *testing.T) {
  ('local','private_reuse','tenant','device','signer','org.example.settings','123',1),
  ('local','distill','tenant','device','signer','org.example.settings','123',1);
  `
-	if _, err = db.ExecContext(ctx, fixture+trainerSchema); err != nil {
+	if _, err = db.ExecContext(ctx, fixture+trainerSchema+experienceSchema); err != nil {
 		t.Fatal(err)
 	}
 	c := &controlPlane{store: &controlStore{db: db}, now: time.Now}

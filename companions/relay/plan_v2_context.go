@@ -74,11 +74,11 @@ fail: reason (one of MISSING_CAPABILITY, NO_SAFE_PATH, EVIDENCE_MISSING, USER_IN
 		}
 	}
 	if recovering {
-		out.WriteString("\nReturn the JSON promptly. thought_summary: up to two public Chinese progress alternatives.")
+		out.WriteString("\nReturn JSON promptly. thought_summary must be a JSON array of up to two independent public progress strings.")
 	} else {
-		out.WriteString("\nthought_summary: three public Chinese progress alternatives.")
+		out.WriteString("\nthought_summary must be a JSON array of exactly three independent public progress strings, not one string.")
 	}
-	out.WriteString(" Each 6-10 Han characters, distinct wording. No copied character pairs from goal, screen, history, action or answer. No names, labels, numbers, private data, reasoning, requests or result claims.")
+	out.WriteString(" Each string is 6-10 Chinese characters only, no punctuation or numbers. Vary wording. No copied character pairs from goal, screen, history, action or answer; no names, labels, private data, reasoning or claims.")
 	return out.String()
 }
 
