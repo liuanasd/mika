@@ -31,3 +31,25 @@ object HotUpdateKeys {
         )
     }
 }
+
+/** v4.4 C12-1: a higher versionCode is upgradeable even when versionName is identical
+ *  (e.g. dev 0.6.4 VC85 over VC84); never block OTA on a versionName string match. */
+internal fun isNewerOtaVersion(localVersionCode: Int, remoteVersionCode: Int): Boolean =
+    remoteVersionCode > localVersionCode
+
+/** v4.4 C12-1: A/B hot-update slot. Download writes the inactive slot; only a verified
+ *  SHA256 atomically commits the switch; a failed boot self-check rolls back to the old slot. */
+internal class ABSlotManager(initialSlot: String = "A") {
+    var activeSlot: String = initialSlot; private set
+    val inactiveSlot: String get() = if (activeSlot == "A") "B" else "A"
+
+    fun commitInactiveSlot(expectedSha256: String, actualSha256: String): Boolean {
+        if (expectedSha256.length != 64 || expectedSha256 != actualSha256) return false
+        activeSlot = inactiveSlot
+        return true
+    }
+
+    fun rollbackSlot() {
+        activeSlot = inactiveSlot
+    }
+}
