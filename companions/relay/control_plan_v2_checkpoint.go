@@ -87,14 +87,17 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 	slices.Sort(nodes)
 	current := c.planV2MAC("page-v2", in.TaskID, in.Package, in.Version, nodes)
 	history := t.PageHistory
+	// Replacing an interrupted reservation's observation is not another visit.
+	if in.CheckpointID != "" && in.Step > 1 && in.Receipt == nil && !in.ResumeHeld && len(history) > 0 {
+		history = history[:len(history)-1]
+	}
 	if in.Step == 1 || planV2RevisionBoundary(t, in.Step) {
 		// An intentional change of direction isn't a failed navigation.
 		history = nil
-	} else if len(history) == 0 && t.PageMAC != "" {
+	} else if len(history) == 0 && t.PageMAC != "" && in.Receipt != nil {
 		history = []string{t.PageMAC} // pre-window checkpoint
 	}
-	// Include this observation in the six-screen suffix. Retries of the
-	// same reservation do not call markPlanV2Progress and cannot add visits.
+	// Include this observation in the six-screen suffix.
 	if len(history) >= 6 {
 		history = history[len(history)-5:]
 	}
