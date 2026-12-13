@@ -833,8 +833,9 @@ private fun MikaRoot(
     // 对话页和个人助理是来回切的根页面,一直留着
     val screenStates = rememberPageStates(keep = { it == Route.Chat.name || it == Route.Personal.name })
     val islandDetail by app.capsule.requestedDetail.collectAsState()
-    LaunchedEffect(islandDetail) {
-        if (islandDetail != null && (nav.current != Route.Chat || viewingConversation)) {
+    val islandHome by app.capsule.requestedHome.collectAsState()
+    LaunchedEffect(islandDetail, islandHome) {
+        if ((islandDetail != null || islandHome != null) && (nav.current != Route.Chat || viewingConversation)) {
             viewingConversation = false
             nav.reset()
         }

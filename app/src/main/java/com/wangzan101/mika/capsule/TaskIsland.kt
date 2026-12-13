@@ -1,179 +1,159 @@
 package com.wangzan101.mika.capsule
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wangzan101.mika.cloud.CloudDisplay
+import com.wangzan101.mika.cloud.PlanPrivacy
 import com.wangzan101.mika.cloud.PlanStatus
-import com.wangzan101.mika.core.cloud.CloudApi
+import com.wangzan101.mika.ui.theme.MikaIcons
+import com.wangzan101.mika.ui.theme.MikaMotion
 import com.wangzan101.mika.ui.theme.MikaTheme
+import kotlinx.coroutines.delay
+import java.util.Locale
 
-private val Surface = Color(0xff101319)
-private val Soft = Color(0xffccd4e2)
-private val Mint = Color(0xff64e9b1)
-private val Blue = Color(0xff91c5ff)
-private val Coral = Color(0xffff9292)
-private val Amber = Color(0xffffcb76)
-
+/** Renders the existing public plan projection, never raw traces or screen contents. */
 @Composable
 internal fun TaskIsland(
     plan: PlanStatus, geometry: IslandGeometry, summaries: Boolean,
-    expanded: Boolean, folded: Boolean, editing: Boolean,
+    expanded: Boolean, folded: Boolean, editing: Boolean, fading: Boolean,
     onModelSummaryDrawn: (PlanStatus) -> Unit,
     onExpand: () -> Unit, onFold: () -> Unit, onStop: () -> Unit, onPause: () -> Unit,
-    onContinue: () -> Unit, onEdit: () -> Unit, onSend: (String) -> Boolean, onDetails: () -> Unit,
+    onContinue: () -> Unit, onEdit: () -> Unit, onSend: (String) -> Boolean,
+    onMain: () -> Unit, onDetails: () -> Unit,
 ) {
+    val editor = editing && plan.paused && plan.canResume
+    val controls = expanded && plan.running && !editing
+    val active = plan.held || plan.running
     val stopping = plan.state == "STOPPING"
-    val active = plan.running || plan.held
-    val highlight = plan.held || !plan.running
-    val label = when {
+    val success = plan.state == "VERIFIED_DONE" && !plan.unresolved
+    val lookup = plan.timeline.lastOrNull()?.takeIf {
+        plan.running && it.step == plan.step && it.action.isEmpty() && it.thoughtSummary == plan.thoughtSummary
+    }?.webSearchStatus
+    val web = lookup == "searching" || lookup == "fetching"
+    val title = when {
+        editor -> "中途转向"
         stopping -> "正在停止"
         plan.paused -> "已暂停"
+        plan.held && !plan.resumeAllowed -> "已遵守禁令"
         plan.held -> "需要接管"
+        web -> if (lookup == "fetching") "查阅资料" else "联网查证"
         plan.running -> CloudDisplay.text(plan.stageLabel, "正在执行")
-        plan.state == "VERIFIED_DONE" -> "已完成"
+        success -> "已完成"
+        plan.unresolved || plan.state == "UNKNOWN" -> "结果待核对"
         plan.state == "CANCELLED" -> "已停止"
         else -> "未完成"
     }
     val tone = when {
-        plan.held || stopping -> Amber
-        plan.running -> Blue
-        plan.state == "VERIFIED_DONE" -> Mint
-        else -> Coral
+        editor || web -> IslandInk.cyan
+        plan.paused -> IslandInk.silver
+        plan.held -> IslandInk.gold
+        plan.running -> IslandInk.blue
+        success -> IslandInk.mint
+        stopping || plan.state == "CANCELLED" -> IslandInk.silver
+        else -> IslandInk.coral
     }
-    val publicText = CloudDisplay.text(plan.thoughtSummary, "")
-    val fromModel = plan.running && plan.step > 0 && plan.step == plan.modelSummaryStep && publicText.isNotBlank()
-    val summary = if (fromModel) "AI · $publicText" else publicText
-    val canEdit = plan.running || plan.canResume
-    val showBody = expanded || editing || highlight && !folded
-    val showSummary = !showBody && plan.running && summaries && summary.isNotBlank()
-    val width = minOf(geometry.available, when {
-        showBody -> 370f
-        showSummary -> 310f
-        else -> 234f + geometry.cameraGap
-    })
+    val message = if (summaries && plan.running) CloudDisplay.text(plan.thoughtSummary, "") else ""
+    val fromModel = message.isNotBlank() && plan.modelSummaryStep == plan.step && plan.step > 0
+    // Keep the ordinary capsule one row high. A genuine summary or live lookup gets one
+    // additional line outside the camera band, not a duplicate progress template.
+    val liveLine = !controls && !editing && (fromModel || web)
+    val panel = editor || controls || plan.held && !folded || !active && !stopping
+    val targetWidth = when {
+        panel -> 386f
+        liveLine -> 322f
+        else -> 222f + geometry.cameraGap
+    }
+    val motion = islandMotion(plan.running && !editing)
     val keyboard = LocalSoftwareKeyboardController.current
+    val reduced = MikaTheme.reduceMotion
+    val opacity by animateFloatAsState(if (fading) 0f else 1f,
+        animationSpec = tween(if (reduced) 0 else 260), label = "island-exit")
+    val toggle = {
+        keyboard?.hide()
+        when {
+            editor || plan.running || folded -> onExpand()
+            plan.held -> onFold()
+            !stopping -> onDetails()
+            else -> Unit
+        }
+    }
+    val width = minOf(geometry.available, targetWidth)
+    // Keep the rounded shape and center camera lane aligned during width transitions.
     Column(
-        Modifier.width(width.dp).heightIn(max = geometry.maxHeight.dp)
-            .clip(RoundedCornerShape(23.dp)).background(Surface),
+        Modifier.heightIn(max = geometry.maxHeight.dp)
+            .graphicsLayer { alpha = opacity }
+            .islandGlass(tone, compact = !panel && !liveLine)
+            .animateContentSize(tween(if (reduced) 0 else 190, easing = MikaMotion.Decelerate),
+                alignment = Alignment.TopCenter)
+            .width(width.dp)
+            .testTag("mika-island"),
     ) {
-        // The center of this row is *always* empty when it surrounds the camera.
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "查看进度") {
-                    keyboard?.hide()
-                    if (!active) onDetails() else onExpand()
-                }.padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                val brightness = if (!MikaTheme.reduceMotion && !highlight) {
-                    val transition = rememberInfiniteTransition(label = "activity")
-                    val intensity by transition.animateFloat(
-                        initialValue = .42f, targetValue = 1f,
-                        animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "pulse",
-                    )
-                    intensity
-                } else 1f
-                Box(Modifier.size(7.dp).alpha(brightness).background(tone, CircleShape))
-                Spacer(Modifier.width(6.dp))
-                Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Spacer(Modifier.width(geometry.cameraGap.dp))
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End) {
-                if (plan.step > 0) {
-                    Text("第 " + plan.step + " 步", Modifier.weight(1f, fill = false),
-                        color = Soft, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.width(6.dp))
-                }
-                if (active) Pill("停止", Coral) { keyboard?.hide(); onStop() }
-                else Pill("收起", Soft, onFold)
-            }
-        }
-        if (showSummary) {
-            // Paint the current step directly. A fading-out sentence must never appear
-            // beneath another step number or count as a draw of the incoming sentence.
-            Text(summary, Modifier.fillMaxWidth().height(48.dp)
-                .clickable(role = Role.Button, onClick = onExpand).padding(horizontal = 16.dp)
-                .drawWithContent {
-                    drawContent()
-                    if (fromModel && size.width > 0f && size.height > 0f) onModelSummaryDrawn(plan)
-                }, fontSize = 13.sp, lineHeight = 18.sp, color = Soft, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        if (showBody) {
-            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
-                .padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (editing) {
-                    Editor(plan, onSend, onExpand)
-                } else {
-                    Text(
-                        when {
-                            plan.paused -> "继续会从当前画面恢复，已执行的操作不会撤销。"
-                            plan.held -> CloudDisplay.text(plan.message, "请先在手机上处理。")
-                            stopping -> "已停止后续操作，正在核对回执。"
-                            !plan.running -> if (plan.state == "VERIFIED_DONE") "任务已完成，点此查看结果。" else "请查看本次结果。"
-                            else -> summary.ifBlank { "正在等待下一步进度。" }
-                        },
-                        Modifier.fillMaxWidth().then(if (!active) Modifier.clickable(onClick = onDetails) else Modifier),
-                        fontSize = 14.sp, lineHeight = 20.sp, color = if (highlight) tone else Color.White, maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (plan.held && !plan.paused && plan.canResume) {
-                        Text("继续会从当前画面恢复，已执行的操作不会撤销。", color = Soft, fontSize = 12.sp)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        when {
-                            plan.running -> Pill("暂停 / 我来接管", Amber, onPause)
-                            plan.held && plan.canResume -> Pill("继续", Mint, onContinue)
-                            else -> Pill("查看详情", Blue, onDetails)
+        IslandHeader(
+            plan, title, tone, motion, geometry.cameraGap, editor, controls, web, folded, success,
+            onToggle = toggle, onFold = onFold, onStop = onStop,
+        )
+        if (panel || liveLine) {
+            key(plan.taskId, plan.goalRevision, editor, plan.state, controls) {
+                Column(
+                    Modifier.fillMaxWidth().weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 13.dp, end = 13.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    when {
+                        editor -> {
+                            Text("保留当前已收集事实（v" + plan.goalRevision + "）",
+                                color = IslandInk.silver, fontSize = 13.sp, lineHeight = 18.sp)
+                            IslandEditor(onSend)
                         }
-                        if (active && canEdit) Pill("补充一句", Blue, onEdit)
-                        if (active) Pill("收起", Soft, if (plan.held) onFold else onExpand)
-                    }
-                    if (expanded) {
-                        plan.timeline.takeLast(5).asReversed().forEach { step ->
-                            Column(Modifier.fillMaxWidth().background(Color.White.copy(alpha = .07f),
-                                RoundedCornerShape(12.dp)).padding(10.dp)) {
-                                Text("第 " + step.step + " 步 · " + CloudDisplay.text(step.stageLabel, "执行中"),
-                                    fontWeight = FontWeight.SemiBold, color = Blue, fontSize = 12.sp)
-                                val line = listOf(step.thoughtSummary, step.action, step.result)
-                                    .map { CloudDisplay.text(it, "") }.filter(String::isNotBlank).distinct().joinToString(" · ")
-                                if (line.isNotBlank()) Text(line, fontSize = 13.sp, lineHeight = 18.sp, color = Soft)
+                        plan.running -> {
+                            val line = message.ifBlank {
+                                if (web) "正在查找公开资料…" else if (summaries) "正在核对下一步…" else ""
                             }
+                            if (line.isNotBlank()) {
+                                val previous = if (controls && summaries) plan.timeline.getOrNull(plan.timeline.size - 2)
+                                    ?.takeIf { it.step < plan.step }?.let { CloudDisplay.text(it.thoughtSummary, "") }
+                                    ?.takeIf { it.isNotBlank() && it != line } else null
+                                CurrentLine(plan, line, fromModel, motion, controls, onModelSummaryDrawn, onExpand)
+                                if (previous != null) {
+                                    Text(previous, color = IslandInk.faint.copy(alpha = .88f),
+                                        fontSize = 13.sp, lineHeight = 19.sp, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (web || controls) IslandLight(tone, motion)
+                            if (controls) RunningActions(onPause, onEdit, onMain, onStop)
                         }
+                        plan.held -> Handoff(plan, onContinue, onEdit, onMain, onStop)
+                        else -> Outcome(plan, success, summaries, onDetails)
                     }
                 }
             }
@@ -182,44 +162,175 @@ internal fun TaskIsland(
 }
 
 @Composable
-private fun Pill(label: String, color: Color, onTap: () -> Unit) {
-    Box(Modifier.heightIn(min = 40.dp).clickable(role = Role.Button, onClick = onTap),
-        contentAlignment = Alignment.Center) {
-        Text(label, Modifier.background(color.copy(alpha = .15f), CircleShape)
-            .padding(horizontal = 10.dp, vertical = 5.dp), color = color,
-            fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+private fun IslandHeader(
+    plan: PlanStatus, title: String, tone: Color, motion: State<Float>?, gap: Float,
+    editor: Boolean, controls: Boolean, web: Boolean, folded: Boolean, success: Boolean,
+    onToggle: () -> Unit, onFold: () -> Unit, onStop: () -> Unit,
+) {
+    val icon = when {
+        editor -> MikaIcons.Steer
+        web -> MikaIcons.Globe
+        plan.paused -> MikaIcons.Hand
+        plan.held -> MikaIcons.Shield
+        success -> MikaIcons.Check
+        !plan.running -> MikaIcons.Info
+        else -> null
+    }
+    val compact = !editor && (plan.running && !controls || plan.held && folded)
+    val stopping = plan.state == "STOPPING"
+    val option = when {
+        editor -> "取消"
+        compact -> "停"
+        else -> "收起"
+    }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 46.dp)
+            .clickable(enabled = !stopping, role = Role.Button,
+                onClickLabel = if (compact) "打开控制面板" else if (plan.held || plan.running) option else "看回放",
+                onClick = onToggle)
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+            if (icon == null) IslandPulse(tone, motion)
+            else Icon(icon, null, Modifier.size(19.dp), tint = tone)
+            Spacer(Modifier.width(5.dp))
+            Text(title, color = IslandInk.white, fontSize = if (compact) 13.sp else 15.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        // Actual cutout bounds are supplied by OverlayHost; keep both lanes equally wide.
+        Spacer(Modifier.width(gap.dp))
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.End) {
+            if (!editor && (plan.step > 0 || controls)) {
+                StepClock(plan.step, if (controls) plan.startedAt else 0L, Modifier.weight(1f, fill = false))
+            }
+            if (!stopping) {
+                Box(
+                    Modifier.size(width = if (compact) 43.dp else 48.dp, height = 44.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .semantics { if (compact) contentDescription = "停止任务" }
+                        .clickable(role = Role.Button,
+                            onClick = when {
+                                compact -> onStop
+                                controls || editor -> onToggle
+                                else -> onFold
+                            }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(option,
+                        Modifier.background(if (compact) Color(0xff451e2a) else Color.Transparent,
+                            RoundedCornerShape(15.dp)).padding(horizontal = 7.dp, vertical = 4.dp),
+                        color = if (compact) IslandInk.coral else IslandInk.silver,
+                        fontSize = if (compact) 14.sp else 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun Editor(plan: PlanStatus, onSend: (String) -> Boolean, onClose: () -> Unit) {
-    var draft by remember(plan.taskId) { mutableStateOf("") }
-    var rejected by remember(plan.taskId) { mutableStateOf(false) }
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focus = remember { FocusRequester() }
-    BasicTextField(
-        value = draft, onValueChange = { draft = it; rejected = false },
-        modifier = Modifier.focusRequester(focus).fillMaxWidth()
-            .background(Color.White.copy(alpha = .1f), RoundedCornerShape(12.dp)).padding(12.dp)
-            .semantics { contentDescription = "补充指令" },
-        textStyle = TextStyle(color = Color.White, fontSize = 15.sp), cursorBrush = SolidColor(Blue), maxLines = 3,
-        decorationBox = { inner -> Box { if (draft.isEmpty()) Text("补充一句…", color = Soft); inner() } },
-    )
-    LaunchedEffect(Unit) {
-        withFrameNanos { }
-        focus.requestFocus()
-        keyboard?.show()
-    }
-    Text(if (rejected) "未能提交，请核对内容与任务状态。" else "会保留当前进度并调整目标，已执行的操作不会撤销。",
-        color = if (rejected) Coral else Soft, fontSize = 12.sp, lineHeight = 17.sp)
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Pill("取消", Soft) { keyboard?.hide(); onClose() }
-        Pill("提交补充", Mint) {
-            if (!CloudApi.validIntent(draft.trim())) rejected = true
-            else {
-                keyboard?.hide()
-                rejected = !onSend(draft.trim())
+private fun StepClock(step: Int, startedAt: Long, modifier: Modifier) {
+    var clock by remember(startedAt) { mutableStateOf("") }
+    if (startedAt > 0L) {
+        LaunchedEffect(startedAt) {
+            while (true) {
+                val seconds = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1000L
+                val h = seconds / 3600
+                clock = (if (h > 0) "$h:" else "") +
+                    String.format(Locale.ROOT, "%02d:%02d", seconds / 60 % 60, seconds % 60)
+                delay(1000L)
             }
         }
+    }
+    val text = listOf(if (step > 0) "第 $step 步" else "", clock).filter(String::isNotBlank).joinToString(" · ")
+    Text(text, modifier, color = IslandInk.silver, fontSize = 11.sp, lineHeight = 15.sp,
+        maxLines = if (startedAt > 0) 2 else 1, overflow = TextOverflow.Ellipsis)
+}
+
+// Read visibility in the draw pass. During expansion a not-yet-revealed line
+// must not count as a genuine model sentence drawn to the visible island.
+private class LineBounds {
+    var coordinates: LayoutCoordinates? = null
+    fun visible(): Boolean {
+        val bounds = coordinates?.takeIf { it.isAttached }?.boundsInWindow() ?: return false
+        return bounds.width > 0f && bounds.height > 0f
+    }
+}
+
+@Composable
+private fun CurrentLine(
+    plan: PlanStatus, line: String, fromModel: Boolean, motion: State<Float>?, expanded: Boolean,
+    onDrawn: (PlanStatus) -> Unit, onExpand: () -> Unit,
+) {
+    val bounds = remember { LineBounds() }
+    val disclosure = if (expanded) Modifier else Modifier.clickable(role = Role.Button, onClick = onExpand)
+    val receipt = if (!fromModel) Modifier else Modifier
+        .onGloballyPositioned { bounds.coordinates = it }
+        .drawWithContent {
+            drawContent()
+            if (size.width > 0f && size.height > 0f && bounds.visible()) onDrawn(plan)
+        }
+    Text(line,
+        Modifier.fillMaxWidth().then(disclosure)
+            .islandSweep(motion, Color.White, text = true).then(receipt),
+        fontSize = if (expanded) 16.sp else 13.sp, lineHeight = if (expanded) 23.sp else 19.sp,
+        fontWeight = if (expanded) FontWeight.Medium else FontWeight.Normal, color = Color(0xffdae7fb),
+        maxLines = if (expanded) 3 else 1, overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun RunningActions(onPause: () -> Unit, onEdit: () -> Unit, onMain: () -> Unit, onStop: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        IslandButton("暂停接管", Modifier.weight(1f), icon = MikaIcons.Hand, onClick = onPause)
+        IslandButton("追加一句", Modifier.weight(1f), icon = MikaIcons.Message, onClick = onEdit)
+        IslandButton("切回主屏", Modifier.weight(1f), icon = MikaIcons.Home, onClick = onMain)
+        IslandButton("停止", Modifier.weight(.8f), tint = IslandInk.coral, icon = MikaIcons.Stop,
+            fill = Color(0xff461e29), onClick = onStop)
+    }
+}
+
+@Composable
+private fun Handoff(
+    plan: PlanStatus, onContinue: () -> Unit, onEdit: () -> Unit, onMain: () -> Unit, onStop: () -> Unit,
+) {
+    // Prefer the controller's public reason. Do not infer S1/S2 from a task name or a screen.
+    val text = when {
+        plan.unresolved -> "之前的操作结果待核实，未重复执行。"
+        plan.paused -> "你可自由操作手机"
+        !plan.resumeAllowed -> "已遵守你的禁令，不能继续执行该操作。"
+        else -> CloudDisplay.text(plan.message, "请你亲自处理后再继续。")
+    }
+    Text(text, color = IslandInk.white, fontSize = 15.sp, lineHeight = 22.sp)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (plan.canResume) {
+            IslandButton(if (plan.paused) "继续执行" else "我已处理，继续",
+                Modifier.weight(if (plan.paused) 1.1f else 1.46f), tint = Color(0xff10151e),
+                fill = if (plan.paused) IslandInk.white else IslandInk.gold, onClick = onContinue)
+        }
+        if (plan.paused && plan.canResume) {
+            IslandButton("追加一句", Modifier.weight(1f), onClick = onEdit)
+        } else {
+            IslandButton("切回主屏", Modifier.weight(1f), onClick = onMain)
+        }
+        IslandButton("停止", Modifier.weight(.68f), tint = IslandInk.coral, onClick = onStop)
+    }
+}
+
+@Composable
+private fun Outcome(plan: PlanStatus, success: Boolean, summaries: Boolean, onDetails: () -> Unit) {
+    val detail = remember(plan.taskId, plan.message, summaries) {
+        if (!summaries) "" else CloudDisplay.text(plan.message, "").removePrefix("已核对：")
+            .takeIf { PlanPrivacy.safeLabel(it) && !PlanPrivacy.protected(it) }.orEmpty()
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (detail.isNotBlank()) {
+            Text(detail, Modifier.weight(1f), color = if (success) IslandInk.white else IslandInk.silver,
+                fontSize = 14.sp, lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        IslandButton("回主屏看回放", if (detail.isBlank()) Modifier.fillMaxWidth() else Modifier.width(105.dp),
+            tint = if (success) IslandInk.mint else IslandInk.white, onClick = onDetails)
     }
 }

@@ -20,6 +20,12 @@ internal data class PlanTimelineStep(
     val webSearchStatus: String = "",
 )
 
+/** Offsets into the existing display transcript only; no additional user content. */
+@Serializable
+internal data class PlanTurnBoundary(val initialLength: Int, val afterStep: Int)
+
+internal const val DISPLAY_AMENDMENT = "；补充要求："
+
 @Serializable
 internal data class PlanStatus(
     val taskId: String, val scope: String, val step: Int, val state: String, val message: String,
@@ -31,6 +37,8 @@ internal data class PlanStatus(
     val startedAt: Long = 0L,
     val goalRevision: Int = 1,
     val resumeAllowed: Boolean = true,
+    val turnBoundaries: List<PlanTurnBoundary> = emptyList(),
+    val endedAt: Long = 0L,
     // Live presentation only, never restored from a replay or used as proof.
     @kotlinx.serialization.Transient val modelSummaryStep: Int = 0,
 ) {
@@ -92,7 +100,12 @@ internal class V2PlanHistory(private val app: Context) {
         bind(scope, current)
         val next = synchronized(binding) {
             if (!current() || owner != scope) return
-            val entry = status.copy(goal = status.goal.takeIf(PlanPrivacy::validGoal).orEmpty())
+            val goal = status.goal.takeIf(PlanPrivacy::validGoal).orEmpty()
+            val entry = status.copy(
+                goal = goal,
+                turnBoundaries = if (goal.isEmpty()) emptyList() else status.turnBoundaries,
+                endedAt = System.currentTimeMillis(),
+            )
             // Preserve complete task timelines rather than repeatedly serializing many
             // hours of history and then slicing through older tasks at a byte boundary.
             var steps = 0

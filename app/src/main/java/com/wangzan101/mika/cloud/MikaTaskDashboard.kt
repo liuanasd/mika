@@ -2,6 +2,7 @@ package com.wangzan101.mika.cloud
 
 import android.app.Activity
 import android.os.Build
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,30 +11,21 @@ import com.wangzan101.mika.settings.FeatureFlags
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,7 +33,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
-import com.wangzan101.mika.settings.AndroidPermissionGuide
 import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudUserRating
 import com.wangzan101.mika.core.agent.TaskState
@@ -55,7 +46,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Page = Color(0xfff3f8fb)
 private val Ink = Color(0xff17202a)
 private val Muted = Color(0xff58677e)
 private val Primary = Color(0xff285fe0)
@@ -71,9 +61,6 @@ internal fun StopReceipt.description(): String = when (this) {
     StopReceipt.NO_MATCH -> "没有找到对应的运行任务，请刷新回执。"
 }
 
-private enum class Section(val label: String, val icon: ImageVector) {
-    Home("首页", MikaIcons.Home), History("记录", MikaIcons.Clock), Me("我的", MikaIcons.Person)
-}
 
 @Composable
 internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
@@ -91,18 +78,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             if (oldNavigation != null) bars.isAppearanceLightNavigationBars = oldNavigation
         }
     }
-    var section by rememberSaveable { mutableStateOf(Section.Home) }
-    // Never parcel or persist a draft containing private text.
     val state by app.cloud.state.collectAsState()
     val consentScope = app.cloud.consentScope
-    var draft by remember(consentScope) { mutableStateOf("") }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    var access by rememberSaveable { mutableStateOf(false) }
-    var detail by rememberSaveable { mutableStateOf<String?>(null) }
+    var access by remember(consentScope) { mutableStateOf(false) }
+    var detail by remember(consentScope) { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     var revision by remember { mutableIntStateOf(0) }
-    var notice by rememberSaveable { mutableStateOf<String?>(null) }
+    var notice by remember(consentScope) { mutableStateOf<String?>(null) }
     val task by app.taskState.state.collectAsState()
     val busy by app.taskState.busy.collectAsState()
     val accessible by ScreenAccessibility.instance.collectAsState()
@@ -111,7 +95,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val device = state.device
     val review by app.cloud.knowledgeReview.collectAsState()
     review?.let { key(it) { KnowledgeConsentPanel(app, it) } }
-    val experience by app.cloud.experienceSetting.collectAsState()
     val devicePlanner = app.cloud.devicePlanner
     val controller = app.cloud.plans
     val phase by controller.progress.collectAsState()
@@ -119,21 +102,50 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val planBusy = plan?.let { it.running || it.held || it.state == "STOPPING" } == true
     val recentPlans by controller.history.collectAsState()
     val boundHistory = recentPlans.filter { it.scope == consentScope }
-    val requested by app.capsule.requestedDetail.collectAsState()
+    val current = if (plan == null || planBusy) plan else boundHistory.firstOrNull { it.taskId == plan.taskId } ?: plan
+    val recent = (listOfNotNull(current) + boundHistory).distinctBy { it.taskId }
+    // Volatile and purpose-bound: a correction cannot silently become a new task.
+    val editId = plan?.taskId?.takeIf { planBusy }
+    var draft by remember(consentScope, editId) { mutableStateOf("") }
+    var hiddenId by remember(consentScope) { mutableStateOf<String?>(null) }
     var replayId by remember(consentScope) { mutableStateOf<String?>(null) }
-    LaunchedEffect(requested, consentScope, plan?.taskId, boundHistory) {
+    val permissions = rememberMikaPermissionReadiness(app)
+    val prefs = remember(app) { app.getSharedPreferences("mika_presentation_checks", Context.MODE_PRIVATE) }
+    var guide by remember(app) {
+        mutableStateOf(!planBusy && !permissions.allReady && !prefs.getBoolean("guide_seen", false))
+    }
+    var settings by remember { mutableStateOf(false) }
+    var legacy by remember(consentScope) { mutableStateOf(false) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    fun goHome() {
+        keyboard?.hide()
+        access = false
+        settings = false
+        legacy = false
+        guide = false
+        detail = null
+        replayId = null
+        hiddenId = null
+        if (!drawer.isClosed) scope.launch { drawer.close() }
+    }
+    val homeRequest by app.capsule.requestedHome.collectAsState()
+    val requested by app.capsule.requestedDetail.collectAsState()
+    LaunchedEffect(homeRequest) {
+        homeRequest?.let { id ->
+            if (plan?.taskId == id) goHome()
+            app.capsule.openedHome(id)
+        }
+    }
+    LaunchedEffect(requested, consentScope, current?.taskId, boundHistory) {
         val id = requested ?: return@LaunchedEffect
-        if (plan?.taskId == id || boundHistory.any { it.taskId == id }) {
-            access = false
-            section = Section.History
-            detail = null
+        if (recent.any { it.taskId == id }) {
+            goHome()
             replayId = id
             app.capsule.openedDetail(id)
         }
     }
     val flags = remember(app) { FeatureFlags.get(app) }
     val islandMode by remember(flags) { flags.capsuleModeChanges() }.collectAsState(flags.capsuleMode())
-    val summaries by remember(flags) { flags.islandSummaryChanges() }.collectAsState(flags.islandSummaries())
     val attachFailed by app.capsule.attachFailed.collectAsState()
     val islandEnabled = islandMode != CapsuleMode.Off
     val connected = !refreshing && state.accountReachable == true && device != null
@@ -142,16 +154,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         accessible == null -> "待授权"
         attachFailed -> "显示异常"
         else -> "已启用"
-    }
-    fun showIsland(enable: Boolean) {
-        scope.launch(Dispatchers.IO) {
-            flags.setCapsuleMode(if (enable) CapsuleMode.DuringTasks else CapsuleMode.Off)
-        }
-    }
-    fun fixIsland() {
-        if (!islandEnabled) showIsland(true)
-        if (accessible == null || attachFailed) AndroidPermissionGuide.openAccessibilitySettings(app)
-        else section = Section.Me
     }
     var exportNotice by remember(consentScope) { mutableStateOf<String?>(null) }
     var exportOwner by remember { mutableStateOf<String?>(null) }
@@ -181,9 +183,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         }
     }
     val consentChange by app.cloud.consentBook.revision.collectAsState()
-    var consentNotice by remember(consentScope, section) { mutableStateOf<String?>(null) }
-    val consents by produceState<List<KnowledgeConsentBook.Row>?>(emptyList(), section, consentScope, consentChange) {
-        value = if (section == Section.Me && consentScope != null) app.cloud.consentBook.readFor(consentScope)
+    var consentNotice by remember(consentScope, settings) { mutableStateOf<String?>(null) }
+    val consents by produceState<List<KnowledgeConsentBook.Row>?>(emptyList(), settings, consentScope, consentChange) {
+        value = if (settings && consentScope != null) app.cloud.consentBook.readFor(consentScope)
             else emptyList()
     }
     LifecycleStartEffect(Unit) { revision++; onStopOrDispose { } }
@@ -195,7 +197,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     }
     val liveId = receipts.firstOrNull { it.inProgress }?.taskId
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(section, revision, device?.id, liveId) {
+    LaunchedEffect(revision, device?.id, liveId) {
         if (device == null) return@LaunchedEffect
         app.cloud.refreshReceipts()
         while (liveId != null) {
@@ -203,23 +205,28 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) app.cloud.refreshReceipts()
         }
     }
-    val localRuns by produceState<List<RunSummary>>(emptyList(), section, revision, busy) {
-        if (!devicePlanner && section == Section.History) value = withContext(Dispatchers.IO) { RunStore(app).list() }
+    val localRuns by key(consentScope, devicePlanner) {
+        produceState<List<RunSummary>>(emptyList(), !drawer.isClosed, revision, busy) {
+            if (!devicePlanner && !drawer.isClosed) value = withContext(Dispatchers.IO) { RunStore(app).list() }
+        }
     }
     fun readyFor(goal: String) = !state.stopStorageUnavailable && !state.stopIdentityUnavailable &&
         state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(goal,
         accessible != null, busy || liveId != null || planBusy, state.ota.requiresUpgrade())
-    val canSend = readyFor(draft)
-    fun start(again: PlanStatus? = null) {
-        val sent = again?.goal ?: draft
+    fun start(wish: String, again: PlanStatus? = null) {
+        val sent = wish.trim()
         if (again != null && (again.scope != app.cloud.consentScope || !devicePlanner ||
-                again.unresolved || again.running || again.held || again.state == "STOPPING" || sent.isBlank())) return
-        if (pending) return
+                !again.mayRunAgain() || again.goal != wish)) return
+        if (pending || planBusy || consentScope != app.cloud.consentScope) return
         notice = null
-        if (device == null) { access = true; return }
-        if (!readyFor(sent)) return
+        if (device == null) { draft = sent; access = true; return }
+        if (accessible == null) { draft = sent; guide = true; return }
+        if (!readyFor(sent)) {
+            if (again == null) draft = sent
+            notice = "暂时无法提交，请核对连接和当前任务。"
+            return
+        }
         replayId = null
-        section = Section.Home
         keyboard?.hide()
         pending = true
         scope.launch {
@@ -227,45 +234,118 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 val result = if (devicePlanner) app.cloud.submitDevicePlan(sent)
                     else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
-                    if (again == null && draft == sent) draft = ""
+                    if (again == null && draft.trim() == sent) draft = ""
                     notice = if (devicePlanner) null else "云端已受理。执行进度与最终结果见任务回执。"
                 } else notice = cloudError(result)
             } finally { pending = false }
         }
     }
-    BackHandler(enabled = !access && detail == null && section != Section.Home) { section = Section.Home }
+    fun send() {
+        val text = draft.trim()
+        if (text.isEmpty()) return
+        if (!planBusy) { start(text); return }
+        keyboard?.hide()
+        if (plan != null && (plan.running || plan.canResume) && plan.scope == app.cloud.consentScope &&
+            controller.amend(plan.taskId, text)) {
+            draft = ""
+            notice = null
+        } else notice = "未能提交补充，请核对内容与任务状态。"
+    }
+    fun newTask() {
+        if (pending || planBusy || liveId != null || busy) {
+            notice = "请先结束当前任务，再新建任务。"
+            return
+        }
+        keyboard?.hide()
+        hiddenId = current?.taskId
+        draft = ""
+        notice = null
+    }
+    LaunchedEffect(editId) { if (editId != null) notice = null }
+    val decisions = consents.orEmpty().filter {
+        it.scope == consentScope && it.state != KnowledgeConsentBook.State.REVOKED
+    }.groupBy { it.task }
+    exportNotice?.let { message ->
+        AlertDialog(onDismissRequest = { exportNotice = null }, text = { Text(message) },
+            confirmButton = { TextButton(onClick = { exportNotice = null }) { Text("知道了") } })
+    }
     if (access) {
         CloudAccessSettings(onBack = { access = false; revision++ })
         return
     }
-    val replay = replayId?.let { id ->
-        plan?.takeIf { it.taskId == id } ?: boundHistory.firstOrNull { it.taskId == id }
+    if (legacy && consentScope != null) {
+        BackHandler { legacy = false }
+        LazyColumn(Modifier.fillMaxSize().background(Color.White).safeDrawingPadding(),
+            contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { Heading("历史授权与撤销", "返回") { legacy = false } }
+            if (decisions.isEmpty() && consents != null) item { Text("没有待管理的历史授权。", color = Muted) }
+            if (consents == null) item { Text("无法读取本机数据用途回执。请勿据此认定已撤销。") }
+            consentNotice?.let { item { Text(it) } }
+            items(decisions.keys.toList(), key = { "consent:" + it }) { id ->
+                val status = when {
+                    decisions[id].orEmpty().any { it.state == KnowledgeConsentBook.State.REVOKE_PENDING } -> "撤销待确认"
+                    decisions[id].orEmpty().any { it.state == KnowledgeConsentBook.State.UNCONFIRMED } -> "授权待核对"
+                    else -> "回执与撤销"
+                }
+                ActionRow(MikaIcons.Doc, "任务尾号 " + id.takeLast(8), status) {
+                    // A cached, offline "running" receipt is not proof that the
+                    // phone is still busy and must not mask local withdrawal.
+                    if (pending || busy || planBusy) {
+                        consentNotice = "请先停止正在执行的任务。"
+                    } else {
+                        consentNotice = null
+                        pending = true
+                        scope.launch {
+                            try {
+                                if (!app.cloud.manageKnowledge(id, consentScope))
+                                    consentNotice = "账户、任务或权限状态有变化，请重新核对。"
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                consentNotice = "权限状态无法核对，请勿视为已撤销。"
+                            } finally { pending = false }
+                        }
+                    }
+                }
+            }
+        }
+        return
     }
-    if (replay != null) {
-        AlertDialog(
-            containerColor = Color.White, titleContentColor = Ink, textContentColor = Ink,
-            onDismissRequest = { replayId = null },
-            title = { Text("任务详情") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(CloudDisplay.text(replay.goal, "未保留原始愿望"), fontWeight = FontWeight.SemiBold)
-                    Text(planLabel(replay) + " · " + replay.step + " 步" +
-                        if (replay.startedAt > 0) " · " + whenText(replay.startedAt) else "", fontSize = 13.sp)
-                    PlanTimeline(replay.timeline)
-                    HorizontalDivider()
-                    SelectionContainer { Text(CloudDisplay.text(replay.message, "没有可显示的结果。")) }
-                    if (replay.unresolved) Text("操作结果尚待核实，不能直接重复执行。")
-                    SelectionContainer { Text("任务 ID：" + replay.taskId, fontSize = 11.sp) }
+    if (guide || settings) {
+        MikaPermissionsCenter(app, guide,
+            onBack = {
+                if (guide) prefs.edit().putBoolean("guide_seen", true).apply()
+                guide = false
+                settings = false
+            },
+            onDiagnostics = {
+                if (consentScope == null) exportNotice = "请先连接设备。"
+                else {
+                    exportOwner = consentScope
+                    export.launch("Mika-diagnostics.txt")
                 }
             },
-            confirmButton = {
-                if (!replay.running && !replay.held && replay.state != "STOPPING" && !replay.unresolved && replay.goal.isNotBlank()) {
-                    TextButton(onClick = { start(replay) },
-                        enabled = devicePlanner && device != null && readyFor(replay.goal)) { Text("再执行一次") }
-                }
-            },
-            dismissButton = { TextButton(onClick = { replayId = null }) { Text("关闭") } },
+            onConnection = { access = true },
+            onLegacy = if (decisions.isNotEmpty() || consents == null) ({ legacy = true }) else null,
         )
+        return
+    }
+    val replay = recent.firstOrNull { it.taskId == replayId }
+    if (replay != null) {
+        BackHandler { replayId = null }
+        MikaCanvasReplay(
+            replay, again = devicePlanner && device != null && replay.mayRunAgain() && readyFor(replay.goal),
+            resume = replay.currentCheckpoint(plan),
+            onBack = { replayId = null },
+            onRepeat = { start(replay.goal, replay) },
+            onResume = {
+                if (replay.currentCheckpoint(controller.progress.value) && replay.scope == app.cloud.consentScope) {
+                    goHome()
+                    controller.resume(replay.taskId)
+                }
+            },
+        )
+        return
     }
     detail?.let { id ->
         val item = receipts.find { it.taskId == id }
@@ -331,258 +411,99 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } })
     }
 
-    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.White, Page, Color(0xffeef5f8)))).statusBarsPadding().imePadding()) {
-        key(section) {
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            item {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(if (section == Section.Home) "Mika" else section.label, color = Ink, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
-                        Text(if (section == Section.Home) "AI 手机助手" else if (section == Section.History) "查看每一步和最终结果" else "设备与偏好", color = Muted, fontSize = 13.sp)
+    fun fromDrawer(action: () -> Unit) {
+        scope.launch { drawer.close(); action() }
+    }
+    BackHandler(enabled = !drawer.isClosed) { scope.launch { drawer.close() } }
+    ModalNavigationDrawer(
+        drawerState = drawer, scrimColor = Color.Black.copy(alpha = .32f),
+        drawerContent = {
+            CanvasDrawer(onNew = { fromDrawer(::newTask) }, onSettings = { fromDrawer { settings = true } }) {
+                if (recent.isEmpty() && receipts.isEmpty() && localRuns.isEmpty()) {
+                    item { Text("还没有任务记录", color = Muted, fontSize = 14.sp, modifier = Modifier.padding(12.dp)) }
+                }
+                items(recent, key = { "native:" + it.taskId }) { entry ->
+                    CanvasDrawerRow(entry.canvasTitle(), current = entry.taskId == current?.taskId && planBusy) {
+                        fromDrawer { replayId = entry.taskId }
                     }
+                }
+                items(receipts, key = { "receipt:" + it.taskId }) { receipt ->
+                    CanvasDrawerRow(userStatus(receipt.status) + " · " + whenText(receipt.receivedAtMs)) {
+                        fromDrawer { detail = receipt.taskId }
+                    }
+                }
+                items(localRuns, key = { "local:" + it.id }) { run ->
+                    CanvasDrawerRow(CloudDisplay.text(run.goal, "本机任务")) { fromDrawer { onRun(run.id) } }
                 }
             }
-            if (section != Section.Home && plan != null && (plan.running || plan.held)) item {
-                Panel {
-                    Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(planLabel(plan) + " · 返回任务", color = Primary,
-                            modifier = Modifier.weight(1f).clickable { section = Section.Home }.padding(vertical = 12.dp))
-                        TextButton(onClick = { controller.stop(plan.taskId) }) { Text("停止", color = Color(0xffb83443)) }
-                    }
-                }
-            }
-            if (section == Section.Home) {
-                item {
-                    Panel {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            ReadyChip("无障碍", if (accessible == null) "去开启" else "已连接", accessible != null) {
-                                AndroidPermissionGuide.openAccessibilitySettings(app)
-                            }
-                            ReadyChip("后台弹出", "去核对", null) { AndroidPermissionGuide.openAppDetails(app) }
-                            ReadyChip("灵动岛", islandState, islandEnabled && accessible != null && !attachFailed, ::fixIsland)
-                            ReadyChip("云端", when {
-                                refreshing -> "检查中"
-                                connected -> "已连接"
-                                else -> "去连接"
-                            }, connected) { access = true }
-                        }
-                    }
-                }
-                if (!planBusy) item {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("想让 Mika 帮你做什么？", color = Ink, fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                        Panel {
-                            Column {
-                                BasicTextField(draft, { draft = it; notice = null }, Modifier.fillMaxWidth()
-                                    .padding(18.dp).heightIn(min = 134.dp).semantics { contentDescription = "任务要求" },
-                                    textStyle = TextStyle(color = Ink, fontSize = 17.sp, lineHeight = 25.sp), cursorBrush = SolidColor(Primary),
-                                    maxLines = 7, enabled = !pending, decorationBox = { inner ->
-                                        Box { if (draft.isEmpty()) Text("说说你想达到的结果…", color = Muted, fontSize = 15.sp); inner() }
-                                    })
-                                HorizontalDivider(color = Line)
-                                Row(Modifier.fillMaxWidth().background(Color(0xfff5f9fd)).padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically) {
-                                    Text("说出愿望就好", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 7.dp))
-                                    Spacer(Modifier.weight(1f))
-                                    Button(onClick = { start() },
-                                        enabled = if (device == null) draft.isNotBlank() && !pending else canSend,
-                                        shape = CircleShape, colors = ButtonDefaults.buttonColors(containerColor = Primary)) {
-                                        Icon(MikaIcons.Play, null, Modifier.size(15.dp)); Spacer(Modifier.width(5.dp))
-                                        Text(if (pending) "正在提交…" else "开始执行", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-                        }
-                        if (draft.codePointCount(0, draft.length) > CloudApi.MAX_INTENT) Text("要求超过 ${CloudApi.MAX_INTENT} 字，请精简后再提交。", color = Color(0xffa83243), fontSize = 12.sp)
-                        val message = if (state.stopStorageUnavailable) cloudError("E_STORAGE_UNAVAILABLE")
-                            else if (state.stopIdentityUnavailable) cloudError("E_STOP_IDENTITY_UNAVAILABLE")
-                            else notice ?: when {
-                            liveId != null && liveId == state.fencedTaskId -> cloudError("TASK_FENCED")
-                            busy || liveId != null -> "设备有任务在运行或等待处理。"
-                            device != null && accessible == null -> "需先开启无障碍服务。"
-                            state.error != null -> cloudError(state.error!!)
-                            else -> null
-                        }
-                        message?.let { Text(it, color = Muted, fontSize = 13.sp) }
-                    }
-                }
-                if (plan != null) item {
-                    PlanCard(plan,
-                        onPause = { controller.pause(plan.taskId) },
-                        onStop = { controller.stop(plan.taskId) },
-                        onContinue = { controller.resume(plan.taskId) },
-                        onAmend = { controller.amend(plan.taskId, it) },
-                        onDetail = { replayId = plan.taskId })
-                }
-                if (busy || task !is TaskState.Idle) item { CloudTaskStatus(task, busy) }
-                if (liveId != null) item {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("云端任务 · " + userStatus(receipts.first { it.taskId == liveId }.status), color = Ink)
-                        TextButton(onClick = {
-                            if (!pending) {
-                                val stop = app.cloud.stopTask(liveId)
-                                notice = STOP_REQUEST_IN_PROGRESS
-                                pending = true
-                                scope.launch {
-                                    try { notice = stop.await().description() }
-                                    finally { pending = false }
-                                }
-                            }
-                        }, enabled = !pending) { Text("停止") }
-                    }
-                }
-            }
-            if (section != Section.Me) {
-                item { Heading(if (section == Section.Home) "最近任务" else "任务时间轴",
-                    if (section == Section.Home) "全部记录" else "刷新") { if (section == Section.Home) section = Section.History else revision++ } }
-                val entries = if (section == Section.Home) receipts.take(3) else receipts
-                val native = if (section == Section.Home) boundHistory.take(3) else boundHistory
-                if (entries.isEmpty() && native.isEmpty()) item { Panel { Text("还没有任务记录。", Modifier.padding(16.dp), color = Muted, fontSize = 14.sp) } }
-                items(native, key = { "native:" + it.taskId }) { r ->
-                    ActionRow(MikaIcons.Clock, CloudDisplay.text(r.goal, "本机任务"),
-                        planLabel(r) + " · " + r.step + " 步" + if (r.startedAt > 0) " · " + whenText(r.startedAt) else ""
-                    ) { replayId = r.taskId }
-                }
-                items(entries, key = { "receipt:" + it.taskId }) { r ->
-                    ActionRow(MikaIcons.Clock, "任务 · ${userStatus(r.status)}", whenText(r.receivedAtMs) + if (r.refreshUnavailable) " · 状态待刷新" else "") { detail = r.taskId }
-                }
-                if (section == Section.History && localRuns.isNotEmpty()) {
-                    item { Heading("本机运行记录") }
-                    items(localRuns, key = { "local:" + it.id }) { r ->
-                        ActionRow(MikaIcons.Doc, CloudDisplay.text(r.goal, "本机任务"), CloudDisplay.text(r.judged ?: r.outcome ?: "无终态", "查看运行记录") + " · " + whenText(r.startedAtMs)) { onRun(r.id) }
-                    }
-                }
-            } else {
-                item { Heading("权限自检") }
-                item {
-                    ActionRow(MikaIcons.Phone, "无障碍服务",
-                        if (accessible != null) "已连接 · 可供灵动岛显示" else "未开启 · 前往系统设置"
-                    ) { AndroidPermissionGuide.openAccessibilitySettings(app) }
-                }
-                item {
-                    ActionRow(MikaIcons.Gear, "后台弹出界面",
-                        "仅系统可核准，点此前往应用信息核对"
-                    ) { AndroidPermissionGuide.openAppDetails(app) }
-                }
-                item {
-                    ActionRow(MikaIcons.Phone, Build.MODEL.ifBlank { "Android" } + " · 云端连接",
-                        if (connected) "已连接 · 查看版本和更新" else "连接状态待核对 · 点此查看"
-                    ) { access = true }
-                }
-                item {
-                    ActionRow(MikaIcons.Gear, "任务通知", "查看系统通知权限与任务状态") {
-                        AndroidPermissionGuide.openNotifications(app)
-                    }
-                    ActionRow(MikaIcons.Gear, "后台电池管理", "长任务可在系统中核对后台运行设置") {
-                        AndroidPermissionGuide.openBatteryOptimization(app)
-                    }
-                    ActionRow(MikaIcons.Gear, "系统悬浮窗", "仅在系统要求时核对；灵动岛优先使用无障碍覆盖层") {
-                        AndroidPermissionGuide.openOverlayPermission(app)
-                    }
-                }
-                item { Heading("灵动岛") }
-                item {
-                    Panel {
-                        Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
-                            Option("任务期间显示", if (attachFailed) "显示异常，请检查无障碍服务" else "离开 Mika 时显示，空闲时隐藏",
-                                islandEnabled) { enabled ->
-                                showIsland(enabled)
-                                if (enabled && accessible == null) AndroidPermissionGuide.openAccessibilitySettings(app)
-                            }
-                            HorizontalDivider(color = Line)
-                            Option("实时摘要", "关闭后仅在展开时显示进度详情", summaries, flags::setIslandSummaries)
-                            if (attachFailed) TextButton(onClick = ::fixIsland) { Text("检查显示权限") }
-                        }
-                    }
-                }
-                item { Heading("隐私与安全") }
-                item {
-                    Panel {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("账号与验证码", color = Ink, fontWeight = FontWeight.SemiBold)
-                            Text("遇到密码、验证码或身份验证，请你亲自处理，不要把这些内容写进愿望。", color = Muted, fontSize = 13.sp)
-                            Text("支付与资金", color = Ink, fontWeight = FontWeight.SemiBold)
-                            Text("支付、转账和资产操作不会交给 Mika 执行。请停止任务后自行处理。", color = Muted, fontSize = 13.sp)
-                        }
-                    }
-                }
-                if (consentScope != null) {
-                    experience?.takeIf { it.scope == consentScope }?.let { choice ->
-                        item {
-                            Panel {
-                                Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
-                                    val hint = when {
-                                        !choice.saved -> "本机未能保存偏好，已暂停经验收集与复用。"
-                                        !choice.supported -> "当前云端不支持，暂不收集或复用经验。"
-                                        choice.pending && choice.enabled -> "等待云端确认，暂不收集或复用经验。"
-                                        choice.pending -> "本机已关闭，等待云端同步。"
-                                        choice.enabled -> "云端归纳脱敏操作并用于后续任务，不含聊天正文、联系人、账号、密码、验证码或截图。"
-                                        else -> "已停止收集、写入和复用经验，不影响任务执行。"
-                                    }
-                                    Option("脱敏经验收集与复用", hint, choice.enabled) {
-                                        app.cloud.setExperience(choice.scope, it)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    item {
-                        ActionRow(MikaIcons.Doc, "导出诊断日志", "仅导出设备状态、时间、步数和结果类别，不含任务正文") {
-                            exportOwner = consentScope
-                            export.launch("Mika-diagnostics.txt")
-                        }
-                    }
-                    exportNotice?.let { item { Text(it, color = Muted, fontSize = 13.sp) } }
-                    val decisions = consents.orEmpty().filter {
-                        it.scope == consentScope && it.state != KnowledgeConsentBook.State.REVOKED
-                    }.groupBy { it.task }
-                    if (consents == null) item { Text("无法读取本机数据用途回执。请勿据此认定已撤销。") }
-                    if (decisions.isNotEmpty()) item { Heading("历史授权与撤销") }
-                    consentNotice?.let { item { Text(it) } }
-                    items(decisions.keys.toList(), key = { "consent:" + it }) { id ->
-                        val status = when {
-                            decisions[id].orEmpty().any { it.state == KnowledgeConsentBook.State.REVOKE_PENDING } -> "撤销待确认"
-                            decisions[id].orEmpty().any { it.state == KnowledgeConsentBook.State.UNCONFIRMED } -> "授权待核对"
-                            else -> "回执与撤销"
-                        }
-                        ActionRow(MikaIcons.Doc, "任务尾号 " + id.takeLast(8), status) {
-                            // A cached, offline "running" receipt is not proof that the
-                            // phone is still busy and must not mask local withdrawal.
-                            if (pending || busy || planBusy) {
-                                consentNotice = "请先停止正在执行的任务。"
-                            } else {
-                                consentNotice = null
-                                pending = true
-                                scope.launch {
-                                    try {
-                                        if (!app.cloud.manageKnowledge(id, consentScope))
-                                            consentNotice = "账户、任务或权限状态有变化，请重新核对。"
-                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                        throw cancelled
-                                    } catch (_: Exception) {
-                                        consentNotice = "权限状态无法核对，请勿视为已撤销。"
-                                    } finally { pending = false }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        },
+    ) {
+        val shown = current?.takeIf { planBusy || it.taskId != hiddenId }
+        val length = draft.trim().let { it.codePointCount(0, it.length) }
+        val limit = if (planBusy) 512 else CloudApi.MAX_INTENT
+        val message = when {
+            state.stopStorageUnavailable -> cloudError("E_STORAGE_UNAVAILABLE")
+            state.stopIdentityUnavailable -> cloudError("E_STOP_IDENTITY_UNAVAILABLE")
+            length > limit -> "要求超过 $limit 字，请精简后再提交。"
+            notice != null -> notice
+            liveId != null && liveId == state.fencedTaskId -> cloudError("TASK_FENCED")
+            !planBusy && state.error != null -> cloudError(state.error!!)
+            else -> null
         }
-        }
-        Surface(color = Color.White, tonalElevation = 1.dp, shadowElevation = 3.dp) {
-            Row(Modifier.fillMaxWidth().navigationBarsPadding().heightIn(min = 65.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                for (s in Section.entries) {
-                    val color = if (s == section) Primary else Muted
-                    TextButton(onClick = { keyboard?.hide(); section = s }, modifier = Modifier.weight(1f)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(s.icon, null, Modifier.size(20.dp), tint = color)
-                            Text(s.label, color = color, fontSize = 12.sp)
+        val editing = if (planBusy) plan != null && (plan.running || plan.canResume) else !pending
+        Column(Modifier.fillMaxSize().background(Color.White).safeDrawingPadding()) {
+            CanvasTopBar(
+                title = shown?.canvasTitle(), ready = permissions.allReady,
+                onMenu = { keyboard?.hide(); scope.launch { drawer.open() } },
+                onStatus = {
+                    keyboard?.hide()
+                    if (shown != null) replayId = shown.taskId else guide = true
+                },
+                onNew = ::newTask,
+            )
+            if (busy || task !is TaskState.Idle) CloudTaskStatus(task, busy)
+            if (liveId != null) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("云端任务 · " + userStatus(receipts.first { it.taskId == liveId }.status), color = Ink)
+                    TextButton(onClick = {
+                        if (!pending) {
+                            val stop = app.cloud.stopTask(liveId)
+                            notice = STOP_REQUEST_IN_PROGRESS
+                            pending = true
+                            scope.launch {
+                                try { notice = stop.await().description() }
+                                finally { pending = false }
+                            }
                         }
-                    }
+                    }, enabled = !pending) { Text("停止") }
                 }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (shown == null) {
+                    CanvasWelcome(enabled = !pending && liveId == null && !busy) { start(it) }
+                } else {
+                    CanvasConversation(shown, replay = false, onPause = { controller.pause(shown.taskId) },
+                        onResume = { controller.resume(shown.taskId) }, onDetail = { replayId = shown.taskId })
+                }
+            }
+            if (!planBusy && !refreshing && !connected) {
+                TextButton(onClick = { access = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text("查看云端连接", color = Primary, fontSize = 13.sp)
+                }
+            }
+            message?.let { Text(it, color = Muted, fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
+            key(consentScope, editId) {
+                CanvasComposer(
+                    draft = draft, editing = editing, active = planBusy,
+                    stoppable = plan != null && (plan.running || plan.held),
+                    sending = pending, canSubmit = editing && length in 1..limit &&
+                        (planBusy || device == null || accessible == null || readyFor(draft.trim())),
+                    onChange = { draft = it; notice = null },
+                    onUnavailable = { notice = "设备端听写不可用，请检查麦克风权限或直接输入。" },
+                    onStop = { keyboard?.hide(); plan?.let { controller.stop(it.taskId) } },
+                    onSubmit = ::send,
+                )
             }
         }
     }
@@ -620,7 +541,7 @@ private fun userStatus(status: String) = when (status) {
     else -> "未完成"
 }
 
-private fun whenText(ms: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(ms))
+internal fun whenText(ms: Long) = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(ms))
 
 @Composable
 private fun Panel(content: @Composable () -> Unit) = Surface(modifier = Modifier.fillMaxWidth(), shape = CardShape,
@@ -655,32 +576,7 @@ private fun ActionRow(icon: ImageVector, title: String, subtitle: String, onClic
     }
 }
 
-@Composable
-private fun RowScope.ReadyChip(name: String, value: String, ready: Boolean?, click: () -> Unit) {
-    Column(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).clickable(onClick = click)
-        .padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(name, color = Ink, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1)
-        Text(value, fontSize = 12.sp, maxLines = 1, color = when (ready) {
-            true -> Color(0xff177957)
-            false -> Color(0xffb3481a)
-            null -> Primary
-        })
-    }
-}
-
-@Composable
-private fun Option(title: String, hint: String, value: Boolean, changed: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(end = 8.dp)) {
-            Text(title, color = Ink, fontWeight = FontWeight.Medium, fontSize = 15.sp)
-            Text(hint, color = Muted, fontSize = 12.sp)
-        }
-        Switch(value, changed, modifier = Modifier.semantics { contentDescription = title },
-            colors = SwitchDefaults.colors(checkedTrackColor = Primary))
-    }
-}
-
-private fun planLabel(plan: PlanStatus) = when {
+internal fun planLabel(plan: PlanStatus) = when {
     plan.state == "STOPPING" -> "正在停止"
     plan.paused -> "已暂停"
     plan.held -> "请你接管"
@@ -689,91 +585,4 @@ private fun planLabel(plan: PlanStatus) = when {
     plan.state == "CANCELLED" -> "已停止"
     plan.unresolved -> "结果待核实"
     else -> "未完成"
-}
-
-@Composable
-private fun PlanCard(
-    plan: PlanStatus, onPause: () -> Unit, onStop: () -> Unit,
-    onContinue: () -> Unit, onAmend: (String) -> Boolean, onDetail: () -> Unit,
-) {
-    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    var edit by remember(plan.taskId) { mutableStateOf(false) }
-    var amendment by remember(plan.taskId) { mutableStateOf("") }
-    var rejected by remember(plan.taskId) { mutableStateOf(false) }
-    Panel {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            val active = plan.held || plan.running
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(planLabel(plan) + (if (plan.step > 0) " · 第 " + plan.step + " 步" else ""),
-                    Modifier.weight(1f), color = if (plan.held) Color(0xffa0451d) else Ink,
-                    fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                if (active) {
-                    Button(onClick = { keyboard?.hide(); onStop() },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xffb83443))) { Text("停止") }
-                } else TextButton(onClick = onDetail) { Text("查看详情") }
-            }
-            if (active && plan.goal.isNotBlank()) {
-                Text(CloudDisplay.text(plan.goal, "当前任务"), color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            SelectionContainer {
-                val info = if (plan.running) plan.thoughtSummary.ifBlank { plan.message } else plan.message
-                Text(CloudDisplay.text(info, "请查看当前任务进度。"), color = if (active) Primary else Ink)
-            }
-            if (plan.unresolved) {
-                Text("这次操作的结果待核实，不会自动重放。", color = Muted, fontSize = 13.sp)
-            }
-            if (plan.running || plan.canResume) {
-                if (plan.held || edit) {
-                    Text("继续或补充会保留进度，已执行的操作不会撤销。", fontSize = 12.sp, color = Muted)
-                }
-                if (edit) {
-                    OutlinedTextField(amendment, { amendment = it; rejected = false },
-                        modifier = Modifier.fillMaxWidth(), label = { Text("补充指令") }, maxLines = 4)
-                    if (rejected) Text("未能提交，请核对内容与任务状态。", color = Color(0xffa83243))
-                    Row {
-                        TextButton(onClick = { keyboard?.hide(); edit = false; amendment = "" }) { Text("取消") }
-                        Button(onClick = {
-                            keyboard?.hide()
-                            rejected = !onAmend(amendment.trim())
-                            if (!rejected) { edit = false; amendment = "" }
-                        }, enabled = CloudApi.validIntent(amendment.trim())) { Text("提交补充") }
-                    }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (plan.running) OutlinedButton(onClick = onPause) { Text("暂停 / 我来接管") }
-                        else OutlinedButton(onClick = onContinue) { Text("继续") }
-                        TextButton(onClick = {
-                            if (plan.running) onPause()
-                            edit = true
-                        }) { Text("补充一句") }
-                    }
-                }
-            }
-            if (plan.timeline.isNotEmpty()) {
-                HorizontalDivider(color = Line)
-                PlanTimeline(plan.timeline.takeLast(5).asReversed())
-                if (plan.timeline.size > 5) TextButton(onClick = onDetail) { Text("查看全部步骤") }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PlanTimeline(steps: List<PlanTimelineStep>) {
-    for (step in steps) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-            Box(Modifier.size(26.dp).clip(CircleShape).background(Tint), contentAlignment = Alignment.Center) {
-                Text(step.step.toString(), color = Primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            }
-            Column(Modifier.weight(1f).padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(CloudDisplay.text(step.stageLabel, "任务进度"), fontWeight = FontWeight.SemiBold,
-                    color = Ink, fontSize = 14.sp)
-                val summary = CloudDisplay.text(step.thoughtSummary, "")
-                if (summary.isNotEmpty()) Text(summary, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
-                val action = listOf(step.action, step.result).map { CloudDisplay.text(it, "") }
-                    .filter { it.isNotBlank() && it != summary }.distinct().joinToString(" · ")
-                if (action.isNotBlank()) Text(action, color = Primary, fontSize = 12.sp)
-            }
-        }
-    }
 }

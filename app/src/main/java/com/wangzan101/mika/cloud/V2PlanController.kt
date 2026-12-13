@@ -49,11 +49,14 @@ internal class V2PlanController(private val app: MikaApp) {
         @Volatile var engine: V2PlanEngine? = null
         var note = ""
         var transcript = goal
+        var displayTurns = emptyList<PlanTurnBoundary>()
         var resuming = false
         @Volatile var retired = false
         @Volatile var job: Job? = null
         var attempted = false
-        fun project(state: PlanStatus) = state.copy(goal = CloudDisplay.text(transcript, ""), startedAt = started)
+        fun project(state: PlanStatus) = state.copy(
+            goal = CloudDisplay.text(transcript, ""), startedAt = started, turnBoundaries = displayTurns,
+        )
     }
     private val active = AtomicReference<Session?>()
     val busy get() = active.get() != null
@@ -162,10 +165,17 @@ internal class V2PlanController(private val app: MikaApp) {
                         run.note = next
                         run.nextNote = null
                         run.resuming = true
-                        if (next.isNotEmpty()) run.transcript += "；补充要求：" + next
+                        if (next.isNotEmpty()) {
+                            // A planning frame without a receipt can be replaced on steering.
+                            // Remember the last settled step, not a guessed revision number.
+                            val after = mutable.value?.timeline?.lastOrNull { it.result.isNotBlank() }?.step ?: 0
+                            run.displayTurns += PlanTurnBoundary(run.transcript.length, after)
+                            run.transcript += DISPLAY_AMENDMENT + next
+                        }
                         val info = if (next.isEmpty()) "正在核对上次进度和当前页面。" else "已收到补充，保留刚才的发现并调整目标。"
                         mutable.value = mutable.value?.copy(state = "RUNNING", message = info,
-                            goal = run.transcript, stageLabel = "核对进度", thoughtSummary = info, modelSummaryStep = 0)
+                            goal = run.transcript, turnBoundaries = run.displayTurns,
+                            stageLabel = "核对进度", thoughtSummary = info, modelSummaryStep = 0)
                         return true
                     }
                 }

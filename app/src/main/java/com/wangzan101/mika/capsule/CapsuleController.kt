@@ -3,7 +3,6 @@ package com.wangzan101.mika.capsule
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
-import android.os.Build
 import android.view.Gravity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +46,9 @@ class CapsuleController(
     private val detail = MutableStateFlow<String?>(null)
     internal val requestedDetail = detail.asStateFlow()
     internal fun openedDetail(id: String) { detail.compareAndSet(id, null) }
+    private val home = MutableStateFlow<String?>(null)
+    internal val requestedHome = home.asStateFlow()
+    internal fun openedHome(id: String) { home.compareAndSet(id, null) }
     private val failed = MutableStateFlow(false)
     internal val attachFailed = failed.asStateFlow()
     private var window: OverlayWindow? = null
@@ -60,6 +62,10 @@ class CapsuleController(
     private var expanded by mutableStateOf(false)
     private var editing by mutableStateOf(false)
     private var folded by mutableStateOf(false)
+    private var fading by mutableStateOf(false)
+    private var openedTask: String? = null
+    private var keyboardBounds: Job? = null
+    private var keyboardTop: Int? = null
     private var suppressed = false
     private var captureHidden = false
     private var allowedService: ScreenAccessibility? = null
@@ -74,7 +80,8 @@ class CapsuleController(
     private fun modelSummaryDrawn(plan: PlanStatus) {
         if (!app.packageName.endsWith(".dev") || (drawnTask == plan.taskId && drawnStep == plan.step)) return
         val card = window ?: return
-        if (current !== plan || !summaries || expanded || editing || captureHidden || suppressed ||
+        if (!plan.running || plan.step <= 0 || plan.step != plan.modelSummaryStep ||
+            current !== plan || !summaries || editing || captureHidden || suppressed ||
             app.appAccess.sensitiveUi || !card.isAttachedToSystem() || card.contentAlpha <= 0f) return
         drawnTask = plan.taskId
         drawnStep = plan.step
@@ -103,19 +110,29 @@ class CapsuleController(
                 if (before?.taskId != next?.taskId) {
                     close()
                     dismissed = null
+                    openedTask = null
+                    folded = false
                     failed.value = false
                 }
                 if (before?.state != next?.state) folded = false
-                if (next?.state == "STOPPING") collapse()
+                // Never keep a focused editor (or a draft) on a changed or protected screen.
+                if (next?.state == "STOPPING" ||
+                    editing && (next?.paused != true || !next.canResume || next.goalRevision != before?.goalRevision)
+                ) collapse()
                 current = next
                 if (next == null || next.running || next.held || next.state == "STOPPING") {
+                    fading = false
                     expiry?.cancel()
                     expiry = null
                 } else if (before?.taskId != next.taskId || before?.state != next.state) {
                     collapse()
+                    fading = false
                     expiry?.cancel()
                     expiry = scope.launch {
-                        delay(6_000)
+                        delay(5_720)
+                        if (current?.taskId != next.taskId) return@launch
+                        fading = !animationsOff(app)
+                        delay(280)
                         if (current?.taskId == next.taskId) dismiss()
                     }
                 }
@@ -147,6 +164,9 @@ class CapsuleController(
         if (source === service && window?.isOpen == true) return
         close()
         source = service
+        if (plan.running && openedTask != plan.taskId) {
+            expanded = IslandPreferences.expanded(app)
+        }
         position()
         val host = service.overlays()
         val attached = host.open(geometry.placement, onOutside = { if (!editing) collapse() }, secure = true, onInsetsChanged = ::position) {
@@ -156,40 +176,69 @@ class CapsuleController(
                     TaskIsland(
                         plan = state, geometry = geometry, summaries = summaries, expanded = expanded,
                         onModelSummaryDrawn = ::modelSummaryDrawn,
-                        folded = folded, editing = editing,
-                        onExpand = { if (expanded) collapse() else { expanded = true; folded = false } },
+                        folded = folded, editing = editing, fading = fading,
+                        onExpand = { if (editing || expanded) collapse() else { expanded = true; folded = false } },
                         onFold = { if (state.held) { collapse(); folded = true } else dismiss() },
                         onStop = { collapse(); plans.stop(state.taskId) },
                         onPause = { collapse(); plans.pause(state.taskId) },
                         onContinue = { collapse(); plans.resume(state.taskId) },
-                        onEdit = {
-                            if (state.running) plans.pause(state.taskId)
-                            editing = true
-                            window?.setFocusable(true)
-                        },
+                        onEdit = { openEditor(state) },
                         onSend = { text ->
-                            window?.setFocusable(false)
-                            if (plans.amend(state.taskId, text)) {
+                            val live = plans.progress.value
+                            if (editing && live?.taskId == state.taskId && live.paused &&
+                                live.goalRevision == state.goalRevision && live.canResume &&
+                                plans.amend(state.taskId, text)) {
                                 collapse()
                                 true
-                            } else {
-                                window?.setFocusable(true)
-                                false
-                            }
+                            } else false
                         },
-                        onDetails = {
-                            detail.value = state.taskId
-                            runCatching { service.startActivity(TaskService.openAppIntent(app)) }
-                                .onFailure { openedDetail(state.taskId) }
-                        },
+                        onMain = { openApp(state, replay = false) },
+                        onDetails = { openApp(state, replay = true) },
                     )
                 }
             }
         }
         window = attached
+        if (attached != null && plan.running) openedTask = plan.taskId
         failed.value = attached == null
         attached?.onBack(::collapse)
         setCaptureHidden(captureHidden)
+    }
+
+    private fun openApp(plan: PlanStatus, replay: Boolean) {
+        val service = source ?: return
+        if (plan.taskId != current?.taskId || plan.scope != app.cloud.consentScope) return
+        collapse()
+        detail.value = if (replay) plan.taskId else null
+        home.value = if (replay) null else plan.taskId
+        runCatching { service.startActivity(TaskService.openAppIntent(app)) }.onFailure {
+            openedHome(plan.taskId)
+            openedDetail(plan.taskId)
+        }
+    }
+
+    /** Pause first: all transitions and power-lock release stay in the plan controller.
+     * Neither a screen takeover nor a stale gesture can focus this overlay's IME. */
+    private fun openEditor(plan: PlanStatus) {
+        val card = window ?: return
+        val host = source?.overlays() ?: return
+        if (editing || captureHidden || suppressed || !card.visible || app.appAccess.sensitiveUi) return
+        val live = plans.progress.value ?: return
+        if (live.taskId != plan.taskId || live.goalRevision != plan.goalRevision ||
+            live.scope != app.cloud.consentScope) return
+        if (live.running) plans.pause(live.taskId)
+        val paused = plans.progress.value ?: return
+        if (!paused.paused || !paused.canResume || paused.taskId != plan.taskId ||
+            paused.goalRevision != plan.goalRevision || card !== window) return
+        editing = true
+        expanded = true
+        card.setFocusable(true)
+        keyboardBounds = scope.launch {
+            host.imeTop().collect { top ->
+                keyboardTop = top
+                position()
+            }
+        }
     }
 
     /** Only the visible, secure progress card can request temporary IME focus.
@@ -224,11 +273,13 @@ class CapsuleController(
         val available = ((area.width - area.insetLeft - area.insetRight) / density - 12).coerceAtLeast(1f)
         val gap = cutout?.let { 2 * maxOf(abs(center - it.left), abs(it.right - center)) / density + 12 }
             ?.takeIf { it < 72f && available - it >= 200 && (cutout?.bottom ?: Int.MAX_VALUE) <= 44 * density }
-        val top = if (gap == null) area.insetTop + (3 * density).roundToInt() else (2 * density).roundToInt()
+        val top = (if (gap == null) area.insetTop + (3 * density).roundToInt() else (2 * density).roundToInt()) +
+            (IslandPreferences.offsetDp(app) * density).roundToInt()
+        val bottom = minOf(area.height - area.insetBottom, keyboardTop ?: area.height)
         val updated = IslandGeometry(
             placement = OverlayPlacement(Gravity.TOP or Gravity.CENTER_HORIZONTAL, center - area.width / 2, top),
-            available = available, cameraGap = gap ?: 0f,
-            maxHeight = ((area.height - area.insetBottom - top) / density - 8).coerceAtLeast(72f),
+            available = available, cameraGap = gap?.takeIf { (cutout?.bottom ?: 0) > top } ?: 0f,
+            maxHeight = ((bottom - top) / density - 8).coerceAtLeast(72f),
         )
         if (updated == geometry) return
         geometry = updated
@@ -238,6 +289,12 @@ class CapsuleController(
     private fun collapse() {
         editing = false
         expanded = false
+        keyboardBounds?.cancel()
+        keyboardBounds = null
+        if (keyboardTop != null) {
+            keyboardTop = null
+            position()
+        }
         window?.setFocusable(false)
     }
 
