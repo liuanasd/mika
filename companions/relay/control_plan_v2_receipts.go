@@ -484,12 +484,27 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 // cannot assert the disposition of an operation already handed to Android.
 func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id controlIdentity) {
 	var in struct {
-		TaskID        string `json:"task_id"`
-		State         string `json:"state"`
-		ActionID      string `json:"action_id,omitempty"`
-		ExpectedState string `json:"expected_state,omitempty"`
+		TaskID               string `json:"task_id"`
+		State                string `json:"state"`
+		Status               string `json:"status,omitempty"`
+		ActionID             string `json:"action_id,omitempty"`
+		ExpectedState        string `json:"expected_state,omitempty"`
+		ExpectedLockEpoch    int64  `json:"expected_lock_epoch,omitempty"`
+		CancelIdempotencyKey string `json:"cancel_idempotency_key,omitempty"`
 	}
 	if !decodeControl(w, r, 1024, &in) {
+		return
+	}
+	if in.State == "" && in.Status != "" {
+		in.State = in.Status
+	}
+	lockV1 := r.Header.Get("X-Mika-Lock") == "v1"
+	var cancelGen int64
+	if lockV1 {
+		w.Header().Set("X-Mika-Lock", "v1")
+	}
+	if lockV1 && in.State == stateCancelled && (in.ExpectedLockEpoch <= 0 || in.CancelIdempotencyKey == "") {
+		controlError(w, http.StatusBadRequest, "LOCK_FIELDS_REQUIRED")
 		return
 	}
 	if !planV2TaskID.MatchString(in.TaskID) || (in.State != "STATUS" && in.State != stateCancelled) || (in.ActionID != "" && (in.State != "STATUS" || !planV2ActionID.MatchString(in.ActionID))) {
@@ -518,6 +533,19 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		planV2WriteError(w, err)
 		return
 	}
+	if lockV1 && in.State == stateCancelled && in.CancelIdempotencyKey != "" {
+		body, ok, lerr := cancelIdempotencyLookup(ctx, tx, id, in.CancelIdempotencyKey)
+		if lerr != nil {
+			controlStorageError(w)
+			return
+		}
+		if ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+	}
 	var run planV2Run
 	_, err = c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
 	if in.ExpectedState != "" && (errors.Is(err, sql.ErrNoRows) || err == nil && run.Trace.State != in.ExpectedState) {
@@ -535,12 +563,33 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 				c.planV2MAC("stop", id.tenant, id.id, in.TaskID), now.Add(planV2SessionLifetime).Unix())
 		}
 		run.Trace.State = stateCancelled
+		if lockV1 {
+			cancelGen, _ = deviceLockEpoch(ctx, tx, id)
+		}
 	} else if err == nil && in.State == stateCancelled && (run.Trace.State == stateRunning || run.Trace.State == stateHuman) {
 		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" || run.Pending.Action == "long_press" {
 			run.Trace.Unresolved++
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE control_steps SET finished=1 WHERE task_id=? AND finished=0`, in.TaskID); err == nil {
-			err = c.finishPlanV2(ctx, tx, &run, stateCancelled, "CANCELLED", "authenticated_device_state", nil)
+			src := "authenticated_device_state"
+			if lockV1 {
+				src = "device_cancel"
+			}
+			err = c.finishPlanV2(ctx, tx, &run, stateCancelled, "CANCELLED", src, nil)
+		}
+		if err == nil && lockV1 {
+			res, gerr := tx.ExecContext(ctx, `UPDATE control_tasks SET lock_epoch=lock_epoch+1
+ WHERE id=? AND device_id=? AND tenant_id=? AND lock_epoch=?`, in.TaskID, id.id, id.tenant, in.ExpectedLockEpoch)
+			if gerr != nil {
+				controlStorageError(w)
+				return
+			}
+			n, gerr := res.RowsAffected()
+			if gerr != nil || n != 1 {
+				writeJSON(w, http.StatusConflict, lockConflictBody(ctx, tx, id))
+				return
+			}
+			cancelGen = in.ExpectedLockEpoch + 1
 		}
 	}
 	if err != nil {
@@ -588,6 +637,14 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 	if in.State == "STATUS" && in.ActionID == "" && run.Trace.State == planV2Unknown {
 		if proof := run.planV2EntryOnly(ctx, tx); proof != "" {
 			status["unknown_open_digest"] = proof
+		}
+	}
+	if lockV1 && in.State == stateCancelled && in.CancelIdempotencyKey != "" {
+		if raw, merr := json.Marshal(status); merr == nil {
+			if serr := cancelIdempotencyStore(ctx, tx, id, in.CancelIdempotencyKey, in.TaskID, run.Trace.State, cancelGen, string(raw)); serr != nil {
+				controlStorageError(w)
+				return
+			}
 		}
 	}
 	if tx.Commit() != nil {

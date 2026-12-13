@@ -266,15 +266,24 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     setClaimOwner(null)
                     prefs.edit().remove("device").remove("receipt_scope").apply()
                     history.bind(null)
+                    // v4.4 C03-2: a failed read is never evidence of a free lock.
+                    // Keep the last known residual instead of fabricating an unlock.
                     mutable.update { it.copy(device = null, error = e.code,
-                        accountVerifiedAtMs = null, accountReachable = false, residualTask = null) }
-                } else mutable.update { it.copy(error = e.code, accountReachable = false, residualTask = null) }
+                        accountVerifiedAtMs = null, accountReachable = false) }
+                } else mutable.update { it.copy(error = e.code, accountReachable = false) }
             }
         } catch (e: Exception) {
             synchronized(this) {
-                if (identityEpoch === epoch) mutable.update { it.copy(error = code(e), accountReachable = false, residualTask = null) }
+                if (identityEpoch === epoch) mutable.update { it.copy(error = code(e), accountReachable = false) }
             }
         }
+    }
+
+    /** v4.4 C03-2: a strict refresh succeeds only on a reachable, error-free account
+     * read. 503 / network failure returns false so callers never fake an unlock. */
+    internal suspend fun refreshAccountStrict(origin: ClaimIdentity): Boolean {
+        refreshAccount(origin)
+        return state.value.accountReachable && state.value.error == null
     }
 
     /** Refresh only nonterminal IDs already witnessed by this device, never list unknown tasks. */
@@ -458,11 +467,18 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         try {
             // Plan-v2 cancel covers RUNNING / PAUSED_FOR_HUMAN runs; the legacy cancel covers the
             // control-plane row including QUEUED. Both are device-scoped and idempotent.
-            runCatching { bound.cancelPlanV2(taskId) }
-            runCatching { bound.cancelTask(taskId) }
-            refreshAccount(origin)
+            // v4.4 C03-2: carry the observed lock generation + a per-attempt idempotency key so a
+            // crashed retry can never double-issue, and a stale generation answers 409.
+            val epoch = state.value.device?.lockEpoch ?: 0L
+            val idemKey = java.util.UUID.randomUUID().toString()
+            val cancelErr = runCatching { bound.cancelPlanV2(taskId, epoch, idemKey) }.exceptionOrNull()
+            val legacyErr = runCatching { bound.cancelTask(taskId, epoch, idemKey) }.exceptionOrNull()
+            val refreshed = refreshAccountStrict(origin)
+            if (!refreshed) return@withContext "LOCK_STATE_UNAVAILABLE"
             val still = state.value.residualTask
-            if (still != null && still.taskId == taskId) return@withContext "RESIDUAL_END_UNCONFIRMED"
+            if (still != null && still.taskId == taskId) {
+                return@withContext if (cancelErr != null && legacyErr != null) "RESIDUAL_CANCEL_FAILED" else "RESIDUAL_END_UNCONFIRMED"
+            }
             synchronized(this@MikaCloudRuntime) {
                 if (!matchesIdentity(origin)) return@withContext "DEVICE_NOT_ACTIVATED"
                 latchLocalStop(taskId)

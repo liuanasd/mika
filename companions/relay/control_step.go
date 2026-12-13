@@ -264,6 +264,13 @@ func (c *controlPlane) selectStepAdvice(ctx context.Context, tx *sql.Tx, r *http
 }
 
 func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelResponse, error) {
+	return u.chatAdmit(ctx, spec, false)
+}
+
+// chatAdmit is chat with an explicit admission policy. recovery=true is reserved
+// for the single R6/C09-2 backup-model retry inside an already-reserved step; the
+// shared-gateway cooldown still blocks every NEW admission.
+func (u *stepUpstream) chatAdmit(ctx context.Context, spec modelRequest, recovery bool) (modelResponse, error) {
 	var normalized modelResponse
 	// All inference roles, including chat, private screen questions and
 	// cross-checks, share one upstream. Wait before allocating a wire body.
@@ -274,7 +281,7 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	case <-ctx.Done():
 		return normalized, ctx.Err()
 	}
-	if u.inCooldown() {
+	if !recovery && u.inCooldown() {
 		return normalized, errUpstreamRateLimit
 	}
 	var body []byte
@@ -320,7 +327,7 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	if err := ctx.Err(); err != nil {
 		return normalized, err
 	}
-	if u.inCooldown() {
+	if !recovery && u.inCooldown() {
 		return normalized, errUpstreamRateLimit
 	}
 	// Count only the outbound payload that still contains this reviewed entry line;

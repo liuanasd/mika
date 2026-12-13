@@ -30,6 +30,8 @@ import java.util.concurrent.TimeUnit
 data class CloudActiveTask(
     @SerialName("task_id") val taskId: String,
     val status: String,
+    // v4.4 lock projection; absent on a legacy Relay means UNKNOWN, never NOT_ISSUED.
+    @SerialName("side_effect_state") val sideEffectState: String? = null,
 )
 
 @Serializable
@@ -41,6 +43,9 @@ data class CloudDevice(
     @SerialName("experience_enabled") val experienceEnabled: Boolean? = null,
     @SerialName("vision_available") val visionAvailable: Boolean = false,
     @SerialName("active_task") val activeTask: CloudActiveTask? = null,
+    // v4.4 device lock projection (03_PROTOCOL_SPEC §2). Null = legacy Relay.
+    @SerialName("lock_state") val lockState: String? = null,
+    @SerialName("lock_epoch") val lockEpoch: Long? = null,
     // Relay-delivered P0-2 navigation tuning; null keeps the shipped default so an older
     // Relay (or a missing field) never changes behaviour. Adjusted cloud-side, no rebuild.
     @SerialName("privacy_back_limit") val privacyBackLimit: Int? = null,
@@ -267,19 +272,24 @@ class CloudApi private constructor(
     }
 
     /** Accept only a matching cancellation receipt, not a generic 2xx or another task's status. */
-    suspend fun cancelTask(taskId: String) {
-        cancelAndInspect(taskId)
+    suspend fun cancelTask(taskId: String, expectedLockEpoch: Long = 0, idempotencyKey: String = "") {
+        cancelAndInspect(taskId, expectedLockEpoch, idempotencyKey)
     }
 
     /** A true result means only the v1 Relay cancellation projection was present.
      * No boot/session headers or cryptographic precondition on urgent cancellation.
      */
-    suspend fun cancelAndInspect(taskId: String): Boolean {
+    suspend fun cancelAndInspect(taskId: String, expectedLockEpoch: Long = 0, idempotencyKey: String = ""): Boolean {
         require(CloudTaskReceipt.ID.matches(taskId))
+        val lockV1 = expectedLockEpoch > 0 && idempotencyKey.isNotEmpty()
         val raw = checkNotNull(exchange("tasks/state", buildJsonObject {
             put("task_id", taskId)
             put("status", "CANCELLED")
-        }))
+            if (lockV1) {
+                put("expected_lock_epoch", expectedLockEpoch)
+                put("cancel_idempotency_key", idempotencyKey)
+            }
+        }, lockV1 = lockV1))
         val body = wire.parseToJsonElement(raw) as JsonObject
         check(body.toString() == raw.trimEnd('\r', '\n') &&
             body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive("CANCELLED"))
@@ -539,11 +549,15 @@ class CloudApi private constructor(
             else -> throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
         }
     }
-    suspend fun cancelPlanV2(taskId: String): JsonObject =
+    suspend fun cancelPlanV2(taskId: String, expectedLockEpoch: Long = 0, idempotencyKey: String = ""): JsonObject =
         planExchange("tasks/state", buildJsonObject {
             put("task_id", taskId)
             put("state", "CANCELLED")
-        })
+            if (expectedLockEpoch > 0 && idempotencyKey.isNotEmpty()) {
+                put("expected_lock_epoch", expectedLockEpoch)
+                put("cancel_idempotency_key", idempotencyKey)
+            }
+        }, lockV1 = expectedLockEpoch > 0 && idempotencyKey.isNotEmpty())
 
     suspend fun cancelHeldPlanV33(taskId: String): JsonObject =
         planExchange("tasks/state", buildJsonObject {
@@ -560,10 +574,11 @@ class CloudApi private constructor(
 
     private suspend fun planExchange(path: String, frame: JsonObject,
                                      distillHeader: String? = null, reuseHeader: String? = null,
-                                     onProgress: ((PlanProgress) -> Unit)? = null): JsonObject {
+                                     onProgress: ((PlanProgress) -> Unit)? = null,
+                                     lockV1: Boolean = false): JsonObject {
         require(network.origin == DEFAULT_BASE.toHttpUrl())
         val raw = exchange(path, frame, planV2 = true, distillHeader = distillHeader, reuseHeader = reuseHeader,
-            onProgress = onProgress)
+            onProgress = onProgress, lockV1 = lockV1)
             ?: throw CloudHttpError(502, "PLAN_EMPTY_REPLY")
         require(raw.length <= 8_192)
         return wire.parseToJsonElement(raw) as JsonObject
@@ -580,7 +595,8 @@ class CloudApi private constructor(
                                  stillQueued: (() -> Boolean)? = null, planV2: Boolean = false,
                                  screenQuestion: Boolean = false, nativeConversation: Boolean = false,
                                  distillHeader: String? = null, reuseHeader: String? = null,
-                                 onProgress: ((PlanProgress) -> Unit)? = null): String? {
+                                 onProgress: ((PlanProgress) -> Unit)? = null,
+                                 lockV1: Boolean = false): String? {
         requireCurrentSession()
         val url = network.origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
@@ -611,6 +627,8 @@ class CloudApi private constructor(
             request.header("X-Mika-Experience-Policy", "v1").header("Cache-Control", "no-store")
         }
         val experience = planV2 && !screenQuestion && !nativeConversation && experienceEnabled()
+        // v4.4 §2: only an explicit v1 negotiation carries the lock precondition.
+        if (lockV1) request.header("X-Mika-Lock", "v1").header("Cache-Control", "no-store")
         if (planV2) {
             require(auth && (path == "agent/step" || path == "tasks/state") && payload != null)
             request.header("X-Mika-Plan", "v2").header("Cache-Control", "no-store")

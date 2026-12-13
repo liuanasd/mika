@@ -22,15 +22,17 @@ func TestAssetTablesAndIdempotentBridge(t *testing.T) {
 	traj := optimizationCandidate{
 		ID: "cand_" + strings.Repeat("T", 24), Workflow: "device_info", Version: 1, Kind: "trajectory_fragment",
 		Package: qaPkg, AppVersion: "1.0", Hint: "先观察设备信息页再确认型号。", Status: "candidate",
-		Anchors: []string{qaID},
+		Anchors: []string{qaID}, Tenant: "default", TaskKey: "device_info", PageAnchor: qaID,
 	}
 	fail := optimizationCandidate{
 		ID: "cand_" + strings.Repeat("F", 24), Workflow: "device_info", Version: 1, Kind: "l2_rule",
 		Package: qaPkg, AppVersion: "1.0", Code: "POPUP_BLOCK", Hint: "弹窗出现时先关闭再继续。", Status: "candidate",
+		Tenant: "default", TaskKey: "device_info", PageAnchor: qaID,
 	}
 	netFail := optimizationCandidate{
 		ID: "cand_" + strings.Repeat("N", 24), Workflow: "device_info", Version: 1, Kind: "l2_rule",
 		Package: qaPkg, AppVersion: "1.0", Code: "HTTP_429", Hint: "上游限流时稍后重试观察。", Status: "candidate",
+		Tenant: "default", TaskKey: "device_info", PageAnchor: qaID,
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)

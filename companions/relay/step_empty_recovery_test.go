@@ -117,7 +117,7 @@ func TestEmptyLengthOneSameStepCorrection(t *testing.T) {
 	t.Run("no_remaining_time", func(t *testing.T) {
 		u, seen := fixtureCalls(t, blankWire(`,"content":""`, "length", ""))
 		_, e := u.chatPhoneStep(context.Background(), trialRequest(), time.Now().Add(100*time.Millisecond))
-		if !errors.Is(e, errRecoveryTime) || len(seen()) != 1 {
+		if !errors.Is(e, errRecoveryTime) || len(seen()) != 0 {
 			t.Fatal(e, len(seen()))
 		}
 	})
@@ -141,6 +141,11 @@ func TestRecoveryReservationQuotaAndReplay(t *testing.T) {
 	c.Models.Fast = "fast"
 	c.Models.Planner = "planner"
 	c.Prompt = "fixture"
+	// v4.4: phone steps are only served for the read-only settings scope.
+	c.Scope.AllowedPackages = []string{settingsPkg}
+	c.Pre.TargetPackage = settingsPkg
+	c.Completion.Post.Package = settingsPkg
+	c.Completion.Post.Resources = []string{settingsPkg + ":id/model"}
 	sealed, err := s.protect(c)
 	if err != nil {
 		t.Fatal(err)
@@ -152,17 +157,22 @@ func TestRecoveryReservationQuotaAndReplay(t *testing.T) {
 		}
 	}
 	run("INSERT INTO control_users(id) VALUES('u')")
-	run("INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash) VALUES('dev','u','f','t')")
+	fp := strings.Repeat("f", 64)
+	tok := fixtureTokenV44("r")
+	run("INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash) VALUES('dev','u',?,?)", digest(fp), digest(tok))
 	run("INSERT INTO control_workflows(id,version,contract) VALUES(?,1,?)", c.ID, sealed)
-	run("INSERT INTO control_tasks(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,claimed_at,quota_day) VALUES('qa','dev','r','h',?,1,'','RUNNING',100,100,'fixture')", c.ID)
+	run("INSERT INTO control_tasks(id,device_id,request_id,request_hash,workflow_id,workflow_version,input,status,created_at,claimed_at,claim_id,quota_day) VALUES('qa','dev','r',?, ?,1,'','RUNNING',100,100,'claim-qa','fixture')", digest("r"), c.ID)
 	u, seen := fixtureCalls(t, blankWire(`,"content":""`, "length", ""), goodText)
 	p := &controlPlane{upstream: u, store: s, now: func() time.Time { return time.Unix(100, 0) }}
 	send := func(step string) *httptest.ResponseRecorder {
-		body := fmt.Sprintf(`{"task_id":"qa","step_id":%q,"role":"planner","messages":[{"role":"user","content":"fixture"}],"tools":[]}`, step)
+		body := fmt.Sprintf(`{"task_id":"qa","step_id":%q,"role":"planner","target_app_version":"1.0","messages":[{"role":"user","content":"fixture"}],"tools":[]}`, step)
 		req := httptest.NewRequest("POST", "/api/v1/agent/step", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-Mika-Device-Fingerprint", fp)
+		req.Header.Set("X-Mika-Version-Code", "80")
 		res := httptest.NewRecorder()
-		p.agentStep(res, req, controlIdentity{id: "dev"})
+		p.agentStep(res, req, controlIdentity{id: "dev", tenant: "default", version: 80})
 		return res
 	}
 	first := send("s1")

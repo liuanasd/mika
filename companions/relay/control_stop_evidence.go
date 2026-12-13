@@ -77,7 +77,7 @@ func (c *controlPlane) stopEvidence(w http.ResponseWriter, r *http.Request, id c
 	if in["status"] == stateCancelled {
 		// Even an incidental negotiation header cannot turn an ordinary STOP
 		// into a possession challenge. Its scope is still RELAY_TASK_ONLY.
-		c.cancelLegacyTask(w, r, id, in["task_id"])
+		c.cancelLegacyTask(w, r, id, in["task_id"], 0, "")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)

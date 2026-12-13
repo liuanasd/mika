@@ -17,7 +17,7 @@ func TestClientFacingContractStripsSecrets(t *testing.T) {
 		ID: "wf", Version: 1, MinClient: 80,
 		Prompt: "SECRET_BUSINESS_PROMPT_DO_NOT_LEAK",
 		Models: defaults3A,
-		L2Rules: []l2Rule{{Package: "org.example.settings", Version: "1", Code: "X", Hint: "secret hint"}},
+		L2Rules: []l2Rule{{Package: "com.android.settings", Version: "1", Code: "X", Hint: "secret hint"}},
 	}
 	out := clientFacingContract(c)
 	if out.Prompt != cloudManagedPrompt || len(out.L2Rules) != 0 {
@@ -33,7 +33,7 @@ func TestClientFacingContractStripsSecrets(t *testing.T) {
 
 func TestSelectCloudModelRouting(t *testing.T) {
 	c := workflowContract{Models: defaults3A}
-	scopeKnown := fwScope{app: "org.example.settings", anchor: "details", onTarget: true}
+	scopeKnown := fwScope{app: "com.android.settings", anchor: "details", onTarget: true}
 	m, _ := selectCloudModel(c, stepInput{Role: "fast"}, scopeKnown, 5, "")
 	if m != defaults3A.Fast {
 		t.Fatalf("known page should use fast, got %s", m)
@@ -56,7 +56,7 @@ func TestClaimDoesNotLeakPrompt(t *testing.T) {
 	const owner = "test-owner-secret-long-enough-for-a-fixture"
 	const host = "relay.example.test"
 	const fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	const resource = "org.example.settings:id/details"
+	const resource = "com.android.settings:id/details"
 	const marker = "SECRET_PROMPT_MUST_NOT_REACH_PHONE"
 	inference := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req modelRequest
@@ -110,17 +110,16 @@ func TestClaimDoesNotLeakPrompt(t *testing.T) {
 		return out
 	}
 	workflow := map[string]any{"workflow_id": "settings_info", "version": 1, "min_client_version": 80, "system_prompt": marker,
-		"scope_boundary": map[string]any{"allowed_packages": []string{"org.example.settings"}, "max_steps": 5, "max_duration_sec": 60, "quota_per_run": 5},
-		"pre_conditions": map[string]any{"target_package": "org.example.settings"},
+		"scope_boundary": map[string]any{"allowed_packages": []string{"com.android.settings"}, "max_steps": 5, "max_duration_sec": 60, "quota_per_run": 5},
+		"pre_conditions": map[string]any{"target_package": "com.android.settings"},
 		"completion_boundary": map[string]any{"required_checkpoints": []checkpoint{{"details", resource}},
-			"post_conditions": map[string]any{"package_name": "org.example.settings", "required_resource_ids": []string{resource}},
+			"post_conditions": map[string]any{"package_name": "com.android.settings", "required_resource_ids": []string{resource}},
 			"evidence_schema": map[string]any{"required": []string{"details"}}},
 		"error_boundary": map[string]string{"on_false_done": "retry_once"},
 	}
 	call(http.MethodPost, "/api/v1/admin/workflows", owner, "", workflow, 201)
-	invite := call(http.MethodPost, "/api/v1/admin/invites", owner, "", map[string]any{"daily_quota": 5, "tenant_id": "tenant_a"}, 201)["invite_code"]
-	account := call(http.MethodPost, "/api/v1/auth/redeem", "", "", map[string]any{"invite_code": invite, "device_fingerprint": fingerprint, "client_version_code": 80}, 200)
-	token := account["device_token"].(string)
+	token := fixtureTokenV44("a")
+	seedDeviceV44(t, db, "dev-life-a", "u-life-a", "tenant_a", fingerprint, token, 5)
 	call(http.MethodPost, "/api/v1/tasks/dispatch", token, fingerprint, map[string]string{"workflow_id": "settings_info", "request_id": "t1"}, 201)
 	claim := call(http.MethodPost, "/api/v1/tasks/claim", token, fingerprint, map[string]string{"request_id": "c1"}, 200)
 	wf := claim["workflow"].(map[string]any)
@@ -131,7 +130,7 @@ func TestClaimDoesNotLeakPrompt(t *testing.T) {
 		t.Fatalf("l2_rules leaked: %v", rules)
 	}
 	taskID := claim["task_id"].(string)
-	step := map[string]any{"task_id": taskID, "role": "fast", "step_id": "step-1", "messages": []modelMessage{stringMessage("user", "Inspect")}}
+	step := map[string]any{"task_id": taskID, "role": "fast", "step_id": "step-1", "target_app_version": "1.2.3", "messages": []modelMessage{stringMessage("user", "Inspect")}}
 	call(http.MethodPost, "/api/v1/agent/step", token, fingerprint, step, 200)
 }
 
@@ -140,7 +139,7 @@ func TestTenantL3IsolationAndParentNeedHuman(t *testing.T) {
 	const host = "relay.example.test"
 	fpA := strings.Repeat("a", 64)
 	fpB := strings.Repeat("b", 64)
-	const resource = "org.example.settings:id/details"
+	const resource = "com.android.settings:id/details"
 	inference := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
 			"usage": map[string]int{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
@@ -179,20 +178,18 @@ func TestTenantL3IsolationAndParentNeedHuman(t *testing.T) {
 		return out
 	}
 	workflow := map[string]any{"workflow_id": "settings_info", "version": 1, "min_client_version": 80, "system_prompt": "p",
-		"scope_boundary": map[string]any{"allowed_packages": []string{"org.example.settings"}, "max_steps": 8, "max_duration_sec": 120, "quota_per_run": 8},
-		"pre_conditions": map[string]any{"target_package": "org.example.settings"},
+		"scope_boundary": map[string]any{"allowed_packages": []string{"com.android.settings"}, "max_steps": 8, "max_duration_sec": 120, "quota_per_run": 8},
+		"pre_conditions": map[string]any{"target_package": "com.android.settings"},
 		"completion_boundary": map[string]any{"required_checkpoints": []checkpoint{{"details", resource}},
-			"post_conditions": map[string]any{"package_name": "org.example.settings", "required_resource_ids": []string{resource}},
+			"post_conditions": map[string]any{"package_name": "com.android.settings", "required_resource_ids": []string{resource}},
 			"evidence_schema": map[string]any{"required": []string{"details"}}},
 		"error_boundary": map[string]string{"on_false_done": "retry_once"},
 	}
 	call(http.MethodPost, "/api/v1/admin/workflows", owner, "", workflow, 201)
-	invA := call(http.MethodPost, "/api/v1/admin/invites", owner, "", map[string]any{"daily_quota": 10, "tenant_id": "tenant_a"}, 201)["invite_code"]
-	invB := call(http.MethodPost, "/api/v1/admin/invites", owner, "", map[string]any{"daily_quota": 10, "tenant_id": "tenant_b"}, 201)["invite_code"]
-	accA := call(http.MethodPost, "/api/v1/auth/redeem", "", "", map[string]any{"invite_code": invA, "device_fingerprint": fpA, "client_version_code": 80}, 200)
-	accB := call(http.MethodPost, "/api/v1/auth/redeem", "", "", map[string]any{"invite_code": invB, "device_fingerprint": fpB, "client_version_code": 80}, 200)
-	tokA, tokB := accA["device_token"].(string), accB["device_token"].(string)
-	devA := accA["device_id"].(string)
+	tokA, tokB := fixtureTokenV44("a"), fixtureTokenV44("b")
+	seedDeviceV44(t, db, "dev-a", "u-a", "tenant_a", fpA, tokA, 10)
+	seedDeviceV44(t, db, "dev-b", "u-b", "tenant_b", fpB, tokB, 10)
+	devA := "dev-a"
 
 	call(http.MethodPost, "/api/v1/memory/l3", tokA, fpA, map[string]any{"memory_key": "pref_city", "memory_value": map[string]any{"city": "shanghai"}}, 200)
 	call(http.MethodGet, "/api/v1/memory/l3?memory_key=pref_city", tokB, fpB, nil, 404)
@@ -212,7 +209,7 @@ func TestTenantL3IsolationAndParentNeedHuman(t *testing.T) {
 	}
 	// NEED_HUMAN via captcha feedback
 	call(http.MethodPost, "/api/v1/telemetry/feedback", tokA, fpA, map[string]any{
-		"task_id": child1, "status": stateFailed, "package_name": "org.example.settings",
+		"task_id": child1, "status": stateFailed, "package_name": "com.android.settings",
 		"target_app_version": "1.0", "error_code": "CAPTCHA_SHOWN", "checkpoints": []string{},
 		"nodes": []map[string]string{},
 	}, 202)
@@ -240,13 +237,27 @@ func TestTenantL3IsolationAndParentNeedHuman(t *testing.T) {
 
 	// Fresh parent path: verify child then auto-advance
 	parent2 := call(http.MethodPost, "/api/v1/admin/parents", owner, "", map[string]any{
-		"device_id": accB["device_id"], "workflow_id": "settings_info", "request_id": "parent2",
+		"device_id": "dev-b", "workflow_id": "settings_info", "request_id": "parent2",
 		"input": "go", "slots": []string{"login_verify", "main_collect"}, "tenant_id": "tenant_b",
 	}, 201)
 	c1 := parent2["child_task_id"].(string)
 	call(http.MethodPost, "/api/v1/tasks/claim", tokB, fpB, map[string]string{"request_id": "cb"}, 200)
+	// v4.4: verified feedback requires an issued final read in this claim epoch.
+	// Seed the finished step + legacy issue exactly as a real device turn would.
+	var c1Epoch int64
+	if err := db.db.QueryRow(`SELECT state_epoch FROM control_v1_claim_receipts WHERE task_id=?`, c1).Scan(&c1Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`INSERT INTO control_steps(task_id,step_id,request_hash,response,started_at,finished) VALUES(?,?,?,?,?,1)`,
+		c1, "step-c1", digest("c1"), []byte(`{"ok":1}`), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`INSERT INTO control_observed_final_issues(task_id,answer_step_id,target_version,state_epoch) VALUES(?,?,?,?)`,
+		c1, "step-c1", "1.0", c1Epoch); err != nil {
+		t.Fatal(err)
+	}
 	call(http.MethodPost, "/api/v1/telemetry/feedback", tokB, fpB, map[string]any{
-		"task_id": c1, "status": stateVerified, "package_name": "org.example.settings",
+		"task_id": c1, "status": stateVerified, "package_name": "com.android.settings",
 		"target_app_version": "1.0", "checkpoints": []string{"details"},
 		"nodes": []map[string]string{{"resource_id": resource, "class_name": "TextView"}},
 	}, 202)
@@ -290,7 +301,7 @@ func TestDispatchPausedBlocks(t *testing.T) {
 	const owner = "test-owner-secret-long-enough-for-a-fixture"
 	const host = "relay.example.test"
 	fp := strings.Repeat("c", 64)
-	const resource = "org.example.settings:id/details"
+	const resource = "com.android.settings:id/details"
 	dir := t.TempDir()
 	db, err := openControlStore(context.Background(), filepath.Join(dir, "control.db"), owner)
 	if err != nil {
@@ -321,17 +332,16 @@ func TestDispatchPausedBlocks(t *testing.T) {
 		return out
 	}
 	workflow := map[string]any{"workflow_id": "settings_info", "version": 1, "min_client_version": 80, "system_prompt": "p",
-		"scope_boundary": map[string]any{"allowed_packages": []string{"org.example.settings"}, "max_steps": 5, "max_duration_sec": 60, "quota_per_run": 5},
-		"pre_conditions": map[string]any{"target_package": "org.example.settings"},
+		"scope_boundary": map[string]any{"allowed_packages": []string{"com.android.settings"}, "max_steps": 5, "max_duration_sec": 60, "quota_per_run": 5},
+		"pre_conditions": map[string]any{"target_package": "com.android.settings"},
 		"completion_boundary": map[string]any{"required_checkpoints": []checkpoint{{"details", resource}},
-			"post_conditions": map[string]any{"package_name": "org.example.settings", "required_resource_ids": []string{resource}},
+			"post_conditions": map[string]any{"package_name": "com.android.settings", "required_resource_ids": []string{resource}},
 			"evidence_schema": map[string]any{"required": []string{"details"}}},
 		"error_boundary": map[string]string{"on_false_done": "retry_once"},
 	}
 	call(http.MethodPost, "/api/v1/admin/workflows", owner, "", workflow, 201)
-	inv := call(http.MethodPost, "/api/v1/admin/invites", owner, "", map[string]int{"daily_quota": 3}, 201)["invite_code"]
-	acc := call(http.MethodPost, "/api/v1/auth/redeem", "", "", map[string]any{"invite_code": inv, "device_fingerprint": fp, "client_version_code": 80}, 200)
-	tok := acc["device_token"].(string)
+	tok := fixtureTokenV44("c")
+	seedDeviceV44(t, db, "dev-pause", "u-pause", "default", fp, tok, 3)
 	call(http.MethodPost, "/api/v1/admin/dispatch-pause", owner, "", map[string]any{"paused": true}, 200)
 	busy := call(http.MethodPost, "/api/v1/tasks/dispatch", tok, fp, map[string]string{"workflow_id": "settings_info", "request_id": "x"}, 503)
 	if busy["error"].(map[string]any)["code"] != "DISPATCH_PAUSED" {

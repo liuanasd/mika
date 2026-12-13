@@ -17,7 +17,7 @@ func TestControlPlaneLifecycle(t *testing.T) {
 	const owner = "test-owner-secret-long-enough-for-a-fixture"
 	const host = "relay.example.test"
 	const fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	const resource = "org.example.settings:id/details"
+	const resource = "com.android.settings:id/details"
 	const marker = "fixture prompt confined to this workflow"
 	var modelCalls int
 	inference := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,10 +77,10 @@ func TestControlPlaneLifecycle(t *testing.T) {
 	post := http.MethodPost
 	get := http.MethodGet
 	workflow := map[string]any{"workflow_id": "settings_info", "version": 1, "min_client_version": 80, "system_prompt": marker,
-		"scope_boundary": map[string]any{"allowed_packages": []string{"org.example.settings"}, "max_steps": 5, "max_duration_sec": 60, "quota_per_run": 5},
-		"pre_conditions": map[string]any{"target_package": "org.example.settings"},
+		"scope_boundary": map[string]any{"allowed_packages": []string{"com.android.settings"}, "max_steps": 5, "max_duration_sec": 60, "quota_per_run": 5},
+		"pre_conditions": map[string]any{"target_package": "com.android.settings"},
 		"completion_boundary": map[string]any{"required_checkpoints": []checkpoint{{"details", resource}},
-			"post_conditions": map[string]any{"package_name": "org.example.settings", "required_resource_ids": []string{resource}},
+			"post_conditions": map[string]any{"package_name": "com.android.settings", "required_resource_ids": []string{resource}},
 			"evidence_schema": map[string]any{"required": []string{"details"}}},
 		"error_boundary": map[string]string{"on_false_done": "retry_once"},
 	}
@@ -93,12 +93,18 @@ func TestControlPlaneLifecycle(t *testing.T) {
 	if err := db.db.QueryRow("SELECT contract FROM control_workflows").Scan(&packed); err != nil || bytes.Contains(packed, []byte(marker)) {
 		t.Fatal("plaintext prompt was stored")
 	}
-	invite := call(post, "/api/v1/admin/invites", owner, "", map[string]int{"daily_quota": 1}, 201)["invite_code"]
-	activation := map[string]any{"invite_code": invite, "device_fingerprint": fingerprint, "client_version_code": 80}
-	account := call(post, "/api/v1/auth/redeem", "", "", activation, 200)
-	token := account["device_token"].(string)
-	if account["remaining_tasks"] != float64(1) {
-		t.Fatalf("unexpected quota: %v", account["remaining_tasks"])
+	// v4.4 (C02-1): invite redemption is retired and registration is closed.
+	// Devices are provisioned out-of-band by the owner; assert both closures and
+	// seed the fixture device directly instead of redeeming an invite code.
+	call(post, "/api/v1/admin/invites", owner, "", map[string]int{"daily_quota": 1}, 404)
+	call(post, "/api/v1/auth/register", "", "", map[string]string{"device_fingerprint": fingerprint}, 403)
+	token := strings.Repeat("k", 43)
+	if _, err := db.db.Exec(`INSERT INTO control_users(id,tier,daily_quota) VALUES('u-life','free',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash) VALUES('dev-life','u-life',?,?)`,
+		digest(fingerprint), digest(token)); err != nil {
+		t.Fatal(err)
 	}
 	call(get, "/api/v1/auth/device", token, strings.Repeat("b", 64), nil, 401)
 	call(get, "/v1/models", token, fingerprint, nil, 404)
@@ -118,7 +124,7 @@ func TestControlPlaneLifecycle(t *testing.T) {
 	if busy["error"].(map[string]any)["code"] != "DEVICE_BUSY" {
 		t.Fatal("missing DEVICE_BUSY")
 	}
-	step := map[string]any{"task_id": id, "role": "planner", "step_id": "step-1", "messages": []modelMessage{stringMessage("user", "Inspect current page")}}
+	step := map[string]any{"task_id": id, "role": "planner", "step_id": "step-1", "target_app_version": "1.2.3", "messages": []modelMessage{stringMessage("user", "Inspect current page")}}
 	call(post, "/api/v1/agent/step", token, fingerprint, step, 409)
 	call(post, "/api/v1/tasks/state", token, fingerprint, map[string]string{"task_id": id, "status": stateRunning}, 200)
 	step["model"] = "unapproved"
@@ -129,7 +135,7 @@ func TestControlPlaneLifecycle(t *testing.T) {
 	if modelCalls != 1 {
 		t.Fatal("duplicate step repeated inference")
 	}
-	report := map[string]any{"task_id": id, "status": stateVerified, "package_name": "org.example.settings", "target_app_version": "1.2.3"}
+	report := map[string]any{"task_id": id, "status": stateVerified, "package_name": "com.android.settings", "target_app_version": "1.2.3"}
 	call(post, "/api/v1/telemetry/feedback", token, fingerprint, report, 422)
 	report["checkpoints"] = []string{"details"}
 	report["nodes"] = []map[string]string{{"resource_id": resource, "class_name": "TextView", "label": "untrusted private free text"}}

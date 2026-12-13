@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"slices"
 	"time"
@@ -104,8 +105,9 @@ func (c *controlPlane) reapDeviceLocks(ctx context.Context) {
 		case <-ticker.C:
 			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			now := c.now()
-			_, _ = circuitBreakExpiredHolds(rctx, c.store.db, now)
-			_ = expireSilent(rctx, c.store.db, now)
+			if n, err := reapDeviceLocksWithAudit(rctx, c.store.db, now); err != nil {
+				log.Printf("mika-relay: reapDeviceLocks storage error (reaped=%d): %v", n, err)
+			}
 			cancel()
 		}
 	}
@@ -474,7 +476,7 @@ func legacyStopFor(status string) *legacyStopReceipt {
 	return &legacyStopReceipt{Scope: "RELAY_TASK_ONLY", DeviceFence: "UNVERIFIED", InFlightOutcome: "UNKNOWN"}
 }
 
-func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, identity controlIdentity, taskID string) {
+func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, identity controlIdentity, taskID string, expectedGen int64, idemKey string) {
 	if !hasControlDeviceBindingHeaders(r, identity) {
 		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
 		return
@@ -495,6 +497,20 @@ func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, 
 		controlError(w, http.StatusUnauthorized, "AUTHENTICATION_REQUIRED")
 		return
 	}
+	lockV1 := r.Header.Get("X-Mika-Lock") == "v1"
+	if lockV1 && idemKey != "" {
+		body, ok, err := cancelIdempotencyLookup(ctx, tx, identity, idemKey)
+		if err != nil {
+			controlStorageError(w)
+			return
+		}
+		if ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+	}
 	var current, workflowID string
 	if identity.cutoverOnly && !currentCutoverClaim(ctx, tx, r, identity, taskID) {
 		controlError(w, http.StatusUpgradeRequired, "CLIENT_UPDATE_REQUIRED")
@@ -512,6 +528,30 @@ func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, 
 	}
 	if workflowID == generalID && !checkGenericAccess(identity) {
 		controlError(w, http.StatusUpgradeRequired, "GENERAL_CAPABILITY_REQUIRED")
+		return
+	}
+	if lockV1 {
+		st, gen, cerr := cancelTaskAtomicTx(ctx, tx, identity, taskID, expectedGen)
+		if errors.Is(cerr, errLockEpochConflict) {
+			writeJSON(w, http.StatusConflict, lockConflictBody(ctx, tx, identity))
+			return
+		}
+		if cerr != nil {
+			controlStorageError(w)
+			return
+		}
+		body := map[string]any{"task_id": taskID, "status": st, "stop_receipt": legacyStopFor(st), "lock_epoch": gen}
+		if raw, merr := json.Marshal(body); merr == nil {
+			if serr := cancelIdempotencyStore(ctx, tx, identity, idemKey, taskID, st, gen, string(raw)); serr != nil {
+				controlStorageError(w)
+				return
+			}
+		}
+		if err = tx.Commit(); err != nil {
+			controlStorageError(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
 	switch current {
@@ -566,10 +606,12 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	var input struct {
-		TaskID     string            `json:"task_id"`
-		Status     string            `json:"status"`
-		GuardEvent *deviceGuardEvent `json:"guard_event,omitempty"`
-		Transition *pauseTransition  `json:"transition,omitempty"`
+		TaskID             string            `json:"task_id"`
+		Status             string            `json:"status"`
+		GuardEvent         *deviceGuardEvent `json:"guard_event,omitempty"`
+		Transition         *pauseTransition  `json:"transition,omitempty"`
+		ExpectedLockEpoch  int64             `json:"expected_lock_epoch,omitempty"`
+		CancelIdempotencyKey string          `json:"cancel_idempotency_key,omitempty"`
 	}
 	if !decodeControl(w, r, 2048, &input) {
 		return
@@ -598,7 +640,7 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		if c.limitState(w, identity, stateCancelled) {
 			return
 		}
-		c.cancelLegacyTask(w, r, identity, input.TaskID)
+		c.cancelLegacyTask(w, r, identity, input.TaskID, input.ExpectedLockEpoch, input.CancelIdempotencyKey)
 		return
 	}
 	if c.limitState(w, identity, "pause-resume") {
@@ -891,4 +933,119 @@ func (c *controlPlane) taskStatus(w http.ResponseWriter, r *http.Request, identi
 		ControlOnly bool               `json:"control_only,omitempty"`
 		RelayStatus string             `json:"relay_status,omitempty"`
 	}{task, summary, events, legacyStopFor(task.Status), ack, identity.cutoverOnly, relayStatus})
+}
+
+// errLockEpochConflict marks a cancel whose expected generation no longer matches
+// the device's live lock; the caller must answer 409 with the current holder.
+var errLockEpochConflict = errors.New("LOCK_EPOCH_MISMATCH")
+
+// cancelTaskAtomicTx is the protocol-locked atomic cancel (03_PROTOCOL_SPEC §2.2):
+// one guarded UPDATE bumps lock_epoch and records device_cancel provenance.
+// Terminal rows return their stored state idempotently; expectedGen==0 keeps the
+// pre-v4.4 clients working by adopting the current generation.
+func cancelTaskAtomicTx(ctx context.Context, tx *sql.Tx, id controlIdentity, taskID string, expectedGen int64) (string, int64, error) {
+	var curStatus string
+	var curGen int64
+	err := tx.QueryRowContext(ctx, `SELECT status, lock_epoch FROM control_tasks
+ WHERE id=? AND device_id=? AND tenant_id=?`, taskID, id.id, id.tenant).Scan(&curStatus, &curGen)
+	if err != nil {
+		return "", 0, err
+	}
+	switch curStatus {
+	case stateCancelled, stateVerified, stateFailed, statePartial, stateFalse, stateScope:
+		return curStatus, curGen, nil
+	}
+	if expectedGen > 0 && curGen != expectedGen {
+		return curStatus, curGen, errLockEpochConflict
+	}
+	if expectedGen == 0 {
+		expectedGen = curGen
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=?, terminal_source='device_cancel', terminal_at=?, lock_epoch=lock_epoch+1
+ WHERE id=? AND device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN') AND lock_epoch=?`,
+		stateCancelled, time.Now().Unix(), taskID, id.id, id.tenant, expectedGen)
+	if err != nil {
+		return "", 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", 0, err
+	}
+	if n != 1 {
+		return curStatus, curGen, errLockEpochConflict
+	}
+	return stateCancelled, expectedGen + 1, nil
+}
+
+func cancelTaskAtomic(ctx context.Context, db *sql.DB, id controlIdentity, taskID string, expectedGen int64) (string, int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	defer tx.Rollback()
+	st, gen, err := cancelTaskAtomicTx(ctx, tx, id, taskID, expectedGen)
+	if err != nil {
+		return st, gen, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", 0, err
+	}
+	return st, gen, nil
+}
+
+// reapDeviceLocksWithAudit never swallows storage errors: a leaked lock must be
+// observable in the Relay log instead of silently keeping a device busy.
+func reapDeviceLocksWithAudit(ctx context.Context, db *sql.DB, now time.Time) (int64, error) {
+	holds, holdErr := circuitBreakExpiredHolds(ctx, db, now)
+	silentErr := expireSilent(ctx, db, now)
+	return int64(holds), errors.Join(holdErr, silentErr)
+}
+
+// cancelIdempotencyLookup replays a stored cancel answer for the same key.
+func cancelIdempotencyLookup(ctx context.Context, tx *sql.Tx, id controlIdentity, key string) (string, bool, error) {
+	if key == "" {
+		return "", false, nil
+	}
+	var body string
+	err := tx.QueryRowContext(ctx, `SELECT response_json FROM control_task_cancel_idempotency
+ WHERE tenant_id=? AND device_id=? AND idempotency_key=?`, id.tenant, id.id, key).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return body, true, nil
+}
+
+func cancelIdempotencyStore(ctx context.Context, tx *sql.Tx, id controlIdentity, key, taskID, status string, gen int64, body string) error {
+	if key == "" {
+		return nil
+	}
+	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM control_task_cancel_idempotency WHERE created_at<?`, now-86400); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_task_cancel_idempotency
+ (tenant_id, device_id, idempotency_key, task_id, result_status, lock_epoch, created_at, response_json)
+ VALUES (?,?,?,?,?,?,?,?)`, id.tenant, id.id, key, taskID, status, gen, now, body)
+	return err
+}
+
+// lockConflictBody is the protocol-locked 409 payload naming the current holder.
+func lockConflictBody(ctx context.Context, tx *sql.Tx, id controlIdentity) map[string]any {
+	out := map[string]any{"error": "LOCK_EPOCH_MISMATCH", "lock_state": "FREE"}
+	epoch, err := deviceLockEpoch(ctx, tx, id)
+	if err != nil {
+		out["lock_state"] = "UNKNOWN"
+		return out
+	}
+	out["lock_epoch"] = epoch
+	task, status, gen, side, err := deviceActiveTask(ctx, tx, id)
+	if err == nil {
+		out["lock_state"] = "BUSY"
+		out["lock_epoch"] = gen
+		out["active_task"] = map[string]any{"task_id": task, "status": status, "side_effect_state": side}
+	}
+	return out
 }

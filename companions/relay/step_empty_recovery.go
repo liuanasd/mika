@@ -92,7 +92,8 @@ func retryableUpstream(err error) bool {
 // This runs only for phone steps and after exactly one successful step reservation.
 // It does not run for the background distiller. Explicit refusals, content filters
 // and malformed replies are never retried. Empty finish_reason=length still gets
-// one same-step correction. A 429 freezes this gateway across all roles.
+// one same-step correction. A 429 freezes new step admissions across all roles,
+// but R6/C09-2 still grants exactly one recovery to a distinct backup model.
 func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cutoff time.Time) (modelResponse, error) {
 	if spec.planV2 {
 		return u.planV2Chat(ctx, spec, cutoff)
@@ -100,6 +101,12 @@ func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cut
 	// Reserve time for one contract-selected retry. Never circulate the
 	// task among an unreviewed list of providers after the bound is spent.
 	firstCtx, stop := context.WithDeadline(ctx, cutoff.Add(-5*time.Second))
+	if firstCtx.Err() != nil {
+		// The single-step budget cannot even fund the reserved retry window;
+		// report honest recovery-time instead of burning a doomed upstream call.
+		stop()
+		return modelResponse{}, errRecoveryTime
+	}
 	first, err := u.chat(firstCtx, spec)
 	stop()
 	// A genuine model tried to finish before native evidence existed. Do not
@@ -121,7 +128,11 @@ func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cut
 	default:
 		return first, err
 	}
-	if spec.recoveryModel == "" || u.inCooldown() ||
+	// R6/C09-2: a 429/502 switches once to the independent backup model with the
+	// exponential backoff already recorded by noteRetryAfter. The cooldown gates
+	// NEW admissions (control_step.go), not this single contracted recovery.
+	// Without a distinct second model we honestly degrade instead of faking one.
+	if spec.recoveryModel == "" ||
 		(errors.Is(err, errUpstreamRateLimit) && spec.recoveryModel == spec.Model) {
 		return first, err
 	}
@@ -143,7 +154,7 @@ func (u *stepUpstream) chatPhoneStep(ctx context.Context, spec modelRequest, cut
 	}
 	// Only model / output budget may change for blank-length recovery. 429/timeout
 	// fallback uses the same rule: original scope and tools stay identical.
-	second, e := u.chat(retryCtx, retry)
+	second, e := u.chatAdmit(retryCtx, retry, true)
 	if e != nil {
 		if errors.Is(e, context.DeadlineExceeded) || errors.Is(retryCtx.Err(), context.DeadlineExceeded) {
 			e = errRecoveryTime

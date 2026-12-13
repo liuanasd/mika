@@ -406,8 +406,13 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 	writeJSON(w, http.StatusOK, projection)
 }
 
+// rowQuerier lets the lock projection run on either a pool or an open transaction.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // The partial unique index allows one active task per device.
-func deviceActiveTask(ctx context.Context, db *sql.DB, id controlIdentity) (string, string, int64, string, error) {
+func deviceActiveTask(ctx context.Context, db rowQuerier, id controlIdentity) (string, string, int64, string, error) {
 	if db == nil || id.id == "" {
 		return "", "", 0, "", sql.ErrNoRows
 	}
@@ -421,7 +426,7 @@ func deviceActiveTask(ctx context.Context, db *sql.DB, id controlIdentity) (stri
 
 // deviceLockEpoch reports the device's latest lock generation even while free, so a
 // cancel idempotency check can never confuse a new task with an older generation.
-func deviceLockEpoch(ctx context.Context, db *sql.DB, id controlIdentity) (int64, error) {
+func deviceLockEpoch(ctx context.Context, db rowQuerier, id controlIdentity) (int64, error) {
 	if db == nil || id.id == "" {
 		return 1, nil
 	}

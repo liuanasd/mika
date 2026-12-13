@@ -169,13 +169,16 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = tx.Commit(); err != nil {
 		return fail(err)
 	}
+	if err = migrateControlTasksDeviceCancel(ctx, db); err != nil {
+		return fail(err)
+	}
 	if err = ensureTenantSchema(ctx, db); err != nil {
 		return fail(err)
 	}
 	// Additive, nullable provenance: pre-upgrade terminal rows remain unknown.
 	// Only Relay writes these fields on the same update as the terminal transition.
 	if err = ensureColumn(ctx, db, "control_tasks", "terminal_source",
-		`TEXT CHECK(terminal_source IN ('authenticated_device_state','device_terminal_feedback','relay_queue_expiry','relay_claim_expiry','relay_hold_timeout'))`); err != nil {
+		`TEXT CHECK(terminal_source IN ('authenticated_device_state','device_terminal_feedback','relay_queue_expiry','relay_claim_expiry','relay_hold_timeout','device_cancel'))`); err != nil {
 		return fail(err)
 	}
 	if err = ensureColumn(ctx, db, "control_tasks", "terminal_at", "INTEGER CHECK(terminal_at > 0)"); err != nil {
@@ -191,6 +194,28 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	}
 	if _, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_control_tasks_device_active
  ON control_tasks(device_id, tenant_id, status)`); err != nil {
+		return fail(err)
+	}
+	// M02 (v4.4): cancel idempotency dedupe so a crashed retry can never double-issue
+	// a side effect. Keyed per tenant+device+key exactly as 04_DATABASE_MIGRATIONS.
+	if _, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS control_task_cancel_idempotency (
+    tenant_id        TEXT    NOT NULL,
+    device_id        TEXT    NOT NULL,
+    idempotency_key  TEXT    NOT NULL,
+    task_id          TEXT    NOT NULL,
+    result_status    TEXT    NOT NULL,
+    lock_epoch       INTEGER NOT NULL,
+    created_at       INTEGER NOT NULL,
+    response_json    TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (tenant_id, device_id, idempotency_key)
+) WITHOUT ROWID`); err != nil {
+		return fail(err)
+	}
+	if err = ensureColumn(ctx, db, "control_task_cancel_idempotency", "response_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fail(err)
+	}
+	if _, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS control_task_cancel_idem_time
+ ON control_task_cancel_idempotency(created_at)`); err != nil {
 		return fail(err)
 	}
 	if err = ensureGeneralFlywheelSchema(ctx, db); err != nil {
@@ -262,4 +287,98 @@ func (s *controlStore) unprotect(id string, version int, raw []byte) (workflowCo
 
 func workflowAAD(id string, version int) []byte {
 	return []byte(fmt.Sprintf("%s/%d", id, version))
+}
+
+// columnsOf lists a table's column names in declaration order (pragma table_info).
+func columnsOf(ctx context.Context, tx *sql.Tx, table string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) ORDER BY cid`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// migrateControlTasksDeviceCancel widens the terminal_source CHECK to admit the
+// protocol-locked 'device_cancel' provenance. SQLite cannot ALTER a CHECK, so an
+// pre-v4.4 table is rebuilt once (rename / create / copy intersection / drop) with
+// foreign keys off; tenant columns, triggers and indexes are (re)created by the
+// later idempotent migration steps. Fresh databases get the wide CHECK directly
+// from ensureColumn and never enter the rebuild path.
+func migrateControlTasksDeviceCancel(ctx context.Context, db *sql.DB) error {
+	var schema string
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(sql,'') FROM sqlite_master
+ WHERE type='table' AND name='control_tasks'`).Scan(&schema); err != nil {
+		return err
+	}
+	if schema == "" || strings.Contains(schema, "'device_cancel'") || !strings.Contains(schema, "terminal_source") {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	defer func() { _, _ = db.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`) }()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE control_tasks RENAME TO control_tasks_v43_pre_cancel`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE control_tasks (
+	id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES control_devices(id), request_id TEXT NOT NULL,
+	request_hash TEXT NOT NULL, workflow_id TEXT NOT NULL, workflow_version INTEGER NOT NULL,
+	input TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, claimed_at INTEGER, claim_id TEXT,
+	quota_day TEXT NOT NULL, step_count INTEGER NOT NULL DEFAULT 0,
+	terminal_source TEXT CHECK(terminal_source IN ('authenticated_device_state','device_terminal_feedback','relay_queue_expiry','relay_claim_expiry','relay_hold_timeout','device_cancel')),
+	terminal_at INTEGER CHECK(terminal_at > 0),
+	lock_epoch INTEGER NOT NULL DEFAULT 1,
+	side_effect_state TEXT NOT NULL DEFAULT 'NOT_ISSUED',
+	FOREIGN KEY (workflow_id, workflow_version) REFERENCES control_workflows(id, version),
+	UNIQUE (device_id, request_id)
+)`); err != nil {
+		return err
+	}
+	oldCols, err := columnsOf(ctx, tx, "control_tasks_v43_pre_cancel")
+	if err != nil {
+		return err
+	}
+	newCols, err := columnsOf(ctx, tx, "control_tasks")
+	if err != nil {
+		return err
+	}
+	inNew := map[string]bool{}
+	for _, c := range newCols {
+		inNew[c] = true
+	}
+	var common []string
+	for _, c := range oldCols {
+		if inNew[c] {
+			common = append(common, c)
+		}
+	}
+	joined := strings.Join(common, ",")
+	if _, err := tx.ExecContext(ctx, `INSERT INTO control_tasks (`+joined+`) SELECT `+joined+` FROM control_tasks_v43_pre_cancel`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE control_tasks_v43_pre_cancel`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS control_device_task_mutex ON control_tasks(device_id)
+ WHERE status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS control_quota_lookup ON control_tasks(device_id, quota_day)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
