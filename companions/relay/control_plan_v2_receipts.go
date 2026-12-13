@@ -154,9 +154,13 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		if event != nil && event.Code == "CAPTCHA" {
 			reason = "captcha"
 		}
+		// A hold is bounded by its review window. The session may only shorten
+		// it, so a device that went away cannot keep the lock until the session ends.
 		timeout := defaultHumanHoldTimeout
 		if run.Session != nil && run.Session.ExpiresAt > now.Unix() {
-			timeout = time.Duration(run.Session.ExpiresAt-now.Unix()) * time.Second
+			if remaining := time.Duration(run.Session.ExpiresAt-now.Unix()) * time.Second; remaining < timeout {
+				timeout = remaining
+			}
 		}
 		if err := storeHumanHoldTx(ctx, tx, t.TaskID, reason, "", now, timeout); err != nil {
 			return err

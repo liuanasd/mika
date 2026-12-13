@@ -126,6 +126,9 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
+	if g.control != nil {
+		go g.control.reapDeviceLocks(ctx)
+	}
 	log.Printf("Mika relay listening on %s", *listen)
 	if err = srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)

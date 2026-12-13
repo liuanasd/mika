@@ -76,6 +76,40 @@ func expireQueued(ctx context.Context, tx *sql.Tx, id string, now time.Time) err
 	return err
 }
 
+// A checkpoint proves progress, not presence. A claim whose device stopped
+// reporting steps ends with the reporting window instead of the session, so a
+// killed app cannot hold its device.
+const deviceSilenceWindow = 30 * time.Minute
+
+const expireSilentSQL = `UPDATE control_tasks SET status='FAILED',terminal_source='relay_claim_expiry',terminal_at=?
+		WHERE status='RUNNING' AND claimed_at<?
+		AND NOT EXISTS(SELECT 1 FROM control_steps s WHERE s.task_id=control_tasks.id AND s.started_at>?)`
+
+func expireSilent(ctx context.Context, db *sql.DB, now time.Time) error {
+	silent := now.Add(-deviceSilenceWindow).Unix()
+	_, err := db.ExecContext(ctx, expireSilentSQL, now.Unix(), silent, silent)
+	return err
+}
+
+// reapDeviceLocks closes expired holds and silent claims on a timer, so a lock
+// is never released only because a later request happened to arrive.
+func (c *controlPlane) reapDeviceLocks(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			now := c.now()
+			_, _ = circuitBreakExpiredHolds(rctx, c.store.db, now)
+			_ = expireSilent(rctx, c.store.db, now)
+			cancel()
+		}
+	}
+}
+
 type taskRequest struct {
 	dashboardEntry bool     // derived from an authenticated handset dispatch only; not decoded from JSON
 	WorkflowID     string   `json:"workflow_id"`

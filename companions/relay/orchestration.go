@@ -452,8 +452,8 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 	// Expiry also runs on the request path. Bound each transaction so a
 	// backlog cannot monopolise the control connection or delay STOP.
 	rows, err := tx.QueryContext(ctx, `SELECT task_id FROM control_human_holds
- WHERE resolved_at IS NULL AND circuit_broken=0 AND timeout_at<=?
- ORDER BY timeout_at,task_id LIMIT 16`, now.Unix())
+ WHERE resolved_at IS NULL AND circuit_broken=0 AND (timeout_at<=? OR suspended_at<=?)
+ ORDER BY timeout_at,task_id LIMIT 16`, now.Unix(), now.Add(-defaultHumanHoldTimeout).Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -473,8 +473,8 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 	expired := 0
 	for _, id := range ids {
 		if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_human_holds SET circuit_broken=1, resolved_at=?, resume_observe_pending=0
-			WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0 AND timeout_at<=?`,
-			now.Unix(), id, now.Unix())); err != nil {
+			WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0 AND (timeout_at<=? OR suspended_at<=?)`,
+			now.Unix(), id, now.Unix(), now.Add(-defaultHumanHoldTimeout).Unix())); err != nil {
 			return 0, err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status='FAILED',terminal_source='relay_hold_timeout',terminal_at=? WHERE id=? AND status=?`, now.Unix(), id, stateHuman)
