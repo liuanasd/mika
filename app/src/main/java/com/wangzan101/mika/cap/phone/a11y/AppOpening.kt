@@ -74,8 +74,6 @@ internal object LaunchVerification {
  */
 internal class AppOpening(private val screen: AndroidScreen) {
 
-    private val homes: Set<String> get() = LaunchVerification.homePackages(screen.a11y.packageManager)
-
     suspend fun openApp(packageName: String, cold: Boolean): ActionResult = open(packageName, null, cold)
 
     /**
@@ -269,6 +267,7 @@ internal class AppOpening(private val screen: AndroidScreen) {
     internal suspend fun awaitOpened(
         packageName: String, before: String?, hint: String?, sharing: Boolean = false, user: Int? = null, launchedAt: Long = 0L,
     ): ActionResult {
+        val homes = LaunchVerification.homePackages(screen.a11y.packageManager)
         val beforeTree = screen.treeHash()
         screen.targetPackage = packageName
         screen.chooserPackage = null
