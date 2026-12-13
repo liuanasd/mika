@@ -321,11 +321,22 @@ internal object V33VisualWindow {
                     masks.add(clipped)
                 }
                 if(layerProofs.any { it.decision==Decision.PENDING_TRIPLET }) {
-                    // Unknown titles must never participate in an individual grant.
-                    val strips=layerProofs.filter { it.decision!=Decision.CROP_STATUS }.map { it.candidate }
-                    val result=V33SystemOverlap.triplet(display.width(),display.height(),strips)
-                    audit?.triplet(result)
-                    if(result!=V33SystemOverlap.Triplet.CROP) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                    // No individual overlap can authorize itself. Resolve only
+                    // after checking every window against the ORIGINAL crop.
+                    if(layerProofs.size==1) {
+                        val only=layerProofs.single()
+                        val result=V33SystemOverlap.singleBottom(display.width(),display.height(),
+                            (app as android.content.Context).resources.displayMetrics.density,
+                            layerProofs.map { it.candidate },only.role,
+                            masks.any { Rect.intersects(it,only.bounds) } || Rect.intersects(island,only.bounds))
+                        audit?.bottom(result)
+                        if(result!=V33SystemOverlap.Bottom.CROP) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                    } else {
+                        val strips=layerProofs.filter { it.decision!=Decision.CROP_STATUS }.map { it.candidate }
+                        val result=V33SystemOverlap.triplet(display.width(),display.height(),strips)
+                        audit?.triplet(result)
+                        if(result!=V33SystemOverlap.Triplet.CROP) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                    }
                     for(i in layerProofs.indices) {
                         val prior=layerProofs[i]
                         if(prior.decision==Decision.PENDING_TRIPLET)

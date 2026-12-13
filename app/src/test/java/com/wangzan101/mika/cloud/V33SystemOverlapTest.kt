@@ -4,6 +4,7 @@ import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
 import com.wangzan101.mika.cloud.V33SystemOverlap.Trust
 import com.wangzan101.mika.cloud.V33SystemOverlap.Strip
 import com.wangzan101.mika.cloud.V33SystemOverlap.Triplet
+import com.wangzan101.mika.cloud.V33SystemOverlap.Bottom
 import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
 import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
 import com.wangzan101.mika.cloud.V33SystemOverlap.Owner
@@ -166,5 +167,35 @@ class V33SystemOverlapTest {
         assertEquals(Triplet.SEAM,triplet(strip(1,0,144,95,3128),right,bottom))
         assertEquals(Triplet.AREA,triplet(strip(1,0,144,120,2980),strip(2,1320,144,1440,2980),
             strip(3,0,2980,1440,3200)))
+    }
+
+    @Test fun onlyOneAuthenticatedUncoveredBottomStripCanUseTheNarrowExclusion() {
+        fun rule(vararg strips:Strip?,role:BarRole=BarRole.OTHER,mask:Boolean=false) =
+            V33SystemOverlap.singleBottom(1440,3200,3f,strips.toList(),role,mask)
+        assertEquals(Bottom.CROP,rule(bottom))
+        assertEquals(Bottom.SHAPE,rule(left))
+        assertEquals(Bottom.SHAPE,rule(right))
+        assertEquals(Bottom.EXTRA,rule(bottom,null))
+        assertEquals(Bottom.EXTRA,rule(left,bottom))
+        assertEquals(Bottom.EXTRA,rule(bottom,mask=true))
+        assertEquals(Bottom.SOURCE,rule(null))
+        assertEquals(Bottom.SOURCE,rule(strip(1,0,3100,1440,3172)))
+        assertEquals(Bottom.SOURCE,rule(strip(1,0,3128,1400,3200)))
+        assertEquals(Bottom.SOURCE,rule(strip(1,0,3128,1440,3200,root=false)))
+        assertEquals(Bottom.SOURCE,rule(strip(1,0,3128,1440,3200,owner=V33SystemOverlap.SYSTEM_UI)))
+        assertEquals(Bottom.SHAPE,rule(bottom,role=BarRole.NAVIGATION))
+    }
+
+    @Test fun singleBottomMustMeetAllThreeIndependentThicknessCaps() {
+        fun rule(w:Int,h:Int,d:Float,depth:Int):Bottom {
+            val bar=Strip.verified(1,V33SystemOverlap.GESTURE_UI,Trust.VERIFIED,BarRole.OTHER,
+                true,true,w,h,d,0,h-depth,w,h)
+            return V33SystemOverlap.singleBottom(w,h,d,listOf(bar),BarRole.OTHER,false)
+        }
+        assertEquals(Bottom.CROP,rule(1440,3200,4f,90))
+        assertEquals(Bottom.DEPTH,rule(1440,3200,4f,91))
+        assertEquals(Bottom.DEPTH,rule(1440,1920,4f,61))
+        assertEquals(Bottom.DEPTH,rule(1440,3200,2f,65))
+        assertEquals(Bottom.CROP,rule(1080,2400,3f,54))
     }
 }

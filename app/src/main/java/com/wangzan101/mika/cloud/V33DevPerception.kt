@@ -37,6 +37,7 @@ internal class V33DevPerception private constructor(private val app: Context) {
         record("capture_status=$key")
     }
 
+    fun bottom(result: V33SystemOverlap.Bottom) = record("bottom=$result")
     fun triplet(result: V33SystemOverlap.Triplet) = record("triplet=$result")
     fun detail(detail: CaptureDetail) = record("capture_detail=$detail")
     fun level(level: Level) = record("level=$level")

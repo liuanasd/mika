@@ -84,6 +84,7 @@ internal object V33SystemOverlap {
             }
 
     enum class Triplet { COUNT, SOURCE, DUPLICATE, SHAPE, SEAM, AREA, CROP }
+    enum class Bottom { EXTRA, SOURCE, SHAPE, DEPTH, CROP }
 
     // The public accessibility API does not expose the original WMS window
     // type. An unidentified title alone is NEVER sufficient to exclude a bar.
@@ -103,6 +104,20 @@ internal object V33SystemOverlap {
                 return Strip(id,shape.edge,left,top,right,bottom)
             }
         }
+    }
+
+    // Some ROMs expose only the bottom input bar in the accessibility window
+    // list. This is an exclusion, NOT permission to read or act on that bar.
+    // The caller must pass every overlapping SYSTEM layer, even verified ones.
+    fun singleBottom(width:Int, height:Int, density:Float, all:List<Strip?>, role:BarRole,
+                     overlapsMask:Boolean):Bottom {
+        if(all.size!=1 || overlapsMask) return Bottom.EXTRA
+        val bar=all.single() ?: return Bottom.SOURCE
+        if(role!=BarRole.OTHER || bar.edge!=Edge.BOTTOM || width<=0 || height<=0 ||
+           !density.isFinite() || density<=0f || bar.left!=0 || bar.right!=width ||
+           bar.bottom!=height || bar.top<=0) return Bottom.SHAPE
+        val limit=minOf(width/16,height/32,(32*density).toInt())
+        return if(height-bar.top in 1..limit) Bottom.CROP else Bottom.DEPTH
     }
 
     // Null represents ANY extra overlapping system window except the separately
