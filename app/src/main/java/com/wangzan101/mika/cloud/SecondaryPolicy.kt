@@ -15,6 +15,46 @@ internal object SecondaryPolicy {
         else -> 125L
     }
 
+    /** Serialized by the output's monitor. A content change invalidates a frame, but
+     * must not cancel the pending Binder installation of a freshly opened surface. */
+    class PreviewLease {
+        class Binding
+        class Frame
+        private var binding: Binding? = null
+        var frame: Frame? = null
+            private set
+
+        fun begin(): Binding = Binding().also { binding = it; frame = null }
+        fun owns(ticket: Binding) = binding === ticket
+        fun installed(ticket: Binding) {
+            if (owns(ticket)) frame = Frame()
+        }
+        fun invalidate() {
+            if (frame != null) frame = Frame()
+        }
+        fun detach() {
+            binding = null
+            frame = null
+        }
+    }
+
+    enum class Handoff { NOT_BOUND, UNCONFIRMED, CONFIRMED }
+
+    /** The helper can acknowledge a move before Android changes the foreground task.
+     * Never select a replacement task, even if it belongs to the same package. */
+    fun handoff(display: Int, task: Int?, topForTarget: (Int) -> Int?, move: (Int) -> Boolean): Handoff {
+        if (display <= 0 || task == null || task <= 0) return Handoff.NOT_BOUND
+        return try {
+            when {
+                topForTarget(display) != task -> Handoff.NOT_BOUND
+                !move(task) || topForTarget(0) != task -> Handoff.UNCONFIRMED
+                else -> Handoff.CONFIRMED
+            }
+        } catch (_: Exception) {
+            Handoff.UNCONFIRMED
+        }
+    }
+
     data class Proof(
         val display: Int, val task: Int, val window: Int, val epoch: Long,
         val focused: Boolean, val primaryFocused: Boolean, val exclusive: Boolean, val bound: Boolean,

@@ -11,6 +11,9 @@ data class CapsuleAppBounds(val left: Int, val top: Int, val right: Int, val bot
 /** Fullscreen means a main-display app covers the screen with the status bar hidden.
  * Edge-to-edge layouts with visible bars, split screen and unknown state do not qualify. */
 object CapsuleFullscreen {
+    internal fun hideIdle(alwaysOn: Boolean, fullscreen: Boolean, interacting: Boolean): Boolean =
+        !alwaysOn || fullscreen && !interacting
+
     fun matches(width: Int, height: Int, statusBarVisible: Boolean?, app: CapsuleAppBounds?,
         navigationInset: Int = 0, leftInset: Int = 0, topInset: Int = 0, rightInset: Int = 0): Boolean =
         statusBarVisible == false && width > 0 && height > 0 && app != null &&

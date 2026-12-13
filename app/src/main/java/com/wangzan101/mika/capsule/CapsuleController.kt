@@ -4,6 +4,7 @@ import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
 import android.view.Gravity
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -227,7 +228,8 @@ class CapsuleController(
         val plan = current?.takeUnless { it.taskId == dismissed }
         val service = allowedService
         // Never take away a safety takeover or stop control from a running task.
-        if (plan == null && (!IslandPreferences.alwaysOn(app) || fullscreen || plans.busy) ||
+        if (plan == null && (plans.busy || CapsuleFullscreen.hideIdle(
+                IslandPreferences.alwaysOn(app), fullscreen, tools?.active == true)) ||
             service == null || suppressed || plan != null && plan.scope != app.cloud.consentScope ||
             app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
             ScreenAccessibility.instance.value !== service || flags.quitRequested()) {
@@ -253,6 +255,11 @@ class CapsuleController(
         }, secure = true, onInsetsChanged = ::relayout,
             windowTitle = com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents.ISLAND_TITLE) {
             val state = current?.takeUnless { it.taskId == dismissed }
+            // Ending dictation or closing an editor need not change the underlying
+            // app window. Recheck auto-hide even when Android sends no new insets.
+            if (state == null && geometry.fullscreenCompact && !actions.active) {
+                LaunchedEffect(actions) { if (tools === actions) render() }
+            }
             MikaTheme(reduceMotion = animationsOff(app)) {
                 when {
                     actions.selecting -> IslandSelection(actions, ::collapse)

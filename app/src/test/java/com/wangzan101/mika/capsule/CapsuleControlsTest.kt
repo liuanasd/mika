@@ -52,6 +52,13 @@ class CapsuleControlsTest {
         assertEquals(1000 - 10, 1000 - CapsuleEdge.tuckedOffset(DockSide.Right, area, 8, extra) - extra)
     }
 
+    @Test fun immersiveAutoHideWaitsForAnOngoingIslandInteraction() {
+        assertFalse(CapsuleFullscreen.hideIdle(alwaysOn = true, fullscreen = true, interacting = true))
+        assertTrue(CapsuleFullscreen.hideIdle(alwaysOn = true, fullscreen = true, interacting = false))
+        assertFalse(CapsuleFullscreen.hideIdle(alwaysOn = true, fullscreen = false, interacting = false))
+        assertTrue(CapsuleFullscreen.hideIdle(alwaysOn = false, fullscreen = true, interacting = true))
+    }
+
     @Test fun fullscreenNeedsHiddenStatusBarAndAFullWidthForegroundApp() {
         val full = CapsuleAppBounds(0, 0, 1080, 2400)
         assertTrue(CapsuleFullscreen.matches(1080, 2400, false, full))

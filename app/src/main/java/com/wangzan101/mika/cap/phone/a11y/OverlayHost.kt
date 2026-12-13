@@ -300,10 +300,16 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         }.getOrDefault(false)
     }
 
+    @Suppress("DEPRECATION")
     private fun readImeTop(): Int? = runCatching {
-        service.windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
-            ?.let { w -> Rect().also(w::getBoundsInScreen) }
-            ?.takeIf { !it.isEmpty }?.top
+        val current = service.windows
+        try {
+            current.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                ?.let { w -> Rect().also(w::getBoundsInScreen) }
+                ?.takeIf { !it.isEmpty }?.top
+        } finally {
+            if (Build.VERSION.SDK_INT < 33) current.forEach { it.recycle() }
+        }
     }.getOrNull()
 
     /**

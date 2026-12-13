@@ -30,6 +30,54 @@ class SecondaryPolicyTest {
         assertTrue(SecondaryPolicy.presentationMs(true, true, true)!! >= 100L)
     }
 
+    @Test fun delayedSurfaceInstallCannotReopenAFoldedOrReplacedPreview() {
+        val preview = SecondaryPolicy.PreviewLease()
+        val old = preview.begin()
+        assertNull(preview.frame)
+        preview.detach()
+        preview.installed(old)
+        assertNull(preview.frame)
+        val replacement = preview.begin()
+        preview.installed(old)
+        assertNull(preview.frame)
+        preview.invalidate() // Content changes must not cancel the outstanding surface swap.
+        preview.installed(replacement)
+        val first = requireNotNull(preview.frame)
+        preview.invalidate()
+        assertNotSame(first, requireNotNull(preview.frame))
+        preview.begin()
+        assertNull(preview.frame)
+        preview.installed(replacement)
+        assertNull(preview.frame)
+    }
+
+    @Test fun handoffCannotMoveAReplacementTaskOrRetryAnUnknownResult() {
+        val requests = mutableListOf<Int>()
+        fun move(task: Int) = requests.add(task)
+        for (top in listOf(null, 43)) {
+            assertEquals(SecondaryPolicy.Handoff.NOT_BOUND, SecondaryPolicy.handoff(7, 42, { top }, ::move))
+        }
+        assertEquals(SecondaryPolicy.Handoff.NOT_BOUND, SecondaryPolicy.handoff(7, null, { 42 }, ::move))
+        assertEquals(SecondaryPolicy.Handoff.NOT_BOUND, SecondaryPolicy.handoff(0, 42, { 42 }, ::move))
+        assertTrue(requests.isEmpty())
+        assertEquals(SecondaryPolicy.Handoff.UNCONFIRMED,
+            SecondaryPolicy.handoff(7, 42, { if (it == 7) 42 else 43 }, ::move))
+        assertEquals(listOf(42), requests)
+        assertEquals(SecondaryPolicy.Handoff.UNCONFIRMED,
+            SecondaryPolicy.handoff(7, 42, { 42 }) { requests.add(it); throw SecurityException() })
+        assertEquals(listOf(42, 42), requests)
+    }
+
+    @Test fun handoffRequiresTheOriginalTaskOnThePrimaryDisplayAfterMoving() {
+        val events = mutableListOf<String>()
+        val result = SecondaryPolicy.handoff(7, 42, { events.add("read-$it"); 42 }) {
+            events.add("move-$it")
+        }
+        assertEquals(SecondaryPolicy.Handoff.CONFIRMED, result)
+        assertEquals(listOf("read-7", "move-42", "read-0"), events)
+        assertEquals(SecondaryPolicy.Handoff.UNCONFIRMED, SecondaryPolicy.handoff(7, 42, { 42 }) { false })
+    }
+
     private val proof = SecondaryPolicy.Proof(2, 7, 11, 19, true, true, true, true, true)
     private fun accepted(before: SecondaryPolicy.Proof? = proof, after: SecondaryPolicy.Proof? = before,
                          opened: Long = 9L, time: Long = 10L, now: Long = 11L) =

@@ -42,4 +42,22 @@ class IslandDockTest {
         assertEquals(6,dock.top)
         assertTrue(dock.heightDp * 3 + dock.top <= 395)
     }
+
+    @Test fun keyboardTakesPriorityOverDesignPaddingAndMinimumPanelHeight() {
+        val fullHeader = IslandDock.place(2400, 1080, 120, 48, 0, 48, 3f, null, 8, 270)
+        assertEquals(54, fullHeader.top)
+        assertEquals(72f, fullHeader.heightDp, 0f)
+        val tight = IslandDock.place(2400, 1080, 120, 48, 0, 48, 3f, null, 8, 222)
+        assertEquals(48, tight.top)
+        assertEquals(58f, tight.heightDp, 0f)
+        val covered = IslandDock.place(2400, 1080, 120, 48, 0, 48, 3f, null, 8, 0)
+        assertEquals(48, covered.top)
+        assertEquals(46f, covered.heightDp, 0f)
+    }
+
+    @Test fun shortLandscapePanelStillStaysInTheTopHalf() {
+        val dock = IslandDock.place(1280, 480, 60, 60, 0, 30, 3f, null, 8, null)
+        assertEquals(60, dock.top)
+        assertEquals(60f, dock.heightDp, 0f)
+    }
 }

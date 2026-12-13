@@ -101,6 +101,7 @@ internal class SecondarySession(
         var id = Display.INVALID_DISPLAY
         var handed = false
         var admitted = false
+        var observedTask: Int? = null
         try {
             id = helper.createIslandDisplay(sink.surface, sink.width, sink.height, sink.dpi)
             if (id <= Display.DEFAULT_DISPLAY || !authorized(helper) || !primaryFocus() ||
@@ -120,7 +121,8 @@ internal class SecondarySession(
                 val task = helper.topTaskId(id)
                 if (task > 0 && helper.packageOfTask(task) == target.pkg) {
                     val r = Route(helper, id, sink, target, task)
-                    if (!sameTask(r)) break
+                    if ((observedTask != null && task != observedTask) || !sameTask(r)) break
+                    observedTask = task
                     if (primaryFocus() && candidateWindow(r) != null) {
                         if (!owner.compareAndSet(null, this)) break
                         route.set(r)
@@ -154,7 +156,7 @@ internal class SecondarySession(
             if (!admitted) {
                 if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay",
                     if (handed) "fallback=RECHECK_MAIN" else "fallback=NO_SECONDARY_ISSUE")
-                if (id > 0) destroy(helper, id, sink, target, handed)
+                if (id > 0) destroy(helper, id, sink, target, handed, observedTask)
                 else sink.close()
             }
         }
@@ -175,9 +177,14 @@ internal class SecondarySession(
 
     fun verifyWindow(win: AccessibilityWindowInfo) {
         val r = route.get() ?: return
-        if (!sameTask(r) || !primaryFocus() || win.displayId != r.displayId || candidateWindow(r)?.id != win.id)
-            throw PlanHalt("SECONDARY_HANDOFF", "副屏已不可用，已暂停并返回主屏。", "HELD")
-        val root = win.root ?: throw PlanHalt("SECONDARY_HANDOFF", "无法确认副屏，已暂停。", "HELD")
+        if (!sameTask(r) || !primaryFocus() || win.displayId != r.displayId || candidateWindow(r)?.id != win.id) {
+            revoke()
+            throw PlanHalt("SECONDARY_HANDOFF", "副屏已不可用，已暂停，请在主屏核对。", "HELD")
+        }
+        val root = win.root ?: run {
+            revoke()
+            throw PlanHalt("SECONDARY_HANDOFF", "无法确认副屏，已暂停。", "HELD")
+        }
         if (SecondaryTree.inspect(root, win.id, r.target.pkg) == SecondaryTree.Verdict.PROTECTED) {
             revoke()
             throw PlanHalt("PROTECTED_SCREEN", "已停止副屏采集，请在主屏亲自处理。", "HELD")
@@ -273,14 +280,20 @@ internal class SecondarySession(
         }
     }
 
-    private fun destroy(helper: IMikaShell, id: Int, output: SecondaryOutput, target: PlanApp, move: Boolean) {
-        output.detach()
+    private fun destroy(helper: IMikaShell, id: Int, output: SecondaryOutput, target: PlanApp,
+                        move: Boolean, task: Int?) {
+        output.stop()
         try {
-            if (move) runCatching {
-                val task = helper.topTaskId(id)
-                if (task > 0 && helper.hasDisplay(id) && helper.displayOfTask(task) == id &&
-                    helper.packageOfTask(task) == target.pkg)
-                    helper.moveTask(task, Display.DEFAULT_DISPLAY)
+            if (move) {
+                val result = SecondaryPolicy.handoff(id, task, topForTarget = { display ->
+                    if (display != Display.DEFAULT_DISPLAY && !helper.hasDisplay(display)) null
+                    else helper.topTaskId(display).takeIf { top ->
+                        top == task && helper.displayOfTask(top) == display &&
+                            helper.packageOfTask(top) == target.pkg &&
+                            PlanApplications.bind(app, target.pkg, target.label) == target
+                    }
+                }, move = { helper.moveTask(it, Display.DEFAULT_DISPLAY) })
+                if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "transfer=$result")
             }
         } finally {
             runCatching { helper.releaseDisplay(id) }
@@ -295,8 +308,8 @@ internal class SecondarySession(
         disconnect = null
         runCatching { r.helper.asBinder().unlinkToDeath(death, 0) }
         if (owner.compareAndSet(this, null)) visible.value = false
-        destroy(r.helper, r.displayId, r.output, r.target, handoff)
-        if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "route_closed handoff=$handoff")
+        destroy(r.helper, r.displayId, r.output, r.target, handoff, r.task)
+        if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "route_closed handoff_requested=$handoff")
     }
 
     companion object {

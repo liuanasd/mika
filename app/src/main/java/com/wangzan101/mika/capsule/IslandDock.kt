@@ -22,13 +22,19 @@ internal object IslandDock {
             ?.let { 2 * maxOf(abs(center - it.left), abs(it.right - center)) / scale + 12f }
             ?.takeIf { it < 72f && available - it >= 200 }
         val offset = offsetDp.coerceIn(0, if (landscape) 8 else 32)
-        val y = if (gap != null) ((2 + offset) * scale).roundToInt()
+        val preferredTop = if (gap != null) ((2 + offset) * scale).roundToInt()
             else top + ((if (landscape) 2 else 3) + offset).times(scale).roundToInt()
         // Keep the panel scrollable above the playfield, not centered over it.
         val limit = if (landscape) height / 2 else height
-        val end = minOf(height - bottom, limit, keyboardTop ?: height)
+        val safeTop = if (gap != null) 0 else top
+        // Drop spacing before clipping content. A fullscreen IME can report top=0;
+        // keep the close/stop header reachable instead of a zero-height focused window.
+        val headerBottom = safeTop + (46f * scale).roundToInt()
+        val end = minOf(height - bottom, limit, keyboardTop?.coerceAtLeast(headerBottom) ?: height)
+        val y = minOf(preferredTop, end - (72f * scale).roundToInt()).coerceAtLeast(safeTop)
+        val room = ((end - y) / scale).coerceAtLeast(0f)
         return Placement(center - width / 2, y, available,
             gap?.takeIf { (camera?.bottom ?: 0) > y } ?: 0f,
-            ((end - y) / scale - 8f).coerceAtLeast(72f), landscape)
+            minOf(room, (room - 8f).coerceAtLeast(72f)), landscape)
     }
 }

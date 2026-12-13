@@ -11,7 +11,6 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * A non-secure, own-content-only VD will never mirror the default display or present
@@ -33,14 +32,14 @@ internal class SecondaryOutput(
     private val worker = HandlerThread("MikaIslandOutput").apply { start() }
     private val handler = Handler(worker.looper)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val revision = AtomicLong()
+    private val preview = SecondaryPolicy.PreviewLease()
     private var presented = false
     private var posted = 0L
     private var sinceMs = 0L
     @Volatile private var stopped = false
     @Volatile private var closed = false
-    @Volatile private var view: Surface? = null
-    @Volatile private var opened = 0L
+    private var view: Surface? = null
+    private var opened = 0L
     @Volatile private var lastInput = 0L
     private var nextAt = 0L
 
@@ -54,26 +53,34 @@ internal class SecondaryOutput(
         posted = 0
         sinceMs = SystemClock.elapsedRealtime()
         view = target
-        val ticket = revision.incrementAndGet()
+        val ticket = preview.begin()
         handler.post {
-            if (closed || stopped || ticket != revision.get() || view !== target) return@post
+            if (!synchronized(this) { preview.owns(ticket) }) return@post
             val candidate = runCatching { sink() }.getOrNull() ?: return@post
             if (!runCatching {
-                    !closed && !stopped && ticket == revision.get() && install(candidate.surface)
+                    synchronized(this) { preview.owns(ticket) } && install(candidate.surface)
                 }.getOrDefault(false)) {
                 candidate.close()
                 return@post
             }
+            // A Binder call can finish after the island has folded or reopened. Keep
+            // draining that sink, but never let its completion reopen the old preview.
             val old = reader
             reader = candidate
             old.close()
             nextAt = 0L
-            reader.setOnImageAvailableListener(::receive, handler)
+            synchronized(this) {
+                if (!stopped && !closed) {
+                    reader.setOnImageAvailableListener(::receive, handler)
+                    preview.installed(ticket)
+                }
+            }
         }
     }
 
     @Synchronized fun detach(target: Surface? = null) {
         if (target != null && view !== target) return
+        preview.detach()
         if (view != null && com.wangzan101.mika.DevPrivacyFence.enabled)
             android.util.Log.i("MikaSideDisplay", "preview_detached posts=$posted duration_ms=" +
                 (SystemClock.elapsedRealtime() - sinceMs))
@@ -82,7 +89,7 @@ internal class SecondaryOutput(
     }
 
     @Synchronized fun clear() {
-        revision.incrementAndGet()
+        preview.invalidate()
         opened = System.nanoTime()
         val s = view
         if (presented && s != null && s.isValid) runCatching {
@@ -93,6 +100,7 @@ internal class SecondaryOutput(
     }
 
     @Synchronized fun stop() {
+        if (stopped) return
         stopped = true
         detach()
         // Do not acquire further buffers while a protected task is handed back to the owner.
@@ -103,41 +111,44 @@ internal class SecondaryOutput(
 
     private fun receive(source: ImageReader) {
         try {
-            if (stopped || closed) return
-            source.acquireLatestImage()?.use { image ->
-                val s = view ?: return
-                if (closed || reader !== source || !s.isValid) return
+            val latest = synchronized(this) {
+                if (stopped || closed || reader !== source) return
+                source.acquireLatestImage()
+            }
+            latest?.use { image ->
+                val ticket = synchronized(this) { preview.frame } ?: return
                 val now = SystemClock.elapsedRealtime()
                 if (now < nextAt) return
                 nextAt = now + (SecondaryPolicy.presentationMs(true, now-lastInput <= 850, constrained()) ?: return)
-                val ticket = revision.get()
                 val before = verify()
-                if (before?.admissible() != true || image.timestamp < opened) { clear(); return }
-                image.hardwareBuffer?.use { buffer ->
-                    val frame = Bitmap.wrapHardwareBuffer(buffer, null) ?: return
-                    try {
-                        val after = verify()
+                val frame = synchronized(this) {
+                    // Verification can block on Binder. Recheck the lease before touching
+                    // the hardware buffer, even when the old tree was safe.
+                    if (preview.frame !== ticket || view?.isValid != true) return
+                    if (before?.admissible() != true || image.timestamp < opened) { clear(); return }
+                    image.hardwareBuffer?.use { Bitmap.wrapHardwareBuffer(it, null) } ?: return
+                }
+                try {
+                    val after = verify()
+                    synchronized(this) {
+                        val s = view ?: return
+                        if (preview.frame !== ticket || !s.isValid) return
                         if (!SecondaryPolicy.show(before, after, opened, image.timestamp, System.nanoTime())) {
                             clear()
                             return
                         }
-                        synchronized(this) {
-                            if (closed || s !== view || !s.isValid || ticket != revision.get()) return
-                            val canvas = s.lockHardwareCanvas()
-                            try {
-                                canvas.drawColor(Color.BLACK)
-                                val scale = minOf(canvas.width.toFloat()/frame.width, canvas.height.toFloat()/frame.height)
-                                val dx = (canvas.width-frame.width*scale).toInt()/2
-                                val dy = (canvas.height-frame.height*scale).toInt()/2
-                                if (ticket == revision.get()) {
-                                    canvas.drawBitmap(frame, null, Rect(dx, dy, canvas.width-dx, canvas.height-dy), paint)
-                                    presented = true
-                                }
-                            } finally { s.unlockCanvasAndPost(canvas) }
-                            if (presented) posted++
-                        }
-                    } finally { frame.recycle() }
-                }
+                        val canvas = s.lockHardwareCanvas()
+                        try {
+                            canvas.drawColor(Color.BLACK)
+                            val scale = minOf(canvas.width.toFloat()/frame.width, canvas.height.toFloat()/frame.height)
+                            val dx = (canvas.width-frame.width*scale).toInt()/2
+                            val dy = (canvas.height-frame.height*scale).toInt()/2
+                            canvas.drawBitmap(frame, null, Rect(dx, dy, canvas.width-dx, canvas.height-dy), paint)
+                            presented = true
+                        } finally { s.unlockCanvasAndPost(canvas) }
+                        posted++
+                    }
+                } finally { frame.recycle() }
             }
         } catch (_: Exception) { clear() }
     }
