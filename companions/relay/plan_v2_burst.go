@@ -256,11 +256,24 @@ func (c *controlPlane) issueBurst(ctx context.Context, tx *sql.Tx, in *planV2Inp
 			t.BurstRoute = nil
 		}
 	}
+	if in.Step == 2 && in.Burst.ExactText {
+		switch {
+		case out.Type != "tap":
+			t.BurstAdmission = "not_tap"
+		case !slices.Contains(in.Burst.NavigationText, out.Ref):
+			t.BurstAdmission = "not_offered"
+		default:
+			t.BurstAdmission = "not_eligible"
+		}
+	}
 	if in.Step == 2 && len(t.Steps) == 1 && t.Steps[0].ActionType == "open_app" && t.Steps[0].Result == "APPLIED" &&
 		t.Steps[0].AppPackage == in.Package && !t.Unchanged && t.PagePeriod == 0 && c.trainerConsent(ctx, tx, t, "distill") {
 		for _, h := range t.TrainerHits {
 			if h.Kind == "knowledge" && h.Package == in.Package && h.Signer == t.SigningDigest && h.AppVersion == in.Version && h.ROM == in.ROMFamily && h.AndroidAPI == in.AndroidAPI {
 				t.BurstSample = c.navEdge(in, out.planV2Action)
+				if t.BurstSample != nil && t.BurstSample.ExactText {
+					t.BurstAdmission = "sampled"
+				}
 			}
 		}
 	}
@@ -284,6 +297,9 @@ func (c *controlPlane) receiveBurst(in *planV2Input, run *planV2Run) {
 		return
 	}
 	if in.Receipt.Result != "APPLIED" || !run.Pending.Checked || in.RevisionNote != "" || in.ResumeHeld || in.GoalRevision != 1 || in.Burst == nil {
+		if t.BurstSample != nil && t.BurstSample.ExactText {
+			t.BurstAdmission = "receipt_not_eligible"
+		}
 		t.breakBurst()
 		return
 	}
@@ -298,10 +314,16 @@ func (c *controlPlane) receiveBurst(in *planV2Input, run *planV2Run) {
 		after = c.exactPage(in)
 	}
 	if t.BurstSample == nil || after == "" || after == t.BurstSample.BeforeMAC {
+		if t.BurstSample != nil && t.BurstSample.ExactText {
+			t.BurstAdmission = "after_not_distinct"
+		}
 		t.breakBurst()
 		return
 	}
 	t.BurstSample.AfterMAC = after
+	if t.BurstSample.ExactText {
+		t.BurstAdmission = "confirmed"
+	}
 	if b := t.BurstRoute; b != nil {
 		if *t.BurstSample != b.Edge {
 			t.breakBurst()

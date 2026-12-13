@@ -177,10 +177,11 @@ type planV2Trace struct {
 	CanLeaveHold                                                bool           `json:",omitempty"`
 	HadHold                                                     bool           `json:",omitempty"`
 
-	BurstSample   *burstEdge  `json:",omitempty"`
-	BurstRoute    *burstRoute `json:",omitempty"`
-	BurstExecuted bool        `json:",omitempty"`
-	BurstBroken   bool        `json:",omitempty"`
+	BurstAdmission string      `json:",omitempty"`
+	BurstSample    *burstEdge  `json:",omitempty"`
+	BurstRoute     *burstRoute `json:",omitempty"`
+	BurstExecuted  bool        `json:",omitempty"`
+	BurstBroken    bool        `json:",omitempty"`
 }
 type planV2TraceStep struct {
 	ReasonSource                                                                         string `json:",omitempty"`

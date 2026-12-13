@@ -474,6 +474,16 @@ internal class V2PlanEngine(
                     val action = PlanProposal(response, taskId, observed, index)
                     val revised = recovery.accept(response, index, steering)
                     if (revised || steering) burst.clear()
+                    if (index == 2 && action.type == "tap" && experienceActive() && app.packageName.endsWith(".dev")) {
+                        val selected = observed.items.firstOrNull { it.ref == action.targetRef }
+                        val reason = when {
+                            selected == null -> "NOT_PROJECTED"
+                            selected.navigationProbe != "OK" -> selected.navigationProbe
+                            V2Burst.exactRow(observed, selected, goal) -> "OFFERABLE"
+                            else -> "ROW_GUARD"
+                        }
+                        Log.i("MikaPlanV2", "task_id=$taskId step=2 exact_navigation=$reason")
+                    }
                     if (experienceActive()) burst.accept(response, action, index) else burst.clear()
                     if (revised) {
                         expanded = false

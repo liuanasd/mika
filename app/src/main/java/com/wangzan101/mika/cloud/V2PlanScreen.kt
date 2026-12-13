@@ -45,6 +45,7 @@ internal data class PlanControl(
     val surface: String = "",
     // Local only: current native owner of a unique visible list label. Never serialized.
     val navigationOwner: String = "",
+    val navigationProbe: String = "",
 ) {
     // checked is projected only from a real checkable node, its labelled row or a
     // single verified selection container. No package or resource-name test.
@@ -392,25 +393,28 @@ internal class V2PlanScreen(
             .takeWhile { !it.node.isScrollable && !it.node.isEditable }
             .any { it in titleAreas && it.nestedAction }
         val windowBounds = Rect().also(win::getBoundsInScreen)
-        fun exactOwner(row: Row, owner: Row?, text: String): String {
-            if (!complete || owner == null || owner === row || owner.nestedAction || owner.dangerous ||
-                owner.switch != null || owner.radioCount != 0 || owner.node.isCheckable ||
-                owner.descendants != owner.labels.size || row.node.isClickable || row.node.isHeading ||
-                row.node.text?.toString()?.trim() != text || visibleLabels[V2Burst.normalized(text)] != 1) return ""
+        fun exactOwner(row: Row, owner: Row?, text: String, reject: (String) -> String): String {
+            if (!complete) return reject("TREE_LIMIT")
+            if (owner == null || owner === row || row.node.isClickable) return reject("NO_PARENT")
+            if (owner.nestedAction || owner.dangerous) return reject("UNSAFE_PARENT")
+            if (owner.switch != null || owner.radioCount != 0 || owner.node.isCheckable) return reject("TOGGLE")
+            if (owner.descendants != owner.labels.size) return reject("LABEL_LIMIT")
+            if (row.node.isHeading || row.node.text?.toString()?.trim() != text) return reject("NOT_EXACT_LABEL")
+            if (visibleLabels[V2Burst.normalized(text)] != 1) return reject("DUPLICATE")
             val parents = generateSequence(row.parent) { it.parent }.takeWhile { !it.node.isScrollable }
-            if (parents.filter { it.node.isClickable }.singleOrNull() !== owner) return ""
+            if (parents.filter { it.node.isClickable }.singleOrNull() !== owner) return reject("MULTI_OWNER")
             if (owner.node.collectionItemInfo == null && generateSequence(owner.parent) { it.parent }
-                    .none { it.node.isScrollable || it.node.collectionInfo != null }) return ""
+                    .none { it.node.isScrollable || it.node.collectionInfo != null }) return reject("NOT_LIST")
             val titleBox = Rect().also(row.node::getBoundsInScreen)
             val rowBox = Rect().also(owner.node::getBoundsInScreen)
             val x = titleBox.centerX()
             val y = titleBox.centerY()
             if (!windowBounds.contains(x, y) || !rowBox.contains(x, y) ||
-                x !in 0 until display.widthPixels || y !in 0 until display.heightPixels) return ""
+                x !in 0 until display.widthPixels || y !in 0 until display.heightPixels) return reject("OFFSCREEN")
             val labels = owner.labels + listOf(owner.node.text, owner.node.contentDescription,
                 row.node.contentDescription, owner.node.viewIdResourceName?.substringAfterLast('/'))
                 .map { it?.take(161)?.toString().orEmpty() }
-            return if (labels.all(PlanPrivacy::safeNavigationPart)) owner.path else ""
+            return if (labels.all(PlanPrivacy::safeNavigationPart)) owner.path else reject("UNSAFE_LABEL")
         }
         val ordered = entries.filter { it in names }.sortedByDescending {
             when {
@@ -462,6 +466,13 @@ internal class V2PlanScreen(
             val actionLabel = listOf(node.viewIdResourceName.orEmpty().substringAfterLast('/'),
                 node.contentDescription?.take(160), n.contentDescription?.take(160),
                 click?.labels?.joinToString(" ")).filterNotNull().joinToString(" ")
+            var navigationProbe = "NOT_ELIGIBLE"
+            val navigationOwner = if (clickable && checked == null && resource.isNotBlank() &&
+                !toolbar(row) && name.isNotBlank()) {
+                exactOwner(row, click, name) { code -> navigationProbe = code; "" }.also {
+                    if (it.isNotEmpty()) navigationProbe = "OK"
+                }
+            } else ""
             val control = PlanControl(ref, resource, name, cls, clickable, editable, scrollable,
                 hint, checked,
                 searchField.containsMatchIn("$resource $name $hint"), row.path,
@@ -471,8 +482,7 @@ internal class V2PlanScreen(
                     clickable && toolbar(row) -> "toolbar_action"
                     clickable && click != null && click !== row -> "row_action"
                     else -> ""
-                }, navigationOwner = if (clickable && checked == null && resource.isNotBlank() &&
-                    !toolbar(row) && name.isNotBlank()) exactOwner(row, click, name) else "")
+                }, navigationOwner = navigationOwner, navigationProbe = navigationProbe)
             val cost = control.projected().toString().toByteArray().size + 1
             if (budget + cost > 33_000) continue
             budget += cost
