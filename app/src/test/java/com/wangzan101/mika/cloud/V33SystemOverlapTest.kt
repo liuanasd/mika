@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cloud
 
+import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
+import com.wangzan101.mika.cloud.V33SystemOverlap.Trust
 import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
 import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
 import com.wangzan101.mika.cloud.V33SystemOverlap.Owner
@@ -70,6 +72,52 @@ class V33SystemOverlapTest {
         assertEquals(Decision.CROP_STATUS,decide())
         assertEquals(Decision.REFUSE,decide(exact=false))
         assertEquals(Decision.REFUSE,decide(active=false))
+        assertEquals(Decision.REFUSE,decide(passive=false))
+        assertEquals(Decision.REFUSE,decide(touch=Touch.DISJOINT))
+    }
+
+    @Test fun ownersAndExactRolesAreNotInterchangeable() {
+        val vendor=V33SystemOverlap.GESTURE_UI
+        val platform=V33SystemOverlap.SYSTEM_UI
+        assertEquals(BarRole.GESTURE_LEFT,V33SystemOverlap.role(vendor,"SideSlideGestureBar-Left"))
+        assertEquals(BarRole.GESTURE_RIGHT,V33SystemOverlap.role(vendor,"SideSlideGestureBar-Right"))
+        assertEquals(BarRole.GESTURE_BOTTOM,V33SystemOverlap.role(vendor,"SideSlideGestureBar-Bottom"))
+        assertEquals(BarRole.NAVIGATION,V33SystemOverlap.role(platform,"NavigationBar0"))
+        for(owner in listOf(platform,"com.example.overlay",vendor+".proxy"))
+            assertEquals(BarRole.OTHER,V33SystemOverlap.role(owner,"SideSlideGestureBar-Bottom"))
+        for(title in listOf(null,"StatusBar","NavigationBar","SideSlideGestureBar-Left ","SideSlideGestureBar"))
+            assertEquals(BarRole.OTHER,V33SystemOverlap.role(vendor,title))
+    }
+
+    @Test fun narrowStripsAcceptOnlyTheirEdgeAndBoundedEndGaps() {
+        fun accepts(role:BarRole,l:Int,t:Int,r:Int,b:Int) = V33SystemOverlap.trustedGesture(
+            Trust.VERIFIED,role,V33SystemOverlap.shape(1440,3200,l,t,r,b,3f),true)
+        assertEquals(true,accepts(BarRole.GESTURE_BOTTOM,0,3128,1440,3200))
+        assertEquals(true,accepts(BarRole.GESTURE_LEFT,0,144,96,3128))
+        assertEquals(true,accepts(BarRole.GESTURE_RIGHT,1344,144,1440,3128))
+        assertEquals(true,accepts(BarRole.NAVIGATION,0,0,96,3200))
+        assertEquals(false,accepts(BarRole.GESTURE_BOTTOM,0,3128,1439,3200))
+        assertEquals(false,accepts(BarRole.GESTURE_BOTTOM,0,2800,1440,3200))
+        assertEquals(false,accepts(BarRole.GESTURE_BOTTOM,0,0,1440,72))
+        assertEquals(false,accepts(BarRole.GESTURE_RIGHT,0,144,96,3128))
+        assertEquals(false,accepts(BarRole.GESTURE_LEFT,1,144,96,3128))
+        assertEquals(false,accepts(BarRole.GESTURE_LEFT,0,144,215,3128))
+        assertEquals(false,accepts(BarRole.GESTURE_LEFT,0,550,96,3128))
+        assertEquals(false,accepts(BarRole.GESTURE_LEFT,0,144,96,2760))
+        assertEquals(false,accepts(BarRole.GESTURE_LEFT,0,144,96,3201))
+    }
+
+    @Test fun gesturesRequireIndependentRootAndAuthorityAndStillRespectFocus() {
+        val shape=V33SystemOverlap.shape(1080,2400,0,96,72,2340,2.5f)
+        fun trusted(t:Trust, root:Boolean) = V33SystemOverlap.trustedGesture(t,BarRole.GESTURE_LEFT,shape,root)
+        for(t in Trust.entries) if(t!=Trust.VERIFIED) assertEquals(false,trusted(t,true))
+        assertEquals(false,trusted(Trust.VERIFIED,false))
+        fun decide(exact:Boolean=true,exclusive:Boolean=true,passive:Boolean=true,touch:Touch=Touch.INTERSECTS) =
+            V33SystemOverlap.decide(exact,exclusive,passive,Layer.ABOVE,touch,true,Owner.OTHER,
+                trustedGesture=trusted(Trust.VERIFIED,true))
+        assertEquals(Decision.CROP_GESTURE,decide())
+        assertEquals(Decision.REFUSE,decide(exact=false))
+        assertEquals(Decision.REFUSE,decide(exclusive=false))
         assertEquals(Decision.REFUSE,decide(passive=false))
         assertEquals(Decision.REFUSE,decide(touch=Touch.DISJOINT))
     }

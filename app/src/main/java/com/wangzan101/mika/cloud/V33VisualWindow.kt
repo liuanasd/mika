@@ -17,6 +17,7 @@ import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cloud.V33DevPerception.Root
 import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
+import com.wangzan101.mika.cloud.V33SystemOverlap.Edge
 import com.wangzan101.mika.cloud.V33SystemOverlap.Trust
 import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
 import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
@@ -47,7 +48,7 @@ internal object V33VisualWindow {
     class Refusal(val code:String, val detail:CaptureDetail?=null) : Exception(code)
     class PublicControl(val label:String,val rect:Rect)
     data class LayerProof(val id:Int, val appLayer:Int, val layer:Int, val bounds:Rect, val decision:Decision,
-                          val barBottom:Int?)
+                          val barBottom:Int?, val edge:Edge, val role:BarRole)
     class Bound(
         val service:ScreenAccessibility, val pkg:String, val version:Long, val id:Int,
         val display:Rect, val win:Rect, val area:Rect, val masks:List<Rect>,
@@ -88,13 +89,14 @@ internal object V33VisualWindow {
     }
     // The canonical SystemUI name is an additional restriction, not an identity
     // proof. Fail closed on absent package visibility, signing or role authority.
-    private fun statusAuthority(pm:PackageManager, owner:String):Trust {
-        if(owner!="com.android.systemui") return Trust.OTHER
+    private fun barAuthority(pm:PackageManager, owner:String):Trust {
+        if(owner!=V33SystemOverlap.SYSTEM_UI && owner!=V33SystemOverlap.GESTURE_UI) return Trust.OTHER
         return try {
             val info=pm.getApplicationInfo(owner,0)
             when {
                 !info.enabled || (info.flags and (ApplicationInfo.FLAG_SYSTEM or
                     ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))==0 -> Trust.NON_SYSTEM
+                owner==V33SystemOverlap.GESTURE_UI && info.uid!=android.os.Process.SYSTEM_UID -> Trust.NON_SYSTEM
                 pm.checkSignatures("android",owner)!=PackageManager.SIGNATURE_MATCH -> Trust.SIGNATURE
                 pm.checkPermission("android.permission.STATUS_BAR_SERVICE",owner)!=PackageManager.PERMISSION_GRANTED ->
                     Trust.NO_PERMISSION
@@ -135,6 +137,7 @@ internal object V33VisualWindow {
         var trust=Trust.UNCHECKED
         var role=BarRole.UNKNOWN
         var trustedStatus=false
+        var trustedGesture=false
         var rootProof=false
         var rootFlag=Root.UNCHECKED
         var heightProof=false
@@ -153,23 +156,27 @@ internal object V33VisualWindow {
                         Owner.UNKNOWN
                     }
                     node.packageName.toString()!=app.packageName -> {
-                        trust=statusAuthority(app.packageManager,node.packageName.toString())
+                        val pkg=node.packageName.toString()
+                        trust=barAuthority(app.packageManager,pkg)
                         if(trust==Trust.VERIFIED) {
-                            role=when {
-                                android.text.TextUtils.equals(other.title,"StatusBar") -> BarRole.STATUS
-                                other.title.isNullOrEmpty() -> BarRole.UNNAMED
-                                else -> BarRole.OTHER
-                            }
+                            role=V33SystemOverlap.role(pkg,other.title)
                             val rootBounds=Rect().also(node::getBoundsInScreen)
-                            val declared=insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
-                            val height=if(declared>0) declared else runCatching {
-                                val id=(app as android.content.Context).resources.getIdentifier("status_bar_height","dimen","android")
-                                if(id>0) (app as android.content.Context).resources.getDimensionPixelSize(id) else 0
-                            }.getOrDefault(0)
-                            val mandatory=insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures()).top
-                            val band=V33SystemOverlap.statusBand(height,mandatory)
-                            heightProof=height>0 && bounds.height() in height..band
-                            val strip=Rect(bounds).apply { bottom=maxOf(bottom,display.top+band) }
+                            val strip=Rect(bounds)
+                            if(role==BarRole.STATUS || role==BarRole.UNNAMED) {
+                                val declared=insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+                                val height=if(declared>0) declared else runCatching {
+                                    val res=(app as android.content.Context).resources
+                                    val id=res.getIdentifier("status_bar_height","dimen","android")
+                                    if(id>0) res.getDimensionPixelSize(id) else 0
+                                }.getOrDefault(0)
+                                val mandatory=insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures()).top
+                                val band=V33SystemOverlap.statusBand(height,mandatory)
+                                heightProof=height>0 && bounds.height() in height..band
+                                strip.bottom=maxOf(strip.bottom,display.top+band)
+                            } else if(app.packageManager.checkPermission("android.permission.INTERNAL_SYSTEM_WINDOW",pkg)
+                                    !=PackageManager.PERMISSION_GRANTED) {
+                                trust=Trust.NO_PERMISSION
+                            }
                             val stripShape=V33SystemOverlap.shape(display.width(),display.height(),
                                 strip.left-display.left,strip.top-display.top,strip.right-display.left,
                                 strip.bottom-display.top,(app as android.content.Context).resources.displayMetrics.density)
@@ -185,6 +192,7 @@ internal object V33VisualWindow {
                             rootProof=rootFlag==Root.OK
                             trustedStatus=V33SystemOverlap.trustedStatus(trust,role,stripShape,rootProof,heightProof)
                             if(trustedStatus) barBottom=strip.bottom
+                            trustedGesture=V33SystemOverlap.trustedGesture(trust,role,shape,rootProof)
                         }
                         Owner.OTHER
                     }
@@ -196,7 +204,7 @@ internal object V33VisualWindow {
             } finally { node.recycle() }
         }
         val decision=V33SystemOverlap.decide(Build.VERSION.SDK_INT>=34 && !voice,
-            exclusive,passive,layer,touch,covered,owner,trustedStatus)
+            exclusive,passive,layer,touch,covered,owner,trustedStatus,trustedGesture)
         audit?.overlap(shape,layer,owner,touch,exclusive,passive,covered,trust,role,rootFlag,heightProof,decision)
         if(com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev"))
             android.util.Log.i("MikaPerception","overlap=SYSTEM layer=$layer owner=$owner touch=$touch " +
@@ -204,7 +212,7 @@ internal object V33VisualWindow {
                 "edge=" + shape.edge + " span=" + shape.span + " depth=" + shape.depth +
                 " authority=$trust role=$role rootProof=$rootProof heightProof=$heightProof")
         if(decision==Decision.REFUSE) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-        return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision,barBottom)
+        return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision,barBottom,shape.edge,role)
     }
 
     private val unsafeSurface = Regex("""(?i)(?:chat_body|message_(?:preview|text|body)|conversation_body|sender_name|account_name|email_address|mail_body|private[_-]?key|auth[_-]?code|pay[_-]?code|contact_name|address_book)""")
@@ -274,7 +282,10 @@ internal object V33VisualWindow {
                 val masks=ArrayList<Rect>()
                 val layerProofs=ArrayList<LayerProof>()
                 val island=OverlayExclusion.currentRect()
-                var statusBottom:Int?=null
+                // Validate against the original region before applying any crop. A
+                // trusted edge must not hide a second, unauthorized overlay.
+                val interiorBars=Rect(display)
+                val edges=mutableSetOf<Edge>()
                 for (other in windows) {
                     if(other.id==w.id) continue
                     val bounds=Rect().also(other::getBoundsInScreen)
@@ -289,9 +300,15 @@ internal object V33VisualWindow {
                         val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice,display,
                             metrics.windowInsets,audit)
                         layerProofs.add(proof)
-                        if(proof.decision==Decision.CROP_STATUS) {
-                            if(statusBottom!=null) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                            statusBottom=proof.barBottom ?: uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                        if(proof.decision==Decision.CROP_STATUS || proof.decision==Decision.CROP_GESTURE) {
+                            if(!edges.add(proof.edge)) uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                            when(proof.edge) {
+                                Edge.TOP -> interiorBars.top=proof.barBottom ?: uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                                Edge.BOTTOM -> interiorBars.bottom=bounds.top
+                                Edge.LEFT -> interiorBars.left=bounds.right
+                                Edge.RIGHT -> interiorBars.right=bounds.left
+                                else -> uncertain(CaptureDetail.SYSTEM_OVERLAP)
+                            }
                         }
                         if(proof.decision==Decision.MASK_BANNER) masks.add(clipped)
                         continue
@@ -309,9 +326,11 @@ internal object V33VisualWindow {
                 // Exclude the whole bar before hardware-buffer cropping or local OCR.
                 // Recheck the ORIGINAL request on every generation; reusing the reduced
                 // area would skip this window on the second inspection.
-                statusBottom?.let { bottom ->
-                    area.top=maxOf(area.top,bottom)
-                    if(V33VisualPolicy.size(area.width(),area.height())==null) uncertain(CaptureDetail.INVALID_AREA)
+                if(edges.isNotEmpty()) {
+                    if(!area.intersect(interiorBars) || V33VisualPolicy.size(area.width(),area.height())==null)
+                        uncertain(CaptureDetail.INVALID_AREA)
+                    if(layerProofs.any { (it.decision==Decision.CROP_STATUS || it.decision==Decision.CROP_GESTURE) &&
+                            Rect.intersects(it.bounds,area) }) uncertain(CaptureDetail.SYSTEM_OVERLAP)
                     masks.removeAll { !it.intersect(area) }
                 }
                 if(island.intersect(area) && island !in masks) masks.add(island)
