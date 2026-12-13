@@ -25,6 +25,18 @@ func (c *controlPlane) planV2Advice(ctx context.Context, t planV2Trace) string {
 	return hint
 }
 
+// A temporary outage neither earns nor erases measured output pressure.
+// Reprice only an earned retry against the new route's own opt-in and
+// remaining context. Effort is resolved independently by the gateway.
+func (s modelRequest) planV2TemporaryAlternate() modelRequest {
+	next, switched := s.planV2Alternate()
+	if switched && s.emptyRetry && s.outputTier > 0 {
+		p := next.routes.backup
+		next.MaxTokens = min(p.outputFor(next.outputTier), p.window-planV2InputTokens(next.Messages))
+	}
+	return next
+}
+
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
 	var empty planV2Action
 	run.Hint = c.trainerRecall(ctx, in, run)
@@ -204,11 +216,10 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				replyCorrection = true
 				continue
 			}
-			spec.outputTier = 0 // an outage alone is never output-budget evidence
 			// Never switch on denial, exhausted quota, context overflow,
 			// local validation or refusal. No fallback if the observation
 			// won't fit; retry the same route within the same hard bound.
-			spec, _ = spec.planV2Alternate()
+			spec = spec.planV2TemporaryAlternate()
 			continue
 		}
 		if err != nil {
