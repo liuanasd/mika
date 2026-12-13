@@ -1,0 +1,96 @@
+name: Mika Unit Tests
+
+# Real Gradle unit-test execution channel (the local 4GB box OOMs on app Kotlin
+# codegen). Runs the requested test filter on a 16GB runner and verifies the JUnit
+# XML reports actually executed >= min_tests with zero failures/errors, so a
+# zero-match "green" can never pass. Test-infra companion to TEST_RUNNER_GUARDS.sh.
+on:
+  workflow_dispatch:
+    inputs:
+      test_filter:
+        description: "Gradle --tests filter"
+        required: false
+        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest"
+      min_tests:
+        description: "Minimum executed tests required"
+        required: false
+        default: "2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mika-unit-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit_tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Cache Android SDK/NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk
+          key: android-sdk-${{ runner.os }}-sdk36-bt35-ndk28c-v1
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+      - name: Cache NDK .cxx and Gradle build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/.cxx
+            core/.cxx
+            ~/.gradle/caches/build-cache-1
+          key: cxx-${{ runner.os }}-ndk28c-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake', 'app/src/main/cpp/**', 'core/src/main/cpp/**') }}
+          restore-keys: |
+            cxx-${{ runner.os }}-ndk28c-
+      - name: Run unit tests
+        env:
+          FILTER: ${{ github.event.inputs.test_filter }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest --tests "${FILTER}" --build-cache --parallel --stacktrace --console=plain \
+            -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
+      - name: Verify executed test count from JUnit XML
+        env:
+          MIN_TESTS: ${{ github.event.inputs.min_tests }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, os, sys, xml.etree.ElementTree as ET
+          files = glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")
+          if not files:
+              print("ERROR: no JUnit XML reports produced"); sys.exit(2)
+          ran = failed = errored = skipped = 0
+          for f in files:
+              r = ET.parse(f).getroot()
+              ran += int(r.get("tests", 0)); failed += int(r.get("failures", 0))
+              errored += int(r.get("errors", 0)); skipped += int(r.get("skipped", 0))
+              print(f"{r.get('name')}: tests={r.get('tests')} failures={r.get('failures')} errors={r.get('errors')}")
+          minimum = int(os.environ["MIN_TESTS"])
+          if ran < minimum:
+              print(f"ERROR: expected >= {minimum} executed tests, actually ran {ran}"); sys.exit(3)
+          if failed or errored:
+              print(f"ERROR: {failed} failures / {errored} errors"); sys.exit(1)
+          print(f"GUARD_OK: Gradle executed and passed {ran} tests (min={minimum}, skipped={skipped}).")
+          PY
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-reports
+          path: app/build/test-results/testDebugUnitTest/
+          retention-days: 7

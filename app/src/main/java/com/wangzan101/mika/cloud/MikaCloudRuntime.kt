@@ -91,7 +91,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private val experience = DeviceExperience(app.getSharedPreferences("device-experience-v1", Context.MODE_PRIVATE))
     val experienceSetting = experience.state
     fun setExperience(scope: String, enabled: Boolean) = experience.choose(scope, enabled)
-    internal val devicePlanner = app.packageName == "com.wangzan101.mika.dev"
+    internal val devicePlanner: Boolean = true
     private val review = MutableStateFlow<KnowledgeTaskReview?>(null)
     val knowledgeReview = review.asStateFlow()
     private val checkingHistory = AtomicBoolean()
@@ -1271,3 +1271,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         const val CONTROL_WINDOW_MS = 12_000L
     }
 }
+
+/** C02-1: both the release and the .dev variant run the same universal agent core. */
+internal fun isUnifiedAgentCoreEnabled(packageName: String): Boolean =
+    packageName == "com.wangzan101.mika" || packageName == "com.wangzan101.mika.dev"
