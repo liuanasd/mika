@@ -34,3 +34,37 @@ internal object RefreshPolicy {
 
     fun phase(ms: Long) = (ms % CYCLE_MS) / CYCLE_MS.toFloat()
 }
+
+/** v4.4 C06-2: unified adaptive frame pacing for every Mika-owned window (main
+ * canvas, drawer, settings, capsule, main/secondary rims, secondary preview).
+ * IDLE returns 0 => unregister Choreographer callbacks for zero idle redraw.
+ * This only requests rates for Mika's own windows; it never claims to control the
+ * whole system or a third-party app's refresh rate. */
+internal enum class PacingWorkload { IDLE, AMBIENT, STREAMING, INTERACTING }
+
+internal data class PacingSignals(
+    val workload: PacingWorkload,
+    val powerSave: Boolean = false,
+    val thermalSevereOrAbove: Boolean = false,
+    val reduceMotion: Boolean = false,
+)
+
+internal object FramePacingPolicy {
+    /** 返回 0 表示静止态完全停止主动帧回调，仅按事件重绘。 */
+    fun targetFps(signals: PacingSignals, panelHz: Float): Int {
+        val cap = panelHz.toInt().coerceIn(60, 120)
+        if (signals.workload == PacingWorkload.IDLE) return 0
+        val raw = when (signals.workload) {
+            PacingWorkload.AMBIENT -> 24
+            PacingWorkload.STREAMING -> 60
+            PacingWorkload.INTERACTING -> cap
+            PacingWorkload.IDLE -> 0
+        }
+        val throttled = when {
+            signals.thermalSevereOrAbove -> raw.coerceAtMost(30)
+            signals.powerSave || signals.reduceMotion -> raw.coerceAtMost(60)
+            else -> raw
+        }
+        return throttled
+    }
+}

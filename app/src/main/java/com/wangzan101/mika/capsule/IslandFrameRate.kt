@@ -16,6 +16,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalView
 import com.wangzan101.mika.ui.components.RefreshPolicy
+import com.wangzan101.mika.ui.components.FramePacingPolicy
+import com.wangzan101.mika.ui.components.PacingSignals
+import com.wangzan101.mika.ui.components.PacingWorkload
 import com.wangzan101.mika.ui.theme.MikaTheme
 
 /** The island has its own window; the Activity vote cannot pace this ComposeView.
@@ -64,8 +67,16 @@ private class IslandVote(private val view: View, private var open: Boolean) :
         }
         base = RefreshPolicy.requested(workload, panelHz, limited)
             .takeIf { it > 0f } ?: View.REQUESTED_FRAME_RATE_CATEGORY_LOW
-        if (limited) cancel()
-        if (transition && !limited) interact() else applyVote()
+        // v4.4 C06-2: delegate to the unified policy; IDLE (fps 0) stops active redraw.
+        val pacingWorkload = when {
+            voice -> PacingWorkload.STREAMING
+            ambient -> PacingWorkload.AMBIENT
+            open -> PacingWorkload.INTERACTING
+            else -> PacingWorkload.IDLE
+        }
+        val fps = FramePacingPolicy.targetFps(PacingSignals(pacingWorkload, reduceMotion = limited), panelHz)
+        if (limited || fps == 0) cancel()
+        if (transition && !limited && fps > 0) interact() else applyVote()
     }
 
     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {

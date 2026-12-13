@@ -1173,7 +1173,7 @@ internal class V2PlanScreen(
         val plannedControl = native.items.singleOrNull { it.ref == proposal.targetRef } ?: return null
         val signer = targets.singleOrNull { it.pkg == native.pkg }?.signer ?: return null
         val liveSigner = targets.singleOrNull { it.pkg == live.pkg }?.signer ?: return null
-        val revision = app.appAccess.current().revision
+        val revision = app.appAccess.current().revision.toInt()
         val taskId = native.id
         fun identityOf(frame: PlanFrame, control: PlanControl): StableTargetIdentity {
             val idx = frame.items.indexOf(control)
