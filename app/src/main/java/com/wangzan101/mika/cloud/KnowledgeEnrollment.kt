@@ -33,9 +33,38 @@ import org.json.JSONObject
 @RequiresApi(31)
 internal object KnowledgeEnrollment {
     private val busy = AtomicBoolean()
+    private enum class Diagnostic {
+        PRECHECK, KEYSTORE_GENERATE, HARDWARE_PROPERTIES, SIGN_INIT, PROMPT, PROOF, COMPLETE
+    }
+
+    // Dev enrollment can report only enums and public Android error numbers.
+    // Never pass an exception message, cause object, scope, alias or ticket to logcat.
+    private fun failureCode(error: Throwable): String {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            var cause: Throwable? = error
+            repeat(5) {
+                val next = cause
+                if (next is android.security.KeyStoreException) return "KEYSTORE_" + next.numericErrorCode
+                cause = next?.cause
+            }
+        }
+        return when (error) {
+            is java.security.ProviderException -> "PROVIDER"
+            is java.security.InvalidKeyException -> "INVALID_KEY"
+            is java.security.InvalidAlgorithmParameterException -> "INVALID_PARAMETER"
+            is SecurityException -> "SECURITY"
+            is IllegalStateException -> "CHECK_FAILED"
+            else -> "OTHER"
+        }
+    }
+
+    private fun diagnostic(stage: Diagnostic, result: String) {
+        android.util.Log.i("MikaKnowledgeEnroll", "stage=${stage.name} result=$result")
+    }
 
     suspend fun prepare(activity: Activity, app: MikaApp, scope: String): String {
         if (!busy.compareAndSet(false, true)) return "正在登记。"
+        var checkpoint = Diagnostic.PRECHECK
         var generated = false
         var completed = false
         val alias = "mika.knowledge.presence.v1." + scope
@@ -84,6 +113,8 @@ internal object KnowledgeEnrollment {
             val store = withContext(Dispatchers.IO) { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
             check(!output.exists() && !store.containsAlias(alias))
             stage = "无法生成硬件证明，请检查系统强生物识别与硬件证明服务。"
+            checkpoint = Diagnostic.KEYSTORE_GENERATE
+            diagnostic(checkpoint, "START")
             val op = withContext(Dispatchers.IO) {
                 val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
                     .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
@@ -98,11 +129,19 @@ internal object KnowledgeEnrollment {
                     generateKeyPair()
                 }
                 generated = true
+                diagnostic(checkpoint, "OK")
+                checkpoint = Diagnostic.HARDWARE_PROPERTIES
                 check(KnowledgePresence.open(activity, scope) != null)
+                diagnostic(checkpoint, "OK")
+                checkpoint = Diagnostic.SIGN_INIT
                 Signature.getInstance("SHA256withECDSA").apply { initSign(pair.private) }
+                    .also { diagnostic(checkpoint, "OK") }
             }
             stage = "未确认强生物识别，未登记。"
-            check(current() && authenticate(activity, op) && current())
+            checkpoint = Diagnostic.PROMPT
+            diagnostic(checkpoint, "REQUEST")
+            check(current() && authenticate(activity, op, resultCode = { diagnostic(Diagnostic.PROMPT, it) }) && current())
+            checkpoint = Diagnostic.PROOF
             stage = "未生成完整证明，未登记。"
             withContext(Dispatchers.IO + NonCancellable) {
                 check(current() && KnowledgePresence.open(activity, scope) != null)
@@ -117,13 +156,16 @@ internal object KnowledgeEnrollment {
                 outputCreated = true
                 FileOutputStream(output).use { it.write(body); it.fd.sync() }
                 completed = true
+                diagnostic(Diagnostic.COMPLETE, "OK")
                 input.delete()
             }
             "证明已生成，等待独立登记核验。未授权学习。"
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            stage
+        } catch (error: Exception) {
+            val code = failureCode(error)
+            diagnostic(checkpoint, code)
+            "$stage [${checkpoint.name}/$code]"
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 if (!completed && generated) runCatching {
@@ -137,7 +179,8 @@ internal object KnowledgeEnrollment {
 
     internal suspend fun authenticate(activity: Activity, op: Signature,
         title: String = "登记本机学习验证密钥",
-        description: String = "仅向独立登记工具提供应用和硬件密钥证明。每次学习或复用仍需单独授权。") =
+        description: String = "仅向独立登记工具提供应用和硬件密钥证明。每次学习或复用仍需单独授权。",
+        resultCode: (String) -> Unit = {}) =
         suspendCancellableCoroutine<Boolean> { cont ->
             val signal = CancellationSignal()
             val done = AtomicBoolean()
@@ -151,7 +194,10 @@ internal object KnowledgeEnrollment {
                 .setConfirmationRequired(true).setNegativeButton("取消", activity.mainExecutor) { _, _ -> finish(false) }
                 .build().authenticate(BiometricPrompt.CryptoObject(op), signal, activity.mainExecutor,
                     object : BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = finish(false)
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            resultCode("BIOMETRIC_" + errorCode)
+                            finish(false)
+                        }
                         override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) =
                             finish(result.authenticationType == BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC &&
                                 result.cryptoObject?.signature === op)
