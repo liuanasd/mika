@@ -520,7 +520,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                         }
                     }
                     exportNotice?.let { item { Text(it, color = Muted, fontSize = 13.sp) } }
-                if (consentScope != null) {
                     val decisions = consents.orEmpty().filter {
                         it.scope == consentScope && it.state != KnowledgeConsentBook.State.REVOKED
                     }.groupBy { it.task }
