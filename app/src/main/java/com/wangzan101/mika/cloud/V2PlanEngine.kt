@@ -258,11 +258,14 @@ internal class V2PlanEngine(
             if (frame != null && recovery.note.isNotEmpty()) put("revision_note", recovery.note)
             if (frame != null && resumeHeld) put("resume_held", true)
         }
-        if (experience) {
-            V2RomFamily.current?.let {
-                put("rom_family", it)
-                put("android_api", android.os.Build.VERSION.SDK_INT)
-            }
+        val family = if (experience) V2RomFamily.current else null
+        if (index == 1 && frame != null && app.packageName.endsWith(".dev")) {
+            Log.i("MikaExperience", "task_id=" + taskId + " profile=" +
+                (family ?: if (experience) "unknown" else "not_in_frame") + " api=" + android.os.Build.VERSION.SDK_INT)
+        }
+        if (family != null) {
+            put("rom_family", family)
+            put("android_api", android.os.Build.VERSION.SDK_INT)
         }
         put("app_package", frame?.pkg.orEmpty())
         put("app_version", frame?.version.orEmpty())
