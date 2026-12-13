@@ -117,6 +117,7 @@ def verify(a, state):
 def main():
     p = SafeParser()
     p.add_argument('--db', type=Path, required=True)
+    p.add_argument('--sqlite-wheel-dir', type=Path, help='trusted unpacked, hash-verified pysqlite3-binary package; no system installs')
     commands = p.add_subparsers(dest='action', required=True)
     genesis = commands.add_parser('first-genesis')
     genesis.add_argument('--confirm-first-ever', action='store_true', required=True)
@@ -133,6 +134,14 @@ def main():
         sub.add_argument('--snapshot', type=Path, required=True)
         sub.add_argument('--sha256', required=True)
     a = p.parse_args()
+    global sqlite3
+    if a.sqlite_wheel_dir:
+        private_dir(a.sqlite_wheel_dir)
+        sys.path.insert(0,str(a.sqlite_wheel_dir))
+        import pysqlite3 as sqlite3
+        need(Path(sqlite3.__file__).resolve().is_relative_to(a.sqlite_wheel_dir), 'SQLITE_MODULE')
+        sys.path.pop(0)
+    need(sqlite3.sqlite_version_info >= (3,38,0), 'SQLITE_3_38_REQUIRED')
     os.umask(0o077)
     path = Path(os.environ['MIKA_KNOWLEDGE_WITNESS'])
     need(sys.platform.startswith('linux') and path.name == 'knowledge.head'
