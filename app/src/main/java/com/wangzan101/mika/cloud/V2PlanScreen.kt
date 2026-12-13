@@ -962,9 +962,11 @@ internal class V2PlanScreen(
 
     private suspend fun tap(
         live: Live, proposal: PlanProposal, deadline: Long, handoff: () -> Unit, route: (String) -> Unit,
+        refOverride: String? = null,
     ): Boolean {
+        val ref = refOverride ?: proposal.targetRef
         val frame = live.frame
-        val control = frame.target(proposal.targetRef)
+        val control = frame.target(ref)
         val reversible = control.reversibleControl
         var accepted = false
         fun currentFrame(): Live? {
@@ -990,7 +992,7 @@ internal class V2PlanScreen(
                 if (accepted && displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(candidate.node)
             }
         }
-        val target = requireNotNull(live.taps[proposal.targetRef])
+        val target = requireNotNull(live.taps[ref])
         var next = live
         if (proposal.exactNavigation) {
             // inspect() rebuilt this frame, including duplicate count and owner,
@@ -1009,7 +1011,7 @@ internal class V2PlanScreen(
             if (proposal.inBurst) return accepted
             next = unchangedAfterAttempt(accepted) ?: return accepted
         }
-        val freshTarget = next.taps[proposal.targetRef] ?: return accepted
+        val freshTarget = next.taps[ref] ?: return accepted
         val parent = clickableParent(freshTarget)
         if (parent != null) {
             val actual = control.copy(actionLabel = listOf(control.actionLabel,
@@ -1026,7 +1028,7 @@ internal class V2PlanScreen(
         // Never escalate a learned navigation step to a coordinate gesture.
         planRequire(!proposal.inBurst, "NO_ACTION_SUPPORT", "未找到可确定执行的导航控件。")
         val fresh = next
-        val exact = fresh.taps[proposal.targetRef] ?: return accepted
+        val exact = fresh.taps[ref] ?: return accepted
         val touch = withContext(Dispatchers.Main.immediate) {
             currentCoroutineContext().ensureActive()
             val gesture = gestureFor(fresh, exact) ?: return@withContext false
@@ -1063,9 +1065,11 @@ internal class V2PlanScreen(
      * clip only if it is still empty, visible, safe and owns focus in the original window. */
     private suspend fun typeText(
         live: Live, proposal: PlanProposal, args: Bundle, expires: Long, handoff: () -> Unit, route: (String) -> Unit,
+        refOverride: String? = null,
     ): Boolean {
-        val initial = live.frame.target(proposal.targetRef)
-        val first = requireNotNull(live.nodes[proposal.targetRef])
+        val ref = refOverride ?: proposal.targetRef
+        val initial = live.frame.target(ref)
+        val first = requireNotNull(live.nodes[ref])
         fun allowed(view: Live): Boolean {
             checkLease()
             return view.frame.generation == ScreenAccessibility.windowGeneration() &&
@@ -1162,13 +1166,38 @@ internal class V2PlanScreen(
      * same and the planned target is still uniquely present with an identical stable identity
      * (resource/text/role/checked, encoded in its ref), allow the tap to proceed on the fresh
      * frame instead of dropping the step. Any ambiguity falls back to STALE_FRAME. */
-    private fun reboundTarget(native: PlanFrame, live: PlanFrame, proposal: PlanProposal): Boolean {
-        val planned = native.items.singleOrNull { it.ref == proposal.targetRef } ?: return false
-        val current = live.items.singleOrNull { it.ref == proposal.targetRef } ?: return false
-        return current.clickable && !current.editable && !current.protectedParent &&
-            current.resource == planned.resource && current.text == planned.text &&
-            current.role == planned.role && current.checked == planned.checked &&
-            PlanPrivacy.safeLabel(current.text, 160) && !PlanPrivacy.protected(current.text)
+    /** v4.4 C04-1: rebind by full stable identity (signing digest + rowKey + neighbour
+     * signature + parent hash), never by the frame-local ordinal ref. Returns the unique
+     * fresh control to dispatch on, or null on any rejection/ambiguity (never guess #0). */
+    private fun reboundTarget(native: PlanFrame, live: PlanFrame, proposal: PlanProposal): PlanControl? {
+        val plannedControl = native.items.singleOrNull { it.ref == proposal.targetRef } ?: return null
+        val signer = targets.singleOrNull { it.pkg == native.pkg }?.signer ?: return null
+        val liveSigner = targets.singleOrNull { it.pkg == live.pkg }?.signer ?: return null
+        val revision = app.appAccess.current().revision
+        val taskId = native.id
+        fun identityOf(frame: PlanFrame, control: PlanControl): StableTargetIdentity {
+            val idx = frame.items.indexOf(control)
+            val neighbor = listOf(idx - 1, idx + 1).filter { it in frame.items.indices }
+                .joinToString("|") { frame.items[it].role + ":" + frame.items[it].text }
+            return StableTargetIdentity(
+                packageName = frame.pkg, signingDigest = signer, versionCode = frame.version.toLongOrNull() ?: 0L,
+                displayId = frame.boundDisplay, windowId = frame.window, taskId = taskId, goalRevisionId = revision,
+                role = control.role, actionCapability = if (control.clickable) 16 else 0,
+                resourceId = control.resource, label = control.text,
+                rowKey = control.path, neighborSignature = neighbor,
+                parentContainerHash = control.path.substringBeforeLast('/', ""), checked = control.checked,
+            )
+        }
+        val planned = identityOf(native, plannedControl)
+        if (!plannedControl.clickable || plannedControl.editable || plannedControl.protectedParent ||
+            !PlanPrivacy.safeLabel(plannedControl.text, 160) || PlanPrivacy.protected(plannedControl.text)) return null
+        return when (val result = rebindUniqueTarget(
+            planned, liveSigner, live.boundDisplay, live.window, taskId, revision, live.items,
+            identityOf = { identityOf(live, it) },
+        )) {
+            is RebindResult.Matched -> result.control
+            is RebindResult.Rejected -> null
+        }
     }
 
     suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
@@ -1203,19 +1232,23 @@ internal class V2PlanScreen(
             val rebindTries = (app.cloud.state.value.device?.rebindLimit ?: 1).coerceIn(1, 4)
             var frameDrift = !native.same(live.frame)
             var rebound = false
+            var reboundControl: PlanControl? = null
             if (frameDrift && rebindOn && !exactRead && proposal.type == "tap" && frame.region == null) {
                 var attempt = 0
                 while (frameDrift && attempt < rebindTries) {
                     attempt++
-                    if (live.frame.pkg == native.pkg && live.frame.window == native.window &&
-                        reboundTarget(native, live.frame, proposal)) {
-                        rebound = true; frameDrift = false
+                    val matched = if (live.frame.pkg == native.pkg && live.frame.window == native.window)
+                        reboundTarget(native, live.frame, proposal) else null
+                    if (matched != null) {
+                        rebound = true; frameDrift = false; reboundControl = matched
                     } else if (attempt < rebindTries) {
                         live = inspect(visualRead = false)
                         frameDrift = !native.same(live.frame)
                     }
                 }
             }
+            // v4.4 C04-1: dispatch on the freshly rebound node, never the stale ordinal ref.
+            val dispatchRef = reboundControl?.ref ?: proposal.targetRef
             if (rebound && BuildConfig.APPLICATION_ID.endsWith(".dev"))
                 android.util.Log.i("MikaPlanV2", "stale_rebind=OK")
             planRequire(!frameDrift || rebound, "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
@@ -1241,7 +1274,7 @@ internal class V2PlanScreen(
                 // Targetless back/open_app actions still belong to this same visual page.
                 observe(frame, force = true, wantImage = false, rebind = true).use { requireVisualCurrent(it) }
             }
-            val node = live.nodes[proposal.targetRef]
+            val node = live.nodes[dispatchRef]
             val input = if (proposal.type == "input_text") Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, proposal.text)
             } else null
@@ -1253,7 +1286,7 @@ internal class V2PlanScreen(
                 else -> null
             }
             if (proposal.type == "tap")
-                planRequire(live.taps.containsKey(proposal.targetRef), "NO_ACTION_SUPPORT", "当前控件不能点击。")
+                planRequire(live.taps.containsKey(dispatchRef), "NO_ACTION_SUPPORT", "当前控件不能点击。")
             if (action != null) {
                 planRequire(node != null && node.windowId == frame.window && node.isVisibleToUser && node.isEnabled &&
                     !node.isPassword && node.packageName?.toString() == frame.pkg &&
@@ -1298,11 +1331,11 @@ internal class V2PlanScreen(
                 val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
                 return@withNodes tap(live, proposal, expires, {
                     handoff()
-                    remember(source, frame.target(proposal.targetRef).text)
-                }, route)
+                    remember(source, frame.target(dispatchRef).text)
+                }, route, refOverride = dispatchRef)
             }
             remember(null)
-            if (input != null) return@withNodes typeText(live, proposal, input, expires, handoff, route)
+            if (input != null) return@withNodes typeText(live, proposal, input, expires, handoff, route, refOverride = dispatchRef)
             handoff()
             when {
                 action != null -> requireNotNull(node).performAction(action, input).also { accepted ->
