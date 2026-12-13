@@ -26,7 +26,7 @@ const (
 	planV2HelpMaxBytes = 3 << 20 // decoded, streamed through a 32 KiB reader
 )
 
-// IPv4 only. In addition to RFC1918, exclude special-purpose/reserved
+// In addition to RFC1918, exclude special-purpose/reserved
 // blocks that IsGlobalUnicast alone accepts, including fake-IP DNS pools.
 var planV2NonPublic = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
@@ -34,20 +34,28 @@ var planV2NonPublic = []netip.Prefix{
 	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("3fff::/20"),
 }
 
-func planV2HelpDial(ctx context.Context, address string) (net.Conn, error) {
-	if address != planV2HelpHost+":443" {
+var planV2PublicIPv6 = netip.MustParsePrefix("2000::/3")
+
+func planV2HelpDial(ctx context.Context, host, address string) (net.Conn, error) {
+	if address != host+":443" {
 		return nil, errInvalidRunJSON
 	}
-	hosts, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", planV2HelpHost)
+	hosts, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host+".")
 	if err != nil || len(hosts) == 0 {
 		return nil, errInvalidRunJSON
 	}
+	dst := hosts[0].Unmap()
 	for _, h := range hosts {
 		h = h.Unmap()
-		if !h.Is4() || !h.IsGlobalUnicast() || h.IsPrivate() || h.IsLoopback() || h.IsLinkLocalUnicast() {
+		if (!h.Is4() && !planV2PublicIPv6.Contains(h)) || !h.IsGlobalUnicast() || h.IsPrivate() || h.IsLoopback() || h.IsLinkLocalUnicast() {
 			return nil, errInvalidRunJSON
+		}
+		if dst.Is6() && h.Is4() {
+			dst = h
 		}
 		for _, reserved := range planV2NonPublic {
 			if reserved.Contains(h) {
@@ -57,7 +65,7 @@ func planV2HelpDial(ctx context.Context, address string) (net.Conn, error) {
 	}
 	// Pin a checked address: no second DNS lookup. HTTPS still verifies
 	// the original hostname. No environment proxy, cookies or model key.
-	return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(hosts[0].Unmap().String(), "443"))
+	return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(dst.String(), "443"))
 }
 
 var planV2HelpArticle = regexp.MustCompile(`^/(android|accessibility/android|files)/answer/[1-9][0-9]{3,11}$`)
@@ -79,13 +87,27 @@ func (d planV2HelpTopic) accepts(u *url.URL, index bool) bool {
 	return d.article(u.Path)
 }
 
-func (s *planV2WebSource) document(ctx context.Context, fence *stepKnowledgeFence, address string, def planV2HelpTopic, index bool) (planV2HelpDocument, time.Duration) {
-	var empty planV2HelpDocument
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil || !def.accepts(req.URL, index) || !s.enabled() || !fence.beforeNetwork(ctx) {
-		return empty, 0
+func (s *planV2WebSource) document(ctx context.Context, fence *stepKnowledgeFence, cfg planV2WebConfig, address string, def planV2HelpTopic, index bool) (planV2HelpDocument, time.Duration) {
+	u, err := url.Parse(address)
+	if err != nil || !def.accepts(u, index) {
+		return planV2HelpDocument{}, 0
 	}
-	req.Header.Set("Accept", "text/html")
+	body, delay := s.publicGET(ctx, fence, cfg, address, "text/html", planV2HelpMaxBytes)
+	if body == nil {
+		return planV2HelpDocument{}, delay
+	}
+	defer body.Close()
+	return planV2ReadHelp(body, def, index), 0
+}
+
+// Every call constructs a new request. No redirect (including same-host
+// tracking, login or challenge redirects) is allowed to cause a second GET.
+func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFence, cfg planV2WebConfig, address, accept string, maxBytes int64) (io.ReadCloser, time.Duration) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil || !cfg.permits(req.URL) || !fence.beforeNetwork(ctx) || cfg != s.config() {
+		return nil, 0
+	}
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "Mika-Android-Help/1.0")
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -94,26 +116,19 @@ func (s *planV2WebSource) document(ctx context.Context, fence *stepKnowledgeFenc
 			ResponseHeaderTimeout:  3 * time.Second,
 			TLSHandshakeTimeout:    2 * time.Second,
 			DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
-				return planV2HelpDial(ctx, addr)
+				return planV2HelpDial(ctx, req.URL.Host, addr)
 			},
 		},
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			// No new destination, even if the publisher asks for consent
-			// or a different article. Re-check policy before every dial.
-			if len(via) > 1 || !def.accepts(next.URL, index) || next.URL.Path != req.URL.Path ||
-				!s.enabled() || !fence.beforeNetwork(ctx) {
-				return http.ErrUseLastResponse
-			}
-			next.Header.Del("Referer")
-			return nil
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return empty, 0
+		return nil, 0
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == 429 || resp.StatusCode == 503 {
+		resp.Body.Close()
 		delay := time.Minute
 		h := strings.TrimSpace(resp.Header.Get("Retry-After"))
 		if at, err := http.ParseTime(h); err == nil {
@@ -121,13 +136,14 @@ func (s *planV2WebSource) document(ctx context.Context, fence *stepKnowledgeFenc
 		} else if sec, err := strconv.ParseUint(h, 10, 32); err == nil {
 			delay = max(delay, time.Duration(sec)*time.Second)
 		}
-		return empty, delay
+		return nil, delay
 	}
 	mimeType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || resp.StatusCode != 200 || mimeType != "text/html" || resp.ContentLength > planV2HelpMaxBytes {
-		return empty, 0
+	if err != nil || resp.StatusCode != 200 || mimeType != accept || resp.ContentLength > maxBytes {
+		resp.Body.Close()
+		return nil, 0
 	}
-	return planV2ReadHelp(resp.Body, def, index), 0
+	return resp.Body, 0
 }
 
 type planV2HelpDocument struct {

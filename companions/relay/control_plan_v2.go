@@ -133,6 +133,7 @@ type planV2Output struct {
 type planV2Trace struct {
 	Web        []planV2WebEvidence `json:",omitempty"`
 	webOffered bool                // request-local; never restore tool availability from disk
+	webConfig  planV2WebConfig
 
 	StepLimit                                                   int               `json:",omitempty"`
 	PageMAC                                                     string            `json:",omitempty"`

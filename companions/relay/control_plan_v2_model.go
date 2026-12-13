@@ -42,7 +42,8 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		return true
 	}}
 	routes := c.upstream.gateway.snapshot()
-	run.Trace.webOffered = len(run.Trace.Web) < planV2WebLimit && c.upstream.web.enabled()
+	run.Trace.webConfig = c.upstream.web.config()
+	run.Trace.webOffered = len(run.Trace.Web) < planV2WebLimit && run.Trace.webConfig.backend != ""
 	spec := modelRequest{
 		routes: routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
 		knowledge: guard, planV2: true,
