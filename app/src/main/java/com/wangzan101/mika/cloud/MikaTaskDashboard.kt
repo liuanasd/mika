@@ -132,7 +132,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val requested by app.capsule.requestedDetail.collectAsState()
     LaunchedEffect(homeRequest) {
         homeRequest?.let { id ->
-            if (plan?.taskId == id) goHome()
+            if (id.isEmpty() || plan?.taskId == id) goHome()
             app.capsule.openedHome(id)
         }
     }
@@ -239,6 +239,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 } else notice = cloudError(result)
             } finally { pending = false }
         }
+    }
+    val islandRequested by controller.dashboardNextRequested.collectAsState()
+    val islandReady by controller.nextTaskReady.collectAsState()
+    LaunchedEffect(islandRequested, planBusy, state.accountReachable, refreshing, accessible, consentScope,
+        pending, guide, settings, access, busy, liveId) {
+        if (!islandRequested || planBusy || pending || guide || settings || access || !devicePlanner ||
+            device == null || busy || liveId != null || refreshing || state.accountReachable != true || accessible == null)
+            return@LaunchedEffect
+        consentScope?.let { owner -> controller.takeIslandTaskOnDashboard(owner)?.let { start(it) } }
     }
     fun send() {
         val text = draft.trim()
@@ -461,6 +470,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 },
                 onNew = ::newTask,
             )
+            if (islandReady && !islandRequested && !planBusy && !pending) {
+                TextButton(onClick = { if (!controller.startNextTask()) notice = "暂时不能启动下一件事。" },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("启动下一件") }
+            }
             if (busy || task !is TaskState.Idle) CloudTaskStatus(task, busy)
             if (liveId != null) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {

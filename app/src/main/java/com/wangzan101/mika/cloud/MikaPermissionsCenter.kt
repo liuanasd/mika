@@ -91,6 +91,9 @@ internal fun MikaPermissionsCenter(
     val coroutine = rememberCoroutineScope()
     var page by remember(guide) { mutableStateOf(if (guide) "guide" else "settings") }
     var expanded by remember(app) { mutableStateOf(IslandPreferences.expanded(app)) }
+    var always by remember(app) { mutableStateOf(IslandPreferences.alwaysOn(app)) }
+    var hideFullscreen by remember(app) { mutableStateOf(IslandPreferences.autoHideFullscreen(app)) }
+    var holdVoice by remember(app) { mutableStateOf(IslandPreferences.voiceEnabled(app)) }
     var offset by remember(app) { mutableFloatStateOf(IslandPreferences.offsetDp(app).toFloat()) }
     val version = remember(app) {
         runCatching {
@@ -155,10 +158,25 @@ internal fun MikaPermissionsCenter(
                 }
                 "island" -> {
                     SettingsGroup {
-                        SettingSwitch("任务期间显示", "空闲时不占屏幕。", mode != CapsuleMode.Off) { checked ->
+                        SettingSwitch("启用灵动岛", "可以选择仅任务期间显示，或空闲时也贴合顶部。", mode != CapsuleMode.Off) { checked ->
                             coroutine.launch(Dispatchers.IO) {
                                 flags.setCapsuleMode(if (checked) CapsuleMode.DuringTasks else CapsuleMode.Off)
                             }
+                        }
+                        DividerLine()
+                        SettingSwitch("一直显示", "关闭时仅在任务期间显示。", always, enabled = mode != CapsuleMode.Off) {
+                            always = it
+                            IslandPreferences.setAlwaysOn(app, it)
+                        }
+                        DividerLine()
+                        SettingSwitch("全屏时自动隐藏", "在全屏视频或游戏中不遮挡内容。", hideFullscreen) {
+                            hideFullscreen = it
+                            IslandPreferences.setAutoHideFullscreen(app, it)
+                        }
+                        DividerLine()
+                        SettingSwitch("长按灵动岛说话", "本机听写，松开发送，上滑取消。", holdVoice) {
+                            holdVoice = it
+                            IslandPreferences.setVoiceEnabled(app, it)
                         }
                         DividerLine()
                         SettingSwitch("实时摘要", "仅显示经过过滤的用户可见进度。", summaries, onChange = flags::setIslandSummaries)

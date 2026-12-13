@@ -60,6 +60,7 @@ type planV2App struct {
 }
 
 type planV2Node struct {
+	Bounds     []int  `json:"bounds_1000,omitempty"`
 	Surface    string `json:"surface,omitempty"`
 	Ref        string `json:"ref"`
 	Resource   string `json:"resource_id"`
@@ -81,6 +82,7 @@ type planV2Receipt struct {
 }
 
 type planV2Input struct {
+	perceptionV33
 	RevisionExpiry  int64              `json:"renew_until,omitempty"`
 	RevisionDistill string             `json:"renew_distill,omitempty"`
 	RevisionReuse   string             `json:"renew_reuse,omitempty"`
@@ -124,9 +126,10 @@ type planV2Action struct {
 }
 
 type planV2Output struct {
-	Burst        *burstWire `json:"burst,omitempty"`
-	CheckpointID string     `json:"checkpoint_id,omitempty"`
-	GoalRevision int        `json:"goal_revision_id,omitempty"`
+	VisionAvailable bool       `json:"vision_available,omitempty"`
+	Burst           *burstWire `json:"burst,omitempty"`
+	CheckpointID    string     `json:"checkpoint_id,omitempty"`
+	GoalRevision    int        `json:"goal_revision_id,omitempty"`
 
 	TaskID   string           `json:"task_id"`
 	Step     int              `json:"step"`
@@ -198,7 +201,7 @@ var (
 	planV2Ref         = regexp.MustCompile(`^e[0-9]{1,4}$`)
 	planV2RowRef      = regexp.MustCompile(`^r(/(0|[1-9][0-9]?|[1-3][0-9]{2}|4[0-7][0-9]))*$`)
 	planV2Role        = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,96}$`)
-	planV2ActionTypes = []string{"open_app", "tap", "scroll", "input_text", "back", "wait", "observe", "finish", "fail"}
+	planV2ActionTypes = []string{"open_app", "tap", "scroll", "long_press", "swipe", "input_text", "back", "wait", "observe", "finish", "fail"}
 	// Defense in depth, not the primary firewall. The client must suppress
 	// sensitive surfaces and content *before* submitting any observation.
 	planV2Secret    = regexp.MustCompile(`(?i)-----BEGIN |[0-9][0-9 -]{11,}[0-9]|(?:密码|口令|验证码|助记词|私钥|password|otp|card number|token|api[-_ ]?key)\s*[:=：]\s*\S`)
@@ -332,6 +335,9 @@ func (in *planV2Input) validate() string {
 		}
 		caps[cap] = true
 	}
+	return in.validateObservation()
+}
+func (in *planV2Input) validateObservation() string {
 	refs := map[string]bool{}
 	filtered := in.Controls[:0]
 	for _, n := range in.Controls {
@@ -366,8 +372,11 @@ func (in *planV2Input) validate() string {
 		// Scrubbed ordinary field text is transient planning context, not evidence.
 		filtered = append(filtered, n)
 	}
+	if len(filtered) != len(in.Controls) && in.visual() {
+		return "PROTECTED_SCREEN"
+	}
 	in.Controls = filtered
-	return ""
+	return in.validateV33()
 }
 
 // Keyed fingerprints prevent dictionary recovery of short labels or goals
@@ -380,13 +389,51 @@ func (c *controlPlane) planV2MAC(scope string, values ...any) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// Bound decoded frames before body allocation across planner and questions.
+var visionIngress = make(chan struct{}, 1)
+
 func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id controlIdentity) {
+	limit := int64(96 << 10)
+	if values := r.Header.Values("X-Mika-Perception"); len(values) > 0 {
+		if len(values) != 1 || values[0] != "L2" {
+			controlError(w, 400, "INVALID_PERCEPTION")
+			return
+		}
+		if c.upstream == nil || len(c.upstream.gateway.snapshot().visionProfiles()) == 0 {
+			controlError(w, 409, "OCR_NEEDED")
+			return
+		}
+		select {
+		case visionIngress <- struct{}{}:
+			defer func() { <-visionIngress }()
+		default:
+			controlError(w, 409, "OCR_NEEDED")
+			return
+		}
+		limit = visionRequestLimit
+	}
 	var in planV2Input
-	if !decodeControl(w, r, 96<<10, &in) {
+	if len(r.Header.Values("X-Mika-Screen-Question")) > 0 {
+		c.screenQuestion(w, r, id, limit)
+		return
+	}
+	if !decodeControl(w, r, limit, &in) {
+		return
+	}
+	if (in.Level == "L2") != (limit == visionRequestLimit) {
+		controlError(w, 400, "INVALID_PERCEPTION")
 		return
 	}
 	if code := in.validate(); code != "" {
 		controlError(w, http.StatusBadRequest, code)
+		return
+	}
+	if in.negative() && (in.visual() || in.Image != "" || len(in.Controls) != 0) {
+		controlError(w, 400, "INVALID_PLAN_FRAME")
+		return
+	}
+	if in.Level == "L2" && (c.upstream == nil || len(c.upstream.gateway.snapshot().visionProfiles()) == 0) {
+		controlError(w, 409, "OCR_NEEDED")
 		return
 	}
 	// Settle an existing receipt even if the planner has gone offline.
@@ -411,6 +458,9 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		return
 	}
 	var out planV2Output
+	if c.upstream != nil && in.Level != "" {
+		out.VisionAvailable = len(c.upstream.gateway.snapshot().visionProfiles()) > 0
+	}
 	if run.Session != nil {
 		out.CheckpointID = run.Session.ID
 		out.GoalRevision = run.Trace.Revision

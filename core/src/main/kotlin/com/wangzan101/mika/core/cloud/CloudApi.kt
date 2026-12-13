@@ -31,6 +31,7 @@ data class CloudDevice(
     @SerialName("stop_capability") val stopCapability: Boolean = false,
     // Absence identifies a legacy Relay, not permission to send learning metadata.
     @SerialName("experience_enabled") val experienceEnabled: Boolean? = null,
+    @SerialName("vision_available") val visionAvailable: Boolean = false,
 )
 
 @Serializable
@@ -471,6 +472,23 @@ class CloudApi private constructor(
                        onProgress: ((PlanProgress) -> Unit)? = null): JsonObject =
         planExchange("agent/step", frame, distillHeader, reuseHeader, onProgress)
 
+    /** Read-only question over an explicitly reviewed projection. No lease, goal,
+     * action or terminal receipt is accepted on this path. */
+    suspend fun screenQuestionV33(projection: JsonObject): String {
+        require(network.origin == DEFAULT_BASE.toHttpUrl())
+        val frame = (projection["frame_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        require(projection.keys.all { it in SCREEN_QUESTION_FIELDS } &&
+            frame?.matches(Regex("[0-9a-f]{32}")) == true &&
+            projection["screen_question"] is JsonPrimitive)
+        val raw = exchange("agent/step", projection, planV2 = true, screenQuestion = true)
+            ?: throw CloudHttpError(502, "PLAN_EMPTY_REPLY")
+        require(raw.length <= 2_048)
+        val response = wire.parseToJsonElement(raw) as JsonObject
+        require(response.keys == setOf("frame_id", "answer") && response["frame_id"] == JsonPrimitive(frame))
+        return (response["answer"] as? JsonPrimitive)?.takeIf { it.isString }
+            ?.content?.trim()?.takeIf { it.isNotEmpty() && it.codePointCount(0, it.length) <= 480 }
+            ?: throw CloudHttpError(502, "INVALID_CONTROL_RECEIPT")
+    }
     suspend fun cancelPlanV2(taskId: String): JsonObject =
         planExchange("tasks/state", buildJsonObject {
             put("task_id", taskId)
@@ -504,6 +522,7 @@ class CloudApi private constructor(
                                  knowledge: Boolean = false, fence: CloudFenceSession? = null,
                                  experiencePolicy: Boolean = false,
                                  stillQueued: (() -> Boolean)? = null, planV2: Boolean = false,
+                                 screenQuestion: Boolean = false,
                                  distillHeader: String? = null, reuseHeader: String? = null,
                                  onProgress: ((PlanProgress) -> Unit)? = null): String? {
         requireCurrentSession()
@@ -535,14 +554,18 @@ class CloudApi private constructor(
                 !knowledge && !planV2 && fence == null && payload?.keys == setOf("enabled"))
             request.header("X-Mika-Experience-Policy", "v1").header("Cache-Control", "no-store")
         }
-        val experience = planV2 && experienceEnabled()
+        val experience = planV2 && !screenQuestion && experienceEnabled()
         if (planV2) {
             require(auth && (path == "agent/step" || path == "tasks/state") && payload != null)
             request.header("X-Mika-Plan", "v2").header("Cache-Control", "no-store")
                 .header("X-Mika-Experience", if (experience) "v1-on" else "v1-off")
             if (path == "agent/step") {
-                request.header("Accept", "text/event-stream").header("Accept-Encoding", "identity")
-            }
+                request.header("Accept-Encoding", "identity")
+                if (screenQuestion) {
+                    require(!knowledge && fence == null && distillHeader == null && reuseHeader == null)
+                    request.header("X-Mika-Screen-Question", "1")
+                } else request.header("Accept", "text/event-stream")
+            } else require(!screenQuestion)
             if (distillHeader != null || reuseHeader != null) {
                 require(path == "agent/step" && payload["step"] == JsonPrimitive(1))
                 val format = Regex("""[a-f0-9]{32}\.[a-f0-9]{64}\.[A-Za-z0-9_-]{11,96}""")
@@ -578,7 +601,14 @@ class CloudApi private constructor(
             // task/receipt fields but never send a stale learning projection on an OFF step.
             val content = if (planV2 && !experience) JsonObject(payload - EXPERIENCE_FIELDS) else payload
             val encoded = wire.encodeToString(content)
-            if (planV2) require(encoded.toByteArray(Charsets.UTF_8).size <= 49_152)
+            if (planV2) {
+                val image = content["image_base64"] as? JsonPrimitive
+                if (image != null) require(path == "agent/step" && image.isString &&
+                    content["perception_level"] == JsonPrimitive("L2") && image.content.length <= 163_840)
+                if (image != null) request.header("X-Mika-Perception", "L2")
+                val cap = if (image == null) 49_152 else 214_000
+                require(encoded.toByteArray(Charsets.UTF_8).size <= cap)
+            }
             if (knowledge || fence != null) require(encoded.toByteArray(Charsets.UTF_8).size <= 2_048)
             request.post(encoded.toRequestBody(JSON))
         }
@@ -640,6 +670,8 @@ class CloudApi private constructor(
             !input.contains('\u0000')
         const val DEFAULT_BASE = "https://mika.152.32.201.122.sslip.io:8091"
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        private val SCREEN_QUESTION_FIELDS = setOf("screen_question", "frame_id", "app_package",
+            "app_version", "controls", "perception_level", "image_base64")
         private val EXPERIENCE_FIELDS = setOf("rom_family", "android_api", "burst")
         private val ERROR = Regex("[A-Z0-9_]{1,60}")
         fun newRequestId(): String = UUID.randomUUID().toString()

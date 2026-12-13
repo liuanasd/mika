@@ -49,6 +49,17 @@ class CapsuleController(
     private val home = MutableStateFlow<String?>(null)
     internal val requestedHome = home.asStateFlow()
     internal fun openedHome(id: String) { home.compareAndSet(id, null) }
+    internal fun showIdleHome(): Boolean {
+        val service = source ?: return false
+        if (service !== allowedService || service !== ScreenAccessibility.instance.value ||
+            flags.quitRequested() || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
+            suppressed || captureHidden || plans.busy) return false
+        collapse()
+        detail.value = null
+        home.value = ""
+        return runCatching { service.startActivity(TaskService.openAppIntent(app)) }
+            .onFailure { openedHome("") }.isSuccess
+    }
     private val failed = MutableStateFlow(false)
     internal val attachFailed = failed.asStateFlow()
     private var window: OverlayWindow? = null

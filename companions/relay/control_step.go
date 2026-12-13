@@ -115,6 +115,7 @@ type stepInput struct {
 }
 
 type modelRequest struct {
+	visionFrame         transientJPEG
 	planStep            int
 	compact, outputTier uint8 // server-only, not a client or provider override
 	emptyRetry          bool
@@ -341,6 +342,9 @@ func (u *stepUpstream) chat(ctx context.Context, spec modelRequest) (modelRespon
 	}
 	if spec.planV2 && status != http.StatusOK {
 		err = planV2ProviderError(response)
+		if spec.visionFrame != "" && (status == 400 || status == 415 || status == 422) && !errors.Is(err, errPlanAccess) && !errors.Is(err, errPlanQuota) && !errors.Is(err, errPreEvidenceRefused) && !errors.Is(err, errUpstreamRateLimit) {
+			err = errPlanCapability
+		}
 		if errors.Is(err, errUpstreamRateLimit) && status != http.StatusTooManyRequests && retryAfter == "" {
 			u.noteRetryAfter("")
 		}

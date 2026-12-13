@@ -13,7 +13,7 @@ func (c *controlPlane) planV2NavigationMAC(t *planV2Trace, in *planV2Input, a pl
 	var target planV2Node
 	ordinal := 0
 	switch a.Type {
-	case "tap", "scroll":
+	case "tap", "scroll", "long_press", "swipe":
 		n, ok := in.node(a.Ref)
 		if !ok {
 			return ""

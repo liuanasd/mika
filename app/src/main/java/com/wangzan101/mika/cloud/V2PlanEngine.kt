@@ -40,14 +40,23 @@ internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, s
     init {
         require(reply.keys.all { it in setOf("task_id", "step", "frame_id", "action_id", "action_type",
             "target_ref", "package_name", "text", "direction", "ttl_ms", "learning_allowed",
-            "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode", "burst") })
+            "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode", "burst",
+            "vision_available") })
+        require(!inBurst || frame.region == null)
+        require("vision_available" !in reply || reply["vision_available"] == JsonPrimitive(true) ||
+            reply["vision_available"] == JsonPrimitive(false))
         require(reply.string("task_id") == task && reply["step"] == JsonPrimitive(step) &&
             reply.string("frame_id") == frame.id && reply["ttl_ms"] == JsonPrimitive(60_000) &&
             Regex("act_[0-9a-f]{32}").matches(id) && type in frame.caps)
-        require((targetRef.isNotBlank()) == (type in setOf("tap", "input_text", "scroll", "finish")))
+        require((targetRef.isNotBlank()) == (type in setOf("tap", "long_press", "swipe", "input_text", "scroll", "finish")))
         require((packageName.isNotBlank()) == (type == "open_app"))
         require((text.isNotBlank()) == (type == "input_text" || type == "finish"))
-        require(if (type == "scroll") direction in setOf("up", "down") else direction.isEmpty())
+        require(when (type) {
+            "scroll" -> direction in setOf("up", "down")
+            "swipe" -> frame.region != null && direction in setOf("up", "down", "left", "right")
+            "long_press" -> frame.region != null && direction.isEmpty()
+            else -> direction.isEmpty()
+        })
         require(type == "fail" || reason.isEmpty())
         require(text.codePointCount(0, text.length) <= if (type == "finish") 320 else 160)
     }
@@ -133,6 +142,9 @@ internal class V2PlanEngine(
     private var resumeHeld = false
     private var expanded = false
     private var progressAfterSearch = ""
+    private var visionAvailable = app.cloud.state.value.device?.visionAvailable == true
+    private var lastVisual: PlanFrame? = null
+    private var waitingOnPage = 0
     private var holdReason = ""
     val unresolved: Boolean get() = issued
     val revision get() = recovery.revision
@@ -212,6 +224,8 @@ internal class V2PlanEngine(
         val name = when (type) {
             "open_app" -> "打开应用"
             "tap" -> "点击控件"
+            "long_press" -> "长按控件"
+            "swipe" -> "滑动页面"
             "scroll" -> "滚动页面"
             "input_text" -> "填写内容"
             "back" -> "返回上页"
@@ -242,15 +256,20 @@ internal class V2PlanEngine(
     private val experienceSession = app.cloud.experienceSetting.value?.takeIf { it.scope == scope && it.active }
     private fun experienceActive() = experienceSession != null && app.cloud.experienceSetting.value === experienceSession
 
-    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?) = buildJsonObject {
+    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?, jpeg: String? = null) = buildJsonObject {
+        require(jpeg == null || frame?.region != null)
+        if (frame != null) {
+            put("perception_level", if (jpeg != null) "L2" else if (frame.region != null) "L3" else "L1")
+            if (jpeg != null) put("image_base64", jpeg)
+        }
         val experience = frame != null && experienceActive()
-        if (!experience) burst.clear()
+        if (!experience || frame?.region != null) burst.clear()
         put("task_id", taskId)
         put("step", index)
         put("goal", if (frame == null) "" else original)
         put("frame_id", frame?.id ?: newPlanId())
         put("goal_revision_id", recovery.revision)
-        if (frame != null && index <= 3 && recovery.revision == 1 && recovery.note.isEmpty() &&
+        if (frame != null && frame.region == null && index <= 3 && recovery.revision == 1 && recovery.note.isEmpty() &&
             !resumeHeld && experience) {
             put("burst", burst.observe(frame, goal, index, receipt?.result == "APPLIED"))
         }
@@ -280,6 +299,45 @@ internal class V2PlanEngine(
         put("learning_epoch", 0)
         put("reuse_allowed", false)
         receipt?.let { put("receipt", it.wire()) }
+    }
+
+    /** The only replay permitted here is the explicit pre-reservation
+     * OCR_NEEDED response. It binds the same step, frame id and receipt; a
+     * lost response still goes through the checkpoint protocol, never replay. */
+    private suspend fun plan(live: CloudApi, source: PlanFrame, index: Int): Pair<PlanFrame, JsonObject> {
+        val force = noChange == "NO_EFFECT" || waitingOnPage >= 2 || source.region != null
+        val observation = if (proof.isNotEmpty()) V33Observation(source)
+            else screen.observe(source, force, visionAvailable)
+        observation.use {
+            val frame = it.frame
+            val image = proof.isEmpty() && visionAvailable && it.hasImage && lastVisual?.same(frame) != true
+            requireCurrent()
+            currentCoroutineContext().ensureActive()
+            if (frame.region != null && proof.isEmpty()) {
+                screen.requireVisualCurrent(it)
+                if (image) lastVisual = frame
+            }
+            if (app.packageName.endsWith(".dev") && frame.region != null) Log.i("MikaPerception",
+                "task_id=$taskId step=$index level=" + (if (image) "L2" else "L3") +
+                    " boxes=" + frame.items.size + " image=" + image)
+            val reply = try {
+                live.planV2(body(frame, index, pendingReceipt, if (image) it.jpeg() else null),
+                    onProgress = ::streamed)
+            } catch (e: CloudHttpError) {
+                if (!image || e.status != 409 || e.code != "OCR_NEEDED") throw e
+                visionAvailable = false
+                it.close()
+                requireCurrent()
+                currentCoroutineContext().ensureActive()
+                screen.observe(frame, force = true, wantImage = false, rebind = true).use { rechecked ->
+                    screen.requireVisualCurrent(rechecked)
+                    if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
+                        "task_id=$taskId step=$index level=L3 downgrade=OCR_NEEDED")
+                    live.planV2(body(frame, index, pendingReceipt), onProgress = ::streamed)
+                }
+            }
+            return frame to reply
+        }
     }
 
     private fun recovering() {
@@ -342,8 +400,10 @@ internal class V2PlanEngine(
                         issued -> missing.copy(result = "UNKNOWN", reason = "PLAN_INTERRUPTED")
                         else -> {
                             val prior = beforeFrame
-                            val observed = screen.stable()
-                            if (prior == null || observed.obscured || tool == "input_text")
+                            val fresh = screen.stable()
+                            val observed = if (prior != null) screen.afterVisual(prior, fresh) else fresh
+                            if (prior == null || observed.obscured || tool == "input_text" ||
+                                prior.region != null && observed.region == null && prior.stamp == observed.stamp)
                                 missing.copy(result = "UNKNOWN", reason = "PLAN_INTERRUPTED")
                             else if (observed.same(prior)) missing.copy(reason = "NO_EFFECT")
                             else {
@@ -422,9 +482,9 @@ internal class V2PlanEngine(
                         return reportHalt(live, pending, "上次操作的结果需要你核实，未重复操作。")
                     }
                     expandForNote()
-                    val observed = frame ?: screen.stable()
+                    val sourceFrame = frame ?: screen.stable()
                     if (recovery.checkpoint.isEmpty()) {
-                        planRequire(!observed.obscured && observed.pkg == app.packageName,
+                        planRequire(!sourceFrame.obscured && sourceFrame.pkg == app.packageName,
                             "STALE_ENTRY", "请在 Mika 首页开始任务。")
                     }
                     val index = step
@@ -450,7 +510,18 @@ internal class V2PlanEngine(
                     stage = "PLAN"
                     tool = "none"
                     val started = SystemClock.elapsedRealtime()
-                    val response = live.planV2(body(observed, index, pendingReceipt), onProgress = ::streamed)
+                    val (observed, response) = try {
+                        plan(live, sourceFrame, index)
+                    } catch (e: PlanHalt) {
+                        // Never acknowledge a protected/unavailable visual page as
+                        // observed. Report a hold for the actual prior action only.
+                        if (e.verdict == "HELD" && pending != null && proof.isEmpty()) {
+                            val held = pending.copy(result = "HELD", reason = e.reason)
+                            pendingReceipt = held
+                            return reportHalt(live, held, e.userMessage)
+                        }
+                        throw e
+                    }
                     val received = SystemClock.elapsedRealtime()
                     requireCurrent()
                     currentCoroutineContext().ensureActive()
@@ -472,9 +543,15 @@ internal class V2PlanEngine(
                     check(index <= 2048 && proof.isEmpty() && received - started in 0..120_000L)
                     stage = "ACTION_DECODE"
                     val action = PlanProposal(response, taskId, observed, index)
+                    visionAvailable = response["vision_available"] == JsonPrimitive(true)
                     val revised = recovery.accept(response, index, steering)
-                    if (revised || steering) burst.clear()
-                    if (index == 2 && action.type == "tap" && experienceActive() && app.packageName.endsWith(".dev")) {
+                    if (revised || steering) {
+                        burst.clear()
+                        waitingOnPage = 0
+                        lastVisual = null
+                    }
+                    if (observed.region == null && index == 2 && action.type == "tap" &&
+                        experienceActive() && app.packageName.endsWith(".dev")) {
                         val selected = observed.items.firstOrNull { it.ref == action.targetRef }
                         val reason = when {
                             selected == null -> "NOT_PROJECTED"
@@ -511,6 +588,8 @@ internal class V2PlanEngine(
                         noChange = ""
                         stage = "GUARD"
                         frame = apply(live, observed, action, deadline)
+                        waitingOnPage = if (action.type in setOf("wait", "observe") &&
+                            frame.stamp == observed.stamp && frame.pkg == observed.pkg) waitingOnPage + 1 else 0
                         pendingReceipt = PlanReceipt(action.id, when {
                             proof.isNotBlank() -> "VERIFIED"
                             noChange.isNotEmpty() -> "NO_CHANGE"
@@ -601,7 +680,12 @@ internal class V2PlanEngine(
             stage = "FINAL_EVIDENCE"
             progress("正在独立复读结果")
             val item = frame.target(a.targetRef)
-            val second = screen.stable()
+            val second = if (frame.region == null) screen.stable() else {
+                screen.observe(frame, force = true, wantImage = false, rebind = true).use {
+                    screen.requireVisualCurrent(it)
+                    it.frame
+                }
+            }
             val fresh = second.target(a.targetRef)
             // Bind the model's selected evidence to this exact, re-read native state.
             // The prose can summarize multiple controls; an editable echo is never proof.
@@ -630,12 +714,17 @@ internal class V2PlanEngine(
                     "APP_NOT_REQUESTED", "没有授权打开该应用，或已在该应用中。")
                 false
             }
-            "tap", "input_text" -> {
+            "tap", "long_press", "swipe", "input_text" -> {
                 val item = requireNotNull(target)
-                planRequire(if (a.type == "tap") item.clickable else item.editable, "NO_ACTION_SUPPORT",
-                    "目标控件不支持所需操作。")
-                val effect = PlanPrivacy.guard(goal, item, if (a.type == "input_text") a.text else null)
-                effect && !(a.type == "tap" && PlanPrivacy.navigationTap(item))
+                if (frame.region != null) {
+                    PlanPrivacy.guardVisual(goal, item, a.type)
+                } else {
+                    planRequire(a.type == "tap" || a.type == "input_text", "NO_ACTION_SUPPORT", "此动作需实时识别目标。")
+                    planRequire(if (a.type == "tap") item.clickable else item.editable, "NO_ACTION_SUPPORT",
+                        "目标控件不支持所需操作。")
+                    val effect = PlanPrivacy.guard(goal, item, if (a.type == "input_text") a.text else null)
+                    effect && !(a.type == "tap" && PlanPrivacy.navigationTap(item))
+                }
             }
             "scroll" -> {
                 planRequire(target?.scrollable == true, "NO_ACTION_SUPPORT", "此区域不能滚动。")
@@ -658,6 +747,8 @@ internal class V2PlanEngine(
         progress(when (a.type) {
             "open_app" -> "正在打开本次目标应用"
             "tap" -> "正在核对目标控件"
+            "long_press" -> "正在核对长按目标"
+            "swipe" -> "正在核对滑动区域"
             "input_text" -> "正在核对填写内容"
             "scroll" -> "正在浏览页面"
             else -> "正在返回上一页"
@@ -724,7 +815,8 @@ internal class V2PlanEngine(
                     noChange = if (it.same(frame)) "NO_EFFECT" else ""
                     issued = false
                 }
-                noChange = if (a.type == "tap" || a.type == "input_text") "NOT_ISSUED" else "PAGE_CHANGED"
+                noChange = if (a.type in setOf("tap", "long_press", "swipe", "input_text"))
+                    "NOT_ISSUED" else "PAGE_CHANGED"
                 stage = "REFRESH_UNISSUED"
                 return screen.stable().also { after = it }
             } catch (e: Exception) {
@@ -744,15 +836,16 @@ internal class V2PlanEngine(
             delay(when {
                 a.type == "input_text" && target?.search == true -> 850L
                 reversibleToggle -> 1_000L
-                a.type == "tap" -> 650L
+                a.type == "tap" || a.type == "long_press" -> 650L
                 launching -> 600L
                 else -> 380L
             })
-            val observed = screen.stable(
+            val nativeAfter = screen.stable(
                 launched = a.packageName.takeIf { launching && acknowledged },
                 repeatFrame = !reversibleToggle,
             ) { candidate ->
                 when {
+                    frame.region != null -> true
                     a.type == "tap" -> !candidate.same(frame)
                     !acknowledged || target == null -> true
                     a.type == "input_text" -> matchesField(candidate, target)
@@ -761,6 +854,7 @@ internal class V2PlanEngine(
                     else -> true
                 }
             }
+            val observed = screen.afterVisual(frame, nativeAfter)
             after = observed
             stage = "POST_EVIDENCE"
             if (launching) {
@@ -788,8 +882,9 @@ internal class V2PlanEngine(
             } else if (!isEffect && (!acknowledged || observed.same(frame))) {
                 noChange = "NO_EFFECT"
             }
-            if (a.type == "tap") {
-                val frameChanged = !observed.obscured && !observed.same(frame)
+            if (a.type == "tap" || a.type == "long_press" || a.type == "swipe") {
+                val frameChanged = !observed.obscured && !observed.same(frame) &&
+                    (frame.region == null || observed.region != null || observed.stamp != frame.stamp)
                 noChange = if (frameChanged) "" else "NO_EFFECT"
                 if (isEffect && (acknowledged || frameChanged)) {
                     touched = true

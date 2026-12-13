@@ -45,6 +45,13 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		return true
 	}}
 	routes := c.upstream.gateway.snapshot()
+	var vision []planV2Capabilities
+	if in.Level == "L2" {
+		vision = routes.visionProfiles()
+		if len(vision) == 0 {
+			signalOCR(ctx)
+		}
+	}
 	for _, h := range run.Trace.TrainerHits {
 		if h.Kind == "strategies" && routes.backup.name != "" && (h.Route == "backup" || h.Route == "adaptive" && (run.Trace.Unchanged || run.Trace.PagePeriod > 0)) {
 			run.ordinaryRoutes = routes
@@ -89,7 +96,18 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if meter != nil {
 			calls = len(meter.Calls)
 		}
-		response, err := c.upstream.chatPhoneStep(ctx, spec, callUntil)
+		physical := spec
+		usingImage := len(vision) > 0 && round < planV2MaxCalls-1
+		if usingImage {
+			physical = spec.withVision(vision[0], in.Image)
+			vision = vision[1:]
+		}
+		response, err := c.upstream.chatPhoneStep(ctx, physical, callUntil)
+		if usingImage && err == nil {
+			// If an image route requested a tool, do not replay the same screenshot
+			// on a subsequent model call. Re-use the already validated live OCR.
+			vision = nil
+		}
 		if meter != nil && len(meter.Calls) > calls {
 			if replyCorrection {
 				meter.ReplyCorrections++
@@ -142,6 +160,13 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		if ctx.Err() != nil {
 			return empty, interruptedPlanV2(ctx)
+		}
+		if usingImage && canRetry && visionRecoverable(err) && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+			if len(vision) == 0 || round+2 >= planV2MaxCalls {
+				vision = nil
+				signalOCR(ctx)
+			}
+			continue
 		}
 		badReply := errors.Is(err, errEmptyOutput) || errors.Is(err, errPlanReply)
 		temporary := retryableUpstream(err) || errors.Is(err, errPlanUnavailable) || errors.Is(err, context.DeadlineExceeded)
@@ -378,8 +403,8 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 		return a, errGeneralAction
 	}
 	if !slices.Contains(planV2ActionTypes, a.Type) ||
-		(a.Ref != "") != slices.Contains([]string{"tap", "input_text", "finish", "scroll"}, a.Type) ||
-		(a.Package != "") != (a.Type == "open_app") || (a.Direction != "") != (a.Type == "scroll") ||
+		(a.Ref != "") != slices.Contains([]string{"tap", "input_text", "finish", "scroll", "swipe", "long_press"}, a.Type) ||
+		(a.Package != "") != (a.Type == "open_app") || (a.Direction != "") != (a.Type == "scroll" || a.Type == "swipe") ||
 		(a.Text != "") != (a.Type == "input_text" || a.Type == "finish") ||
 		(a.Reason != "" && a.Type != "fail") {
 		return a, errGeneralAction
@@ -421,6 +446,16 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 		return "PROTECTED_TARGET"
 	}
 	switch a.Type {
+	case "long_press", "swipe":
+		if !in.visual() || n.Role != "OcrText" || len(n.Bounds) != 4 || !slices.Contains(in.Capabilities, a.Type) {
+			return "CAPABILITY_NOT_OFFERED"
+		}
+		if a.Type == "long_press" && !n.Clickable {
+			return "NOT_CLICKABLE"
+		}
+		if a.Type == "swipe" && (!n.Scrollable || !slices.Contains([]string{"up", "down", "left", "right"}, a.Direction)) {
+			return "INVALID_SCROLL"
+		}
 	case "tap":
 		if !n.Clickable {
 			return "NOT_CLICKABLE"

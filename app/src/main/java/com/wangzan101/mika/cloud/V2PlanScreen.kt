@@ -32,11 +32,14 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.security.MessageDigest
 
-/** A bounded projection. Neither Android nodes, coordinates nor the local digest ever leave the device. */
+/** Native nodes, pixel positions, owner paths and local digests stay on the phone.
+ * Visual observations expose only scrubbed lines and cropped, normalized rectangles. */
 internal data class PlanControl(
     val ref: String, val resource: String, val text: String, val role: String,
     val clickable: Boolean, val editable: Boolean, val scrollable: Boolean,
@@ -46,6 +49,7 @@ internal data class PlanControl(
     // Local only: current native owner of a unique visible list label. Never serialized.
     val navigationOwner: String = "",
     val navigationProbe: String = "",
+    val bounds1000: List<Int> = emptyList(),
 ) {
     // checked is projected only from a real checkable node, its labelled row or a
     // single verified selection container. No package or resource-name test.
@@ -61,6 +65,7 @@ internal data class PlanControl(
             put("row_ref", path)
         }
         put("role", role)
+        if (bounds1000.isNotEmpty()) put("bounds_1000", JsonArray(bounds1000.map { JsonPrimitive(it) }))
         if (surface.isNotEmpty()) put("surface", surface)
         put("clickable", clickable)
         put("editable", editable)
@@ -72,6 +77,9 @@ internal class PlanFrame(
     val pkg: String, val version: String, val stamp: String, val window: Int, val generation: Long,
     val items: List<PlanControl>, val id: String = newPlanId(),
     val foreground: PlanApp? = null, val nodeCount: Int = 0,
+    val visualEligible: Boolean = false,
+    val region: Rect? = null,
+    val nativeSource: PlanFrame? = null,
 ) {
     val obscured: Boolean get() = stamp.startsWith("obscured:")
     val caps = buildList {
@@ -79,7 +87,10 @@ internal class PlanFrame(
         if (items.isNotEmpty()) {
             if (items.any { it.clickable }) add("tap")
             if (items.any { it.editable }) add("input_text")
-            if (items.any { it.scrollable }) add("scroll")
+            if (region != null) {
+                add("long_press")
+                add("swipe")
+            } else if (items.any { it.scrollable }) add("scroll")
             add("back")
             if (items.any { !it.editable && (it.text.isNotBlank() || it.checked != null) }) add("finish")
         }
@@ -89,7 +100,8 @@ internal class PlanFrame(
     }
     fun same(other: PlanFrame) = pkg == other.pkg && window == other.window &&
         stamp == other.stamp && items == other.items && version == other.version &&
-        foreground == other.foreground
+        foreground == other.foreground && region == other.region &&
+        visualEligible == other.visualEligible
     fun target(ref: String) = items.singleOrNull { it.ref == ref }
         ?: throw PlanHalt("UNKNOWN_TARGET", "需要重新识别界面，未执行失效的步骤。", "REJECTED")
 }
@@ -370,10 +382,23 @@ internal class V2PlanScreen(
             scratch += UiElement("e" + scratch.size, className, name, box.centerX(), box.centerY(), emptyList(),
                 resource, n.isClickable, n.isEditable, n.isScrollable, focused = n.isFocused)
         }
-        planRequire(scratch.isNotEmpty(), "NO_SAFE_SURFACE", "当前窗口暂无可识别控件。")
-        planRequire(SensitiveActionRules.cloudCaptureAllowed(
+        val meaningful = scratch.any(UiElement::meaningful)
+        // A missing signature on an empty page is not a positive privacy signal.
+        if (meaningful) planRequire(SensitiveActionRules.cloudCaptureAllowed(
             ScreenSnapshot("v2", pkg, scratch, display.widthPixels, display.heightPixels)),
             "STOP_PRIVATE_SURFACE", "页面暂不可安全采集，请亲自处理。")
+        // An eligible native app alone never proves that its pixels are public.
+        // V33Visual independently checks window provenance, private surfaces, secure
+        // capture failures, masks and text. Unknown/opaque surfaces stay out.
+        val visualEligible = Build.VERSION.SDK_INT >= 30 && complete && entries.isNotEmpty() &&
+            !com.wangzan101.mika.DevPrivacyFence.privateApp(pkg) && app.appAccess.current().canShare(pkg) &&
+            entries.none { row ->
+                val n = row.node
+                n.isEditable || n.isPassword || row.directlyBlocked || n.isCheckable || n.inputType != InputType.TYPE_NULL ||
+                    com.wangzan101.mika.DevPrivacyFence.protectedNode(n) ||
+                    PlanPrivacy.protected(n.paneTitle?.take(321)?.toString().orEmpty())
+            }
+        planRequire(meaningful || visualEligible, "NO_SAFE_SURFACE", "当前窗口暂无可核验的公开内容。")
         val live = linkedMapOf<String, AccessibilityNodeInfo>()
         val taps = linkedMapOf<String, Row>()
         val items = ArrayList<PlanControl>()
@@ -497,8 +522,114 @@ internal class V2PlanScreen(
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         return Live(PlanFrame(pkg, target.version, mark, win.id, generation, items,
-            foreground = child, nodeCount = entries.size), live, taps,
+            foreground = child, nodeCount = entries.size, visualEligible = visualEligible), live, taps,
             entries.filter { it.directlyBlocked }.map { Rect().also(it.node::getBoundsInScreen) })
+    }
+
+    private fun visualLease(frame: PlanFrame) = current() && service === ScreenAccessibility.instance.value &&
+        !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+        app.appAccess.current().canShare(frame.pkg) &&
+        frame.generation == ScreenAccessibility.windowGeneration()
+
+    fun requireVisualCurrent(observation: V33Observation) {
+        checkLease()
+        planRequire(observation.current(service) { visualLease(observation.frame) },
+            "STALE_FRAME", "画面已发生变化，未使用旧的屏幕内容。")
+    }
+
+    /** Escalate once per stable observation, not once per native poll. There is
+     * no visual fallback for a private/unknown foreground or an editable page.
+     * Only the scrubbed, bounded OCR projection may survive a request. */
+    suspend fun observe(
+        frame: PlanFrame, force: Boolean, wantImage: Boolean, rebind: Boolean = false,
+    ): V33Observation {
+        val expected = frame.nativeSource ?: frame
+        if (!expected.visualEligible || expected.obscured || expected.pkg == app.packageName ||
+            !force && expected.items.size > 2 && expected.items.any { it.clickable || it.scrollable }) {
+            planRequire(!rebind, "STALE_FRAME", "屏幕内容已失效。")
+            return V33Observation(expected)
+        }
+        currentCoroutineContext().ensureActive()
+        checkLease()
+        val native = withNodes { inspect().frame }
+        planRequire(native.same(expected), "STALE_FRAME", "视觉识别前页面已发生变化。")
+        fun sameLease() = visualLease(native)
+        suspend fun validate() {
+            val now = withNodes { inspect().frame }
+            planRequire(sameLease() && now.same(native), "STALE_FRAME", "视觉识别期间页面已发生变化。")
+        }
+        planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
+        val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
+            wantImage = wantImage, leaseValid = ::sameLease)
+        var retained = false
+        try {
+            currentCoroutineContext().ensureActive()
+            checkLease()
+            when (visual.status) {
+                "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。")
+                "WINDOW_CHANGED" -> throw PlanHalt("STALE_FRAME", "识别期间窗口已变化。")
+            }
+            if (visual.status == "OK") {
+                validate()
+                planRequire(V33Visual.current(service, visual, ::sameLease),
+                    "STALE_FRAME", "屏幕内容已改变，正在重新识别。")
+                val projected = V33PlanProjection.project(native, visual)
+                if (projected != null) {
+                    if (rebind) planRequire(frame.same(projected), "STALE_FRAME", "当前画面与规划时已不同。")
+                    retained = true
+                    return V33Observation(projected, visual)
+                }
+            }
+            if (rebind) throw PlanHalt("STALE_FRAME", "无法再次确认原来的屏幕目标。")
+            if (native.items.isEmpty()) throw PlanHalt("NO_SAFE_SURFACE", "没有可核验的屏幕内容，请接管后继续。", "HELD")
+            return V33Observation(native)
+        } finally {
+            if (!retained) visual.close()
+        }
+    }
+
+    // Re-read OCR after a visual action when the native tree is unchanged.
+    // Never treat switching L1/L3 by itself as proof of a side effect.
+    suspend fun afterVisual(prior: PlanFrame, fresh: PlanFrame): PlanFrame {
+        if (prior.region == null || fresh.obscured || prior.pkg != fresh.pkg ||
+            !fresh.visualEligible || prior.stamp != fresh.stamp && fresh.items.isNotEmpty()) return fresh
+        return observe(fresh, force = true, wantImage = false).use { it.frame }
+    }
+
+    private fun visualPreflight(
+        live: Live, observation: V33Observation, proposal: PlanProposal, expires: Long, area: Rect, x: Int, y: Int,
+    ) {
+        val frame = observation.frame
+        checkLease()
+        val win = window()
+        val bounds = Rect().also(win::getBoundsInScreen)
+        val display = service.resources.displayMetrics
+        planRequire(win.id == frame.window && own(win.root)?.packageName?.toString() == frame.pkg &&
+            bounds.contains(area) && Rect(0, 0, display.widthPixels, display.heightPixels).contains(area) &&
+            live.blockedBounds.none { Rect.intersects(it, area) } &&
+            windows().none { other ->
+                other.id != win.id && other.layer >= win.layer &&
+                    Rect.intersects(Rect().also(other::getBoundsInScreen), area)
+            }, "WINDOW_TRANSITION", "屏幕目标暂时被遮挡。")
+        val item = frame.target(proposal.targetRef)
+        PlanPrivacy.guardVisual(goal, item, proposal.type)
+        // An OCR line cannot disguise a disabled, protected or differently
+        // labelled native action at the same point.
+        for ((ref, node) in live.nodes) {
+            if (!Rect().also(node::getBoundsInScreen).contains(x, y)) continue
+            val bound = live.frame.target(ref)
+            if (bound.scrollable && !bound.clickable) continue
+            planRequire(node.isVisibleToUser && node.isEnabled && !node.isPassword && !node.isEditable &&
+                !node.isCheckable && node.packageName?.toString() == frame.pkg && node.windowId == frame.window,
+                "STALE_FRAME", "屏幕目标已变化。")
+            val effect = PlanPrivacy.guard(goal, bound, null)
+            if (bound.clickable || effect) planRequire(
+                V2Burst.normalized(bound.text) == V2Burst.normalized(item.text) &&
+                    (!effect || proposal.type == "tap" && PlanPrivacy.guard(goal, item, null)),
+                "NO_ACTION_SUPPORT", "屏幕与控件目标不一致。")
+        }
+        planRequire(SystemClock.elapsedRealtime() < expires &&
+            observation.current(service) { visualLease(frame) }, "STALE_FRAME", "当前画面已过期。")
     }
 
     /** Require two matching observations. A stable pre-change frame immediately following
@@ -776,8 +907,31 @@ internal class V2PlanScreen(
                 dest.launchIntent()
             } else null
             currentCoroutineContext().ensureActive()
+            val native = frame.nativeSource ?: frame
             val live = inspect()
-            planRequire(frame.same(live.frame), "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
+            planRequire(native.same(live.frame), "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
+            if (frame.region != null && proposal.type in setOf("tap", "long_press", "swipe")) {
+                val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
+                return@withNodes observe(frame, force = true, wantImage = false, rebind = true).use { currentFrame ->
+                    currentCoroutineContext().ensureActive()
+                    reserve()
+                    val bound = inspect()
+                    planRequire(native.same(bound.frame), "STALE_FRAME", "执行前页面已变化。")
+                    withContext(Dispatchers.Main.immediate) {
+                        V33PlanGesture.issue(service, currentFrame.frame, proposal, goal,
+                            preflight = { area, x, y -> visualPreflight(bound, currentFrame, proposal, expires, area, x, y) },
+                            handoff = {
+                                handoff()
+                                if (proposal.type == "tap") remember(source, frame.target(proposal.targetRef).text)
+                                else remember(null)
+                            }, route = route)
+                    }
+                }
+            }
+            if (frame.region != null) {
+                // Targetless back/open_app actions still belong to this same visual page.
+                observe(frame, force = true, wantImage = false, rebind = true).use { requireVisualCurrent(it) }
+            }
             val node = live.nodes[proposal.targetRef]
             val input = if (proposal.type == "input_text") Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, proposal.text)

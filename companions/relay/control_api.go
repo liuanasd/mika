@@ -343,6 +343,9 @@ func (c *controlPlane) authenticate(r *http.Request) (controlIdentity, int) {
 func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, identity controlIdentity) {
 	projection := map[string]any{"device_id": identity.id, "unlimited": true}
 	if identity.version >= scopedGeneralMin && identity.general {
+		if c.upstream != nil && len(c.upstream.gateway.snapshot().visionProfiles()) > 0 {
+			projection["vision_available"] = true
+		}
 		if enabled, _, err := experiencePreference(r.Context(), c.store.db, identity.tenant, identity.id); err == nil {
 			projection["experience_enabled"] = enabled
 		}

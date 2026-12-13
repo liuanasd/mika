@@ -1,0 +1,94 @@
+package com.wangzan101.mika.cloud
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.graphics.Rect
+import android.view.ViewConfiguration
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.math.abs
+
+/** The model names only a current ref and, for a swipe, a closed direction.
+ * Screen pixels are derived here from a fresh local OCR box and image crop. */
+internal object V33PlanGesture {
+    private fun rect(item: PlanControl, region: Rect): Rect {
+        val b = item.bounds1000
+        planRequire(b.size == 4 && b.all { it in 0..1000 } && b[0] < b[2] && b[1] < b[3],
+            "STALE_FRAME", "无法定位当前屏幕目标。")
+        fun x(v: Int) = region.left + ((region.width() * v.toLong() + 500) / 1000).toInt()
+        fun y(v: Int) = region.top + ((region.height() * v.toLong() + 500) / 1000).toInt()
+        return Rect(x(b[0]), y(b[1]), x(b[2]), y(b[3]))
+    }
+
+    suspend fun issue(
+        service: AccessibilityService, frame: PlanFrame, proposal: PlanProposal, goal: String,
+        preflight: (Rect, Int, Int) -> Unit, handoff: () -> Unit, route: (String) -> Unit,
+    ): Boolean {
+        val region = requireNotNull(frame.region)
+        val item = frame.target(proposal.targetRef)
+        PlanPrivacy.guardVisual(goal, item, proposal.type)
+        val box = rect(item, region)
+        val x = box.centerX()
+        val y = box.centerY()
+        planRequire(!proposal.inBurst && box.width() >= 4 && box.height() >= 4 && region.contains(box) &&
+            frame.items.none { it.ref != item.ref && rect(it, region).contains(x, y) },
+            "NO_ACTION_SUPPORT", "屏幕控件位置不够清晰，未执行。")
+        var x2 = x
+        var y2 = y
+        val duration = when (proposal.type) {
+            "tap" -> 65L
+            "long_press" -> (ViewConfiguration.getLongPressTimeout().toLong() + 150L).also {
+                planRequire(it in 250..3_000L, "NO_ACTION_SUPPORT", "当前长按时长无法安全执行。")
+            }
+            "swipe" -> {
+                val w = region.width()
+                val h = region.height()
+                // Travel stays inside the captured region. No edge navigation,
+                // notification shade, unbounded displacement or model duration.
+                when (proposal.direction) {
+                    "up" -> y2 = maxOf(y - h / 3, region.top + h / 12)
+                    "down" -> y2 = minOf(y + h / 3, region.bottom - h / 12)
+                    "left" -> x2 = maxOf(x - w / 3, region.left + w / 12)
+                    "right" -> x2 = minOf(x + w / 3, region.right - w / 12)
+                    else -> throw PlanHalt("NO_ACTION_SUPPORT", "不支持的滑动方向。")
+                }
+                planRequire(abs(x - x2) + abs(y - y2) >= minOf(w, h) / 9 &&
+                    (if (x != x2) abs(x - x2) >= w / 9 else abs(y - y2) >= h / 9),
+                    "NO_ACTION_SUPPORT", "滑动空间不足，未执行。")
+                360L
+            }
+            else -> throw PlanHalt("NO_ACTION_SUPPORT", "不支持该屏幕手势。")
+        }
+        val swept = Rect(minOf(x, x2), minOf(y, y2), maxOf(x, x2) + 1, maxOf(y, y2) + 1)
+        planRequire(region.contains(swept), "STALE_FRAME", "手势超出当前可操作范围。")
+        val path = Path().apply {
+            moveTo(x.toFloat(), y.toFloat())
+            if (proposal.type == "swipe") lineTo(x2.toFloat(), y2.toFloat())
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, duration)).build()
+        currentCoroutineContext().ensureActive()
+        // Never replay an issued gesture on cancellation or a missing callback.
+        return withTimeoutOrNull(duration + 1_400L) {
+            suspendCancellableCoroutine<Boolean> { waiting ->
+                val callback = object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription) {
+                        if (waiting.isActive) waiting.resume(true)
+                    }
+                    override fun onCancelled(gestureDescription: GestureDescription) {
+                        if (waiting.isActive) waiting.resume(false)
+                    }
+                }
+                preflight(swept, x, y)
+                if (!waiting.isActive) return@suspendCancellableCoroutine
+                handoff()
+                route("visual_" + proposal.type)
+                if (!service.dispatchGesture(gesture, callback, null) && waiting.isActive) waiting.resume(false)
+            }
+        } ?: false
+    }
+}

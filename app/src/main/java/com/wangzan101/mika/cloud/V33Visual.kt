@@ -1,0 +1,271 @@
+package com.wangzan101.mika.cloud
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.Display
+import com.wangzan101.mika.cap.phone.a11y.PhoneOcr
+import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cap.phone.a11y.awaitSystemCallback
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlin.math.min
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Local, bounded screen projection. No network, clipboard, cache, logs or media storage. */
+internal object V33Visual {
+    class Line internal constructor(val text:String, bounds:Rect) {
+        private val original = Rect(bounds)
+        val bounds:Rect get() = Rect(original)
+    }
+
+    sealed interface Result : Closeable {
+        val status:String
+        val pkg:String?
+        val appPackage:String? get() = pkg
+        val appVersion:Long?
+        val windowId:Int?
+        val region:Rect?
+        val lines:List<Line>
+        /** One owned *redacted* transient JPEG, valid until close(). Never a full-screen original. */
+        val image:ByteArray?
+        val width:Int
+        val height:Int
+    }
+
+    private class Issued(
+        override val status:String,
+        val bound:V33VisualWindow.Bound?=null,
+        labels:List<Line> = emptyList(),
+        jpeg:ByteArray?=null,
+        override val width:Int=0, override val height:Int=0,
+        val minted:Long=SystemClock.elapsedRealtime(),
+    ):Result {
+        private val open=AtomicBoolean(true)
+        private val scopedLines = Collections.unmodifiableList(ArrayList(labels))
+        @Volatile private var bytes = jpeg
+        override val lines:List<Line> get() = if(open.get()) scopedLines else emptyList()
+        override val image:ByteArray? get() = bytes.takeIf { open.get() }
+        override val pkg:String? get()=bound?.pkg
+        override val appVersion:Long? get()=bound?.version
+        override val windowId:Int? get() = bound?.id
+        override val region:Rect? get() = bound?.let { Rect(it.area) }
+        fun valid()=open.get() && SystemClock.elapsedRealtime()-minted in 0..V33VisualPolicy.PREVIEW_LIFETIME_MS
+        override fun close() { if(open.getAndSet(false)) { bytes?.fill(0); bytes=null } }
+    }
+
+    private val serial=Mutex()
+    private var lastRequest=-V33VisualPolicy.INTERVAL_MS
+
+    fun safeForVoice(service:ScreenAccessibility):Boolean = try {
+        V33VisualWindow.inspect(service,null,null,null,{true},allowOwnForVoice=true)
+        true
+    } catch (_:Exception) { false }
+
+    /** Rechecks exact originating service, epoch, window, crop, tree and masking immediately before consumption. */
+    fun current(service:ScreenAccessibility,result:Result,leaseValid:()->Boolean={true}):Boolean {
+        val original=result as? Issued ?: return false
+        val b=original.bound ?: return false
+        if(!original.valid() || original.status!="OK" || b.service!==service) return false
+        return try { b.same(V33VisualWindow.inspect(service,b.pkg,b.id,b.area,leaseValid),checkGeneration=false) }
+        catch (_:Exception) { false }
+    }
+    fun fresh(app:Context,result:Result):Boolean {
+        val service=ScreenAccessibility.instance.value ?: return false
+        return service.applicationContext===app.applicationContext && current(service,result)
+    }
+
+    suspend fun capture(service:ScreenAccessibility,expectedPackage:String?=null,expectedWindow:Int?=null,
+                        crop:Rect?=null,wantImage:Boolean=false,leaseValid:()->Boolean={true}):Result {
+        val requested = crop?.let(::Rect)
+        return serial.withLock {
+            // Stay in the caller's structured job. Never start a detached screen read.
+            withContext(Dispatchers.Default) {
+                var delivered:Result?=null
+                try {
+                    val wait = V33VisualPolicy.INTERVAL_MS-(SystemClock.elapsedRealtime()-lastRequest)
+                    if(wait>0) delay(wait)
+                    val b=V33VisualWindow.inspect(service,expectedPackage,expectedWindow,requested,leaseValid)
+                    // Older callbacks do not report secure *window* status. Never export their pixels;
+                    // for OCR require independent visible app metadata and reject uniform or ambiguous captures.
+                    if(Build.VERSION.SDK_INT<34 && b.controls.size<2) return@withContext Issued("CAPTURE_UNCERTAIN")
+                    val dims=V33VisualPolicy.size(b.area.width(),b.area.height())
+                        ?: return@withContext Issued("CAPTURE_UNCERTAIN")
+                    lastRequest=SystemClock.elapsedRealtime()
+                    val shot=native(service,b,dims,leaseValid)
+                    val frame=shot.bitmap ?: return@withContext Issued(shot.status)
+                    try {
+                        if(uniform(frame)) return@withContext Issued("CAPTURE_UNCERTAIN")
+                        val recognized = try {
+                            // PhoneOcr takes sole ownership of this copy until both bundled native models finish.
+                            withTimeoutOrNull(7_000L) {
+                                PhoneOcr.read(frame.copy(Bitmap.Config.ARGB_8888,false)
+                                    ?: throw V33VisualWindow.Refusal("OCR_UNAVAILABLE"))
+                            } ?: return@withContext Issued("OCR_UNAVAILABLE")
+                        } catch(e:CancellationException){ throw e }
+                        catch(_:Exception){ return@withContext Issued("OCR_UNAVAILABLE") }
+                        val refs=ArrayList<Line>()
+                        val keep=ArrayList<Rect>()
+                        if(recognized.size>320) return@withContext Issued("CAPTURE_UNCERTAIN")
+                        for(line in recognized) {
+                            val txt=line.text.trim()
+                            if(V33VisualPolicy.privateText(txt)) return@withContext Issued("STOP_PRIVATE_SURFACE")
+                            if(!V33VisualPolicy.eligibleLabel(txt) || line.bounds.size!=4) continue
+                            val local=fromOcr(line.bounds,frame.width,frame.height) ?: continue
+                            val actual=position(local,b.area,frame.width,frame.height)
+                            if(b.masks.any { Rect.intersects(it,actual) }) continue
+                            val same=b.controls.any { ctrl ->
+                                V33VisualPolicy.folded(ctrl.label)==V33VisualPolicy.folded(txt) &&
+                                    ctrl.rect.contains(actual.centerX(),actual.centerY()) &&
+                                    overlap(actual,ctrl.rect)>=0.8
+                            }
+                            // Sparse/visual-only surfaces may admit ordinary UI vocabulary or unit measurements.
+                            // Unwitnessed names, messages and illustrative imagery are not externalized.
+                            if(!same && !V33VisualPolicy.publicToken(txt)) continue
+                            if(refs.any { V33VisualPolicy.folded(it.text)==V33VisualPolicy.folded(txt) &&
+                                        overlap(actual,it.bounds)>0.7 }) continue
+                            refs.add(Line(txt,actual))
+                            // Real pixels are stricter than text: only exact OCR regions carrying independent
+                            // native or generic public evidence; no original background, faces, avatars or media.
+                            if(V33VisualPolicy.publicToken(txt) || same && txt.length<=40) keep.add(local)
+                            if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued("CAPTURE_UNCERTAIN")
+                        }
+                        if(!b.same(V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid))) {
+                            return@withContext Issued("WINDOW_CHANGED")
+                        }
+                        if(refs.isEmpty()) return@withContext Issued("OCR_EMPTY")
+                        val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && keep.isNotEmpty()) project(frame,keep) else null
+                        val result=Issued("OK",b,refs,jpeg,frame.width,frame.height)
+                        // Mark close ownership on cancellation while Dispatchers.Default returns the result.
+                        delivered=result
+                        return@withContext result
+                    } finally { frame.recycle() }
+                } catch(e:CancellationException){ delivered?.close(); throw e }
+                catch(e:V33VisualWindow.Refusal){ Issued(e.code) }
+                catch(_:SecurityException){ Issued("CAPTURE_UNAVAILABLE") }
+                catch(_:Exception){ Issued("CAPTURE_UNCERTAIN") }
+            }
+        }
+    }
+
+    private class Shot(val status:String,val bitmap:Bitmap?=null)
+    private suspend fun native(s:ScreenAccessibility,b:V33VisualWindow.Bound,dims:Pair<Int,Int>,
+                               lease:()->Boolean):Shot {
+        if(Build.VERSION.SDK_INT<30) return Shot("CAPTURE_UNAVAILABLE")
+        val result=awaitSystemCallback<Shot>(4_000,{it.bitmap?.recycle()}) { done ->
+            val cb=object:AccessibilityService.TakeScreenshotCallback {
+                override fun onSuccess(snap:AccessibilityService.ScreenshotResult) {
+                    val out=try {
+                        snap.hardwareBuffer.use { buf ->
+                            // Stop stale callbacks before converting any pixels; the hardware buffer is closed even then.
+                            if(!b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.area,lease))) return@use Shot("WINDOW_CHANGED")
+                            val hw=Bitmap.wrapHardwareBuffer(buf,snap.colorSpace) ?: return@use Shot("CAPTURE_UNCERTAIN")
+                            try {
+                                val coord=when {
+                                    Build.VERSION.SDK_INT>=34 && hw.width==b.win.width() && hw.height==b.win.height() -> b.win
+                                    hw.width==b.display.width() && hw.height==b.display.height() -> b.display
+                                    else -> return@use Shot("CAPTURE_UNCERTAIN")
+                                }
+                                if(!coord.contains(b.area) || hw.width.toLong()*hw.height>16_777_216L)
+                                    return@use Shot("CAPTURE_UNCERTAIN")
+                                val sx=b.area.left-coord.left
+                                val sy=b.area.top-coord.top
+                                val part=Bitmap.createBitmap(hw,sx,sy,b.area.width(),b.area.height())
+                                try {
+                                    val soft=part.copy(Bitmap.Config.ARGB_8888,false) ?: return@use Shot("CAPTURE_UNCERTAIN")
+                                    try {
+                                        val projected=Bitmap.createBitmap(dims.first,dims.second,Bitmap.Config.ARGB_8888)
+                                        try {
+                                            val canvas=Canvas(projected)
+                                            canvas.drawBitmap(soft,null,Rect(0,0,projected.width,projected.height),
+                                                Paint(Paint.FILTER_BITMAP_FLAG))
+                                            val ink=Paint().apply { color=Color.BLACK; isAntiAlias=false }
+                                            b.masks.forEach { r ->
+                                                // Expand mask across resampling edges; no system chrome or keyboard included.
+                                                val x=scaled(r,b.area,dims.first,dims.second)
+                                                x.inset(-2,-2)
+                                                canvas.drawRect(x,ink)
+                                            }
+                                            Shot("OK",projected)
+                                        } catch(t:Throwable) { projected.recycle(); throw t }
+                                    } finally { soft.recycle() }
+                                } finally { if(part!==hw) part.recycle() }
+                            } finally { hw.recycle() }
+                        }
+                    } catch(e:V33VisualWindow.Refusal){Shot(e.code)}
+                      catch(_:Exception){Shot("CAPTURE_UNCERTAIN")}
+                    if(!done(out)) out.bitmap?.recycle()
+                }
+                override fun onFailure(errorCode:Int) {
+                    val reason=if(Build.VERSION.SDK_INT>=34 &&
+                        errorCode==AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) "SECURE_WINDOW" else "CAPTURE_UNAVAILABLE"
+                    done(Shot(reason))
+                }
+            }
+            // Never fall back to the display after a per-window denial.
+            if(Build.VERSION.SDK_INT>=34) s.takeScreenshotOfWindow(b.id,s.mainExecutor,cb)
+            else s.takeScreenshot(Display.DEFAULT_DISPLAY,s.mainExecutor,cb)
+        }
+        return result ?: Shot("CAPTURE_UNAVAILABLE")
+    }
+    private fun overlap(a:Rect,b:Rect):Double {
+        val intersection=Rect(a)
+        if(!intersection.intersect(b)) return 0.0
+        return intersection.width().toDouble()*intersection.height()/(a.width().toDouble()*a.height()).coerceAtLeast(1.0)
+    }
+    private fun fromOcr(v:List<Int>,w:Int,h:Int):Rect? {
+        if(v.any{it !in 0..999}) return null
+        fun p(k:Int,n:Int)=((k.toLong()*(n-1)+499)/999).toInt()
+        val r=Rect(p(v[0],w),p(v[1],h),p(v[2],w),p(v[3],h))
+        return r.takeIf{it.width()>=2 && it.height()>=2}
+    }
+    private fun position(r:Rect,base:Rect,w:Int,h:Int)=Rect(
+        base.left+(r.left.toLong()*base.width()/w).toInt(),
+        base.top+(r.top.toLong()*base.height()/h).toInt(),
+        base.left+((r.right.toLong()*base.width()+w-1)/w).toInt(),
+        base.top+((r.bottom.toLong()*base.height()+h-1)/h).toInt())
+    private fun scaled(r:Rect,base:Rect,w:Int,h:Int)=Rect(
+        ((r.left-base.left).toDouble()*w/base.width()).toInt(),
+        ((r.top-base.top).toDouble()*h/base.height()).toInt(),
+        kotlin.math.ceil((r.right-base.left).toDouble()*w/base.width()).toInt(),
+        kotlin.math.ceil((r.bottom-base.top).toDouble()*h/base.height()).toInt())
+    private fun uniform(b:Bitmap):Boolean {
+        var lo=255; var hi=0
+        for(i in 1..32) for(j in 1..32) {
+            val col=b.getPixel((b.width-1)*i/33,(b.height-1)*j/33)
+            val lum=(Color.red(col)*3+Color.green(col)*6+Color.blue(col))/10
+            lo=min(lo,lum); hi=max(hi,lum)
+        }
+        return hi-lo<10
+    }
+    private fun project(src:Bitmap,tiles:List<Rect>):ByteArray? {
+        val out=Bitmap.createBitmap(src.width,src.height,Bitmap.Config.ARGB_8888)
+        try {
+            val c=Canvas(out)
+            c.drawColor(Color.BLACK)
+            val p=Paint().apply { isFilterBitmap=false; isAntiAlias=false }
+            for(tile in tiles) c.drawBitmap(src,tile,tile,p)
+            for(q in listOf(76,60,42,28)) {
+                val stream=ByteArrayOutputStream()
+                if(out.compress(Bitmap.CompressFormat.JPEG,q,stream) && stream.size() in 1..V33VisualPolicy.MAX_BYTES)
+                    return stream.toByteArray()
+            }
+            return null
+        } finally { out.recycle() }
+    }
+}

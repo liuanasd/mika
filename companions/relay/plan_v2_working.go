@@ -68,7 +68,7 @@ func (g *planV2GoalTree) trackBranch(revision int, s planV2TraceStep) {
 					break
 				}
 			}
-		case "tap", "open_app":
+		case "tap", "open_app", "long_press":
 			if s.ActionType == "open_app" {
 				g.Active = 0
 			}
@@ -111,7 +111,7 @@ func (c *controlPlane) observePlanV2Foreground(in *planV2Input, t *planV2Trace) 
 func planV2HoldMayResume(reason string, p planV2Pending) bool {
 	// A spent edit with no authenticated outcome is never a user-resumable
 	// navigation. Do not convert prohibitions into approval prompts.
-	if p.Checked && (p.Action == "tap" || p.Action == "input_text") {
+	if p.Checked && (p.Action == "tap" || p.Action == "input_text" || p.Action == "long_press") {
 		return false
 	}
 	switch reason {
@@ -261,7 +261,7 @@ func (c *controlPlane) planV2WorkingContext(ctx context.Context, tx *sql.Tx, in 
 	in.working = view
 	// A replan can capture a different screen, but the same step cannot
 	// manufacture a second corroboration. Keep patient task storage bounded.
-	if planV2Dashboard(in.Package) || run.Session.Replans > 0 {
+	if in.visual() || planV2Dashboard(in.Package) || run.Session.Replans > 0 {
 		return nil
 	}
 	var offer []planV2Node

@@ -94,9 +94,9 @@ func (p planV2ReplyWriter) describe(t *planV2Trace) error {
 		switch last.ActionType {
 		case "open_app":
 			return p.progress("核对页面", "正在查看打开的页面，寻找目标入口。")
-		case "tap":
+		case "tap", "long_press":
 			return p.progress("核对页面", "点击后页面有变化，正在核对是否达到目标。")
-		case "scroll":
+		case "scroll", "swipe":
 			return p.progress("核对页面", "正在查看滚动后出现的内容。")
 		case "input_text":
 			return p.progress("核对页面", "正在核对输入后的页面状态。")
@@ -200,7 +200,7 @@ func (p planV2ReplyWriter) result(result any, state, action string) {
 	case stateRunning:
 		status, message = "CONTINUE", ""
 		label = map[string]string{
-			"open_app": "打开应用", "tap": "点击控件", "scroll": "滚动页面",
+			"open_app": "打开应用", "tap": "点击控件", "scroll": "滚动页面", "long_press": "长按控件", "swipe": "滑动页面",
 			"input_text": "输入内容", "back": "返回上页", "wait": "等待页面",
 			"observe": "查看页面", "finish": "确认结果", "fail": "未能完成",
 		}[action]

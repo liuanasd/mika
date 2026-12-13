@@ -22,7 +22,7 @@ private const val MAX_STREAM_BYTES = 96_000
 private val publicLabel = Regex("[一-鿿]{2,12}")
 private val publicSummary = Regex("[一-鿿，。！？、：… ]{1,120}")
 private val publicStatus = Regex("CONTINUE|COMPLETED|NEED_USER|FAILED")
-private val publicAction = Regex("open_app|tap|input_text|scroll|back|wait|observe|finish|fail")
+private val publicAction = Regex("open_app|tap|long_press|swipe|input_text|scroll|back|wait|observe|finish|fail")
 
 private fun JsonObject.publicString(key: String, pattern: Regex) =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(pattern::matches)

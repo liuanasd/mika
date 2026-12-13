@@ -306,7 +306,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	// An unconfirmed launch or navigation cannot be a successful result,
 	// but neither is it an unresolved native write. A missing receipt after
 	// one-shot preflight of a tap/edit is different: never blindly repeat it.
-	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text") || (r.Result == "NO_CHANGE" && reason == "NOT_ISSUED")) {
+	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text" && p.Action != "long_press") || (r.Result == "NO_CHANGE" && reason == "NOT_ISSUED")) {
 		state, code = stateFailed, "NATIVE_RECEIPT_MISSING"
 		t.Unresolved--
 	}
@@ -516,7 +516,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		}
 		run.Trace.State = stateCancelled
 	} else if err == nil && in.State == stateCancelled && (run.Trace.State == stateRunning || run.Trace.State == stateHuman) {
-		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" {
+		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" || run.Pending.Action == "long_press" {
 			run.Trace.Unresolved++
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE control_steps SET finished=1 WHERE task_id=? AND finished=0`, in.TaskID); err == nil {

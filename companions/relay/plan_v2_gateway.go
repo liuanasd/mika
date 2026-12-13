@@ -103,8 +103,8 @@ func (s modelRequest) planV2Alternate() (modelRequest, bool) {
 
 // Validate again for each physical request, including the alternate model.
 // Do not silently downgrade images, discard controls, replay a session or
-// reduce the result grammar to fit a narrower model. V2 supplies a sanitized
-// text observation and one action grammar, not native tools or screenshots.
+// reduce the result grammar to fit a narrower model. Attach the optional
+// ephemeral image only below, outside the ordinary text/context ledger.
 func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 	p, ok := spec.routes.profile(spec.Model)
 	if !ok || spec.knowledge == nil || len(spec.Tools) != 0 || len(spec.ToolChoice) != 0 ||
@@ -128,6 +128,13 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 		Format     map[string]string `json:"response_format,omitempty"`
 		Reasoning  string            `json:"reasoning_effort,omitempty"`
 	}{Model: spec.Model, Messages: spec.Messages}
+	if spec.visionFrame != "" {
+		if !p.vision || len(spec.visionFrame) > visionBase64Limit {
+			return nil, errPlanCapability
+		}
+		payload.Messages = append([]modelMessage(nil), spec.Messages...)
+		payload.Messages[1].Content = visionContent(spec.Messages[1].Content, spec.visionFrame)
+	}
 	if p.completionOnly {
 		payload.Completion = cap
 	} else {

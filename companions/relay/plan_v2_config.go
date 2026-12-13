@@ -22,12 +22,13 @@ const planV2GatewayBytes = 8 << 10
 
 type planV2Routes struct {
 	primary, backup planV2Capabilities
+	visual          []planV2Capabilities
 }
 
 func defaultPlanV2Routes() *planV2Routes {
 	p, _ := planV2DefaultProfile(defaults3A.Planner)
 	b, _ := planV2DefaultProfile(defaults3A.Fast)
-	return &planV2Routes{p, b}
+	return &planV2Routes{primary: p, backup: b}
 }
 
 func (r *planV2Routes) profile(model string) (planV2Capabilities, bool) {
@@ -118,12 +119,34 @@ func parsePlanV2Gateway(raw []byte) (*planV2Routes, bool) {
 			return decodePlanV2Profile(d, &r.primary)
 		case "backup":
 			return decodePlanV2Profile(d, &r.backup)
+		case "vision_routes":
+			if tok, e := d.Token(); e != nil || tok != json.Delim('[') {
+				return errPlanCapability
+			}
+			for d.More() {
+				var profile planV2Capabilities
+				if len(r.visual) >= 2 || decodePlanV2Profile(d, &profile) != nil || !profile.vision {
+					return errPlanCapability
+				}
+				r.visual = append(r.visual, profile)
+			}
+			if tok, e := d.Token(); e != nil || tok != json.Delim(']') {
+				return errPlanCapability
+			}
+			return nil
 		default:
 			return errPlanCapability
 		}
 	})
 	if err != nil || version != 1 || r.primary.name == "" || r.backup.name == "" || r.primary.name == r.backup.name {
 		return nil, false
+	}
+	aliases := map[string]bool{r.primary.name: true, r.backup.name: true}
+	for _, p := range r.visual {
+		if aliases[p.name] {
+			return nil, false
+		}
+		aliases[p.name] = true
 	}
 	_, err = d.Token()
 	return &r, err == io.EOF

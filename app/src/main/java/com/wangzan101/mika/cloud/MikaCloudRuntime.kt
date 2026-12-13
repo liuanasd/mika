@@ -28,6 +28,10 @@ import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.settings.KeystoreKeyCipher
 import com.wangzan101.mika.settings.MikaPause
 import com.wangzan101.mika.task.TaskService
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
@@ -85,6 +89,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private val review = MutableStateFlow<KnowledgeTaskReview?>(null)
     val knowledgeReview = review.asStateFlow()
     private val checkingHistory = AtomicBoolean()
+    private val askingScreen = AtomicBoolean()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private class ExecutionLink(
         val owner: String, val epoch: Any, val service: ScreenAccessibility, val connection: Any,
@@ -365,6 +370,81 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
+    /** Explicitly submitted, already redacted preview. No action, task or
+     * training submission can originate from a screen question. */
+    internal suspend fun askScreen(question: String, screen: V33Visual.Result): String? = withContext(Dispatchers.IO) {
+        val text = question.trim()
+        if (!devicePlanner || text.codePointCount(0, text.length) > 320 || !PlanPrivacy.validGoal(text) ||
+            !askingScreen.compareAndSet(false, true)) return@withContext null
+        try {
+            val origin = synchronized(this@MikaCloudRuntime) {
+                ClaimIdentity(state.value.device?.id ?: return@withContext null, identityEpoch,
+                    deviceToken ?: return@withContext null)
+            }
+            val appPackage = screen.appPackage ?: return@withContext null
+            val version = screen.appVersion?.toString() ?: return@withContext null
+            fun live(): Boolean = synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) } &&
+                devicePlanner && !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+                V33Visual.fresh(app, screen)
+            if (!live()) return@withContext null
+            val crop = screen.region ?: android.graphics.Rect(0, 0, screen.width, screen.height)
+            if (crop.width() <= 0 || crop.height() <= 0) return@withContext null
+            val lines = screen.lines.asSequence().take(80).mapNotNull { line ->
+                val label = line.text.trim()
+                if (label.isEmpty() || !PlanPrivacy.safeLabel(label, 120) || PlanPrivacy.protected(label))
+                    return@mapNotNull null
+                val b = android.graphics.Rect(line.bounds)
+                if (!b.intersect(crop)) return@mapNotNull null
+                val l = (b.left - crop.left) * 1000 / crop.width()
+                val t = (b.top - crop.top) * 1000 / crop.height()
+                val r = ((b.right - crop.left) * 1000 + crop.width() - 1) / crop.width()
+                val d = ((b.bottom - crop.top) * 1000 + crop.height() - 1) / crop.height()
+                if (l !in 0..999 || t !in 0..999 || r !in (l+1)..1000 || d !in (t+1)..1000)
+                    return@mapNotNull null
+                label to listOf(l, t, r, d)
+            }.toList()
+            val image = screen.image?.takeIf { state.value.device?.visionAvailable == true &&
+                it.isNotEmpty() && it.size <= 120 * 1024 }
+            if (lines.isEmpty() && image == null) return@withContext null
+            val id = newPlanId()
+            fun payload(includeImage: Boolean) = buildJsonObject {
+                put("screen_question", text)
+                put("frame_id", id)
+                put("app_package", appPackage)
+                put("app_version", version)
+                put("perception_level", if (includeImage) "L2" else "L3")
+                if (includeImage) put("image_base64", Base64.encodeToString(requireNotNull(image), Base64.NO_WRAP))
+                put("controls", JsonArray(lines.mapIndexed { index, (label, box) ->
+                    buildJsonObject {
+                        put("ref", "e${index + 1}")
+                        put("role", "OcrText")
+                        put("resource_id", "")
+                        put("text", label)
+                        put("clickable", true)
+                        put("scrollable", true)
+                        put("bounds_1000", JsonArray(box.map(::JsonPrimitive)))
+                    }
+                }))
+            }
+            val bound = identityApi(origin).restrictedTo(::live)
+            val answer = withTimeoutOrNull(45_000) {
+                try {
+                    bound.screenQuestionV33(payload(image != null))
+                } catch (error: CloudHttpError) {
+                    if (error.status == 409 && error.code == "OCR_NEEDED" && image != null && lines.isNotEmpty() && live())
+                        bound.screenQuestionV33(payload(false))
+                    else null
+                }
+            }
+            answer?.takeIf { live() }?.let { CloudDisplay.text(it, "").takeIf(String::isNotBlank) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        } finally {
+            askingScreen.set(false)
+        }
+    }
     /** Only a live tap on the trusted dashboard creates this device grant. A background poll,
      * a plugin, history recovery, or Relay cannot manufacture a replacement submission. */
     internal suspend fun submitDevicePlan(input: String): String? = withContext(Dispatchers.IO) {
@@ -706,6 +786,10 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private fun matchesIdentity(origin: ClaimIdentity): Boolean =
         currentClaim(origin.owner, origin.epoch) && deviceToken == origin.credential
 
+    // Native snapshot provenance only. Never exposed to models, logs or receipts.
+    internal fun screenIdentity(): Any? = synchronized(this) {
+        if (state.value.device != null && deviceToken != null) identityEpoch else null
+    }
     private fun identityApi(origin: ClaimIdentity): CloudApi =
         api.restrictedTo { synchronized(this) { matchesIdentity(origin) } }
 

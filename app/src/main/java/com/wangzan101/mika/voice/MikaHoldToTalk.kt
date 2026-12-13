@@ -95,10 +95,13 @@ internal fun MikaHoldToTalk(
     }
 }
 
-private class LocalDictation(
+internal class LocalDictation(
     private val context: Context,
     private val onResult: (String) -> Unit,
     private val onError: () -> Unit,
+    private val finalOnly: Boolean = false,
+    private val onPartial: (String) -> Unit = {},
+    private val onLevel: (Float) -> Unit = {},
 ) {
     var active by mutableStateOf(false)
         private set
@@ -106,7 +109,10 @@ private class LocalDictation(
     private var released = false
     private var result: String? = null
     private val handler = Handler(Looper.getMainLooper())
-    private val limit = Runnable { finish() }
+    // A hands-free timeout must never count as an actual release-to-send gesture.
+    private val limit = Runnable {
+        if (finalOnly) { close(); onError() } else finish()
+    }
     private val replyTimeout = Runnable { complete() }
 
     fun start(): Boolean {
@@ -126,16 +132,19 @@ private class LocalDictation(
             voice.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (receiver === voice && !released && rmsdB.isFinite())
+                        onLevel(((rmsdB + 2f) / 14f).coerceIn(0f, 1f))
+                }
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
                 override fun onPartialResults(partialResults: Bundle?) {
-                    if (receiver === voice) take(partialResults)
+                    if (receiver === voice && !released) take(partialResults, final = false)
                 }
                 override fun onError(error: Int) {
                     if (receiver === voice) {
-                        if (released) complete() else {
+                        if (released && !finalOnly) complete() else {
                             close()
                             this@LocalDictation.onError()
                         }
@@ -143,7 +152,7 @@ private class LocalDictation(
                 }
                 override fun onResults(results: Bundle?) {
                     if (receiver !== voice) return
-                    take(results)
+                    take(results, final = true)
                     if (released) complete()
                 }
             })
@@ -159,9 +168,18 @@ private class LocalDictation(
         return true
     }
 
-    private fun take(data: Bundle?) {
+    private fun take(data: Bundle?, final: Boolean) {
         data?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            ?.firstOrNull()?.trim()?.take(500)?.takeIf { it.isNotBlank() }?.let { result = it }
+            ?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() }?.let {
+                // Never silently truncate a spoken instruction before sending it.
+                if (finalOnly && it.length > 500) {
+                    close()
+                    onError()
+                    return
+                }
+                if (final || !finalOnly) result = it.take(500)
+                if (!released) onPartial(it.take(500))
+            }
     }
 
     fun finish() {
@@ -170,7 +188,8 @@ private class LocalDictation(
         released = true
         active = false
         handler.removeCallbacks(limit)
-        if (runCatching { voice.stopListening() }.isSuccess) handler.postDelayed(replyTimeout, 1_800L)
+        if (finalOnly && result != null) complete()
+        else if (runCatching { voice.stopListening() }.isSuccess) handler.postDelayed(replyTimeout, 1_800L)
         else complete()
     }
 

@@ -61,6 +61,50 @@ internal class V2PlanController(private val app: MikaApp) {
     private val active = AtomicReference<Session?>()
     val busy get() = active.get() != null
 
+    private val next = IslandTaskQueue(android.os.SystemClock::elapsedRealtime)
+    val nextTaskReady = next.taskReady
+    val dashboardNextRequested = next.dashboardRequested
+
+    fun queueNext(id: String, text: String): Boolean {
+        val goal = text.trim()
+        val run = active.get()?.takeIf { it.id == id } ?: return false
+        if (!CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
+        synchronized(run) {
+            val current = mutable.value?.takeIf { it.taskId == id } ?: return false
+            if ((!current.running && current.state != "PAUSED") || current.unresolved || !current.resumeAllowed ||
+                run.retired || run.stopped.get() || active.get() !== run || run.scope != app.cloud.consentScope ||
+                app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive) return false
+            if (!next.enqueue(id, run.scope, goal)) return false
+        }
+        app.appScope.launch { delay(600_000); next.expire() }
+        return true
+    }
+
+    fun startNextTask(): Boolean {
+        val owner = app.cloud.consentScope ?: return false
+        if (busy || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
+            !next.request(owner, explicit = true)) return false
+        if (app.capsule.showIdleHome()) return true
+        next.clear()
+        return false
+    }
+
+    fun startFromIsland(text: String): Boolean {
+        val goal = text.trim()
+        val owner = app.cloud.consentScope ?: return false
+        if (busy || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
+            !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal) || !next.voice(owner, goal)) return false
+        if (!app.capsule.showIdleHome()) { next.clear(); return false }
+        app.appScope.launch { delay(30_000); next.expire() }
+        return true
+    }
+
+    fun takeIslandTaskOnDashboard(scope: String): String? {
+        if (busy || scope != app.cloud.consentScope || app.appAccess.sensitiveUi ||
+            app.phone.smsLogin.privateLoginActive) return null
+        return next.take(scope)
+    }
+
     private fun show(run: Session, state: PlanStatus) = synchronized(run) {
         if (active.get() === run && !run.stopped.get() && !run.paused && !run.retired)
             mutable.value = run.project(state)
@@ -72,6 +116,7 @@ internal class V2PlanController(private val app: MikaApp) {
                       ticket: String, bindingCurrent: () -> Boolean): String? {
         val run = Session(scope, goal)
         if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
+        next.clear()
         app.appScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             var lease: AutoCloseable? = null
             try {
@@ -90,6 +135,22 @@ internal class V2PlanController(private val app: MikaApp) {
                 runCatching { lease?.close() }
                 active.compareAndSet(run, null)
                 TaskService.releaseStartReservation(ticket)
+                val ended = mutable.value?.takeIf { it.taskId == run.id }
+                val verified = ended?.state == "VERIFIED_DONE" && !ended.unresolved &&
+                    !run.stopped.get() && !run.retired && run.scope == app.cloud.consentScope &&
+                    runCatching(bindingCurrent).getOrDefault(false)
+                next.settle(run.id, run.scope, verified)
+                if (verified) app.appScope.launch(Dispatchers.Main.immediate) {
+                    // A home already visible after this task can dispatch the
+                    // earlier explicit queue request; another app cannot.
+                    val root = runCatching { source.rootInActiveWindow }.getOrNull()
+                    val onHome = root?.packageName?.toString() == app.packageName
+                    @Suppress("DEPRECATION")
+                    root?.recycle()
+                    if (onHome) next.request(run.scope, explicit = false)
+                    delay(300_000)
+                    next.expire()
+                }
                 app.appScope.launch(Dispatchers.IO) { runCatching { app.cloud.refresh() } }
             }
         }
@@ -141,6 +202,7 @@ internal class V2PlanController(private val app: MikaApp) {
     private suspend fun settle(run: Session, api: CloudApi, outcome: PlanStatus?, bound: () -> Boolean): Boolean {
         val pending = run.engine?.unresolved == true
         val terminal = outcome != null && !outcome.held
+        if (pending || outcome?.held == true) next.clear(run.id)
         if (!terminal && !run.stopped.get() && (run.paused || outcome?.held == true)) {
             V2PlanService.release(run.id)
             synchronized(run) {
@@ -248,6 +310,7 @@ internal class V2PlanController(private val app: MikaApp) {
     }
 
     fun stop(id: String) {
+        next.clear(id)
         val run = active.get()?.takeIf { it.id == id } ?: return
         synchronized(run) {
             if (active.get() !== run || !run.stopped.compareAndSet(false, true)) return
@@ -261,6 +324,7 @@ internal class V2PlanController(private val app: MikaApp) {
     }
 
     fun retire() {
+        next.clear()
         active.get()?.let { it.retired = true; stop(it.id) }
         mutable.value = null
         archive.unbind()

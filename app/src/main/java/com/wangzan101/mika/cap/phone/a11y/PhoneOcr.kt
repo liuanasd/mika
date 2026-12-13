@@ -78,11 +78,11 @@ internal object PhoneOcr {
             for (recognizer in recognizers) try {
                 val task: Task<Text> = recognizer.process(image)
                 task.addOnCompleteListener { done ->
-                    if (!done.isSuccessful) Log.w(TAG, "recognizer failed", done.exception)
+                    if (!done.isSuccessful) Log.w(TAG, "recognizer failed: ${done.exception?.javaClass?.simpleName ?: "Unknown"}")
                     finish(if (done.isSuccessful) done.result else null)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "recognizer failed", e)
+                Log.w(TAG, "recognizer failed: ${e.javaClass.simpleName}")
                 finish(null)
             }
         }

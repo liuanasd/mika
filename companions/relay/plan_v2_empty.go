@@ -37,6 +37,9 @@ func (s modelRequest) planV2CallMetadata() planV2Call {
 	if len(s.Messages) == 2 {
 		call.SystemBytes, call.ContextBytes = len(s.Messages[0].Content), len(s.Messages[1].Content)
 	}
+	if s.visionFrame != "" {
+		call.Route = "vision"
+	}
 	if s.Model == s.routes.backup.name {
 		call.Fast, call.Route = true, "backup"
 	}
