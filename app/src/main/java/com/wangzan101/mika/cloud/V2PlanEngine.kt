@@ -194,19 +194,34 @@ internal class V2PlanEngine(
     /** A non-S1/S2 protected page (e.g. a profile/"我的" page) is never collected; leave it with
      * BACK and continue the task. Bounded: at most 3 consecutive returns without a successful
      * planning round, then the original whole-task human hold applies. S1/S2 never reach here. */
-    private suspend fun backPastProtected(e: PlanHalt): Boolean {
+    private suspend fun backPastProtected(e: PlanHalt, displayId: Int): Boolean {
         if (e.privacy != "OTHER" || e.reason !in setOf("STOP_PRIVATE_SURFACE", "PROTECTED_SCREEN")) return false
         val limit = (app.cloud.state.value.device?.privacyBackLimit ?: 3).coerceIn(0, 10)
         if (privacyBacks >= limit || !running()) return false
         privacyBacks++
         if (app.packageName.endsWith(".dev"))
             Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_back=$privacyBacks rule=${e.reason} class=OTHER")
-        withContext(Dispatchers.Main.immediate) {
-            source.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-        }
+        // v4.4 C04-2: a secondary-display task must never fall back to the main-screen
+        // global BACK; route per boundDisplay and report a single-screen obstacle on failure.
+        if (!performDisplayScopedBack(displayId) { secondary.back(it) }) return false
         delay(700)
         return true
     }
+
+    /** v4.4 C04-2: display-scoped safe back. Main display keeps the accessibility global
+     * BACK; any other display delegates to the secondary session and never degrades. */
+    internal suspend fun performDisplayScopedBack(displayId: Int, secondaryBack: suspend (Int) -> Boolean): Boolean {
+        if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+            return withContext(Dispatchers.Main.immediate) {
+                source.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            }
+        }
+        return secondaryBack(displayId)
+    }
+
+    /** v4.4 C04-2: local-only slot lookup (local_slots_v1). Plaintext never leaves device. */
+    private fun localSlotLookup(name: String): String? =
+        app.getSharedPreferences("local_slots_v1", android.content.Context.MODE_PRIVATE).getString(name, null)
     // Only safe presentation fields are kept; a planning notice never creates
     // evidence of an executed action. The terminal receipt is a round, not another action.
     private var timeline = emptyList<PlanTimelineStep>()
@@ -609,7 +624,13 @@ internal class V2PlanEngine(
                     }
                     check(index <= 2048 && proof.isEmpty() && received - started in 0..120_000L)
                     stage = "ACTION_DECODE"
-                    val action = PlanProposal(response, taskId, observed, index)
+                    // v4.4 C04-2: resolve {{slot:*}} on-device only; missing value holds for human.
+                    val decodedResponse = if (response.string("action_type") == "input_text") {
+                        val resolved = LocalPrivateSlots.resolve(response.string("text"), ::localSlotLookup)
+                        planRequire(resolved != null, "SLOT_MISSING_LOCAL_VALUE", "缺少本地私密槽位值，请补充后继续。")
+                        kotlinx.serialization.json.JsonObject(response + ("text" to kotlinx.serialization.json.JsonPrimitive(resolved!!)))
+                    } else response
+                    val action = PlanProposal(decodedResponse, taskId, observed, index)
                     visionAvailable = response["vision_available"] == JsonPrimitive(true)
                     val revised = recovery.accept(response, index, steering)
                     if (revised || steering) {
@@ -678,7 +699,7 @@ internal class V2PlanEngine(
                         return reportHalt(live, r, e.userMessage)
                     }
                 } catch (e: PlanHalt) {
-                    if (backPastProtected(e)) { frame = null; continue }
+                    if (backPastProtected(e, frame?.boundDisplay ?: android.view.Display.DEFAULT_DISPLAY)) { frame = null; continue }
                     if (e.verdict == "HELD") {
                         if (app.packageName.endsWith(".dev"))
                             Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_hold rule=${e.reason} class=" +
