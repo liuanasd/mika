@@ -12,11 +12,11 @@ on:
       test_filter:
         description: "Gradle --tests filters (space separated)"
         required: false
-        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest|com.wangzan101.mika.hotupdate.OtaAndABSlotTest"
+        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest"
       min_tests:
         description: "Minimum executed tests required"
         required: false
-        default: "20"
+        default: "22"
 
 permissions:
   contents: read
@@ -63,7 +63,7 @@ jobs:
           FILTER: ${{ github.event.inputs.test_filter }}
         run: |
           set -euo pipefail
-          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest|com.wangzan101.mika.hotupdate.OtaAndABSlotTest}"
+          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest}"
           TEST_ARGS=""
           for t in ${FILTER}; do TEST_ARGS="${TEST_ARGS} --tests ${t}"; done
           ./gradlew :app:testDebugUnitTest ${TEST_ARGS} --build-cache --parallel --stacktrace --console=plain \
@@ -85,7 +85,7 @@ jobs:
               ran += int(r.get("tests", 0)); failed += int(r.get("failures", 0))
               errored += int(r.get("errors", 0)); skipped += int(r.get("skipped", 0))
               print(f"{r.get('name')}: tests={r.get('tests')} failures={r.get('failures')} errors={r.get('errors')}")
-          minimum = int(os.environ.get("MIN_TESTS") or "20")
+          minimum = int(os.environ.get("MIN_TESTS") or "22")
           if ran < minimum:
               print(f"ERROR: expected >= {minimum} executed tests, actually ran {ran}"); sys.exit(3)
           if failed or errored:
