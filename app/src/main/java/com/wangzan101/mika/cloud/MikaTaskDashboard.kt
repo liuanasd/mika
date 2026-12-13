@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
-import com.wangzan101.mika.settings.OriginOsKeepAliveGuide
+import com.wangzan101.mika.settings.AndroidPermissionGuide
 import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudUserRating
 import com.wangzan101.mika.core.agent.TaskState
@@ -106,7 +106,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val task by app.taskState.state.collectAsState()
     val busy by app.taskState.busy.collectAsState()
     val accessible by ScreenAccessibility.instance.collectAsState()
-    val originOs = remember(app) { OriginOsKeepAliveGuide.inspect(app).isOriginOsDevice }
     val receipts by app.cloud.receipts.collectAsState()
     val scope = rememberCoroutineScope()
     val device = state.device
@@ -153,7 +152,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     }
     fun fixIsland() {
         if (!islandEnabled) showIsland(true)
-        if (accessible == null || attachFailed) OriginOsKeepAliveGuide.openAccessibilitySettings(app)
+        if (accessible == null || attachFailed) AndroidPermissionGuide.openAccessibilitySettings(app)
         else section = Section.Me
     }
     var exportNotice by remember(consentScope) { mutableStateOf<String?>(null) }
@@ -366,9 +365,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             ReadyChip("无障碍", if (accessible == null) "去开启" else "已连接", accessible != null) {
-                                OriginOsKeepAliveGuide.openAccessibilitySettings(app)
+                                AndroidPermissionGuide.openAccessibilitySettings(app)
                             }
-                            ReadyChip("后台弹出", "去核对", null) { OriginOsKeepAliveGuide.openAppDetails(app) }
+                            ReadyChip("后台弹出", "去核对", null) { AndroidPermissionGuide.openAppDetails(app) }
                             ReadyChip("灵动岛", islandState, islandEnabled && accessible != null && !attachFailed, ::fixIsland)
                             ReadyChip("云端", when {
                                 refreshing -> "检查中"
@@ -474,17 +473,28 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 item {
                     ActionRow(MikaIcons.Phone, "无障碍服务",
                         if (accessible != null) "已连接 · 可供灵动岛显示" else "未开启 · 前往系统设置"
-                    ) { OriginOsKeepAliveGuide.openAccessibilitySettings(app) }
+                    ) { AndroidPermissionGuide.openAccessibilitySettings(app) }
                 }
                 item {
                     ActionRow(MikaIcons.Gear, "后台弹出界面",
-                        if (originOs) "在 OriginOS 应用权限中核对后台弹出界面" else "此项需到系统应用信息核对"
-                    ) { OriginOsKeepAliveGuide.openAppDetails(app) }
+                        "仅系统可核准，点此前往应用信息核对"
+                    ) { AndroidPermissionGuide.openAppDetails(app) }
                 }
                 item {
                     ActionRow(MikaIcons.Phone, Build.MODEL.ifBlank { "Android" } + " · 云端连接",
                         if (connected) "已连接 · 查看版本和更新" else "连接状态待核对 · 点此查看"
                     ) { access = true }
+                }
+                item {
+                    ActionRow(MikaIcons.Gear, "任务通知", "查看系统通知权限与任务状态") {
+                        AndroidPermissionGuide.openNotifications(app)
+                    }
+                    ActionRow(MikaIcons.Gear, "后台电池管理", "长任务可在系统中核对后台运行设置") {
+                        AndroidPermissionGuide.openBatteryOptimization(app)
+                    }
+                    ActionRow(MikaIcons.Gear, "系统悬浮窗", "仅在系统要求时核对；灵动岛优先使用无障碍覆盖层") {
+                        AndroidPermissionGuide.openOverlayPermission(app)
+                    }
                 }
                 item { Heading("灵动岛") }
                 item {
@@ -493,7 +503,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                             Option("任务期间显示", if (attachFailed) "显示异常，请检查无障碍服务" else "离开 Mika 时显示，空闲时隐藏",
                                 islandEnabled) { enabled ->
                                 showIsland(enabled)
-                                if (enabled && accessible == null) OriginOsKeepAliveGuide.openAccessibilitySettings(app)
+                                if (enabled && accessible == null) AndroidPermissionGuide.openAccessibilitySettings(app)
                             }
                             HorizontalDivider(color = Line)
                             Option("实时摘要", "关闭后仅在展开时显示进度详情", summaries, flags::setIslandSummaries)

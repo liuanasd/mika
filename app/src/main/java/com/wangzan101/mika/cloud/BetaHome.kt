@@ -53,7 +53,7 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudOta
 import com.wangzan101.mika.settings.BatteryOptimizationGuide
-import com.wangzan101.mika.settings.OriginOsKeepAliveGuide
+import com.wangzan101.mika.settings.AndroidPermissionGuide
 import com.wangzan101.mika.task.ConfirmationNotifier
 import com.wangzan101.mika.task.ConfirmationCopy
 import com.wangzan101.mika.task.TaskService
@@ -224,12 +224,12 @@ private fun BetaPermissions(accessibility: Boolean) {
         onDispose { lifecycle.removeObserver(observer) }
     }
     BetaCard("设备权限") {
-        PermissionRow("无障碍服务", accessibility) { OriginOsKeepAliveGuide.openAccessibilitySettings(context) }
-        if (OriginOsKeepAliveGuide.inspect(context).isOriginOsDevice) {
+        PermissionRow("无障碍服务", accessibility) { AndroidPermissionGuide.openAccessibilitySettings(context) }
+        run {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("后台弹出界面（需在系统核对）")
-                TextButton(onClick = { OriginOsKeepAliveGuide.openAppDetails(context) }) { Text("去设置") }
+                TextButton(onClick = { AndroidPermissionGuide.openAppDetails(context) }) { Text("去设置") }
             }
         }
         PermissionRow("任务通知", notifications) {
@@ -242,8 +242,7 @@ private fun BetaPermissions(accessibility: Boolean) {
                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
             }
         }
-        PermissionRow("忽略电池优化", battery) { OriginOsKeepAliveGuide.openBatteryOptimization(context) }
-        oemBackgroundTip()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        PermissionRow("忽略电池优化", battery) { AndroidPermissionGuide.openBatteryOptimization(context) }
     }
 }
 
@@ -257,23 +256,8 @@ private fun PermissionRow(label: String, granted: Boolean, open: () -> Unit) {
     }
 }
 
-private fun oemBackgroundTip(): String? {
-    val vendor = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
-    return when {
-        "vivo" in vendor || "iqoo" in vendor ->
-            "OriginOS：在电池设置里为 Mika 允许后台高耗电。长任务可以在最近任务里锁定 Mika。"
-        "xiaomi" in vendor || "redmi" in vendor || "poco" in vendor ->
-            "HyperOS：将 Mika 的省电策略设为「无限制」，并允许后台自启动。"
-        "oppo" in vendor || "oneplus" in vendor || "realme" in vendor ->
-            "ColorOS：在应用电池管理中允许 Mika 在后台运行，并检查自启动设置。"
-        "huawei" in vendor || "honor" in vendor ->
-            "HarmonyOS：在应用启动管理中为 Mika 允许自启动和后台活动。"
-        else -> null
-    }
-}
-
 private fun openSettings(context: Context, intent: Intent) {
-    if (runCatching { context.startActivity(intent) }.isFailure) OriginOsKeepAliveGuide.openAppDetails(context)
+    if (runCatching { context.startActivity(intent) }.isFailure) AndroidPermissionGuide.openAppDetails(context)
 }
 
 @Composable

@@ -270,8 +270,8 @@ fun MonitorScreen(
             }
         }
 
-        GroupLabel("OriginOS / 后台保活与直达能力自检")
-        val keepAlive = remember(res.sampledAtMs) { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.inspect(context) }
+        GroupLabel("Android 后台保活与权限自检")
+        val keepAlive = remember(res.sampledAtMs) { com.wangzan101.mika.settings.AndroidPermissionGuide.inspect(context) }
         val skillCount = remember(res.sampledAtMs) {
             runCatching { com.wangzan101.mika.skills.SqliteSkillStore.shared(context).count() }.getOrDefault(0)
         }
@@ -286,24 +286,16 @@ fun MonitorScreen(
                 MikaIcons.ListChecks,
                 "后台保活自检（${keepAlive.readyCount}/${keepAlive.totalChecks} 项就绪）",
                 subtitle = "电池白名单=${if (keepAlive.ignoringBatteryOpt) "已开" else "待开"} · 悬浮窗=${if (keepAlive.overlayGranted) "已开" else "待开"} · 无障碍=${if (keepAlive.accessibilityAlive) "存活" else "未开"}",
-                detail = if (keepAlive.isOriginOsDevice) "检测到 vivo/OriginOS：点此前往电池优化，建议同时在多任务页下拉锁卡" else "点击前往系统电池优化白名单设置",
+                detail = "点击前往系统电池优化设置",
                 first = true,
-                onClick = { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.openBatteryOptimization(context) },
+                onClick = { com.wangzan101.mika.settings.AndroidPermissionGuide.openBatteryOptimization(context) },
             )
-            if (keepAlive.isOriginOsDevice) {
-                ListRow(
-                    MikaIcons.Clock,
-                    "OriginOS 后台高耗电允许（防息屏冻结）",
-                    subtitle = "点击直达「后台高耗电管理」勾选 Aura",
-                    onClick = { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.openOriginOsHighPower(context) },
-                )
-                ListRow(
-                    MikaIcons.Clock,
-                    "OriginOS 自启动管理（防重启断联）",
-                    subtitle = "点击直达「自启动管理」开启 Aura",
-                    onClick = { com.wangzan101.mika.settings.OriginOsKeepAliveGuide.openOriginOsAutostart(context) },
-                )
-            }
+            ListRow(
+                MikaIcons.Clock,
+                "后台启动与弹出",
+                subtitle = "各系统提供的选项不同，请在应用信息中核对",
+                onClick = { com.wangzan101.mika.settings.AndroidPermissionGuide.openAppDetails(context) },
+            )
             val pocketPrefs = remember { context.getSharedPreferences(com.wangzan101.mika.pocket.PocketGuardManager.PREFS, android.content.Context.MODE_PRIVATE) }
             val pocketEnabled = remember(res.sampledAtMs) { pocketPrefs.getBoolean(com.wangzan101.mika.pocket.PocketGuardManager.ENABLED, false) }
             val sensorsOk = remember { com.wangzan101.mika.pocket.PocketGuardManager.sensorsAvailable(context) }
