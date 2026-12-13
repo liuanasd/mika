@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
-
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -19,6 +23,20 @@ const trainerMaxBody = 8 << 10
 
 var trainerBearerPattern = regexp.MustCompile("^mktr_[0-9a-f]{64}$")
 
+func trainerLocalRequest(r *http.Request) bool {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil || !peer.Addr().Unmap().IsLoopback() {
+		return false
+	}
+	for k := range r.Header {
+		k = strings.ToLower(k)
+		if k == "forwarded" || strings.HasPrefix(k, "x-forwarded-") || k == "x-real-ip" || k == "via" {
+			return false
+		}
+	}
+	return true
+}
+
 func trainerUnauthorized(w http.ResponseWriter) {
 	w.Header().Set("WWW-Authenticate", `Bearer realm="mika-trainer"`)
 	controlError(w, http.StatusUnauthorized, "TRAINER_AUTH_REQUIRED")
@@ -27,28 +45,82 @@ func trainerUnauthorized(w http.ResponseWriter) {
 // Never fall back to owner, device, model, cookie, or legacy proxy credentials.
 // Use the same Linux descriptor/owner/mode checks as the private model config,
 // but deliberately NO last-good cache: removing the file must revoke access.
-func (c *controlPlane) trainerAuthorized(r *http.Request) bool {
+type trainerAccess uint8
+
+const (
+	trainerDenied trainerAccess = iota
+	trainerOperator
+	trainerSubmitter
+	trainerReviewer
+)
+
+// A one-way grant for the offline daily job or the independent reviewer.
+// Provision the derived secret outside Relay. Rotation revokes all grants.
+func trainerScopedKey(master []byte, prefix string) []byte {
+	h := hmac.New(sha256.New, master)
+	h.Write([]byte("mika/trainer/v3.6/" + prefix))
+	return []byte(prefix + hex.EncodeToString(h.Sum(nil)))
+}
+
+func (c *controlPlane) trainerAccess(r *http.Request) trainerAccess {
 	h := r.Header.Values("Authorization")
 	if len(h) != 1 || len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Cookie")) != 0 ||
-		len(h[0]) != 7+69 || !strings.EqualFold(h[0][:7], "Bearer ") || !trainerBearerPattern.MatchString(h[0][7:]) ||
+		len(h[0]) != 7+69 || !strings.EqualFold(h[0][:7], "Bearer ") ||
 		c.trainerTokenFile == "" {
-		return false
+		return trainerDenied
 	}
 	raw, e := readPlanV2Gateway(c.trainerTokenFile)
 	if e != nil {
-		return false
+		return trainerDenied
 	}
 	defer clear(raw)
 	key := bytes.TrimSuffix(raw, []byte("\n"))
 	if !trainerBearerPattern.Match(key) || matches(string(key), c.ownerHash) ||
 		(c.upstream != nil && subtle.ConstantTimeCompare(key, []byte(c.upstream.key)) == 1) {
+		return trainerDenied
+	}
+	sent := []byte(h[0][7:])
+	switch string(sent[:5]) {
+	case "mktr_":
+		if subtle.ConstantTimeCompare(key, sent) == 1 {
+			return trainerOperator
+		}
+	case "mkdr_", "mkrv_":
+		want := trainerScopedKey(key, string(sent[:5]))
+		defer clear(want)
+		if subtle.ConstantTimeCompare(want, sent) == 1 {
+			if string(sent[:5]) == "mkdr_" {
+				return trainerSubmitter
+			}
+			return trainerReviewer
+		}
+	}
+	return trainerDenied
+}
+
+// This prefilter only narrows authority. The exact-field, duplicate-key
+// rejecting mutation grammar still processes the original bytes afterwards.
+func (a trainerAccess) allowsMutation(kind string, body []byte) bool {
+	if a == trainerOperator {
+		return true
+	}
+	var fields map[string]json.RawMessage
+	var value string
+	if json.Unmarshal(body, &fields) != nil {
 		return false
 	}
-	return subtle.ConstantTimeCompare(key, []byte(h[0][7:])) == 1
+	switch a {
+	case trainerSubmitter:
+		return (kind == "knowledge" || kind == "strategies") && json.Unmarshal(fields["status"], &value) == nil && value == "pending_review"
+	case trainerReviewer:
+		return kind == "evaluations" && json.Unmarshal(fields["operation"], &value) == nil && (value == "approve" || value == "reject")
+	}
+	return false
 }
 
 func (c *controlPlane) serveTrainer(w http.ResponseWriter, r *http.Request) {
-	if !c.trainerAuthorized(r) {
+	access := c.trainerAccess(r)
+	if access == trainerDenied {
 		trainerUnauthorized(w)
 		return
 	}
@@ -86,6 +158,10 @@ func (c *controlPlane) serveTrainer(w http.ResponseWriter, r *http.Request) {
 			controlError(w, 400, "INVALID_REQUEST")
 			return
 		}
+		if access == trainerReviewer && kind != "metrics" {
+			controlError(w, 403, "TRAINER_SCOPE")
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
 		defer cancel()
 		data, e := c.trainerRead(ctx, kind, q)
@@ -115,8 +191,12 @@ func (c *controlPlane) serveTrainer(w http.ResponseWriter, r *http.Request) {
 		controlError(w, 400, "INVALID_REQUEST")
 		return
 	}
-	if !c.trainerAuthorized(r) {
+	if c.trainerAccess(r) != access {
 		trainerUnauthorized(w)
+		return
+	}
+	if !access.allowsMutation(kind, body) {
+		controlError(w, 403, "TRAINER_SCOPE")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)

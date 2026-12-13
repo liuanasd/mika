@@ -186,6 +186,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/trainer" || strings.HasPrefix(r.URL.Path, "/api/v1/trainer/") {
+		// A proxy or a non-local peer must never reach even the Trainer
+		// authentication challenge. SSH port forwards terminate on loopback.
+		if !trainerLocalRequest(r) {
+			controlError(w, http.StatusNotFound, "NOT_FOUND")
+			return
+		}
 		if g.control == nil || origin != g.base {
 			trainerUnauthorized(w)
 			return

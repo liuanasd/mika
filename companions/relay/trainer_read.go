@@ -20,15 +20,19 @@ var trainerReadStatus = []string{stateVerified, stateFailed, stateCancelled, pla
 var trainerObstacles = []string{"none", "page_cycle", "no_change", "model", "blocked", "unresolved", "other"}
 
 func validTrainerRead(kind string, q url.Values) bool {
+	pending := kind == "metrics" && q.Get("status") == "pending_review"
 	for key, values := range q {
 		if len(values) != 1 || values[0] == "" {
 			return false
 		}
 		v := values[0]
+		if pending && key != "status" && key != "cursor" && key != "limit" && key != "kind" {
+			return false
+		}
 		switch key {
 		case "cursor", "limit", "version":
 			n, e := strconv.ParseInt(v, 10, 64)
-			if e != nil || n <= 0 || strconv.FormatInt(n, 10) != v || key == "limit" && (kind != "trajectories" || n > 24) || key == "version" && kind != "metrics" {
+			if e != nil || n <= 0 || strconv.FormatInt(n, 10) != v || key == "limit" && (kind != "trajectories" && !pending || n > 24) || key == "version" && kind != "metrics" {
 				return false
 			}
 		case "rom_family":
@@ -40,7 +44,7 @@ func validTrainerRead(kind string, q url.Values) bool {
 				return false
 			}
 		case "status":
-			if kind != "trajectories" || !slices.Contains(trainerReadStatus, v) {
+			if !pending && (kind != "trajectories" || !slices.Contains(trainerReadStatus, v)) {
 				return false
 			}
 		case "obstacle_type":
@@ -209,6 +213,9 @@ func (c *controlPlane) trainerRead(ctx context.Context, kind string, q url.Value
 		return nil, e
 	}
 	defer tx.Rollback()
+	if kind == "metrics" && q.Get("status") == "pending_review" {
+		return trainerPending(ctx, tx, q.Get("kind"), cursor, limit)
+	}
 	var floor int64
 	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(seq),0) FROM
  (SELECT rowid seq FROM control_trainer_runs WHERE rowid<? ORDER BY rowid DESC LIMIT ?)`, cursor, scan+1).Scan(&floor); e != nil {

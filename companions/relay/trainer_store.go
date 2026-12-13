@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS control_trainer_assets (
 );
 CREATE INDEX IF NOT EXISTS trainer_recall_v1 ON control_trainer_assets
  (package_name,android_api,app_version,scope,intent,kind,status,version DESC);
+CREATE INDEX IF NOT EXISTS trainer_pending_v1 ON control_trainer_assets(status) WHERE status='pending_review';
 CREATE TABLE IF NOT EXISTS control_trainer_runs (
  task_id TEXT NOT NULL REFERENCES control_plan_v2(task_id) ON DELETE CASCADE, asset_id TEXT NOT NULL,
  version INTEGER NOT NULL, kind TEXT NOT NULL, package_name TEXT NOT NULL, rom_family TEXT NOT NULL,
@@ -114,20 +115,22 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 	unavailable := map[string]string{"error": "TRAINER_STORE_UNAVAILABLE"}
 	var a trainerAsset
 	var v trainerEval
+	var requestedStatus *string
 	if kind == "evaluations" {
 		if !trainerRead(raw, map[string]any{"asset_id": &v.ID, "version": &v.Version, "operation": &v.Operation, "delta": &v.Delta, "merge_into": &v.Into, "merge_version": &v.IntoVersion}) ||
-			!trainerAssetKey.MatchString(v.ID) || v.Version < 1 || !slices.Contains([]string{"adjust", "merge", "stale"}, v.Operation) ||
+			!trainerAssetKey.MatchString(v.ID) || v.Version < 1 || !slices.Contains([]string{"adjust", "merge", "stale", "approve", "reject"}, v.Operation) ||
 			(v.Operation == "adjust" && (v.Delta == 0 || v.Delta < -20 || v.Delta > 20)) || (v.Operation != "adjust" && v.Delta != 0) ||
 			(v.Operation == "merge" && (!trainerAssetKey.MatchString(v.Into) || v.IntoVersion < 1 || v.Into == v.ID)) ||
 			(v.Operation != "merge" && (v.Into != "" || v.IntoVersion != 0)) {
 			return bad, 400
 		}
 	} else {
-		fields := map[string]any{"asset_id": &a.ID, "version": &a.Version, "package_name": &a.Package, "rom_family": &a.ROM, "android_api": &a.AndroidAPI, "app_version": &a.AppVersion, "scope": &a.Scope, "intent": &a.Intent, "hint": &a.Hint, "route": &a.Route}
+		fields := map[string]any{"status": &requestedStatus, "asset_id": &a.ID, "version": &a.Version, "package_name": &a.Package, "rom_family": &a.ROM, "android_api": &a.AndroidAPI, "app_version": &a.AppVersion, "scope": &a.Scope, "intent": &a.Intent, "hint": &a.Hint, "route": &a.Route}
 		if kind == "strategies" {
 			fields["max_steps"], fields["scope_task_id"] = &a.MaxSteps, &a.ScopeTask
 		}
-		if !trainerRead(raw, fields) || !a.valid(kind) {
+		if !trainerRead(raw, fields) || !a.valid(kind) ||
+			(requestedStatus != nil && (*requestedStatus != "pending_review" || a.MaxSteps != nil)) {
 			return bad, 400
 		}
 	}
@@ -149,6 +152,17 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 		}
 		if e != nil {
 			return unavailable, 503
+		}
+		if v.Operation == "approve" || v.Operation == "reject" {
+			// Review has its own closed grammar. It never edits a draft, raises
+			// its score, reuses another asset's history or grants active status.
+			if !trainerRead(raw, map[string]any{"asset_id": &v.ID, "version": &v.Version, "operation": &v.Operation}) {
+				return bad, 400
+			}
+			if prev != "pending_review" {
+				return conflict, 409
+			}
+			return trainerDecide(ctx, tx, v, score, now)
 		}
 		if prev != "active" && prev != "canary" {
 			return conflict, 409
@@ -185,6 +199,9 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 		}
 	} else {
 		id, vers, operation, next, score = a.ID, a.Version, "publish", "canary", 60
+		if requestedStatus != nil {
+			operation, next = "submit", *requestedStatus
+		}
 		limit, binding := 0, ""
 		if a.MaxSteps != nil {
 			limit = *a.MaxSteps
@@ -213,7 +230,7 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 			}
 			return trainerMutationReply(id, vers, prev, score, true), 200
 		}
-		if vers != version+1 || version > 0 && !compatible {
+		if vers != version+1 || version > 0 && (!compatible || prev == "pending_review") {
 			return conflict, 409
 		}
 		// A measured trial must have a stable, uncapped fallback for the
@@ -230,7 +247,7 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 		}
 		var duplicate bool
 		e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_trainer_assets a LEFT JOIN control_trainer_strategy_limits l USING(asset_id,version) WHERE package_name=? AND android_api=? AND app_version=?
- AND scope=? AND (rom_family=? OR scope='third_party') AND intent=? AND kind=? AND hint=? AND route=? AND status IN ('active','canary')
+ AND scope=? AND (rom_family=? OR scope='third_party') AND intent=? AND kind=? AND hint=? AND route=? AND status IN ('active','canary','pending_review')
  AND COALESCE(l.scope_mac,'')=? AND COALESCE(l.max_steps,0)=?)`,
 			a.Package, a.AndroidAPI, a.AppVersion, a.Scope, a.ROM, a.Intent, kind, a.Hint, a.Route, binding, limit).Scan(&duplicate)
 		if e != nil {
@@ -241,13 +258,12 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 		}
 		// A superseded trial must not outlive a new version. Active snapshots
 		// remain immutable fallbacks until explicitly revoked or degraded.
-		if _, e = tx.ExecContext(ctx, `UPDATE control_trainer_assets SET status='superseded' WHERE asset_id=? AND app_version=? AND status='canary'
- AND COALESCE((SELECT l.scope_mac FROM control_trainer_strategy_limits l WHERE l.asset_id=control_trainer_assets.asset_id AND l.version=control_trainer_assets.version),'')=?`, id, a.AppVersion, binding); e != nil {
+		if next == "canary" && trainerRetireTrial(ctx, tx, id, a.AppVersion, binding) != nil {
 			return unavailable, 503
 		}
 		score = 60
-		_, e = tx.ExecContext(ctx, `INSERT INTO control_trainer_assets(asset_id,version,kind,package_name,rom_family,android_api,app_version,scope,intent,hint,route,created_at)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, vers, kind, a.Package, a.ROM, a.AndroidAPI, a.AppVersion, a.Scope, a.Intent, a.Hint, a.Route, now)
+		_, e = tx.ExecContext(ctx, `INSERT INTO control_trainer_assets(asset_id,version,kind,package_name,rom_family,android_api,app_version,scope,intent,hint,route,status,created_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, vers, kind, a.Package, a.ROM, a.AndroidAPI, a.AppVersion, a.Scope, a.Intent, a.Hint, a.Route, next, now)
 		if e != nil {
 			return unavailable, 503
 		}
