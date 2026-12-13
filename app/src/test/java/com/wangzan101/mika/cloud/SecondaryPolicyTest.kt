@@ -75,6 +75,18 @@ class SecondaryPolicyTest {
         assertNull(preview.frame)
     }
 
+    @Test fun lastChangeGetsInspectedWhetherItPrecedesOrFollowsWorkerExit() {
+        val gate = SecondaryPolicy.InspectionGate()
+        assertTrue(gate.request())
+        repeat(100) { assertFalse(gate.request()) }
+        assertTrue(gate.next())
+        assertFalse(gate.request())
+        assertTrue(gate.next())
+        assertFalse(gate.next())
+        assertTrue(gate.request())
+        assertFalse(gate.next())
+    }
+
     @Test fun handoffCannotMoveAReplacementTaskOrRetryAnUnknownResult() {
         val requests = mutableListOf<Int>()
         fun move(task: Int) = requests.add(task)

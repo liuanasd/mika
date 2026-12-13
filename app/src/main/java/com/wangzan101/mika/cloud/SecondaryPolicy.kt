@@ -55,6 +55,25 @@ internal object SecondaryPolicy {
         }
     }
 
+    /** Coalesce bursts without losing the final window change between the last
+     * check and releasing the worker. No frame data or accessibility events are kept. */
+    class InspectionGate {
+        private var running = false
+        private var again = false
+
+        @Synchronized fun request(): Boolean {
+            if (running) { again = true; return false }
+            running = true
+            return true
+        }
+
+        @Synchronized fun next(): Boolean {
+            if (again) { again = false; return true }
+            running = false
+            return false
+        }
+    }
+
     enum class Handoff { NOT_BOUND, UNCONFIRMED, CONFIRMED }
 
     /** The helper can acknowledge a move before Android changes the foreground task.

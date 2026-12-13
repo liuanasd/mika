@@ -42,7 +42,7 @@ internal class SecondarySession(
     )
     private val route = AtomicReference<Route?>()
     private val generation = AtomicLong()
-    private val inspecting = AtomicBoolean()
+    private val inspecting = SecondaryPolicy.InspectionGate()
     private val revoked = AtomicBoolean()
     private var tried = false
     private var disconnect: Job? = null
@@ -123,7 +123,12 @@ internal class SecondarySession(
                     val r = Route(helper, id, sink, target, task)
                     if ((observedTask != null && task != observedTask) || !sameTask(r)) break
                     observedTask = task
-                    if (primaryFocus() && candidateWindow(r) != null) {
+                    val windows = service.windowsOn(id)
+                    if (hasProtectedWindow(r, windows)) {
+                        sink.stop()
+                        throw PlanHalt("PROTECTED_SCREEN", "已停止副屏采集，请在主屏亲自处理。", "HELD")
+                    }
+                    if (primaryFocus() && candidateWindow(r, windows) != null) {
                         if (!owner.compareAndSet(null, this)) break
                         route.set(r)
                         admitted = true
@@ -162,8 +167,21 @@ internal class SecondarySession(
         }
     }
 
-    private fun candidateWindow(r: Route): AccessibilityWindowInfo? {
-        val win = service.windowsOn(r.displayId).singleOrNull() ?: return null
+    /** Geometry is not the security boundary: a password/payment dialog may be smaller
+     * than the display and may sit above its parent. Inspect only this task's package,
+     * never use a dialog (or another app's window) as a preview or action target. */
+    private fun hasProtectedWindow(r: Route, windows: List<AccessibilityWindowInfo>): Boolean =
+        windows.any { win ->
+            if (win.displayId != r.displayId || win.type != AccessibilityWindowInfo.TYPE_APPLICATION)
+                return@any false
+            val root = win.root ?: return@any false
+            root.windowId == win.id && root.packageName?.toString() == r.target.pkg &&
+                SecondaryTree.inspect(root, win.id, r.target.pkg) == SecondaryTree.Verdict.PROTECTED
+        }
+
+    private fun candidateWindow(r: Route, windows: List<AccessibilityWindowInfo> =
+        service.windowsOn(r.displayId)): AccessibilityWindowInfo? {
+        val win = windows.singleOrNull() ?: return null
         if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION || win.displayId != r.displayId ||
             !win.isFocused || win.isInPictureInPictureMode) return null
         if (win.childCount > 0 || win.parent != null) return null
@@ -177,7 +195,14 @@ internal class SecondarySession(
 
     fun verifyWindow(win: AccessibilityWindowInfo) {
         val r = route.get() ?: return
-        if (!sameTask(r) || !primaryFocus() || win.displayId != r.displayId || candidateWindow(r)?.id != win.id) {
+        val bound = sameTask(r)
+        val windows = if (bound) service.windowsOn(r.displayId) else emptyList()
+        val candidate = if (bound) candidateWindow(r, windows) else null
+        if (candidate?.id != win.id && hasProtectedWindow(r, windows)) {
+            revoke()
+            throw PlanHalt("PROTECTED_SCREEN", "已停止副屏采集，请在主屏亲自处理。", "HELD")
+        }
+        if (!bound || !primaryFocus() || win.displayId != r.displayId || candidate?.id != win.id) {
             revoke()
             throw PlanHalt("SECONDARY_HANDOFF", "副屏已不可用，已暂停，请在主屏核对。", "HELD")
         }
@@ -246,12 +271,17 @@ internal class SecondarySession(
             if (route.get() === r && !revoked.get()) handBack()
             return null
         }
-        if (!app.appAccess.current().canShare(r.target.pkg)) return null
-        val win = candidateWindow(r) ?: return null
+        val windows = service.windowsOn(r.displayId)
+        val win = candidateWindow(r, windows) ?: run {
+            // Closed or transitioning previews must not suppress S1/S2 detection.
+            if (hasProtectedWindow(r, windows)) handBack(securityHold = true)
+            return null
+        }
         val root = win.root ?: return null
         val safe = SecondaryTree.inspect(root, win.id, r.target.pkg)
         if (safe == SecondaryTree.Verdict.PROTECTED) { handBack(securityHold = true); return null }
-        if (route.get() !== r || before != generation.get() || revoked.get()) return null
+        if (!app.appAccess.current().canShare(r.target.pkg) ||
+            route.get() !== r || before != generation.get() || revoked.get()) return null
         return SecondaryPolicy.Proof(r.displayId, r.task, win.id, before, win.isFocused,
             primaryFocus(), exclusive = true, bound = true, publicTree = safe == SecondaryTree.Verdict.PUBLIC)
     }
@@ -267,15 +297,13 @@ internal class SecondarySession(
             generation.incrementAndGet()
             r.output.clear()
             if (password) { handBack(securityHold = true); return }
-            if (inspecting.compareAndSet(false, true)) app.appScope.launch(Dispatchers.IO) {
-                try {
-                    do {
-                        val token = generation.get()
-                        runCatching { proof() }
-                        if (token == generation.get()) break
-                        delay(80)
-                    } while (route.get() === r && !revoked.get())
-                } finally { inspecting.set(false) }
+            if (inspecting.request()) app.appScope.launch(Dispatchers.IO) {
+                do {
+                    if (route.get() !== r || revoked.get()) return@launch
+                    runCatching { proof() }.onFailure { handBack() }
+                    if (!inspecting.next()) return@launch
+                    delay(80)
+                } while (true)
             }
         }
     }
