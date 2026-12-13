@@ -31,6 +31,8 @@ internal data class PlanStatus(
     val startedAt: Long = 0L,
     val goalRevision: Int = 1,
     val resumeAllowed: Boolean = true,
+    // Live presentation only, never restored from a replay or used as proof.
+    @kotlinx.serialization.Transient val modelSummaryStep: Int = 0,
 ) {
     val running get() = state == "RUNNING"
     val paused get() = state == "PAUSED"

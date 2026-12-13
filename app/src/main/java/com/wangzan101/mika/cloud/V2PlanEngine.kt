@@ -162,7 +162,12 @@ internal class V2PlanEngine(
     // evidence of an executed action. The terminal receipt is a round, not another action.
     private var timeline = emptyList<PlanTimelineStep>()
     private var label = "准备执行"
+    private var modelSummaryStep = 0
     private var summary = ""
+        set(value) {
+            field = value
+            modelSummaryStep = 0 // Local messages and reconnects never inherit model attribution.
+        }
     private fun status(state: String, msg: String): PlanStatus {
         val stage = when (state) {
             "VERIFIED_DONE" -> "任务完成"
@@ -174,6 +179,7 @@ internal class V2PlanEngine(
         return PlanStatus(taskId, scope, timeline.lastOrNull()?.step ?: 0, state, msg,
             issued || (state == "UNKNOWN" && effects.isNotEmpty()), stageLabel = stage,
             goalRevision = revision, resumeAllowed = holdReason != "USER_PROHIBITION",
+            modelSummaryStep = if (state == "RUNNING" && step == modelSummaryStep) step else 0,
             thoughtSummary = if (state == "RUNNING") summary.ifBlank { msg } else msg, timeline = timeline)
     }
     private fun progress(msg: String) = render(status("RUNNING", msg))
@@ -190,7 +196,11 @@ internal class V2PlanEngine(
         // and the independent native evidence checks below have succeeded.
         if (update.goalStatus.isNotEmpty()) return
         label = CloudDisplay.text(update.stageLabel, label)
-        summary = CloudDisplay.text(update.thoughtSummary, "正在核对当前进度")
+        val publicText = CloudDisplay.text(update.thoughtSummary, "")
+        summary = publicText.ifBlank { "正在核对当前进度" }
+        if (update.modelSummary && publicText.isNotBlank() && timeline.lastOrNull()?.step == step) {
+            modelSummaryStep = step
+        }
         if (update.webSearchStatus.isNotEmpty()) progressAfterSearch = update.webSearchStatus
         revise { it.copy(stageLabel = label, thoughtSummary = summary, webSearchStatus = progressAfterSearch) }
         progress(summary)
@@ -360,6 +370,7 @@ internal class V2PlanEngine(
 
     suspend fun execute(addition: String = "", resuming: Boolean = false): PlanStatus {
         if (app.packageName.endsWith(".dev")) journal.removeLegacyRotation(scope)
+        summary = ""
         progress("正在核对本机状态")
         val live = client.restrictedTo(::running)
         try {

@@ -184,7 +184,7 @@ internal class V2PlanController(private val app: MikaApp, private val book: Know
                         if (next.isNotEmpty()) run.transcript += "；补充要求：" + next
                         val info = if (next.isEmpty()) "正在核对上次进度和当前页面。" else "已收到补充，保留刚才的发现并调整目标。"
                         mutable.value = mutable.value?.copy(state = "RUNNING", message = info,
-                            goal = run.transcript, stageLabel = "核对进度", thoughtSummary = info)
+                            goal = run.transcript, stageLabel = "核对进度", thoughtSummary = info, modelSummaryStep = 0)
                         return true
                     }
                 }

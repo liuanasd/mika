@@ -67,6 +67,21 @@ class CapsuleController(
     private var expiry: Job? = null
     private var dismissed: String? = null
     private var observation: Job? = null
+    private var drawnTask: String? = null
+    private var drawnStep = 0
+
+    // A Dev draw receipt is not a user confirmation or a task result. Never log
+    // the sentence, screen, target, or goal. Keep the secure surface unchanged.
+    private fun modelSummaryDrawn(plan: PlanStatus) {
+        if (!app.packageName.endsWith(".dev") || (drawnTask == plan.taskId && drawnStep == plan.step)) return
+        val card = window ?: return
+        if (current !== plan || !summaries || expanded || editing || captureHidden || suppressed ||
+            app.appAccess.sensitiveUi || !card.isAttachedToSystem() || card.contentAlpha <= 0f) return
+        drawnTask = plan.taskId
+        drawnStep = plan.step
+        android.util.Log.i("MikaPlanIsland", "task_id=" + plan.taskId + " step_index=" + plan.step +
+            " event=summary_drawn summary_source=model")
+    }
 
     fun start() {
         if (observation != null || !app.cloud.devicePlanner) return
@@ -141,6 +156,7 @@ class CapsuleController(
                 MikaTheme(reduceMotion = animationsOff(app)) {
                     TaskIsland(
                         plan = state, geometry = geometry, summaries = summaries, expanded = expanded,
+                        onModelSummaryDrawn = ::modelSummaryDrawn,
                         folded = folded, editing = editing,
                         onExpand = { if (expanded) collapse() else { expanded = true; folded = false } },
                         onFold = { if (state.held) { collapse(); folded = true } else dismiss() },

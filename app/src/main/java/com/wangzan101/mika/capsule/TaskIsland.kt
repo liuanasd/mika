@@ -1,6 +1,5 @@
 package com.wangzan101.mika.capsule
 
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -20,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -49,6 +49,7 @@ private val Amber = Color(0xffffcb76)
 internal fun TaskIsland(
     plan: PlanStatus, geometry: IslandGeometry, summaries: Boolean,
     expanded: Boolean, folded: Boolean, editing: Boolean,
+    onModelSummaryDrawn: (PlanStatus) -> Unit,
     onExpand: () -> Unit, onFold: () -> Unit, onStop: () -> Unit, onPause: () -> Unit,
     onContinue: () -> Unit, onEdit: () -> Unit, onSend: (String) -> Boolean, onDetails: () -> Unit,
 ) {
@@ -70,7 +71,9 @@ internal fun TaskIsland(
         plan.state == "VERIFIED_DONE" -> Mint
         else -> Coral
     }
-    val summary = CloudDisplay.text(plan.thoughtSummary, "")
+    val publicText = CloudDisplay.text(plan.thoughtSummary, "")
+    val fromModel = plan.running && plan.step > 0 && plan.step == plan.modelSummaryStep && publicText.isNotBlank()
+    val summary = if (fromModel) "AI · $publicText" else publicText
     val canEdit = plan.running || plan.canResume
     val showBody = expanded || editing || highlight && !folded
     val showSummary = !showBody && plan.running && summaries && summary.isNotBlank()
@@ -120,12 +123,14 @@ internal fun TaskIsland(
             }
         }
         if (showSummary) {
-            // Fixed height avoids a window resize on every progress event.
-            Crossfade(summary, modifier = Modifier.fillMaxWidth().height(48.dp)
-                .clickable(role = Role.Button, onClick = onExpand).padding(horizontal = 16.dp),
-                animationSpec = tween(if (MikaTheme.reduceMotion) 0 else 180), label = "progress") {
-                Text(it, fontSize = 13.sp, lineHeight = 18.sp, color = Soft, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
+            // Paint the current step directly. A fading-out sentence must never appear
+            // beneath another step number or count as a draw of the incoming sentence.
+            Text(summary, Modifier.fillMaxWidth().height(48.dp)
+                .clickable(role = Role.Button, onClick = onExpand).padding(horizontal = 16.dp)
+                .drawWithContent {
+                    drawContent()
+                    if (fromModel && size.width > 0f && size.height > 0f) onModelSummaryDrawn(plan)
+                }, fontSize = 13.sp, lineHeight = 18.sp, color = Soft, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (showBody) {
             Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
