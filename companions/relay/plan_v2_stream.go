@@ -204,6 +204,9 @@ func (p planV2ReplyWriter) result(result any, state, action string) {
 			"input_text": "输入内容", "back": "返回上页", "wait": "等待页面",
 			"observe": "查看页面", "finish": "确认结果", "fail": "未能完成",
 		}[action]
+		if out, ok := result.(planV2Output); ok && out.Type == "fail" && out.Reason == "NO_PROGRESS" {
+			label = "等待接管"
+		}
 	case stateVerified:
 		status, label, message = "COMPLETED", "任务完成", "已核实任务结果。"
 	case stateHuman:

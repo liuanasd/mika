@@ -535,13 +535,20 @@ internal class V2PlanEngine(
 
     private suspend fun apply(live: CloudApi, frame: PlanFrame, a: PlanProposal, deadline: Long): PlanFrame {
         if (a.type == "fail") {
+            if (a.reason == "NO_PROGRESS") {
+                // Only local action labels, never a screen value or a model-generated target.
+                val tried = timeline.takeLast(7).dropLast(1).map { it.action }.filter { it.isNotBlank() }
+                    .distinct().joinToString("、").ifBlank { "切换页面" }
+                throw PlanHalt("NO_PROGRESS", "已尝试" + tried +
+                    "，仍在相同页面往返。请补充方向，或接管一步后点继续。", "HELD")
+            }
             val why = when (a.reason) {
                 "MISSING_CAPABILITY" -> "当前手机无法提供所需操作能力。"
                 "EVIDENCE_MISSING" -> "没有足够的页面证据核实结果。"
                 "USER_INPUT_NEEDED", "GOAL_AMBIGUOUS" -> "请明确目标应用、操作对象及要达到的结果。"
                 else -> "没有找到可安全完成目标的路径。"
             }
-            throw PlanHalt("NO_PATH", why, if (a.reason in setOf("USER_INPUT_NEEDED", "GOAL_AMBIGUOUS", "NO_PROGRESS")) "HELD" else "FAILED")
+            throw PlanHalt("NO_PATH", why, if (a.reason in setOf("USER_INPUT_NEEDED", "GOAL_AMBIGUOUS")) "HELD" else "FAILED")
         }
         if (a.type == "finish") {
             stage = "FINAL_EVIDENCE"

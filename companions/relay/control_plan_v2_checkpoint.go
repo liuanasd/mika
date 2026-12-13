@@ -31,6 +31,7 @@ type planV2Call struct {
 
 type planV2Metrics struct {
 	PageCycleHints              int `json:",omitempty"` // observations with a repeated two/three-page suffix
+	PageCycleStops              int `json:",omitempty"` // authenticated holds, not merely suggested stops
 	PublicSummaryAccepted       int `json:",omitempty"` // presentation admission, not a delivery receipt
 	RefCorrections              int `json:",omitempty"` // actual outbound correction calls, not model text
 	ReplyCorrections            int `json:",omitempty"` // format / empty-output recovery calls
@@ -91,9 +92,10 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 	if in.CheckpointID != "" && in.Step > 1 && in.Receipt == nil && !in.ResumeHeld && len(history) > 0 {
 		history = history[:len(history)-1]
 	}
-	if in.Step == 1 || planV2RevisionBoundary(t, in.Step) {
-		// An intentional change of direction isn't a failed navigation.
+	if in.Step == 1 || in.ResumeHeld || planV2RevisionBoundary(t, in.Step) {
+		// A user handoff or a new direction starts a fresh exploration window.
 		history = nil
+		t.NavHistory, t.PageCycleSince = nil, 0
 	} else if len(history) == 0 && t.PageMAC != "" && in.Receipt != nil {
 		history = []string{t.PageMAC} // pre-window checkpoint
 	}
@@ -104,10 +106,11 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 	t.Unchanged = len(history) != 0 && history[len(history)-1] == current
 	t.PageHistory = append(history, current)
 	t.PageMAC = current
+	previousPeriod := t.PagePeriod
 	t.PagePeriod = 0
 	if !t.Unchanged {
 		// ABAB and ABCABC are different from a single unchanged frame.
-		// Evidence of a loop guides planning; it cannot block a comparison.
+		// Page repetition by itself is only a hint, not proof of a stall.
 		n := len(t.PageHistory)
 		for width := 2; width*2 <= n; width++ {
 			if slices.Equal(t.PageHistory[n-width*2:n-width], t.PageHistory[n-width:]) {
@@ -118,6 +121,13 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 				break
 			}
 		}
+	}
+	// A replan is still the same step. Grant a full additional cycle after
+	// the first warning before considering a repeated navigation for a hold.
+	if t.PagePeriod == 0 {
+		t.PageCycleSince = 0
+	} else if t.PagePeriod != previousPeriod || t.PageCycleSince <= 0 {
+		t.PageCycleSince = in.Step
 	}
 }
 

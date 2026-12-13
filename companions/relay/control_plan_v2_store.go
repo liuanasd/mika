@@ -56,7 +56,9 @@ type planV2Pending struct {
 	AdviceMAC                                              string
 	ExternalSeedRelease                                    string `json:",omitempty"`
 	AuditResource                                          string
-	LocalOnly                                              bool `json:",omitempty"` // pre-upgrade in-flight proposals only
+	NavigationMAC                                          string `json:",omitempty"`
+	CycleStop                                              bool   `json:",omitempty"`
+	LocalOnly                                              bool   `json:",omitempty"` // pre-upgrade in-flight proposals only
 	ID, Action, Resource, Role, Before, Proof, OpenPackage string
 	IssuedAt                                               int64
 }

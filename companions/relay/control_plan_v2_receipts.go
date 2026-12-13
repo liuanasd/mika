@@ -222,6 +222,12 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	reason, reasonSource := planV2Reason(r)
 	p := run.Pending
 	t := &run.Trace
+	if r.Result == "HELD" && p.Action == "fail" && p.CycleStop && r.Reason == "NO_PROGRESS" {
+		reason, reasonSource = "NO_PROGRESS", "device_reported"
+		if t.Metrics != nil {
+			t.Metrics.PageCycleStops++
+		}
+	}
 	state, code := stateRunning, ""
 	var event *planV2Audit
 	now := c.now()
@@ -302,6 +308,9 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
 	})
 	if run.Session != nil {
+		if state == stateRunning {
+			t.recordPlanV2Navigation(p, r)
+		}
 		if err := run.recordPlanV2Receipt(ctx, tx); err != nil {
 			return err
 		}
@@ -373,7 +382,10 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		}
 		return modelErr
 	}
-	if run.Hint != "" {
+	if err = c.checkPlanV2Cycle(ctx, tx, in, run, out); err != nil {
+		return err
+	}
+	if run.Hint != "" && !p.CycleStop {
 		p.AdviceMAC = c.planV2AdviceMAC(run, run.Hint)
 	}
 	if (in.ResumeOf != "" || run.Session != nil && run.Session.Replans > 0) && run.Trace.Metrics != nil {

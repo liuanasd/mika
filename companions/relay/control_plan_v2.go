@@ -139,6 +139,8 @@ type planV2Trace struct {
 	Unchanged                                                   bool              `json:",omitempty"`
 	PageHistory                                                 []string          `json:",omitempty"`
 	PagePeriod                                                  int               `json:",omitempty"`
+	PageCycleSince                                              int               `json:",omitempty"`
+	NavHistory                                                  []string          `json:",omitempty"`
 	LinkedPins                                                  map[string]string `json:",omitempty"`
 	TaskID, TenantID, DeviceID, TaskKey                         string
 	EntryPackage, EntryAnchor, EntryVersion, EntrySigningDigest string
