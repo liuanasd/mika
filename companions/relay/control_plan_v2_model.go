@@ -231,6 +231,20 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		var admission string
 		a.summary, admission = classifyPlanV2Summary(a.summary, a.Text, spec.Messages)
+		for _, option := range a.alternates {
+			if a.summary != "" {
+				break
+			}
+			if option == "" {
+				continue
+			}
+			value, category := classifyPlanV2Summary(option, a.Text, spec.Messages)
+			// Preserve the first nonempty rejection unless one passes.
+			if value != "" || admission == "missing" {
+				a.summary, admission = value, category
+			}
+		}
+		a.alternates = [2]string{}
 		if m := run.Trace.Metrics; m != nil {
 			// A capped meter must never attribute this decision to an old call.
 			if n := len(m.Calls); n > calls && m.Calls[n-1].Step == in.Step && !m.Incomplete {
@@ -324,7 +338,14 @@ func parsePlanV2Action(raw string) (planV2Action, error) {
 			if err := dec.Decode(&item); err != nil {
 				return err
 			}
-			_ = json.Unmarshal(item, &a.summary)
+			if json.Unmarshal(item, &a.summary) != nil {
+				// Keep at most three alternatives in the same 2048-byte reply.
+				var options [3]string
+				if json.Unmarshal(item, &options) == nil {
+					a.summary = options[0]
+					copy(a.alternates[:], options[1:])
+				}
+			}
 			return nil
 		}
 		val, err := dec.Token()

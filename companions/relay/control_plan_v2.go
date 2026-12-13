@@ -113,13 +113,14 @@ type planV2Input struct {
 
 type planV2Action struct {
 	// Ephemeral public display copy; not part of the executable envelope.
-	summary   string
-	Type      string `json:"action_type"`
-	Ref       string `json:"target_ref,omitempty"`
-	Package   string `json:"package_name,omitempty"`
-	Text      string `json:"text,omitempty"`
-	Direction string `json:"direction,omitempty"`
-	Reason    string `json:"reason,omitempty"`
+	summary    string
+	alternates [2]string
+	Type       string `json:"action_type"`
+	Ref        string `json:"target_ref,omitempty"`
+	Package    string `json:"package_name,omitempty"`
+	Text       string `json:"text,omitempty"`
+	Direction  string `json:"direction,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 type planV2Output struct {

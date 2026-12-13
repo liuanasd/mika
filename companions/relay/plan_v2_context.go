@@ -75,7 +75,7 @@ fail: reason (one of MISSING_CAPABILITY, NO_SAFE_PATH, EVIDENCE_MISSING, USER_IN
 		}
 	}
 	out.WriteString(`
-Include thought_summary: one natural, public Chinese progress sentence about the current activity. Focus on how you are helping, not what is on screen. Paraphrase the immediate purpose in 6–12 Han characters only, in progress, without names, labels, numbers, user instructions, private data, reasoning, requests or outcome claims. Use fresh wording: avoid even two adjacent characters copied from any input or output text.`)
+Include thought_summary as an array of three independent public Chinese paraphrases of this step's purpose, each a natural one-line progress update of 6-10 Han characters. Vary verbs, nouns and openings; use uncommon but clear synonyms with no shared character pairs. Do not copy even two consecutive characters from controls, goal, history, action text or answer. No names, labels, numbers, private data, reasoning, requests or outcome claims.`)
 	return out.String()
 }
 

@@ -181,7 +181,8 @@ func planV2WebRequest(response modelResponse) (planV2TechQuery, bool) {
 	if strings.HasPrefix(raw, "```json\n") && strings.HasSuffix(raw, "```") {
 		raw = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(raw, "```json\n"), "```"))
 	}
-	var kind, ignored string
+	var kind string
+	var ignored json.RawMessage
 	d := json.NewDecoder(strings.NewReader(raw))
 	extra := false
 	err := readRunObject(d, func(k string) error {
