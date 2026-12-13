@@ -60,6 +60,7 @@ type planV2App struct {
 }
 
 type planV2Node struct {
+	Surface    string `json:"surface,omitempty"`
 	Ref        string `json:"ref"`
 	Resource   string `json:"resource_id"`
 	Text       string `json:"text"`
@@ -329,6 +330,19 @@ func (in *planV2Input) validate() string {
 			return "INVALID_PLAN_CONTROL"
 		}
 		refs[n.Ref] = true
+		switch n.Surface {
+		case "":
+		case "heading", "disabled":
+			if n.Clickable || n.Editable || n.Scrollable {
+				return "INVALID_PLAN_CONTROL"
+			}
+		case "toolbar_action", "row_action":
+			if !n.Clickable || n.Editable || n.Scrollable {
+				return "INVALID_PLAN_CONTROL"
+			}
+		default:
+			return "INVALID_PLAN_CONTROL"
+		}
 		// Evidence-only child path, not an action selector or model input.
 		if n.RowRef != "" && (n.Checked == nil || len(n.RowRef) >= 128 || !planV2RowRef.MatchString(n.RowRef)) {
 			return "INVALID_PLAN_CONTROL"

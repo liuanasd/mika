@@ -42,6 +42,7 @@ internal data class PlanControl(
     val clickable: Boolean, val editable: Boolean, val scrollable: Boolean,
     val hint: String, val checked: Boolean?, val search: Boolean, val path: String,
     val protectedParent: Boolean, val actionLabel: String,
+    val surface: String = "",
 ) {
     // checked is projected only from a real checkable node, its labelled row or a
     // single verified selection container. No package or resource-name test.
@@ -57,6 +58,7 @@ internal data class PlanControl(
             put("row_ref", path)
         }
         put("role", role)
+        if (surface.isNotEmpty()) put("surface", surface)
         put("clickable", clickable)
         put("editable", editable)
         put("scrollable", scrollable)
@@ -119,9 +121,15 @@ internal class V2PlanScreen(
         val blockedBounds: List<Rect> = emptyList(),
     )
     private class Row(val node: AccessibilityNodeInfo, val path: String, val parent: Row?) {
+        private companion object {
+            val chromeRole = Regex("toolbar|action_bar|breadcrumb|app_bar|navigation_bar", RegexOption.IGNORE_CASE)
+        }
         var dangerous = false
         var directlyBlocked = false
         var descendants = 0
+        var nestedAction = false
+        val chrome = chromeRole.containsMatchIn(node.className.toString() + " " + node.viewIdResourceName.orEmpty().substringAfterLast('/'))
+        val inChrome get() = chrome || generateSequence(parent) { it.parent }.take(4).any { it.chrome }
         val labels = mutableListOf<String>()
         var switch: Row? = null
         var radioCount = 0
@@ -279,6 +287,15 @@ internal class V2PlanScreen(
         if (direct != null) planRequire(PlanApplications.bind(app, pkg, direct.label) == direct,
             "APP_CHANGED", "目标应用的签名或版本已变化。")
         val entries = rows(root, pkg, win.id).filter { it.node.isVisibleToUser }
+        // An outer header containing a toolbar action is not the tap owner of
+        // its passive title. Walk independently of label collection: an icon
+        // can be actionable without having a text label.
+        for (row in entries) {
+            val n = row.node
+            if (!n.isCheckable && (n.isClickable || n.isEditable || n.isScrollable)) {
+                generateSequence(row.parent) { it.parent }.take(4).forEach { it.nestedAction = true }
+            }
+        }
         for (radio in entries.filter { it.radio }) {
             generateSequence(radio.parent) { it.parent }.take(3)
                 .takeWhile { it.parent != null && !it.node.isEditable && !it.node.isScrollable }
@@ -333,7 +350,8 @@ internal class V2PlanScreen(
                 !Rect.intersects(box, Rect(0, 0, display.widthPixels, display.heightPixels + 256))) continue
             val trusted = row.radio || n.isEditable || n.isCheckable || n.isClickable || n.isScrollable || goal.contains(name, ignoreCase = true) ||
                 (projectedScalar.matches(name) && (stableId.containsMatchIn(resource) || name.length <= 24)) ||
-                row.parent?.node?.isClickable == true && name.length <= 32
+                name.length <= 32 && (row.parent?.node?.isClickable == true ||
+                    (name.isNotBlank() && n.isEnabled && clickableParent(row) != null))
             if (!trusted) continue
             names[row] = name
             hints[row] = placeholder
@@ -348,11 +366,26 @@ internal class V2PlanScreen(
         val taps = linkedMapOf<String, Row>()
         val items = ArrayList<PlanControl>()
         var budget = 0
+        // A disabled breadcrumb matching a visible title is location evidence,
+        // not a second navigation target. Never guess a sibling by text.
+        val disabledLabels = names.filterKeys { !it.node.isEnabled && !it.node.isEditable }
+            .values.filter { it.isNotBlank() }.toSet()
+        fun heading(row: Row): Boolean = !row.node.isClickable && !row.node.isEditable &&
+            !row.node.isCheckable && !row.node.isScrollable &&
+            (row.node.isHeading || row.inChrome || names[row].orEmpty() in disabledLabels) &&
+            clickableParent(row) == null
+        val titleAreas = names.keys.filter { heading(it) && it.node.isEnabled }
+            .flatMap { title -> generateSequence(title.parent) { it.parent }.take(3)
+                .takeWhile { it.parent != null && !it.node.isScrollable && !it.node.isEditable }.toList() }.toSet()
+        fun toolbar(row: Row) = row.inChrome || generateSequence(row.parent) { it.parent }.take(3)
+            .takeWhile { !it.node.isScrollable && !it.node.isEditable }
+            .any { it in titleAreas && it.nestedAction }
         val ordered = entries.filter { it in names }.sortedByDescending {
             when {
+                it.node.isClickable && toolbar(it) || heading(it) -> 5
                 it.radio || it.node.isEditable || it.node.isCheckable -> 4
                 it.node.isScrollable -> 3
-                it.node.isClickable || it.parent?.node?.isClickable == true -> 2
+                it.node.isClickable || clickableParent(it) != null -> 2
                 else -> 1
             }
         }
@@ -363,7 +396,11 @@ internal class V2PlanScreen(
                 it.length <= 160 && rid.matches(it) && it.substringBefore(':') in setOf(pkg, "android") &&
                     !PlanPrivacy.hiddenId(it) && PlanPrivacy.safeLabel(it.substringAfter('/'))
             }.orEmpty()
-            val click = if (clickableRow(row, row)) row else clickableParent(row)
+            val click = when {
+                !n.isEnabled || heading(row) -> null
+                clickableRow(row, row) -> row
+                else -> clickableParent(row)
+            }
             val editable = n.isEditable && n.isEnabled && (n.isFocusable || n.isFocused || n.isClickable ||
                 n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
             val scrollable = n.isScrollable && n.isEnabled && !n.isEditable && !n.isCheckable
@@ -396,7 +433,13 @@ internal class V2PlanScreen(
             val control = PlanControl(ref, resource, name, cls, clickable, editable, scrollable,
                 hint, checked,
                 searchField.containsMatchIn("$resource $name $hint"), row.path,
-                click?.dangerous == true, actionLabel)
+                click?.dangerous == true, actionLabel, when {
+                    !n.isEnabled -> "disabled"
+                    heading(row) -> "heading"
+                    clickable && toolbar(row) -> "toolbar_action"
+                    clickable && click != null && click !== row -> "row_action"
+                    else -> ""
+                })
             val cost = control.projected().toString().toByteArray().size + 1
             if (budget + cost > 33_000) continue
             budget += cost
@@ -456,11 +499,12 @@ internal class V2PlanScreen(
 
     private fun clickableRow(row: Row, target: Row): Boolean = row.node.run {
         isClickable && isVisibleToUser && isEnabled && !isPassword && !isEditable && !isScrollable &&
-            (row === target || !row.dangerous && row.descendants <= 4)
+            (row === target || !row.dangerous && !row.nestedAction && row.descendants <= 4)
     }
 
     private fun clickableParent(target: Row): Row? = generateSequence(target.parent) { it.parent }
-        .take(4).takeWhile { !it.node.isEditable && !it.node.isScrollable }
+        .take(4).takeWhile { !it.node.isEditable && !it.node.isScrollable && it.node.isEnabled &&
+            it.node.isVisibleToUser && !it.directlyBlocked && !it.node.isPassword }
         .firstOrNull { clickableRow(it, target) }
 
     /** Do not use a cloud-provided coordinate. A gesture belongs to the exact currently bound node. */
