@@ -28,6 +28,7 @@ private fun JsonObject.string(name: String): String {
 }
 
 internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, step: Int) {
+    val inBurst = "burst" in reply
     val id = reply.string("action_id")
     val type = reply.string("action_type")
     val targetRef = reply.string("target_ref")
@@ -38,7 +39,7 @@ internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, s
     init {
         require(reply.keys.all { it in setOf("task_id", "step", "frame_id", "action_id", "action_type",
             "target_ref", "package_name", "text", "direction", "ttl_ms", "learning_allowed",
-            "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode") })
+            "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode", "burst") })
         require(reply.string("task_id") == task && reply["step"] == JsonPrimitive(step) &&
             reply.string("frame_id") == frame.id && reply["ttl_ms"] == JsonPrimitive(60_000) &&
             Regex("act_[0-9a-f]{32}").matches(id) && type in frame.caps)
@@ -125,6 +126,7 @@ internal class V2PlanEngine(
     private val expires = SystemClock.elapsedRealtime() + 8 * 60 * 60_000L
     private val recovery = V2PlanRecovery(taskId)
     private var pendingStep = 0
+    private val burst = V2Burst()
     private var beforeCall: PlanReceipt? = null
     private var called = false
     private var beforeFrame: PlanFrame? = null
@@ -241,6 +243,10 @@ internal class V2PlanEngine(
         put("goal", if (frame == null) "" else original)
         put("frame_id", frame?.id ?: newPlanId())
         put("goal_revision_id", recovery.revision)
+        if (frame != null && index <= 3 && recovery.revision == 1 && recovery.note.isEmpty() &&
+            !resumeHeld && consent.learn && consent.reuse) {
+            put("burst", burst.observe(frame, goal, index, receipt?.result == "APPLIED"))
+        }
         if (recovery.checkpoint.isNotEmpty()) {
             put("checkpoint_id", recovery.checkpoint)
             if (frame != null && recovery.note.isNotEmpty()) put("revision_note", recovery.note)
@@ -394,6 +400,7 @@ internal class V2PlanEngine(
                 try {
                     requireCurrent()
                     if (resync) {
+                        burst.clear()
                         reconnect(live, human)?.let { return it }
                         frame = null
                         resync = false
@@ -456,6 +463,8 @@ internal class V2PlanEngine(
                     stage = "ACTION_DECODE"
                     val action = PlanProposal(response, taskId, observed, index)
                     val revised = recovery.accept(response, index, steering)
+                    if (revised || steering) burst.clear()
+                    burst.accept(response, action, index)
                     if (revised) {
                         expanded = false
                         traceCheckpoint("REVISED")
@@ -488,6 +497,8 @@ internal class V2PlanEngine(
                             noChange.isNotEmpty() -> "NO_CHANGE"
                             else -> "APPLIED"
                         }, noChange, target?.resource.orEmpty())
+                        if (action.inBurst) Log.i("MikaBurst", "step=" + index + " action=" + action.type +
+                            " result=" + pendingReceipt?.result + " revision=" + revision)
                         pendingReceipt?.let { presentReceipt(it.result, it.reason) }
                         recovery.progressed()
                         step++
@@ -656,6 +667,7 @@ internal class V2PlanEngine(
         try {
             stage = "BEFORE_HANDOFF"
             val acknowledged = try {
+                burst.beforeHandoff(frame, goal, a, revision)
                 screen.act(frame, a, deadline, reserve = {
                     requireCurrent()
                     if (effectKey != null) {

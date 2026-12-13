@@ -103,6 +103,8 @@ type planV2Input struct {
 	Learn        bool           `json:"learning_allowed"`
 	Epoch        int64          `json:"learning_epoch"`
 	Reuse        bool           `json:"reuse_allowed"`
+
+	Burst *burstObservation `json:"burst,omitempty"`
 }
 
 type planV2Action struct {
@@ -117,8 +119,9 @@ type planV2Action struct {
 }
 
 type planV2Output struct {
-	CheckpointID string `json:"checkpoint_id,omitempty"`
-	GoalRevision int    `json:"goal_revision_id,omitempty"`
+	Burst        *burstWire `json:"burst,omitempty"`
+	CheckpointID string     `json:"checkpoint_id,omitempty"`
+	GoalRevision int        `json:"goal_revision_id,omitempty"`
 
 	TaskID   string           `json:"task_id"`
 	Step     int              `json:"step"`
@@ -164,6 +167,11 @@ type planV2Trace struct {
 	ArchivedSteps                                               int            `json:",omitempty"`
 	CanLeaveHold                                                bool           `json:",omitempty"`
 	HadHold                                                     bool           `json:",omitempty"`
+
+	BurstSample   *burstEdge  `json:",omitempty"`
+	BurstRoute    *burstRoute `json:",omitempty"`
+	BurstExecuted bool        `json:",omitempty"`
+	BurstBroken   bool        `json:",omitempty"`
 }
 type planV2TraceStep struct {
 	ReasonSource                                                                         string `json:",omitempty"`
@@ -401,6 +409,9 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	} else {
 		inference = context.WithValue(inference, planV2MeterKey{}, run.Trace.Metrics)
 		out.planV2Action, err = reply.withProgress(inference, disconnect, &run.Trace, func(call context.Context) (planV2Action, error) {
+			if action, ok := c.continueBurst(call, &in, &run); ok {
+				return action, nil
+			}
 			return c.proposeV2(call, r, id, &in, &run)
 		})
 	}

@@ -138,6 +138,9 @@ func planV2Reason(r *planV2Receipt) (code, provenance string) {
 func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2Run, state, code, source string, event *planV2Audit) error {
 	t := &run.Trace
 	now := c.now()
+	if t.BurstRoute != nil {
+		t.breakBurst()
+	}
 	t.State = state
 	t.FailureCode = code
 	if state == stateHuman {
@@ -303,6 +306,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		state, code = stateFailed, "NATIVE_RECEIPT_MISSING"
 		t.Unresolved--
 	}
+	c.receiveBurst(in, run)
 	t.Steps = append(t.Steps, planV2TraceStep{
 		ReasonSource:        reasonSource,
 		Reason:              reason,
@@ -406,6 +410,7 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	if out.Type == "open_app" {
 		p.OpenPackage = out.Package
 	}
+	c.issueBurst(ctx, tx, in, run, out)
 	if err = savePlanV2(ctx, tx, run); err != nil {
 		return err
 	}
@@ -528,6 +533,10 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		}
 		if p.LocalOnly {
 			// A pre-upgrade, device-only proposal is not an executable ticket.
+			planV2WriteError(w, errPlanV2Stale)
+			return
+		}
+		if run.Trace.BurstRoute != nil && !c.liveBurst(ctx, tx, &run.Trace) {
 			planV2WriteError(w, errPlanV2Stale)
 			return
 		}
