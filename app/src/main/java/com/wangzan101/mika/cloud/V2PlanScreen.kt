@@ -1231,7 +1231,7 @@ internal class V2PlanScreen(
                 action != null -> requireNotNull(node).performAction(action, input).also { accepted ->
                     if (accepted && proposal.type == "scroll" && displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(requireNotNull(node))
                 }
-                proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back() == true
+                proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back(frame.window) == true
                 proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                 else -> false
             }

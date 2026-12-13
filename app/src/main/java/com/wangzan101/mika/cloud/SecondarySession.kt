@@ -8,7 +8,6 @@ import android.os.PowerManager
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.Display
-import android.view.KeyEvent
 import android.view.Surface
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
@@ -192,10 +191,29 @@ internal class SecondarySession(
         return app.createDisplayContext(display).resources.displayMetrics
     }
 
-    fun back(): Boolean {
-        val r = route.get() ?: return false
-        if (!sameTask(r) || !primaryFocus() || candidateWindow(r) == null) return false
-        return r.helper.injectKey(r.displayId, KeyEvent.KEYCODE_BACK)
+    fun back(expectedWindow: Int): Boolean {
+        fun hold(): Nothing {
+            revoke()
+            throw PlanHalt("SECONDARY_HANDOFF", "副屏返回无法核验，已暂停，请在主屏核对。", "HELD")
+        }
+        val r = route.get() ?: hold()
+        try {
+            @Suppress("DEPRECATION")
+            val uid = app.packageManager.getApplicationInfo(r.target.pkg, 0).uid
+            val win = candidateWindow(r)?.takeIf { it.id == expectedWindow } ?: hold()
+            verifyWindow(win)
+            if (route.get() !== r || !authorized(r.helper) ||
+                !r.helper.backIslandApp(r.displayId, r.task, r.target.pkg, uid)) hold()
+            return true
+        } catch (e: PlanHalt) {
+            revoke()
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Old helper, dead Binder, rejected key or unknown delivery: never retry elsewhere.
+            hold()
+        }
     }
 
     fun action() { route.get()?.output?.action() }

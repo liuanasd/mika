@@ -27,6 +27,26 @@ private val publicAction = Regex("open_app|tap|long_press|swipe|input_text|scrol
 private fun JsonObject.publicString(key: String, pattern: Regex) =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(pattern::matches)
 
+// The relay owns these three progress events (plan_v36_research.go). Do not
+// admit numbers or punctuation into the general model-summary alphabet.
+internal fun JsonObject.planProgress(index: Int): PlanProgress? {
+    val stage = publicString("stage_label", publicLabel) ?: return null
+    val summary = if (stage == "深度探索") {
+        if ("summary_source" in this) return null
+        val expected = when (this["web_search_status"]) {
+            JsonPrimitive("searching") -> "云端深度探索中（1/3），正在拆分查证目标。"
+            JsonPrimitive("fetching") -> "云端深度探索中（2/3），正在交叉查证公开资料。"
+            null -> "云端深度探索中（3/3），正在汇总可用线索。"
+            else -> return null
+        }
+        if (this["thought_summary"] != JsonPrimitive(expected)) return null
+        expected
+    } else publicString("thought_summary", publicSummary) ?: return null
+    val search = publicString("web_search_status", Regex("searching|fetching|found|unavailable"))
+    return PlanProgress(index, stage, summary, webSearchStatus = search.orEmpty(),
+        modelSummary = this["summary_source"] == JsonPrimitive("model"))
+}
+
 /**
  * Only a result event for this submission can carry a plan. The outer status,
  * action and final_message are presentation fields, never evidence or authority.
@@ -91,11 +111,7 @@ internal suspend fun planV2Exchange(
                     }
                     return@execute RawResponse(response.code, retryAfter, result.toString())
                 }
-                val stage = payload.publicString("stage_label", publicLabel) ?: continue
-                val summary = payload.publicString("thought_summary", publicSummary) ?: continue
-                val search = payload.publicString("web_search_status", Regex("searching|fetching|found|unavailable"))
-                progress(PlanProgress(index, stage, summary, webSearchStatus = search.orEmpty(),
-                    modelSummary = payload["summary_source"] == JsonPrimitive("model")))
+                payload.planProgress(index)?.let(progress)
             }
         }
     }

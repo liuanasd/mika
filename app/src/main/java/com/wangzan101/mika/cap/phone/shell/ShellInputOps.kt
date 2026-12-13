@@ -64,6 +64,8 @@ internal fun ShellService.inputManager(): Any = runCatching {
 }.getOrNull() ?: Class.forName("android.hardware.input.InputManager").getMethod("getInstance").invoke(null)!!
 
 internal fun ShellService.sendKey(displayId: Int, keyCode: Int): Boolean {
+    // Only the task-bound island transaction may deliver BACK there. Other displays are unchanged.
+    if (keyCode == KeyEvent.KEYCODE_BACK && isIslandDisplay(displayId)) return false
     // 与 press_key 同一张白名单:即便调用方出错,也不从这里发出音量、电源、Home 之类的整机按键
     if (!PressKeys.isAllowed(keyCode)) {
         Log.w(TAG, "refused key $keyCode")

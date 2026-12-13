@@ -49,6 +49,9 @@ class ShizukuShellUserService : IMikaShell.Stub {
     override fun startIslandApp(displayId: Int, packageName: String, launcher: String): Int =
         delegate.startIslandApp(displayId, packageName, launcher)
 
+    override fun backIslandApp(displayId: Int, taskId: Int, packageName: String, targetUid: Int): Boolean =
+        delegate.backIslandApp(displayId, taskId, packageName, targetUid)
+
     override fun releaseDisplay(displayId: Int) = delegate.releaseDisplay(displayId)
 
     override fun startApp(displayId: Int, packageName: String): Int =

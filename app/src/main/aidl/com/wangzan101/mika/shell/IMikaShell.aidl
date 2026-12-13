@@ -179,4 +179,6 @@ interface IMikaShell {
     int createIslandDisplay(in Surface surface, int width, int height, int dpi) = 71;
     // Pinned launcher only, no model command line. 0 started, 1 declined before launch, 2 uncertain.
     int startIslandApp(int displayId, String packageName, String launcher) = 72;
+    // BACK only, bound to the verified island task. Never use generic input on refusal.
+    boolean backIslandApp(int displayId, int taskId, String packageName, int targetUid) = 73;
 }

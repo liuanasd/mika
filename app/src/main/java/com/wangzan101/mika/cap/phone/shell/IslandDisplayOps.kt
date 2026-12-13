@@ -4,6 +4,11 @@ import android.content.ComponentName
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
+import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.TASK_INFO
+import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.VIRTUAL_KEYBOARD
 import android.view.Display
 import android.view.Surface
 
@@ -47,3 +52,32 @@ internal fun ShellService.launchIslandOnly(id: Int, pkg: String, launcher: Strin
             "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n",
             pinned.flattenToShortString()) == 0) 0 else 2
 }
+
+internal fun ShellService.isIslandDisplay(id: Int): Boolean = synchronized(displays) {
+    id > Display.DEFAULT_DISPLAY && displays[id]?.display?.name?.startsWith(PREFIX) == true
+}
+
+/** A non-targeted key could follow the owner's primary focus. A helper without this
+ * transaction is deliberately not allowed to use the older generic key method. */
+internal fun ShellService.backIslandOnly(id: Int, taskId: Int, pkg: String, uid: Int): Boolean =
+    synchronized(launchLock) {
+        val expected = IslandBackPolicy.Binding(id, taskId, pkg, uid)
+        IslandBackPolicy.deliver(expected, read = read@{
+            if (Process.myUid() != 2000 || Build.VERSION.SDK_INT < 34 ||
+                !isIslandDisplay(id) || !hasDisplay(id)) return@read null
+            if (context.packageManager.getPackagesForUid(uid)?.singleOrNull() != pkg ||
+                inUseCode(listOf(pkg), id, myUser) { inUseOnMainScreen(pkg, myUser) } != null) return@read null
+            val actualUid = topTaskUid(id) ?: return@read null
+            val top = tasksOn(id).firstOrNull() ?: return@read null
+            val activity = TASK_INFO.getField("topActivity").get(top) as? ComponentName ?: return@read null
+            if (TASK_INFO.getField("userId").getInt(top) != myUser || !isIslandDisplay(id)) return@read null
+            IslandBackPolicy.Binding(TASK_INFO.getField("displayId").getInt(top),
+                TASK_INFO.getField("taskId").getInt(top), activity.packageName, actualUid)
+        }, targetedPair = { verifiedUid ->
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0, 0,
+                VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+            val up = KeyEvent.changeAction(down, KeyEvent.ACTION_UP)
+            injectPairTo(down, up, id, verifiedUid) { false }
+        })
+    }

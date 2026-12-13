@@ -174,6 +174,9 @@ class ShellService(
     override fun startIslandApp(displayId: Int, packageName: String, launcher: String): Int =
         launchIslandOnly(displayId, packageName, launcher)
 
+    override fun backIslandApp(displayId: Int, taskId: Int, packageName: String, targetUid: Int): Boolean =
+        backIslandOnly(displayId, taskId, packageName, targetUid)
+
     override fun releaseDisplay(displayId: Int) {
         awake.stop(displayId)
         // 锁里只摘下来,关监听(binder)和放屏在锁外做
