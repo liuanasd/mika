@@ -129,7 +129,7 @@ internal object V33VisualWindow {
         val covered=!targetRegion.isEmpty && !Region(clipped).op(targetRegion,Region.Op.DIFFERENCE)
         val shape=V33SystemOverlap.shape(display.width(),display.height(),bounds.left-display.left,
             bounds.top-display.top,bounds.right-display.left,bounds.bottom-display.top,
-            app.resources.displayMetrics.density)
+            (app as android.content.Context).resources.displayMetrics.density)
         var trust=Trust.UNCHECKED
         var role=BarRole.UNKNOWN
         var trustedStatus=false
@@ -154,8 +154,8 @@ internal object V33VisualWindow {
                             val rootBounds=Rect().also(node::getBoundsInScreen)
                             val declared=insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
                             val height=if(declared>0) declared else runCatching {
-                                val id=app.resources.getIdentifier("status_bar_height","dimen","android")
-                                if(id>0) app.resources.getDimensionPixelSize(id) else 0
+                                val id=(app as android.content.Context).resources.getIdentifier("status_bar_height","dimen","android")
+                                if(id>0) (app as android.content.Context).resources.getDimensionPixelSize(id) else 0
                             }.getOrDefault(0)
                             val mandatory=insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures()).top
                             val band=V33SystemOverlap.statusBand(height,mandatory)
@@ -163,7 +163,7 @@ internal object V33VisualWindow {
                             val strip=Rect(bounds).apply { bottom=maxOf(bottom,display.top+band) }
                             val stripShape=V33SystemOverlap.shape(display.width(),display.height(),
                                 strip.left-display.left,strip.top-display.top,strip.right-display.left,
-                                strip.bottom-display.top,app.resources.displayMetrics.density)
+                                strip.bottom-display.top,(app as android.content.Context).resources.displayMetrics.density)
                             rootProof=node.isVisibleToUser && !node.isFocused && !node.isEditable &&
                                 !node.isPassword && !node.isAccessibilityDataSensitive &&
                                 !rootBounds.isEmpty && strip.contains(rootBounds)
