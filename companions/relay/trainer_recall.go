@@ -127,8 +127,34 @@ func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV
 	return strings.Join(hints, " ")
 }
 
+// Also applies to reuse-only requests (no TrainerContext), burst and terminal receipts.
+func trainerCheckProfile(in *planV2Input, t *planV2Trace) bool {
+	if t.TrainerContext == nil && len(t.TrainerHits) == 0 {
+		return true
+	}
+	app, ok := in.app(t.EntryPackage)
+	valid := ok && app.System != nil && app.Signer == t.EntrySigningDigest && app.Version == t.EntryVersion
+	matches := func(rom string, api int, scope string) bool {
+		return valid && in.ROMFamily == rom && in.AndroidAPI == api && ((*app.System && scope == "system") || (!*app.System && scope == "third_party"))
+	}
+	if m := t.TrainerContext; m != nil {
+		valid = matches(m.ROM, m.AndroidAPI, m.Scope)
+	}
+	for _, h := range t.TrainerHits {
+		valid = valid && matches(h.ROM, h.AndroidAPI, h.Scope) && h.Signer == app.Signer && h.Package == app.Package && h.AppVersion == app.Version
+	}
+	if !valid {
+		t.TrainerHits = nil
+		t.TrainerContext = nil
+	}
+	return valid
+}
+
 func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *planV2Run) string {
 	t := &run.Trace
+	if !trainerCheckProfile(in, t) {
+		return ""
+	}
 	if !t.ReuseAllowed && !t.LearningAllowed || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision != 1 || t.ExternalSeedEligible ||
 		!trainerROM(in.ROMFamily) || in.AndroidAPI < 23 || in.AndroidAPI > 100 || !trainerVersion.MatchString(t.EntryVersion) {
 		t.TrainerHits = nil

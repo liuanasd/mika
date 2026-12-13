@@ -379,9 +379,8 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	if (duplicate || slices.Contains(run.Pending.RetiredFrames, c.planV2MAC("frame", in.TaskID, in.FrameID))) && !in.negative() {
 		return run, planV2Error{409, "FRAME_REPLAYED"}
 	}
-	if m := run.Trace.TrainerContext; m != nil && !in.negative() && (in.ROMFamily != m.ROM || in.AndroidAPI != m.AndroidAPI) {
-		run.Trace.TrainerContext = nil
-		run.Trace.TrainerHits = nil
+	if !in.negative() {
+		trainerCheckProfile(in, &run.Trace)
 	}
 	if in.Receipt != nil {
 		if err = c.receivePlanV2(ctx, tx, in, &run); err != nil {
