@@ -236,7 +236,7 @@ internal class V2PlanEngine(
         try {
             delay(300)
             var frame = screen.stable()
-            planRequire(frame.pkg == app.packageName, "STALE_ENTRY", "请在 Mika 首页开始任务。")
+            planRequire(!frame.obscured && frame.pkg == app.packageName, "STALE_ENTRY", "请在 Mika 首页开始任务。")
             for (index in 1..31) {
                 requireCurrent()
                 step = index
@@ -412,9 +412,7 @@ internal class V2PlanEngine(
             }
             else -> throw PlanHalt("UNSUPPORTED", "不支持该操作。", "REJECTED")
         }
-        val reversibleToggle = a.type == "tap" && target != null && (
-            target.role in setOf("Switch", "SwitchCompat", "ToggleButton", "RadioButton") ||
-                frame.pkg == "com.android.settings" && target.checked != null)
+        val reversibleToggle = a.type == "tap" && target?.reversibleControl == true
         val effectKey = if (isEffect && !reversibleToggle) {
             val item = requireNotNull(target)
             // Store only a digest. Include the field locator for repeated values in different inputs.
@@ -523,7 +521,7 @@ internal class V2PlanEngine(
             after = observed
             stage = "POST_EVIDENCE"
             if (launching) {
-                if (observed.pkg == frame.pkg) {
+                if (observed.obscured || observed.pkg == frame.pkg) {
                     noChange = if (acknowledged) "LAUNCH_TIMEOUT" else "LAUNCH_DENIED"
                     progress("目标应用没有进入前台，正在重新观察。可在应用详情核对后台弹出界面权限。")
                 } else {
@@ -537,7 +535,7 @@ internal class V2PlanEngine(
                 noChange = "NO_EFFECT"
             }
             if (a.type == "tap") {
-                val frameChanged = !observed.same(frame)
+                val frameChanged = !observed.obscured && !observed.same(frame)
                 noChange = if (frameChanged) "" else "NO_EFFECT"
                 if (isEffect && (acknowledged || frameChanged)) {
                     touched = true

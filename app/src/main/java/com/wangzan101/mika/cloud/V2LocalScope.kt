@@ -77,18 +77,37 @@ internal object PlanApplications {
             .mapNotNull { (pkg, label) -> runCatching { bind(app, pkg, label) }.getOrNull() }.take(8).toList()
     }
 
-    /** An observed child can be described on its own page, but never become a launch target. */
-    fun child(app: MikaApp, parent: PlanApp, pkg: String, goal: String): PlanApp? {
+    fun sensitivePackage(app: MikaApp, pkg: String) =
+        excluded.containsMatchIn(pkg) || app.appAccess.current().classifications[pkg]?.category == AppCategory.Finance
+
+    /** A foreground handoff is evidence, not a new launch capability. Pin Android's identity
+     * for this task. Package-name affinity and provider-proposed labels are not authority. */
+    fun linked(app: MikaApp, pkg: String, goal: String, prior: PlanApp?,
+               source: PlanApp?, entry: String?): PlanApp? {
         val pm = app.packageManager
-        if (!pkg.startsWith(parent.pkg + ".") || pm.checkSignatures(parent.pkg, pkg) != PackageManager.SIGNATURE_MATCH)
-            return null
         val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
         val signing = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return null
         val signer = planHash(signing.toByteArray())
-        val label = info.applicationInfo?.loadLabel(pm)?.toString()?.trim() ?: return null
-        if (signer != parent.signer || !eligible(app, pkg, label) || PlanPrivacy.prohibits(goal, label) ||
+        val ai = info.applicationInfo ?: return null
+        val label = ai.loadLabel(pm).toString().trim()
+        if (!ai.enabled || !eligible(app, pkg, label) || PlanPrivacy.prohibits(goal, label) ||
             PlanPrivacy.prohibits(goal, pkg)) return null
-        return PlanApp(pkg, label, info.longVersionCode.toString(), signer, ComponentName(pkg, ""))
+        val identity = PlanApp(pkg, label, info.longVersionCode.toString(), signer, ComponentName(pkg, ""))
+        if (prior != null) return identity.takeIf { prior == it }
+        val key = folded(label)
+        val named = goal.contains(pkg) || (key.length >= 2 && folded(goal).contains(key))
+        val delegated = source != null && signer == source.signer &&
+            pm.checkSignatures(source.pkg, pkg) == PackageManager.SIGNATURE_MATCH
+        val entryMatch = source != null && key.length >= 2 && entry != null &&
+            folded(entry).removePrefix("打开").removePrefix("使用").removeSuffix("打开") == key
+        if (!delegated && !named && !entryMatch) return null
+        // A label-only handoff is not sufficient if another package claims this launcher.
+        if (!delegated && !goal.contains(pkg)) {
+            val owners = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                .filter { folded(it.loadLabel(pm).toString()) == key }.map { it.activityInfo.packageName }.distinct()
+            if (owners.singleOrNull() != pkg) return null
+        }
+        return identity
     }
 
     fun bind(app: MikaApp, pkg: String, label: String): PlanApp {

@@ -38,6 +38,10 @@ internal data class PlanControl(
     val hint: String, val checked: Boolean?, val search: Boolean, val path: String,
     val protectedParent: Boolean, val actionLabel: String,
 ) {
+    // checked is projected only from a real checkable node, its labelled row or a
+    // single verified selection container. No package or resource-name test.
+    val reversibleControl: Boolean get() = !editable && !protectedParent && checked != null &&
+        (role in setOf("Switch", "SwitchCompat", "ToggleButton", "RadioButton", "CheckBox", "CheckedTextView") || clickable)
     fun projected() = buildJsonObject {
         put("ref", ref)
         put("resource_id", resource)
@@ -59,6 +63,7 @@ internal class PlanFrame(
     val items: List<PlanControl>, val id: String = newPlanId(),
     val foreground: PlanApp? = null, val nodeCount: Int = 0,
 ) {
+    val obscured: Boolean get() = stamp.startsWith("obscured:")
     val caps = buildList {
         add("open_app")
         if (items.isNotEmpty()) {
@@ -206,16 +211,26 @@ internal class V2PlanScreen(
         return result
     }
 
+    private val verifiedLinks = mutableMapOf<String, PlanApp>()
+    private data class Handoff(val source: PlanApp, val entry: String?, val until: Long)
+    private var handoff: Handoff? = null
+    private fun remember(source: PlanApp?, entry: String? = null) {
+        handoff = source?.let { Handoff(it, entry, SystemClock.elapsedRealtime() + 7_500L) }
+    }
     private fun inspect(launched: String? = null): Live {
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
         val root = win.root ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
         val pkg = root.packageName?.toString() ?: throw PlanHalt("NO_PACKAGE", "无法确认当前应用。")
         val direct = targets.singleOrNull { it.pkg == pkg }
-        val child = if (direct == null && pkg != app.packageName) targets.asSequence()
-            .filter { launched == null || it.pkg == launched }
-            .mapNotNull { runCatching { PlanApplications.child(app, it, pkg, goal) }.getOrNull() }
-            .firstOrNull() else null
+        if (pkg != app.packageName && PlanApplications.sensitivePackage(app, pkg))
+            throw PlanHalt("PROTECTED_SCREEN", "涉及身份、资产或系统授权，请亲自处理。")
+        val link = handoff?.takeIf { SystemClock.elapsedRealtime() < it.until }
+        val child = if (direct == null && pkg != app.packageName) runCatching {
+            PlanApplications.linked(app, pkg, goal, verifiedLinks[pkg], link?.source, link?.entry)
+        }.getOrNull()?.also {
+            if (verifiedLinks.size < 32) verifiedLinks[pkg] = it
+        } else null
         if (launched != null && pkg != launched && child == null)
             throw PlanHalt("LAUNCH_PENDING", "目标应用尚未进入前台。")
         if (pkg == app.packageName) {
@@ -223,11 +238,13 @@ internal class V2PlanScreen(
             return Live(PlanFrame(pkg, BuildConfig.VERSION_CODE.toString(), "entry", win.id, generation,
                 emptyList(), nodeCount = root.childCount), emptyMap())
         }
-        if (pkg.contains("permissioncontroller") || pkg.contains("packageinstaller") ||
-            pkg.contains("securitycenter") || pkg.contains("keyguard"))
-            throw PlanHalt("PROTECTED_SCREEN", "系统安全授权需要你亲自处理，未读取页面。")
-        val target = direct ?: child
-            ?: throw PlanHalt("APP_OUTSIDE_GOAL", "前台已切换到本次任务之外的应用，未读取页面。")
+        val target = direct ?: child ?: run {
+            // An unrelated foreground takeover is opaque. Never inspect its controls, project
+            // its identity or treat it as evidence; only re-open an existing task entry.
+            val local = "obscured:" + planHash(pkg.toByteArray())
+            return Live(PlanFrame(app.packageName, BuildConfig.VERSION_CODE.toString(), local, win.id,
+                generation, emptyList()), emptyMap())
+        }
         if (direct != null) planRequire(PlanApplications.bind(app, pkg, direct.label) == direct,
             "APP_CHANGED", "目标应用的签名或版本已变化。")
         val entries = rows(root, pkg, win.id).filter { it.node.isVisibleToUser }
@@ -441,9 +458,7 @@ internal class V2PlanScreen(
     ): Boolean {
         val frame = live.frame
         val control = frame.target(proposal.targetRef)
-        val reversible = control.checked != null &&
-            (control.role in setOf("Switch", "SwitchCompat", "ToggleButton", "RadioButton") ||
-                frame.pkg == "com.android.settings")
+        val reversible = control.reversibleControl
         var accepted = false
         fun currentFrame(): Live? {
             val next = try { inspect() } catch (e: PlanHalt) {
@@ -554,6 +569,7 @@ internal class V2PlanScreen(
                     planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                         SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "启动时页面已变化。")
                     handoff()
+                    remember(targets.single { it.pkg == proposal.packageName })
                     // On Android 16, prefer the actual app activity when it is still visible.
                     if (!app.foreground.launchFromVisibleActivity(intent)) service.startActivity(intent)
                     true
@@ -566,7 +582,14 @@ internal class V2PlanScreen(
             checkLease()
             planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
-            if (proposal.type == "tap") return@withContext tap(live, proposal, expires, handoff, route)
+            if (proposal.type == "tap") {
+                val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
+                return@withContext tap(live, proposal, expires, {
+                    handoff()
+                    remember(source, frame.target(proposal.targetRef).text)
+                }, route)
+            }
+            remember(null)
             handoff()
             when {
                 action != null -> requireNotNull(node).performAction(action, input)
