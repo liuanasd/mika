@@ -12,7 +12,7 @@ func TestV2EmptyRetryEffortIsOptInAndOnlyForRecovery(t *testing.T) {
 	if !ok {
 		t.Fatal("explicit retry capability rejected")
 	}
-	for _, option := range []string{`"high"`, `"none"`, `null`, `1`} {
+	for _, option := range []string{`"high"`, `"medium"`, `null`, `1`} {
 		if _, valid := parsePlanV2Gateway([]byte(strings.Replace(conf, `"low"`, option, 1))); valid {
 			t.Fatal("non-lowering or invalid capability accepted")
 		}

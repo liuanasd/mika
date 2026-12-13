@@ -170,17 +170,33 @@ func trainerCheckProfile(in *planV2Input, t *planV2Trace) bool {
 
 func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *planV2Run) string {
 	t := &run.Trace
+	atEntry := run.Step == 1 || in.RevisionNote != ""
+	record := func(code string) {
+		if atEntry && t.ExperienceV1 && t.ExperienceOn {
+			t.TrainerAdmission = code
+		}
+	}
 	if !trainerCheckProfile(in, t) {
+		record("profile_drift")
 		return ""
 	}
 	if !t.ReuseAllowed && !t.LearningAllowed && !t.ExperienceOn || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 || t.ExternalSeedEligible ||
 		!trainerROM(in.ROMFamily) || in.AndroidAPI < 23 || in.AndroidAPI > 100 || !trainerVersion.MatchString(t.EntryVersion) {
+		switch {
+		case !trainerROM(in.ROMFamily), in.AndroidAPI < 23, in.AndroidAPI > 100:
+			record("rom_profile_unavailable")
+		case !trainerVersion.MatchString(t.EntryVersion):
+			record("entry_unbound")
+		default:
+			record("ineligible")
+		}
 		t.TrainerHits = nil
 		t.TrainerContext = nil
 		return ""
 	}
 	app, ok := in.app(t.EntryPackage)
 	if !ok || app.System == nil || app.Signer != t.EntrySigningDigest || app.Version != t.EntryVersion {
+		record("profile_unbound")
 		t.TrainerHits = nil
 		t.TrainerContext = nil
 		return ""
@@ -193,6 +209,7 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 	defer cancel()
 	tx, e := c.store.db.BeginTx(ctx, nil)
 	if e != nil {
+		record("selector_unavailable")
 		t.TrainerHits = nil
 		return ""
 	}
@@ -216,7 +233,12 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		goal = in.RevisionNote
 	}
 	intent := trainerIntent(goal)
-	if intent == "" || !c.trainerConsent(ctx, tx, t, "private_reuse") {
+	if !c.trainerConsent(ctx, tx, t, "private_reuse") {
+		record("policy_unavailable")
+		return ""
+	}
+	if intent == "" {
+		record("intent_unclassified")
 		return ""
 	}
 	for _, kind := range []string{"knowledge", "strategies"} {
@@ -236,11 +258,15 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		t.TrainerHits = append(t.TrainerHits, h)
 	}
 	if len(t.TrainerHits) == 0 {
+		record("compatible_card_missing")
 		return ""
 	}
 	s := c.trainerLiveHint(ctx, tx, t)
 	if s == "" {
+		record("live_check_failed")
 		t.TrainerHits = nil
+	} else {
+		record("hit")
 	}
 	return s
 }
