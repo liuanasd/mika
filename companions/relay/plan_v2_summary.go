@@ -19,10 +19,25 @@ var (
 // redact questionable prose. This filter only affects display, never action
 // selection, authorization, retries or completion.
 func planV2PublicSummary(s, text string, messages []modelMessage) string {
+	value, _ := classifyPlanV2Summary(s, text, messages)
+	return value
+}
+
+// Record only the first rejecting class. Never persist samples, matching pairs,
+// their positions, field values, or the protected term that caused rejection.
+func classifyPlanV2Summary(s, text string, messages []modelMessage) (string, string) {
 	s = strings.TrimSpace(s)
-	if utf8.RuneCountInString(s) < 6 || !planV2Public(s, 36) || !planV2SummaryShape.MatchString(s) ||
-		planV2Protected.MatchString(s) || planV2SummaryUnsafe.MatchString(s) {
-		return ""
+	switch n := utf8.RuneCountInString(s); {
+	case n == 0:
+		return "", "missing"
+	case n < 6 || n > 36:
+		return "", "length"
+	case !planV2Public(s, 36):
+		return "", "privacy"
+	case !planV2SummaryShape.MatchString(s):
+		return "", "shape"
+	case planV2Protected.MatchString(s) || planV2SummaryUnsafe.MatchString(s):
+		return "", "unsafe"
 	}
 	// The actual model projection includes the goal, controls, retained
 	// facts and tool evidence. Disallow copied phrases, even short names;
@@ -36,15 +51,15 @@ func planV2PublicSummary(s, text string, messages []modelMessage) string {
 		if prior != 0 {
 			pair := string([]rune{prior, r})
 			if strings.Contains(text, pair) {
-				return ""
+				return "", "action_overlap"
 			}
 			for i := range messages {
 				if messages[i].Role != "system" && bytes.Contains(messages[i].Content, []byte(pair)) {
-					return ""
+					return "", "context_overlap"
 				}
 			}
 		}
 		prior = r
 	}
-	return s
+	return s, "accepted"
 }

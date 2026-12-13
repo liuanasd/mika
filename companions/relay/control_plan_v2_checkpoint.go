@@ -22,6 +22,8 @@ type planV2Checkpoint struct {
 }
 
 type planV2Call struct {
+	SummaryAdmission string `json:"summary_admission,omitempty"` // fixed class on validated native decisions only
+
 	Step       int    `json:"step,omitempty"`
 	Route      string `json:"route,omitempty"`
 	Compact    uint8  `json:"compact,omitempty"`

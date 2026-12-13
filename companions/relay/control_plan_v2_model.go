@@ -229,11 +229,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if code != "" {
 			return empty, planV2Error{422, code}
 		}
-		summaryProvided := strings.TrimSpace(a.summary) != ""
-		a.summary = planV2PublicSummary(a.summary, a.Text, spec.Messages)
+		var admission string
+		a.summary, admission = classifyPlanV2Summary(a.summary, a.Text, spec.Messages)
 		if m := run.Trace.Metrics; m != nil {
+			// A capped meter must never attribute this decision to an old call.
+			if n := len(m.Calls); n > calls && m.Calls[n-1].Step == in.Step && !m.Incomplete {
+				m.Calls[n-1].SummaryAdmission = admission
+			}
 			switch {
-			case !summaryProvided:
+			case admission == "missing":
 				m.PublicSummaryMissing++
 			case a.summary == "":
 				m.PublicSummaryFiltered++
