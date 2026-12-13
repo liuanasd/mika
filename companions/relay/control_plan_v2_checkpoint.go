@@ -72,15 +72,19 @@ func (c *controlPlane) planV2Observation(in *planV2Input) string {
 	return c.planV2MAC("checkpoint", in.TaskID, in.Step, in.Package, in.Version, in.Controls, in.Capabilities, in.Receipt)
 }
 
-// Ephemeral resource references and frame IDs change on every read; neither
-// is evidence that the native UI changed. Keep only a task-keyed fingerprint.
+// Compare the observed screens, not the claimed effect of the last action.
+// Android can reorder nodes and regenerate both refs and child paths on a
+// redraw. Keep multiplicity and every semantic field (including Checked).
+// Never reorder the live controls or weaken proof/checkpoint comparisons.
 func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
-	nodes := slices.Clone(in.Controls)
-	for i := range nodes {
-		nodes[i].Ref = ""
+	nodes := make([]string, len(in.Controls))
+	for i, n := range in.Controls {
+		n.Ref, n.RowRef = "", ""
+		nodes[i] = c.planV2MAC("page-node", n)
 	}
-	current := c.planV2MAC("page", in.TaskID, in.Package, in.Version, nodes)
-	t.Unchanged = in.Receipt != nil && (current == t.PageMAC || in.Receipt.Result == "NO_CHANGE")
+	slices.Sort(nodes)
+	current := c.planV2MAC("page-v2", in.TaskID, in.Package, in.Version, nodes)
+	t.Unchanged = in.Receipt != nil && current == t.PageMAC
 	t.PageMAC = current
 }
 

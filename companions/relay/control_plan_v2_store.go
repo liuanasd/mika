@@ -70,13 +70,12 @@ func (p planV2Pending) requiresPreflight() bool {
 }
 
 type planV2Run struct {
-	Trace       planV2Trace
-	Pending     planV2Pending
-	Step        int
-	Created     int64
-	NewTerminal bool
-	Hint        string
-	Offered     *planV2Input // transient model projection; never stored or reused
+	Trace   planV2Trace
+	Pending planV2Pending
+	Step    int
+	Created int64
+	Hint    string
+	Offered *planV2Input // transient model projection; never stored or reused
 }
 
 var errPlanV2Stale = planV2Error{http.StatusConflict, "PLAN_CHANGED_OR_EXPIRED"}
@@ -356,7 +355,6 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 			return run, err
 		}
 		if run.Trace.State != stateRunning {
-			run.NewTerminal = true
 			return run, tx.Commit()
 		}
 	}

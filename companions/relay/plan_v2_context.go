@@ -116,8 +116,9 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, hint string) planV2Con
 	}
 	if n := len(t.Steps); n > 0 && t.Steps[n-1].Result == "NO_CHANGE" && t.Steps[n-1].Reason == "NOT_ISSUED" {
 		data.Notice = "The last action was not handed to Android. Re-evaluate the fresh screen; never reuse a previous target reference."
-	} else if t.Unchanged {
-		data.Notice = "No material UI change. Reassess the visible state, wait for a slow launch, scroll or try another path. Do not repeat a possibly committed write."
+	}
+	if t.Unchanged {
+		data.Notice = strings.TrimSpace(data.Notice + " 上一步未引起页面变化，请换路或滚动查找。若页面还在加载可等待，不要重复可能已生效的操作。")
 	}
 	if hint != "" && planV2Public(hint, 800) {
 		data.Advice = hint

@@ -158,8 +158,7 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 			return err
 		}
 	}
-	// The v2 learner is consent-gated and owns its own independent queue.
-	// Do not enqueue these rows on the legacy, contract-specific worker.
+	// Record evidence only. No in-process learning or legacy worker enqueue.
 	if state != stateHuman {
 		events := []planV2Audit{}
 		if event != nil {
