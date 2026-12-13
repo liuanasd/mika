@@ -122,8 +122,11 @@ open class ScreenAccessibility : AccessibilityService() {
             }
             synchronized(visualWindowEvents) {
                 val sequence=windowGeneration.incrementAndGet()
-                val detail=if(kind==VisualWindowEvents.Kind.GEOMETRY && android.os.Build.VERSION.SDK_INT>=34 &&
-                    event.displayId==Display.DEFAULT_DISPLAY) eventGeometry(event.windowId) else null
+                val detail=if(android.os.Build.VERSION.SDK_INT>=34 && event.displayId==Display.DEFAULT_DISPLAY &&
+                    (kind==VisualWindowEvents.Kind.GEOMETRY ||
+                        (kind==VisualWindowEvents.Kind.OWN_STATE || kind==VisualWindowEvents.Kind.TITLE_ONLY) &&
+                            com.wangzan101.mika.capsule.ControlBorder.matchesWindow(event.windowId)))
+                    eventGeometry(event.windowId) else null
                 val flags=if(event.eventType==AccessibilityEvent.TYPE_WINDOWS_CHANGED) event.windowChanges else 0
                 visualWindowEvents.record(sequence,event.windowId,kind,detail,flags)
             }
@@ -390,7 +393,7 @@ open class ScreenAccessibility : AccessibilityService() {
                         } finally { root?.recycle() }
                     }
                 VisualWindowEvents.Geometry(type,island,passive,
-                    VisualWindowEvents.Box(box.left,box.top,box.right,box.bottom))
+                    VisualWindowEvents.Box(box.left,box.top,box.right,box.bottom), ControlBorderWindow.proof(w))
             } finally { all.forEach { it.recycle() } }
         }.getOrNull()
     }
@@ -436,10 +439,11 @@ open class ScreenAccessibility : AccessibilityService() {
         fun windowGeneration(): Long = windowGeneration.get()
         internal fun visualWindowChange(from:Long,to:Long,own:Set<Int>,bars:Set<Int>,target:Int?=null,
                                         crop:VisualWindowEvents.Box?=null,
-                                        diagnostic:((VisualWindowEvents.Diagnostic)->Unit)?=null) =
+                                        diagnostic:((VisualWindowEvents.Diagnostic)->Unit)?=null,
+                                        border:VisualWindowEvents.Border?=null) =
             synchronized(visualWindowEvents) {
                 visualWindowEvents.check(from,to,own,bars,target,crop,
-                    AccessibilityEvent.WINDOWS_CHANGE_BOUNDS or AccessibilityEvent.WINDOWS_CHANGE_LAYER,diagnostic)
+                    AccessibilityEvent.WINDOWS_CHANGE_BOUNDS or AccessibilityEvent.WINDOWS_CHANGE_LAYER,diagnostic,border)
             }
 
         /** 指定屏幕上最近一次无障碍界面事件的 uptimeMillis；尚未记录过返回 0L。 */

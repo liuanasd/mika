@@ -24,6 +24,7 @@ import com.wangzan101.mika.cloud.V33SystemOverlap.Decision
 import com.wangzan101.mika.cloud.V33SystemOverlap.Layer
 import com.wangzan101.mika.cloud.V33SystemOverlap.Owner
 import com.wangzan101.mika.cloud.V33SystemOverlap.Touch
+import com.wangzan101.mika.cap.phone.a11y.ControlBorderWindow
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.cap.phone.a11y.OverlayExclusion
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
@@ -63,6 +64,7 @@ internal object V33VisualWindow {
         val stamp:Int, val identity:Any?, val policyRevision:Long, val connection:Any, val knownPublicPage:Boolean,
         val layerProofs:List<LayerProof>, val requestedCrop:Rect?, val ownMasks:Map<Int,Rect>,
         val croppedIsland:Set<Int>, val edgeBars:Set<Int>, val foregroundBits:Int,
+        val border:VisualWindowEvents.Border?,
     ) {
         fun same(other:Bound,checkGeneration:Boolean=true) =
             compare(other,checkGeneration)==null
@@ -74,7 +76,7 @@ internal object V33VisualWindow {
                 CaptureDetail.VISUAL_GEOMETRY_CHANGED
             foregroundBits!=other.foregroundBits -> CaptureDetail.TARGET_CHANGED
             masks != other.masks || layerProofs != other.layerProofs || ownMasks != other.ownMasks ||
-                croppedIsland!=other.croppedIsland || edgeBars!=other.edgeBars ->
+                croppedIsland!=other.croppedIsland || edgeBars!=other.edgeBars || border!=other.border ->
                 CaptureDetail.VISUAL_LAYER_CHANGED
             stamp != other.stamp || knownPublicPage != other.knownPublicPage -> CaptureDetail.VISUAL_TREE_CHANGED
             epoch != other.epoch -> CaptureDetail.DISPLAY_EPOCH_CHANGED
@@ -82,7 +84,7 @@ internal object V33VisualWindow {
             connection !== other.connection -> CaptureDetail.CONNECTION_CHANGED
             policyRevision != other.policyRevision -> CaptureDetail.POLICY_CHANGED
             checkGeneration && !stableEvent(ScreenAccessibility.visualWindowChange(generation,other.generation,
-                ownMasks.keys+croppedIsland, croppedBars(layerProofs)+edgeBars, id, box(area))) -> CaptureDetail.GENERATION_CHANGED
+                ownMasks.keys+croppedIsland, croppedBars(layerProofs)+edgeBars, id, box(area), border=border)) -> CaptureDetail.GENERATION_CHANGED
             else -> null
         }
     }
@@ -361,8 +363,17 @@ internal object V33VisualWindow {
                 // trusted edge must not hide a second, unauthorized overlay.
                 val interiorBars=Rect(display)
                 val edges=mutableSetOf<Edge>()
+                var border:VisualWindowEvents.Border? = null
                 for (other in windows) {
                     if(other.id==w.id || other.id in croppedIsland) continue
+                    // A transparent overlay may have an empty accessibility region. Never
+                    // infer trust from that shape: bind the exact attached, pass-through View.
+                    val paint = if(focus==3) ControlBorderWindow.proof(other) else null
+                    if(paint!=null) {
+                        if(border!=null) uncertain(CaptureDetail.FOREIGN_OVERLAY)
+                        border=paint
+                        continue
+                    }
                     val bounds=Rect().also(other::getBoundsInScreen)
                     if (bounds.isEmpty) uncertain(when(other.type) {
                         AccessibilityWindowInfo.TYPE_SYSTEM -> CaptureDetail.EMPTY_SYSTEM_BOUNDS
@@ -515,13 +526,13 @@ internal object V33VisualWindow {
                 val last=ScreenAccessibility.windowGeneration()
                 val verdict=ScreenAccessibility.visualWindowChange(minOf(gen,baseGeneration ?: gen),
                     last,ownMasks.keys+croppedIsland,croppedBars(layerProofs)+edgeBars,w.id,box(area),
-                    diagnostic={ audit?.eventSource(it) })
+                    diagnostic={ audit?.eventSource(it) }, border=border)
                 if(verdict!=VisualWindowEvents.Check.CLEAN) audit?.eventCheck(verdict)
                 if(!stableEvent(verdict)) changed(CaptureDetail.GENERATION_CHANGED)
                 ensureLive(service,app,lease)
                 return Bound(service,pkg,version,w.id,display,win,area,masks,controls,last,startEpoch,stamp,identity,
                     policy.revision,connection,publicAnchor,layerProofs,crop?.let(::Rect),ownMasks,
-                    croppedIsland.toSet(),edgeBars.toSet(),focus)
+                    croppedIsland.toSet(),edgeBars.toSet(),focus,border)
             } finally { root.recycle() }
         } finally { windows.forEach { it.recycle() } }
     }

@@ -38,6 +38,18 @@ internal class V33DevPerception private constructor(private val app: Context) {
         record("capture_status=$key")
     }
 
+    fun loading(reason: V36Loading.Reason, attempt: Int) {
+        val event = "loading_wait=$reason attempt=$attempt delay_ms=" + V36Loading.WAIT_MS
+        record(event)
+        android.util.Log.i("MikaPerception", "step=$step $event")
+    }
+
+    fun resampled(attempt: Int, waited: Long) {
+        val event = "loading_resample=$attempt waited_ms=${waited.coerceIn(0L, 60_000L)}"
+        record(event)
+        android.util.Log.i("MikaPerception", "step=$step $event")
+    }
+
     fun stage(stage: Stage) = record("capture_stage=$stage")
     fun bottom(result: V33SystemOverlap.Bottom) = record("bottom=$result")
     fun triplet(result: V33SystemOverlap.Triplet) = record("triplet=$result")

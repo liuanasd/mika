@@ -49,4 +49,27 @@ class VisualWindowEventsTest {
         assertEquals(VisualWindowEvents.Check.TARGET_EVENT,proof(42,system,false,true,1))
         assertEquals(VisualWindowEvents.Check.BAR_EVENT,proof(51,system,false,false,1))
     }
+
+    @Test fun paintOnlyGenerationMustBeAttestedTwiceAndCannotExcuseAnotherWindow() {
+        val area = VisualWindowEvents.Box(0,31,200,300)
+        val full = VisualWindowEvents.Box(0,0,200,400)
+        val attached = VisualWindowEvents.Border(71,8)
+        fun check(id: Int = 71, kind: VisualWindowEvents.Kind = VisualWindowEvents.Kind.GEOMETRY,
+                  seen: VisualWindowEvents.Border? = attached, active: Boolean = false,
+                  type: VisualWindowEvents.Type = VisualWindowEvents.Type.ACCESSIBILITY_OVERLAY,
+                  flags: Int = 3, latest: VisualWindowEvents.Border? = attached): VisualWindowEvents.Check {
+            changes.record(1,id,kind,VisualWindowEvents.Geometry(type,false,!active,full,seen),flags)
+            return changes.check(0,1,own,bars,42,area,3,border=latest)
+        }
+        val ok = VisualWindowEvents.Check.MASKED_CHROME
+        assertEquals(ok, check())
+        assertEquals(ok, check(kind=VisualWindowEvents.Kind.OWN_STATE))
+        assertEquals(VisualWindowEvents.Check.TARGET_EVENT, check(id=42))
+        for (bad in listOf(check(id=77), check(seen=null), check(latest=null),
+            check(latest=attached.copy(attachment=9)), check(active=true),
+            check(type=VisualWindowEvents.Type.SYSTEM), check(flags=4),
+            check(kind=VisualWindowEvents.Kind.FOCUS), check(kind=VisualWindowEvents.Kind.TOPOLOGY))) {
+            org.junit.Assert.assertNotEquals(ok,bad)
+        }
+    }
 }

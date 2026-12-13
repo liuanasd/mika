@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cap.phone.a11y.ControlBorderWindow
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
@@ -89,6 +90,8 @@ internal class PlanFrame(
     val region: Rect? = null,
     val nativeSource: PlanFrame? = null,
     val localTitleDigest: String? = null,
+    // Local-only; does not add a control or grant authority to sample a screen.
+    val loadingIndicator: Boolean = false,
 ) {
     val visualEligible: Boolean get() = visualGate == VisualGate.ELIGIBLE
     val nativeReady: Boolean get() = items.size > 2 && items.any { it.clickable || it.scrollable }
@@ -335,8 +338,9 @@ internal class V2PlanScreen(
         if (box.isEmpty || firstBounds != Rect().also(last::getBoundsInScreen) ||
             !firstBounds.contains(box)) return false
         // No exemptions for our island or an outside overlay if either covers the target.
+        // A dedicated, separately authenticated paint-only View is never a touch target.
         return windows().none { other ->
-            other.id != last.id && other.layer >= last.layer &&
+            other.id != last.id && other.layer >= last.layer && !ControlBorderWindow.paintOnly(other) &&
                 Rect.intersects(Rect().also(other::getBoundsInScreen), box)
         }
     }
@@ -401,6 +405,7 @@ internal class V2PlanScreen(
         val scratch = ArrayList<UiElement>()
         val names = mutableMapOf<Row, String>()
         val hints = mutableMapOf<Row, String>()
+        var loadingIndicator = false
         for (row in entries) {
             val n = row.node
             val box = Rect().also(n::getBoundsInScreen)
@@ -429,6 +434,8 @@ internal class V2PlanScreen(
             }
             val blocked = sensitive || !PlanPrivacy.safeLabel(combined.trim(), 960) ||
                 noBody.containsMatchIn(resource.substringAfterLast('/'))
+            if (!blocked && !loadingIndicator && !n.isClickable && n.isVisibleToUser &&
+                (className == "ProgressBar" || V36Loading.isProgress(name))) loadingIndicator = true
             row.directlyBlocked = blocked
             if (blocked) row.dangerous = true
             var p = row.parent
@@ -603,7 +610,7 @@ internal class V2PlanScreen(
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         val observation = Live(PlanFrame(pkg, target.version, mark, win.id, rebound?.generation ?: generation, items,
-            foreground = child, nodeCount = entries.size, visualGate = gate,
+            foreground = child, nodeCount = entries.size, visualGate = gate, loadingIndicator = loadingIndicator,
             localTitleDigest = if (gate == VisualGate.ELIGIBLE) {
                 val title = latest.title
                 when {
@@ -637,6 +644,7 @@ internal class V2PlanScreen(
     suspend fun observe(
         frame: PlanFrame, force: Boolean, wantImage: Boolean, rebind: Boolean = false,
         refreshAllowed: (() -> Boolean)? = null,
+        settleAfterAction: Boolean = false,
     ): V33Observation {
         val expected = frame.nativeSource ?: frame
         if (!expected.visualEligible || expected.obscured || expected.pkg == app.packageName ||
@@ -644,12 +652,41 @@ internal class V2PlanScreen(
             planRequire(!rebind, "STALE_FRAME", "屏幕内容已失效。")
             return V33Observation(expected)
         }
+        // Before API 34 only whole-display screenshots exist. Retire the secure paint
+        // window once for this task; never treat it as an invisible layer on that path.
+        if (Build.VERSION.SDK_INT < 34 && !rebind && withContext(Dispatchers.Main.immediate) {
+                com.wangzan101.mika.capsule.ControlBorder.retireForLegacyCapture()
+            }) {
+            delay(165L)
+            checkLease()
+        }
         val fence = if (!rebind && frame.region == null && refreshAllowed?.invoke() == true)
             V33ReadFence(app.cloud.screenIdentity(), service.cloudConnection, GuardedMainDisplay.guardedEpoch(),
                 app.appAccess.current().revision, expected.localTitleDigest) else null
         var retrying = false
+        var samples = 0
+        var waiting: V36Loading.Reason? = null
+        var loadingBounds: Rect? = null
+        // No old image, nodes, actionable projection or coordinate is kept during the delay.
+        suspend fun targetBounds(): Rect = withNodes {
+            val w = window()
+            planRequire(w.id == expected.window && w.isActive && w.isFocused &&
+                own(w.root)?.packageName?.toString() == expected.pkg, "STALE_FRAME", "加载时前台窗口已变化。")
+            Rect().also(w::getBoundsInScreen)
+        }
         while (true) {
-            if (retrying) {
+            val previousWait = waiting
+            if (previousWait != null) {
+                waiting = null
+                devPerception?.loading(previousWait, samples)
+                val start = SystemClock.elapsedRealtime()
+                delay(V36Loading.WAIT_MS)
+                currentCoroutineContext().ensureActive()
+                checkLease()
+                planRequire(refreshAllowed?.invoke() == true && targetBounds() == loadingBounds,
+                    "STALE_FRAME", "任务或窗口已变化。")
+                devPerception?.resampled(samples, SystemClock.elapsedRealtime() - start)
+            } else if (retrying) {
                 devPerception?.stage(V33DevPerception.Stage.FRESH_READ)
                 delay(120L)
                 planRequire(refreshAllowed?.invoke() == true, "STALE_FRAME", "任务已变化。")
@@ -657,15 +694,25 @@ internal class V2PlanScreen(
             currentCoroutineContext().ensureActive()
             checkLease()
             val native = withNodes { inspect(visualRead = true).frame }
-            planRequire(native.same(expected), "STALE_FRAME", "视觉识别前页面已发生变化。")
             fun principalMatches() = fence != null && refreshAllowed?.invoke() == true &&
                 fence.matches(app.cloud.screenIdentity(), service.cloudConnection,
                     GuardedMainDisplay.guardedEpoch(), app.appAccess.current().revision, native.localTitleDigest)
-            fun sameLease() = visualLease(native) && (!retrying || principalMatches())
+            if (samples == 0) {
+                planRequire(native.same(expected), "STALE_FRAME", "视觉识别前页面已发生变化。")
+            } else {
+                // A progress bar may disappear or be replaced by real L1 controls. This is
+                // a NEW read in the same task, never a rebind of a previously issued target.
+                planRequire(principalMatches() && native.pkg == expected.pkg && native.window == expected.window &&
+                    native.version == expected.version && native.foreground == expected.foreground &&
+                    native.visualEligible && !native.obscured && targetBounds() == loadingBounds,
+                    "STALE_FRAME", "加载时前台窗口已变化。")
+                if (native.nativeReady) return V33Observation(native)
+            }
+            fun sameLease() = visualLease(native) && (samples == 0 && !retrying || principalMatches())
             suspend fun validate() {
                 val now = withNodes { inspect(visualRead = true).frame }
                 planRequire(sameLease() && now.same(native) &&
-                    (!retrying || now.localTitleDigest == native.localTitleDigest), "STALE_FRAME", "视觉识别期间页面已发生变化。")
+                    (samples == 0 && !retrying || now.localTitleDigest == native.localTitleDigest), "STALE_FRAME", "视觉识别期间页面已发生变化。")
             }
             planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
             val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
@@ -679,7 +726,7 @@ internal class V2PlanScreen(
                     "STOP_PRIVATE_SURFACE" -> throw PlanHalt("STOP_PRIVATE_SURFACE", "当前页面涉及隐私，请亲自处理。")
                     "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。")
                     "WINDOW_CHANGED" -> {
-                        if (fence?.retry(visual.detail, principalMatches(),
+                        if (!settleAfterAction && fence?.retry(visual.detail, principalMatches(),
                                 native.generation != ScreenAccessibility.windowGeneration()) == true) {
                             // finally closes the old result before any delay or new capture.
                             retrying = true
@@ -692,6 +739,29 @@ internal class V2PlanScreen(
                     validate()
                     planRequire(V33Visual.current(service, visual, ::sameLease),
                         "STALE_FRAME", "屏幕内容已改变，正在重新识别。")
+                }
+                if (fence != null) {
+                    val reason = V36Loading.reason(visual.status,
+                        native.items.any { it.clickable || it.scrollable || it.editable },
+                        native.loadingIndicator || visual.loadingHint,
+                        visual.detail == CaptureDetail.NO_PUBLIC_ANCHOR ||
+                            Build.VERSION.SDK_INT >= 34 && visual.detail == CaptureDetail.UNIFORM_BITMAP)
+                    if (reason != null) {
+                        val retry = V36Loading.nextAttempt(samples, reason, principalMatches())
+                        if (retry != null) {
+                            val bounds = targetBounds()
+                            planRequire(!bounds.isEmpty && (loadingBounds == null || loadingBounds == bounds),
+                                "STALE_FRAME", "加载时窗口已变化。")
+                            loadingBounds = bounds
+                            waiting = reason
+                            samples = retry
+                            continue // finally closes and scrubs the last image BEFORE the wait
+                        }
+                        if (reason == V36Loading.Reason.PROGRESS)
+                            throw PlanHalt("NO_SAFE_SURFACE", "页面仍在加载，请就绪后继续。", "HELD")
+                    }
+                }
+                if (visual.status == "OK") {
                     val projected = V33PlanProjection.project(native, visual)
                     if (projected != null) {
                         if (rebind) planRequire(frame.same(projected), "STALE_FRAME", "当前画面与规划时已不同。")
@@ -711,10 +781,15 @@ internal class V2PlanScreen(
 
     // Re-read OCR after a visual action when the native tree is unchanged.
     // Never treat switching L1/L3 by itself as proof of a side effect.
-    suspend fun afterVisual(prior: PlanFrame, fresh: PlanFrame): PlanFrame {
+    suspend fun afterVisual(prior: PlanFrame, fresh: PlanFrame,
+                            settleAllowed: (() -> Boolean)? = null): PlanFrame {
         if (prior.region == null || fresh.obscured || prior.pkg != fresh.pkg ||
             !fresh.visualEligible || prior.stamp != fresh.stamp && fresh.items.isNotEmpty()) return fresh
-        return observe(fresh, force = true, wantImage = false).use { it.frame }
+        // A separate read-only post-action wait, never a replay of the action or a
+        // replacement for the receipt. Recovery deliberately supplies no retry lease.
+        // Keep icons comparable across the transition. This read never uploads a frame.
+        return observe(fresh, force = true, wantImage = prior.items.any { it.role == "VisualRegion" },
+            refreshAllowed = settleAllowed, settleAfterAction = true).use { it.frame }
     }
 
     private fun visualPreflight(
@@ -729,7 +804,7 @@ internal class V2PlanScreen(
             bounds.contains(area) && Rect(0, 0, display.widthPixels, display.heightPixels).contains(area) &&
             live.blockedBounds.none { Rect.intersects(it, area) } &&
             windows().none { other ->
-                other.id != win.id && other.layer >= win.layer &&
+                other.id != win.id && other.layer >= win.layer && !ControlBorderWindow.paintOnly(other) &&
                     Rect.intersects(Rect().also(other::getBoundsInScreen), area)
             }, "WINDOW_TRANSITION", "屏幕目标暂时被遮挡。")
         val item = frame.target(proposal.targetRef)
@@ -813,7 +888,8 @@ internal class V2PlanScreen(
         val win = window()
         if (win.id != live.frame.window || !Rect().also(win::getBoundsInScreen).contains(x, y)) return null
         if (windows().any { other ->
-                other.id != win.id && other.layer >= win.layer && if (Build.VERSION.SDK_INT >= 30) {
+                other.id != win.id && other.layer >= win.layer && !ControlBorderWindow.paintOnly(other) &&
+                    if (Build.VERSION.SDK_INT >= 30) {
                     Region().also(other::getRegionInScreen).contains(x, y)
                 } else {
                     Rect().also(other::getBoundsInScreen).contains(x, y)

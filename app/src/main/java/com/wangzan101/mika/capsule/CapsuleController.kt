@@ -27,8 +27,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /** Single secure overlay. Idle access is opt-in and never captures on its own. */
 class CapsuleController(
@@ -135,7 +133,6 @@ class CapsuleController(
                 Snapshot(service, status?.takeIf { it.scope == app.cloud.consentScope }, showSummary)
             }.collect { snapshot ->
                 allowedService = snapshot.service
-                watchFullscreen()
                 summaries = snapshot.summaries
                 val before = current
                 val next = snapshot.plan
@@ -154,6 +151,7 @@ class CapsuleController(
                     editing && (next?.paused != true || !next.canResume || next.goalRevision != before?.goalRevision)
                 ) collapse()
                 current = next
+                watchFullscreen()
                 if (next == null || next.running || next.held || next.state == "STOPPING") {
                     fading = false
                     expiry?.cancel()
@@ -177,8 +175,8 @@ class CapsuleController(
             override fun onConfigurationChanged(newConfig: Configuration) {
                 if (tools?.active == true) collapse()
                 // Re-read safe bounds once Android has delivered the new metrics.
-                position()
-                scope.launch { delay(250L); position() }
+                relayout()
+                scope.launch { delay(250L); relayout() }
             }
             @Deprecated("Deprecated in Java")
             override fun onLowMemory() = Unit
@@ -189,7 +187,8 @@ class CapsuleController(
 
     private fun watchFullscreen() {
         val service = allowedService?.takeIf {
-            IslandPreferences.alwaysOn(app) && IslandPreferences.autoHideFullscreen(app)
+            (IslandPreferences.alwaysOn(app) || current?.running == true) &&
+                IslandPreferences.autoHideFullscreen(app)
         }
         if (watched === service) return
         fullscreenWatch?.cancel()
@@ -198,12 +197,24 @@ class CapsuleController(
         if (service == null) return
         fullscreenWatch = scope.launch {
             service.overlays().fullscreenChanges().collect { full ->
-                if (watched === service && fullscreen != full) {
-                    fullscreen = full
-                    render()
-                }
+                if (watched === service) updateFullscreen(full)
             }
         }
+    }
+
+    private fun updateFullscreen(full: Boolean) {
+        if (fullscreen == full) return
+        fullscreen = full
+        // Tighten once when entering immersive content. A deliberate later tap may
+        // still expand controls. Never dismiss a takeover, draft, picker or voice edit.
+        if (full && current?.running == true && !editing && tools?.active != true) expanded = false
+        position()
+        render()
+    }
+
+    private fun relayout() {
+        watched?.let { updateFullscreen(it.overlays().fullscreenNow()) }
+        position()
     }
 
     private fun render() {
@@ -222,7 +233,7 @@ class CapsuleController(
         source = service
         windowScope = app.cloud.consentScope
         if (plan?.running == true && openedTask != plan.taskId) {
-            expanded = IslandPreferences.expanded(app)
+            expanded = !fullscreen && IslandPreferences.expanded(app)
         }
         position()
         val host = service.overlays()
@@ -233,7 +244,7 @@ class CapsuleController(
         tools = actions
         val attached = host.open(geometry.placement, onOutside = {
             if (!editing && !actions.active) collapse()
-        }, secure = true, onInsetsChanged = ::position,
+        }, secure = true, onInsetsChanged = ::relayout,
             windowTitle = com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents.ISLAND_TITLE) {
             val state = current?.takeUnless { it.taskId == dismissed }
             MikaTheme(reduceMotion = animationsOff(app)) {
@@ -365,26 +376,26 @@ class CapsuleController(
 
     private fun position() {
         val service = source ?: return
-        val area = service.overlays().area()
-        val density = service.resources.displayMetrics.density.coerceAtLeast(1f)
-        val center = (area.width + area.insetLeft - area.insetRight) / 2
-        val cutout = service.overlays().topCutout(area.insetTop)
-        // Keep the two header lanes clear of a center camera. A wide, unknown or off-center
-        // notch gets the entire safe top inset instead; avoid the side cutout in landscape.
-        val available = ((area.width - area.insetLeft - area.insetRight) / density - 12).coerceAtLeast(1f)
-        val gap = cutout?.let { 2 * maxOf(abs(center - it.left), abs(it.right - center)) / density + 12 }
-            ?.takeIf { it < 72f && available - it >= 200 && (cutout?.bottom ?: Int.MAX_VALUE) <= 44 * density }
-        val top = (if (gap == null) area.insetTop + (3 * density).roundToInt() else (2 * density).roundToInt()) +
-            (IslandPreferences.offsetDp(app) * density).roundToInt()
-        val bottom = minOf(area.height - area.insetBottom, keyboardTop ?: area.height)
+        val snapshot = service.overlays().islandArea()
+        val area = snapshot.safe
+        val dock = IslandDock.place(area.width, area.height, area.insetLeft, area.insetTop,
+            area.insetRight, maxOf(area.insetBottom, area.gestureBottom),
+            service.resources.displayMetrics.density,
+            snapshot.camera?.let { IslandDock.Camera(it.left, it.right, it.bottom) },
+            IslandPreferences.offsetDp(app), keyboardTop)
         val updated = IslandGeometry(
-            placement = OverlayPlacement(Gravity.TOP or Gravity.CENTER_HORIZONTAL, center - area.width / 2, top),
-            available = available, cameraGap = gap?.takeIf { (cutout?.bottom ?: 0) > top } ?: 0f,
-            maxHeight = ((bottom - top) / density - 8).coerceAtLeast(72f),
+            placement = OverlayPlacement(Gravity.TOP or Gravity.CENTER_HORIZONTAL, dock.x, dock.top),
+            available = dock.widthDp, cameraGap = dock.gapDp, maxHeight = dock.heightDp,
+            fullscreenCompact = fullscreen,
         )
         if (updated == geometry) return
         geometry = updated
         if (tools?.selecting != true) window?.place(updated.placement)
+        if (app.packageName.endsWith(".dev") && dock.landscape) {
+            android.util.Log.i("MikaPlanIsland", "event=landscape_dock gravity=TOP_CENTER" +
+                " compact=$fullscreen safe_top=" + area.insetTop + " top=" + dock.top +
+                " x_offset=" + dock.x + " display_height=" + area.height)
+        }
     }
 
     private fun collapse() {
@@ -447,4 +458,5 @@ internal data class IslandGeometry(
     val available: Float = 320f,
     val cameraGap: Float = 0f,
     val maxHeight: Float = 480f,
+    val fullscreenCompact: Boolean = false,
 )

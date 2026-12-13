@@ -10,7 +10,11 @@ internal class VisualWindowEvents(private val capacity: Int = 128) {
         fun disjoint(other:Box) = left < right && top < bottom &&
             (right <= other.left || left >= other.right || bottom <= other.top || top >= other.bottom)
     }
-    data class Geometry(val type:Type, val island:Boolean, val passive:Boolean, val box:Box)
+    /** Issued only by ControlBorderWindow for a passive, non-touchable attached View.
+     * Never interchangeable with the (touchable, cropped) island. */
+    data class Border(val id: Int, val attachment: Long)
+    data class Geometry(val type:Type, val island:Boolean, val passive:Boolean, val box:Box,
+                        val border: Border? = null)
     data class Diagnostic(val check:Check, val type:Type, val island:Boolean, val bar:Boolean,
                           val changes:Int, val target:Boolean)
     private data class Change(val sequence:Long, val window:Int, val kind:Kind,
@@ -23,22 +27,27 @@ internal class VisualWindowEvents(private val capacity: Int = 128) {
     }
 
     fun check(from: Long, to: Long, own: Set<Int>, bars: Set<Int>, target: Int? = null, crop:Box?=null, eligibleFlags:Int=0,
-              onBlocked:((Diagnostic)->Unit)?=null): Check {
+              onBlocked:((Diagnostic)->Unit)?=null, border:Border?=null): Check {
         if (from == to) return Check.CLEAN
         if (from < 0 || to < from || to - from > capacity) return Check.HISTORY_LOST
         for (sequence in (from + 1)..to) {
             val change = changes[(sequence % capacity).toInt()]
                 ?.takeIf { it.sequence == sequence } ?: return Check.HISTORY_LOST
-            if (change.window < 0 || when (change.kind) {
-                Kind.TITLE_ONLY -> change.window !in own && change.window !in bars
-                Kind.OWN_STATE -> change.window !in own
+            val meta = change.geometry
+            // API 34+ captures *the target window*, not this overlay. An immutable
+            // attachment token must match both at event time and at fresh inspection.
+            val paintOnly = border != null && target != null && target != change.window &&
+                border.id == change.window && meta?.border == border && meta.passive &&
+                meta.type == Type.ACCESSIBILITY_OVERLAY && !meta.island
+            if (change.window < 0 || change.window == target || when (change.kind) {
+                Kind.TITLE_ONLY -> !paintOnly && change.window !in own && change.window !in bars
+                Kind.OWN_STATE -> !paintOnly && change.window !in own
                 Kind.GEOMETRY -> {
                     val data=change.geometry
-                    val proven=data!=null && crop!=null && data.passive && data.box.disjoint(crop) &&
-                        change.flags!=0 && change.flags and eligibleFlags.inv()==0 &&
+                    val masked=data!=null && crop!=null && data.passive && data.box.disjoint(crop) &&
                         (data.type==Type.ACCESSIBILITY_OVERLAY && data.island && change.window in own ||
                          data.type==Type.SYSTEM && change.window in bars)
-                    !proven
+                    change.flags==0 || change.flags and eligibleFlags.inv()!=0 || !(paintOnly || masked)
                 }
                 else -> true
             }) {

@@ -893,7 +893,12 @@ internal class V2PlanEngine(
                     else -> true
                 }
             }
-            val observed = screen.afterVisual(frame, nativeAfter)
+            val observedStep = step
+            val observedRevision = revision
+            val observed = screen.afterVisual(frame, nativeAfter) {
+                running() && handed && step == observedStep && revision == observedRevision &&
+                    recovery.note.isEmpty() && proof.isEmpty()
+            }
             after = observed
             stage = "POST_EVIDENCE"
             if (launching) {

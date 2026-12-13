@@ -176,7 +176,7 @@ internal fun MikaPermissionsCenter(
                             IslandPreferences.setAlwaysOn(app, it)
                         }
                         DividerLine()
-                        SettingSwitch("全屏时自动隐藏", "在全屏视频或游戏中不遮挡内容。", hideFullscreen) {
+                        SettingSwitch("全屏自动收紧", "全屏游戏或视频中，空闲时隐藏，执行时只留一行和停止键。", hideFullscreen) {
                             hideFullscreen = it
                             IslandPreferences.setAutoHideFullscreen(app, it)
                         }

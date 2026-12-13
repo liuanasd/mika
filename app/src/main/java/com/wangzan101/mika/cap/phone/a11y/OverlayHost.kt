@@ -21,10 +21,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityWindowInfo
 import android.graphics.Rect
 import android.view.KeyEvent
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.flow
+import android.hardware.display.DisplayManager
 import android.view.Display
 import com.wangzan101.mika.capsule.CapsuleAppBounds
 import com.wangzan101.mika.capsule.CapsuleFullscreen
@@ -209,10 +206,48 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
 
     private fun attachedInsets(): WindowInsets? = windows.asReversed().firstNotNullOfOrNull { it.rootInsets() }
 
-    fun topCutout(safeTop: Int): Rect? = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        runCatching { wm().currentWindowMetrics.windowInsets }.getOrNull() ?: attachedInsets()
-    } else attachedInsets())?.displayCutout?.boundingRects?.singleOrNull {
-        it.top < safeTop && it.bottom > 0
+    internal data class IslandArea(val safe: OverlayArea, val camera: Rect?, val statusVisible: Boolean)
+
+    // Never use the orientation of Mika's portrait Activity or a previous inset
+    // dispatch for the overlay. This context is scoped to the default display and
+    // reuses one overlay token across rotations. The service still owns the View.
+    private val islandContext by lazy {
+        if (Build.VERSION.SDK_INT < 30) null else runCatching {
+            val display = service.getSystemService(DisplayManager::class.java)
+                ?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching null
+            service.createDisplayContext(display)
+                .createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
+        }.getOrNull()
+    }
+
+    /** One bounds/insets snapshot; no cutout box read in the old orientation. */
+    internal fun islandArea(): IslandArea {
+        if (Build.VERSION.SDK_INT >= 30) runCatching {
+            val metrics = (islandContext?.getSystemService(WindowManager::class.java)
+                ?: wm()).maximumWindowMetrics
+            val w = metrics.bounds.width()
+            val h = metrics.bounds.height()
+            require(w > 0 && h > 0)
+            val wi = metrics.windowInsets
+            val statusVisible = (attachedInsets() ?: wi).isVisible(WindowInsets.Type.statusBars())
+            val holes = wi.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+            val bars = wi.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars())
+            val bottom = wi.getInsets(WindowInsets.Type.mandatorySystemGestures()).bottom
+            // The side camera and navigation rail may swap on reverse landscape.
+            // A hidden status bar must not leave a phantom empty band above the island.
+            val area = OverlayArea(w, h, maxOf(holes.left, bars.left),
+                maxOf(holes.top, if (statusVisible) bars.top else 0),
+                maxOf(holes.right, bars.right), maxOf(holes.bottom, bars.bottom), bottom)
+            val camera = wi.displayCutout?.boundingRects?.singleOrNull {
+                it.top < area.insetTop && it.bottom > 0 && it.left >= 0 && it.right <= w
+            }
+            return IslandArea(area, camera?.let(::Rect), statusVisible)
+        }
+        val area = fallbackArea()
+        val camera = attachedInsets()?.displayCutout?.boundingRects?.singleOrNull {
+            it.top < area.insetTop && it.bottom > 0
+        }
+        return IslandArea(area, camera?.let(::Rect), true)
     }
 
     @Suppress("DEPRECATION")
@@ -241,24 +276,29 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         .map { readImeTop() }
         .distinctUntilChanged()
 
-    /** Enabled only for the optional fullscreen preference. No screenshots, text or app content. */
-    fun fullscreenChanges(): Flow<Boolean> = flow {
-        while (currentCoroutineContext().isActive) {
-            // 读窗口尺寸和状态栏可见性要 Android 11;更早的系统不识别全屏
-            emit(if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) false else runCatching {
-                val metrics = wm().currentWindowMetrics
-                val windows = service.windowsOn(Display.DEFAULT_DISPLAY)
-                val app = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.maxByOrNull { it.layer }
-                val bounds = app?.let { Rect().also(it::getBoundsInScreen) }
-                val safe = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout())
-                CapsuleFullscreen.matches(metrics.bounds.width(), metrics.bounds.height(),
-                    metrics.windowInsets.isVisible(WindowInsets.Type.statusBars()),
+    /** No polling or image reads: app-window changes, rotation and inset callbacks
+     * drive transitions. Fullscreen is never inferred from a package name. */
+    fun fullscreenChanges(): Flow<Boolean> = service.windowChanges().onStart { emit(Unit) }
+        .map { fullscreenNow() }.distinctUntilChanged()
+
+    @Suppress("DEPRECATION")
+    internal fun fullscreenNow(): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        return runCatching {
+            val snapshot = islandArea()
+            if (snapshot.statusVisible) return false
+            val area = snapshot.safe
+            val windows = service.windowsOn(Display.DEFAULT_DISPLAY)
+            try {
+                val top = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    it.isFocused && !it.isInPictureInPictureMode }.maxByOrNull { it.layer }
+                val bounds = top?.let { Rect().also(it::getBoundsInScreen) }
+                CapsuleFullscreen.matches(area.width, area.height, snapshot.statusVisible,
                     bounds?.let { CapsuleAppBounds(it.left, it.top, it.right, it.bottom) },
-                    safe.bottom, safe.left, safe.top, safe.right)
-            }.getOrDefault(false))
-            delay(500)
-        }
-    }.distinctUntilChanged()
+                    area.insetBottom, area.insetLeft, area.insetTop, area.insetRight)
+            } finally { windows.forEach { it.recycle() } }
+        }.getOrDefault(false)
+    }
 
     private fun readImeTop(): Int? = runCatching {
         service.windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
