@@ -36,6 +36,7 @@ func main() {
 	controlDB := flag.String("control-db", "", "SQLite control plane file; empty disables public beta endpoints")
 	controlKey := flag.String("control-key-file", "", "private encryption key file for the control plane")
 	modelKey := flag.String("model-key-file", "", "private loopback inference token file")
+	trainerFile := flag.String("trainer-token-file", "", "protected Trainer bearer file; default: trainer.token beside -model-key-file; missing disables Trainer")
 	planGateway := flag.String("plan-v2-gateway", "", "protected V2 model profiles; default: plan-v2-gateway.json beside -model-key-file")
 	ota := flag.String("ota-dir", "", "directory containing signed APKs and latest.json")
 	initKey := flag.Bool("init-owner-key", false, "create an owner key file and exit; never overwrite")
@@ -104,8 +105,16 @@ func main() {
 			client.web = &planV2WebSource{path: path}
 		}
 		g.control = newControlPlane(control, owner, base, *ota, client)
-		// Only the consent-bound SQLite outbox lives in the online service.
-		// No trainer, queue poller, model review or promotion runs in Relay.
+		if *trainerFile == "" && *modelKey != "" {
+			*trainerFile = filepath.Join(filepath.Dir(*modelKey), "trainer.token")
+		}
+		if *trainerFile != "" {
+			if path, e := filepath.Abs(*trainerFile); e == nil {
+				g.control.trainerTokenFile = path
+			}
+		}
+		// Only consent-bound evidence and bounded control mutations live here.
+		// No training, queue poller or AI review runs in Relay.
 		log.Print("plan_v2 online_learning_worker=off outbox=sqlite")
 	}
 	log.Printf("runtime_budget go_memory_limit_bytes=%d run_active=%d run_waiting=%d feedback_active=%d feedback_waiting=%d run_bytes=%d feedback_bytes=%d", debug.SetMemoryLimit(-1), runActiveSlots, runWaitingSlots, feedbackActiveSlots, feedbackWaitingSlots, runUploadBodyMax, feedbackBodyMax)

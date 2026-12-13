@@ -185,6 +185,14 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "invalid_host")
 		return
 	}
+	if r.URL.Path == "/api/v1/trainer" || strings.HasPrefix(r.URL.Path, "/api/v1/trainer/") {
+		if g.control == nil || origin != g.base {
+			trainerUnauthorized(w)
+			return
+		}
+		g.control.serveTrainer(w, r)
+		return
+	}
 	if g.control != nil && origin == g.base && controlRoute(r.URL.Path) {
 		g.control.serve(w, r, g.client(r))
 		return

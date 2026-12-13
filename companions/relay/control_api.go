@@ -15,21 +15,23 @@ import (
 )
 
 type controlPlane struct {
-	store           *controlStore
-	stopOrigin      time.Time
-	stopSecret      []byte // per-process STOP evidence, never an execution credential
-	ownerHash       string
-	redeemKey       []byte
-	otaDir          string
-	publicURL       string
-	now             func() time.Time
-	upstream        *stepUpstream
-	limitsMu        sync.Mutex
-	limits          map[string]limitEntry
-	stopLimits      map[string]limitEntry // independent capacity for authenticated cancellation
-	stepIngress     chan struct{}
-	runIngress      telemetryLane
-	feedbackIngress telemetryLane
+	trainerTokenFile string
+	trainerLane      chan struct{}
+	store            *controlStore
+	stopOrigin       time.Time
+	stopSecret       []byte // per-process STOP evidence, never an execution credential
+	ownerHash        string
+	redeemKey        []byte
+	otaDir           string
+	publicURL        string
+	now              func() time.Time
+	upstream         *stepUpstream
+	limitsMu         sync.Mutex
+	limits           map[string]limitEntry
+	stopLimits       map[string]limitEntry // independent capacity for authenticated cancellation
+	stepIngress      chan struct{}
+	runIngress       telemetryLane
+	feedbackIngress  telemetryLane
 }
 
 type controlIdentity struct {
@@ -47,8 +49,8 @@ func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstr
 		store: store, ownerHash: digest(owner), redeemKey: []byte(owner), otaDir: otaDir, publicURL: publicURL,
 		stopOrigin: time.Now(), stopSecret: []byte(secret()),
 		now: time.Now, upstream: upstream, limits: make(map[string]limitEntry),
-		stepIngress: make(chan struct{}, 1),
-		runIngress:  newTelemetryLane(runActiveSlots, runWaitingSlots), feedbackIngress: newTelemetryLane(feedbackActiveSlots, feedbackWaitingSlots),
+		stepIngress: make(chan struct{}, 1), trainerLane: make(chan struct{}, 1),
+		runIngress: newTelemetryLane(runActiveSlots, runWaitingSlots), feedbackIngress: newTelemetryLane(feedbackActiveSlots, feedbackWaitingSlots),
 	}
 }
 
