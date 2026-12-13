@@ -21,3 +21,17 @@
 - 剩余 7 红归属（基线遗留，DAG 后续卡修通，禁 BLOCKED）：C04（step 重放/parent 推进语义：TestRecoveryReservationQuotaAndReplay、TestTenantL3IsolationAndParentNeedHuman）；C05/C06（R7 知识治理链 seeding：TestFlywheelSelectionAndBudget、TestGoldenTrajectoryAdvice、TestDriftGuardDemotionOnly、TestGoldenFastHitAndMiss、TestControlPlaneLifecycle 的 candidate 断言）。
 - C02-1 纠偏（2026-12-14）：BetaHome.kt 并非零引用死代码——MikaTaskDashboard/SettingsScreen 仍引用 CloudAccessSettings/requiresUpgrade/cloudError（Run B 49161916397 编译断点证实）。该文件不含邀请码/额度/底栏/悬浮球残留，整文件自基线恢复；C02-1 的退役清单结论不变。
 - C03-2 迁移热修（2026-12-14，现网实测暴露）：首版 `migrateControlTasksDeviceCancel` 用 `ALTER TABLE control_tasks RENAME` 触发 SQLite 中途 trigger 重校验崩（control_general_pin_scope_on_dispatch 等引用旧表名），且遗留在它表上的 trigger 指向已 drop 的临时表导致启动循环崩。改为「建新表 control_tasks_v44_new → 交集列拷贝 → DROP 旧表 → rename 新表就位」+ 按名 DROP 残留 trigger（后续幂等 schema 块重建）。在生产库副本端到端 openControlStore 验证：238 行保留、残留 trigger 清零、4 关键 trigger 重建、device_cancel 可写。部署后 Relay active、MemoryPeak≈11.9MiB、M02 落地、公共 OTA VC87 未破坏。
+
+## 2026-12-14 续施工（C04–C09，12 卡）
+- C04-1 787043d7：StableTargetIdentity（含签名摘要）+ rebindUniqueTarget 全帧唯一重绑定 + 新节点派发（dispatchRef/refOverride）；StableTargetRebindTest 3/3。revision Long→Int 修复。
+- C04-2 6f133b30：performDisplayScopedBack 按屏返回（副屏绝不退化主屏 GLOBAL_BACK）+ local_slots_v1 resolve/redactForCloud；DisplayBackAndSlotTest 2/2。
+- C05-1 6ff0866b：M03 control_user_tasks + control_plan_v2_handoff；rolloverInferenceSession 解耦单会话到期与用户任务终结（R5）；currentPlanV2 接线续接；TestRollover 2/2。协议优先偏差：卡表 control_user_tasks 与 04 文档 control_plan_v2_handoff 双落。
+- C05-2 624fdabd：verifyTerminalEvidence 通用数量子目标独立终态核验（仅打开≠完成）+ 热更 SHA256 提示词加载器（atomic.Pointer）；TestTerminalEvidence 2/2。
+- C06-1 35bd1240：LiveProgressUiState 终态自动折叠 + DisplayEdgeGlowRegistry 按屏边框隔离；ProgressAndEdgeGlowStateTest 2/2。
+- C06-2 14d8ae0f：FramePacingPolicy 统一自适应帧率（IDLE 零重绘/高温 30/省电 60）+ 灵动岛委托；FramePacingCoordinatorTest 3/3。
+- C08-1/C08-2 58d94d60：OCR 与多模态视觉解耦（空/不可用不再阻断）+ 80KiB 隐私安全帧（白底重排零泄漏，finally recycle）+ vision_region_v1 [0,1000] 校验/端侧 crop 逆变换；VisionOcrDecouplingTest 2/2 + TestValidateVisionRegionV1 2/2。VisualJpeg maxOf 编译修复。
+- C07-1/C07-2 9fa0128a：SecondaryGuard 跨屏硬隔离 + 诚实不支持探测 + SecondaryPreviewLifecycle（折叠不停任务/停止彻底释放）；SecondaryDisplayIsolationTest 2/2 + SecondaryPreviewLifecycleTest 2/2。
+- C09-1/C09-2 9fa0128a：免 Key 可配置 WebSearchBackend（DuckDuckGo/SearXNG 适配）+ 64KiB 严格解码 + 不可信网页隔离 + validateDistinctModels 禁同模型冒充 + FourTierBudget + control_research_state；TestDecodeBounded/Sanitize 2/2 + TestValidateDistinctModels/StepBudget 2/2。
+- Relay 部署 9fa0128a 前候选（C05/C08/C09）：active，MemoryPeak≈11.5MiB（≤64），control_tasks 238 行保留，M03/research_state 表已建，OTA 双通道 VC87 完好。
+- CI unit-tests push fallback 修为全量（原仅旧 2 类 min4 假绿）；现 min20 含全部新 Kotlin 测试类。
+- 基线遗留 7 红（TestFlywheelSelectionAndBudget/TestGoldenTrajectoryAdvice/TestDriftGuardDemotionOnly/TestGoldenFastHitAndMiss/TestControlPlaneLifecycle 属 C10-2 治理链；TestTenantL3IsolationAndParentNeedHuman/TestRecoveryReservationQuotaAndReplay 属深层 claim/scope 与父任务推进）待 C10-2 配套修复。
