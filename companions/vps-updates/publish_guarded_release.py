@@ -48,6 +48,40 @@ def inspect(apk: Path, apksigner: Path, aapt: Path) -> tuple[str, int, str]:
     return found[3], int(found[2]), signers[0].lower()
 
 
+def verify_apk_signer(apk_path: Path, expected_sha256: str, apksigner: Path | None = None) -> str:
+    """C01-2 gate: reject any APK whose signer cert SHA-256 differs from the channel key.
+
+    Returns the lowercase fingerprint; raises ValueError("SIGNER_MISMATCH ...") on drift.
+    """
+    if not SHA.fullmatch(expected_sha256):
+        raise ValueError("expected signer fingerprint must be 64 hex chars")
+    tool = apksigner if apksigner is not None else Path(shutil.which("apksigner") or "apksigner")
+    cert = tool_output(tool, "verify", "--print-certs", str(apk_path))
+    found = re.search(r"^Signer #1 certificate SHA-256 digest:\s*([a-fA-F0-9]{64})\s*$", cert, re.M)
+    if not found:
+        raise ValueError("apksigner did not report a signer certificate")
+    actual = found.group(1).lower()
+    if actual != expected_sha256.lower():
+        raise ValueError(f"SIGNER_MISMATCH {actual} != {expected_sha256.lower()}")
+    return actual
+
+
+def atomic_write_json(path: Path, payload: dict) -> None:
+    """C01-2 gate: readers never observe a half-written manifest.
+
+    Writes a sibling .tmp, fsyncs it, keeps a .bak of the previous manifest, then
+    os.replace() swaps atomically on the same filesystem.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
+                   encoding="utf-8")
+    fsync_file(tmp)
+    if path.exists():
+        shutil.copyfile(path, path.with_name(path.name + ".bak"))
+    os.replace(tmp, path)
+
+
 def url_base(value: str) -> str:
     parts = urlsplit(value)
     if (parts.scheme != "https" or not parts.hostname or parts.username is not None

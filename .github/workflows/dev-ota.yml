@@ -182,15 +182,41 @@ jobs:
           name: dev-apk-${{ needs.build_dev_apk.outputs.version_code }}
           path: dist/
 
-      # Publish to the VPS OTA channel the .dev app checks (DEFAULT_BASE/api/v1/app/latest).
-      # The public Caddy route is pinned to a fixed filename, so we overwrite that file in
-      # place and refresh latest.json; no Caddy/443/Funnel change. Also refresh the relay OTA dir.
-      # NOTE(C01-2): this legacy sshpass path is replaced by deploy-key + atomic staging next.
-      - name: Publish to VPS OTA
+      # apksigner lives in build-tools; only this small package is needed here.
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "build-tools;35.0.0"
+      - name: Put apksigner on PATH
+        run: echo "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Verify APK signing cert & SHA256 before publish
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.MIKA_DEV_SIGNER_SHA256 }}
+          APK_NAME: ${{ needs.build_dev_apk.outputs.apk_name }}
+          EXPECTED_APK_SHA256: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA=$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')
+          test "${ACTUAL_SHA}" = "${EXPECTED_APK_SHA256}" || { echo "::error::STAGING_SHA_MISMATCH local"; exit 1; }
+          SIGNER=$(apksigner verify --print-certs "dist/${APK_NAME}" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          test "${SIGNER}" = "${EXPECTED_SIGNER_SHA256}" || { echo "::error::SIGNER_MISMATCH ${SIGNER}"; exit 1; }
+
+      - name: Configure SSH deploy key and known_hosts
+        env:
+          SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${SSH_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Atomic staging upload and manifest swap
         env:
           VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
-          VPS_USER: ${{ secrets.MIKA_VPS_USER }}
-          VPS_PASS: ${{ secrets.MIKA_VPS_PASS }}
+          VPS_USER: ${{ secrets.MIKA_VPS_DEPLOY_USER }}
           VC: ${{ needs.build_dev_apk.outputs.version_code }}
           SIZE: ${{ needs.build_dev_apk.outputs.apk_size }}
           SUM: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
@@ -198,24 +224,68 @@ jobs:
           NOTES: ${{ github.event.inputs.release_notes }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass >/dev/null
-          HOST="${VPS_HOST:-152.32.201.122}"; USER="${VPS_USER:-root}"
-          export SSHPASS="${VPS_PASS}"
-          SSH="sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${USER}@${HOST}"
-          SCP="sshpass -e scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
           PIN_DIR="/srv/mika-public-ota/releases/41a7dfff23d299b41d8efc3b93f38bec9a0855fc3ddcf507a11f55efa0ba1998"
           PIN_NAME="Mika-v0.6.0-arm64-p-41a7dfff23d2.apk"
-          URL="https://mika.152.32.201.122.sslip.io:8091/api/v1/app/apk/${PIN_NAME}"
-          # Public pinned channel (what the .dev phone fetches).
-          ${SCP} "dist/${NAME}" "${USER}@${HOST}:${PIN_DIR}/${PIN_NAME}"
-          ${SSH} "cat > ${PIN_DIR}/latest.json" <<JSON
-          {"apk_download_url":"${URL}","min_supported_versionCode":80,"release_notes":"${NOTES}","sha256":"${SUM}","size":${SIZE},"versionCode":${VC},"versionName":"0.6.4"}
-          JSON
-          ${SSH} "chmod 644 ${PIN_DIR}/${PIN_NAME} ${PIN_DIR}/latest.json"
-          # Relay dynamic OTA dir (Funnel channel), keyed by filename.
-          ${SCP} "dist/${NAME}" "${USER}@${HOST}:/mika-relay/ota/${NAME}"
-          ${SSH} "cat > /mika-relay/ota/latest.json" <<JSON
-          {"filename":"${NAME}","versionName":"0.6.4","sha256":"${SUM}","versionCode":${VC},"min_supported_versionCode":80,"size":${SIZE},"release_notes":"${NOTES}"}
-          JSON
-          ${SSH} "chown root:mika-relay /mika-relay/ota/${NAME} /mika-relay/ota/latest.json; chmod 640 /mika-relay/ota/${NAME} /mika-relay/ota/latest.json"
-          echo "Published versionCode=${VC} sha256=${SUM} to VPS OTA."
+          PIN_URL="https://mika.152.32.201.122.sslip.io:8091/api/v1/app/apk/${PIN_NAME}"
+          RELAY_DIR="/mika-relay/ota"
+          export PIN_URL
+          python3 - <<'PY'
+          import json, os
+          common = {
+              "min_supported_versionCode": 80,
+              "release_notes": os.environ.get("NOTES", ""),
+              "sha256": os.environ["SUM"],
+              "size": int(os.environ["SIZE"]),
+              "versionCode": int(os.environ["VC"]),
+              "versionName": "0.6.4",
+          }
+          public = dict(common, apk_download_url=os.environ["PIN_URL"])
+          relay = dict(common, filename=os.environ["NAME"])
+          with open("dist/latest.public.json", "w", encoding="utf-8") as f:
+              f.write(json.dumps(public, ensure_ascii=False, separators=(",", ":")) + "\n")
+          with open("dist/latest.relay.json", "w", encoding="utf-8") as f:
+              f.write(json.dumps(relay, ensure_ascii=False, separators=(",", ":")) + "\n")
+          PY
+          SSHOpts="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -i $HOME/.ssh/id_ed25519"
+          scp ${SSHOpts} "dist/${NAME}" "${VPS_USER}@${VPS_HOST}:${PIN_DIR}/.${PIN_NAME}.staging"
+          scp ${SSHOpts} dist/latest.public.json "${VPS_USER}@${VPS_HOST}:${PIN_DIR}/.latest.json.staging"
+          scp ${SSHOpts} dist/latest.relay.json "${VPS_USER}@${VPS_HOST}:${RELAY_DIR}/.latest.json.staging"
+          # One upload; the relay copy is made server-side on the same filesystem.
+          ssh ${SSHOpts} "${VPS_USER}@${VPS_HOST}" bash -s <<REMOTE
+          set -euo pipefail
+          PIN_DIR='${PIN_DIR}'; PIN_NAME='${PIN_NAME}'; RELAY_DIR='${RELAY_DIR}'; NAME='${NAME}'; SUM='${SUM}'
+          trap 'rm -f "\${PIN_DIR}/.\${PIN_NAME}.staging" "\${PIN_DIR}/.latest.json.staging" "\${RELAY_DIR}/.\${NAME}.staging" "\${RELAY_DIR}/.latest.json.staging"' ERR
+          cp -f "\${PIN_DIR}/.\${PIN_NAME}.staging" "\${RELAY_DIR}/.\${NAME}.staging"
+          sha256sum "\${PIN_DIR}/.\${PIN_NAME}.staging" | grep -q "^\${SUM} " || { echo STAGING_SHA_MISMATCH; exit 1; }
+          sha256sum "\${RELAY_DIR}/.\${NAME}.staging" | grep -q "^\${SUM} " || { echo STAGING_SHA_MISMATCH; exit 1; }
+          if [ -f "\${PIN_DIR}/latest.json" ]; then cp -f "\${PIN_DIR}/latest.json" "\${PIN_DIR}/latest.json.bak"; fi
+          if [ -f "\${RELAY_DIR}/latest.json" ]; then cp -f "\${RELAY_DIR}/latest.json" "\${RELAY_DIR}/latest.json.bak"; fi
+          mv -f "\${PIN_DIR}/.\${PIN_NAME}.staging" "\${PIN_DIR}/\${PIN_NAME}"
+          mv -f "\${PIN_DIR}/.latest.json.staging" "\${PIN_DIR}/latest.json"
+          mv -f "\${RELAY_DIR}/.\${NAME}.staging" "\${RELAY_DIR}/\${NAME}"
+          mv -f "\${RELAY_DIR}/.latest.json.staging" "\${RELAY_DIR}/latest.json"
+          chgrp caddy "\${PIN_DIR}/\${PIN_NAME}" "\${PIN_DIR}/latest.json"
+          chmod 640 "\${PIN_DIR}/\${PIN_NAME}" "\${PIN_DIR}/latest.json"
+          chgrp mika-relay "\${RELAY_DIR}/\${NAME}" "\${RELAY_DIR}/latest.json"
+          chmod 640 "\${RELAY_DIR}/\${NAME}" "\${RELAY_DIR}/latest.json"
+          echo "ATOMIC_SWAP_OK versionCode=${VC} sha256=\${SUM}"
+          REMOTE
+          echo "Published versionCode=${VC} sha256=${SUM} to VPS OTA (atomic staging)."
+
+      - name: Verify published public manifest
+        env:
+          VC: ${{ needs.build_dev_apk.outputs.version_code }}
+          SUM: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
+          SIZE: ${{ needs.build_dev_apk.outputs.apk_size }}
+        run: |
+          set -euo pipefail
+          curl -fsS "https://mika.152.32.201.122.sslip.io:8091/api/v1/app/latest" -o dist/live.json
+          python3 - <<'PY'
+          import json, os
+          live = json.load(open("dist/live.json", encoding="utf-8"))
+          assert live["versionCode"] == int(os.environ["VC"]), live
+          assert live["sha256"] == os.environ["SUM"], live
+          assert live["size"] == int(os.environ["SIZE"]), live
+          assert live["apk_download_url"].endswith(".apk"), live
+          print("PUBLIC_MANIFEST_OK", live["versionCode"], live["sha256"])
+          PY

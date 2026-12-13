@@ -13,9 +13,19 @@
     "DEVICE_VERIFIED"
   ],
   "baseline_sha": "35c9838360b38d8242bfed525a9ae2c25533c159",
-  "last_updated_utc": "2026-12-13T20:29:43Z",
+  "last_updated_utc": "2026-12-13T20:32:07Z",
   "tasks": {
     "C01-1": {
+      "epic": "C01",
+      "status": "PUSHED",
+      "assignee": "MainAgent-cloudvm",
+      "commit_sha": "0cc1a1d9525e6e33984bb0b49d4665a67adb8378",
+      "tests_executed": 2,
+      "tests_required": 2,
+      "blocker": "",
+      "updated_at": "2026-12-13T20:32:07Z"
+    },
+    "C01-2": {
       "epic": "C01",
       "status": "TEST_PASSED",
       "assignee": "MainAgent-cloudvm",
@@ -23,17 +33,7 @@
       "tests_executed": 2,
       "tests_required": 2,
       "blocker": "",
-      "updated_at": "2026-12-13T20:29:43Z"
-    },
-    "C01-2": {
-      "epic": "C01",
-      "status": "NOT_STARTED",
-      "assignee": "",
-      "commit_sha": "",
-      "tests_executed": 0,
-      "tests_required": 0,
-      "blocker": "",
-      "updated_at": "2026-12-13T19:15:00Z"
+      "updated_at": "2026-12-13T20:32:07Z"
     },
     "C02-1": {
       "epic": "C02",

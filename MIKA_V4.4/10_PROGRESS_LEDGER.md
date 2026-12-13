@@ -6,3 +6,5 @@
 |---|---|---|---|---|---|---|---|
 | 2026-12-13T19:15:00Z | Architect-Audit | BASELINE | `NOT_STARTED` | `35c9838360b38d8242bfed525a9ae2c25533c159` | 基线克隆核验完成 | 确认 `[PRIMARY_VISION_ALIAS]` / `[BACKUP_VISION_ALIAS]` / `[GENERAL_SEARCH_PROVIDER]` | 施工包 v4.4 生成完成，待启动 C01-1 |
 | 2026-12-13T20:29:43Z | MainAgent-cloudvm | C01-1 | `TEST_PASSED` | pending | 2/2 (verify_dev_ota_workflow) | Actions 实测 build_seconds 首编/增编 | 拆分 build/publish、串行 concurrency、8g 堆+缓存+计时、注入固定签名 |
+| 2026-12-13T20:32:07Z | MainAgent-cloudvm | C01-1 | `PUSHED` | `0cc1a1d9525e6e33984bb0b49d4665a67adb8378` | 2/2 | Actions 首编/增编 build_seconds | 前置 P0-1 三次强杀 0 崩溃 0 残留锁 |
+| 2026-12-13T20:32:07Z | MainAgent-cloudvm | C01-2 | `TEST_PASSED` | pending | 2/2 (verify_dev_ota_security) + 函数反例实测 | Actions 实跑原子发布 | deploy key+known_hosts+签名门禁+staging mv -f+.bak |
