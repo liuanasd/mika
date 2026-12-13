@@ -136,7 +136,7 @@ internal fun TaskIsland(
                 } else {
                     Text(
                         when {
-                            plan.paused -> "继续会重新发起任务，已执行的操作不会撤销。"
+                            plan.paused -> "继续会从当前画面恢复，已执行的操作不会撤销。"
                             plan.held -> CloudDisplay.text(plan.message, "请先在手机上处理。")
                             stopping -> "已停止后续操作，正在核对回执。"
                             !plan.running -> if (plan.state == "VERIFIED_DONE") "任务已完成，点此查看结果。" else "请查看本次结果。"
@@ -147,7 +147,7 @@ internal fun TaskIsland(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (plan.held && !plan.paused && plan.canResume) {
-                        Text("继续会重新发起任务，已执行的操作不会撤销。", color = Soft, fontSize = 12.sp)
+                        Text("继续会从当前画面恢复，已执行的操作不会撤销。", color = Soft, fontSize = 12.sp)
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         when {
@@ -205,7 +205,7 @@ private fun Editor(plan: PlanStatus, onSend: (String) -> Boolean, onClose: () ->
         focus.requestFocus()
         keyboard?.show()
     }
-    Text(if (rejected) "未能提交，请核对内容与任务状态。" else "将按新要求重新发起任务，已执行的操作不会撤销。",
+    Text(if (rejected) "未能提交，请核对内容与任务状态。" else "会保留当前进度并调整目标，已执行的操作不会撤销。",
         color = if (rejected) Coral else Soft, fontSize = 12.sp, lineHeight = 17.sp)
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Pill("取消", Soft) { keyboard?.hide(); onClose() }

@@ -17,6 +17,7 @@ internal data class PlanTimelineStep(
     val thoughtSummary: String,
     val action: String = "",
     val result: String = "",
+    val webSearchStatus: String = "",
 )
 
 @Serializable
@@ -28,11 +29,13 @@ internal data class PlanStatus(
     val thoughtSummary: String = "",
     val timeline: List<PlanTimelineStep> = emptyList(),
     val startedAt: Long = 0L,
+    val goalRevision: Int = 1,
+    val resumeAllowed: Boolean = true,
 ) {
     val running get() = state == "RUNNING"
     val paused get() = state == "PAUSED"
     val held get() = state == "PAUSED_FOR_HUMAN" || paused
-    val canResume get() = held && !unresolved && goal.isNotBlank()
+    val canResume get() = held && resumeAllowed && !unresolved && goal.isNotBlank()
     override fun toString() = "PlanStatus(taskId=$taskId, step=$step, state=$state)"
 }
 
@@ -65,7 +68,7 @@ internal class V2PlanHistory(private val app: Context) {
             it.readBytes()
         }
         Json.decodeFromString<List<PlanStatus>>(key.decrypt(encrypted).decodeToString())
-            .filter { it.scope == scope && !it.running && !it.held && it.timeline.size <= 30 }
+            .filter { it.scope == scope && !it.running && !it.held && it.timeline.size <= 2048 }
             .distinctBy { it.taskId }.take(LIMIT)
     }.getOrDefault(emptyList())
 
@@ -93,7 +96,13 @@ internal class V2PlanHistory(private val app: Context) {
         }
         // A full disk or locked key cannot change the actual task disposition.
         runCatching {
-            val data = key.encrypt(Json.encodeToString(next).encodeToByteArray())
+            var count = next.size
+            var raw = Json.encodeToString(next).encodeToByteArray()
+            while (raw.size > MAX_BYTES - 128 && count > 1) {
+                raw = Json.encodeToString(next.take(--count)).encodeToByteArray()
+            }
+            check(raw.size < MAX_BYTES)
+            val data = key.encrypt(raw)
             check(data.size <= MAX_BYTES)
             val target = file(scope)
             val out = target.startWrite()
@@ -110,6 +119,6 @@ internal class V2PlanHistory(private val app: Context) {
 
     private companion object {
         const val LIMIT = 20
-        const val MAX_BYTES = 768 * 1024
+        const val MAX_BYTES = 2 * 1024 * 1024
     }
 }

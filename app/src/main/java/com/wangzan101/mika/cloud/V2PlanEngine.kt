@@ -38,7 +38,7 @@ internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, s
     init {
         require(reply.keys.all { it in setOf("task_id", "step", "frame_id", "action_id", "action_type",
             "target_ref", "package_name", "text", "direction", "ttl_ms", "learning_allowed",
-            "reuse_allowed", "knowledge_receipts", "reason") })
+            "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode") })
         require(reply.string("task_id") == task && reply["step"] == JsonPrimitive(step) &&
             reply.string("frame_id") == frame.id && reply["ttl_ms"] == JsonPrimitive(60_000) &&
             Regex("act_[0-9a-f]{32}").matches(id) && type in frame.caps)
@@ -105,23 +105,37 @@ internal class PlanJournal(app: MikaApp) {
     }
 }
 
-/** One newly generated ID per submission/revision. No reconstruction of an old grant on process
+/** One device-bound task ID across revisions and network reconnection. No reconstruction of an old grant on process
  * restart. The agent cannot name a control that this device didn't offer in the very same frame. */
 internal class V2PlanEngine(
     private val app: MikaApp,
-    source: ScreenAccessibility,
+    private val source: ScreenAccessibility,
     private val scope: String,
     private val taskId: String,
-    private val goal: String,
-    private val apps: List<PlanApp>,
+    private val original: String,
+    private var apps: List<PlanApp>,
     private val client: CloudApi,
     private val journal: PlanJournal,
     private var consent: V2Consent,
     private val valid: () -> Boolean,
     private val render: (PlanStatus) -> Unit,
 ) {
-    private val screen = V2PlanScreen(app, source, apps, goal, valid)
-    private val expires = SystemClock.elapsedRealtime() + 595_000L
+    private var goal = original
+    private var screen = V2PlanScreen(app, source, apps, goal, valid)
+    private val expires = SystemClock.elapsedRealtime() + 8 * 60 * 60_000L
+    private val recovery = V2PlanRecovery(taskId)
+    private var pendingStep = 0
+    private var beforeCall: PlanReceipt? = null
+    private var called = false
+    private var beforeFrame: PlanFrame? = null
+    private var resumeHeld = false
+    private var expanded = false
+    private var progressAfterSearch = ""
+    private var holdReason = ""
+    val unresolved: Boolean get() = issued
+    val revision get() = recovery.revision
+    val acceptingRevision get() = recovery.note.isEmpty() && proof.isEmpty() && revision < 32
+
     private val used = mutableSetOf<String>()
     private val effects = mutableSetOf<String>()
     private var noChange = ""
@@ -158,7 +172,8 @@ internal class V2PlanEngine(
             else -> label
         }
         return PlanStatus(taskId, scope, timeline.lastOrNull()?.step ?: 0, state, msg,
-            issued || effects.isNotEmpty() && state != "VERIFIED_DONE", stageLabel = stage,
+            issued || (state == "UNKNOWN" && effects.isNotEmpty()), stageLabel = stage,
+            goalRevision = revision, resumeAllowed = holdReason != "USER_PROHIBITION",
             thoughtSummary = if (state == "RUNNING") summary.ifBlank { msg } else msg, timeline = timeline)
     }
     private fun progress(msg: String) = render(status("RUNNING", msg))
@@ -176,7 +191,8 @@ internal class V2PlanEngine(
         if (update.goalStatus.isNotEmpty()) return
         label = CloudDisplay.text(update.stageLabel, label)
         summary = CloudDisplay.text(update.thoughtSummary, "正在核对当前进度")
-        revise { it.copy(stageLabel = label, thoughtSummary = summary) }
+        if (update.webSearchStatus.isNotEmpty()) progressAfterSearch = update.webSearchStatus
+        revise { it.copy(stageLabel = label, thoughtSummary = summary, webSearchStatus = progressAfterSearch) }
         progress(summary)
     }
 
@@ -209,14 +225,17 @@ internal class V2PlanEngine(
         revise { it.copy(result = text) }
     }
 
-    private val recovery = V2PlanRecovery()
-
-    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?, resumeOf: String? = null) = buildJsonObject {
+    private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?) = buildJsonObject {
         put("task_id", taskId)
         put("step", index)
-        put("goal", if (frame == null) "" else goal)
+        put("goal", if (frame == null) "" else original)
         put("frame_id", frame?.id ?: newPlanId())
-        resumeOf?.let { put("resume_of", it) }
+        put("goal_revision_id", recovery.revision)
+        if (recovery.checkpoint.isNotEmpty()) {
+            put("checkpoint_id", recovery.checkpoint)
+            if (frame != null && recovery.note.isNotEmpty()) put("revision_note", recovery.note)
+            if (frame != null && resumeHeld) put("resume_held", true)
+        }
         put("app_package", frame?.pkg.orEmpty())
         put("app_version", frame?.version.orEmpty())
         frame?.foreground?.let { put("foreground_app", it.publicInfo()) }
@@ -229,92 +248,245 @@ internal class V2PlanEngine(
         receipt?.let { put("receipt", it.wire()) }
     }
 
-    suspend fun execute(): PlanStatus {
+    private fun recovering() {
+        label = "正在重连"
+        summary = "正在核对上次进度，不会重复执行。"
+        progress(summary)
+    }
+
+    private fun traceCheckpoint(mode: String) {
+        if (app.packageName.endsWith(".dev")) Log.i("MikaPlanV2", "task_id=" + taskId +
+            " step=" + recovery.acceptedStep + " goal_revision_id=" + revision +
+            " checkpoint_id=" + recovery.checkpoint + " checkpoint_mode=" + mode)
+    }
+
+    private fun verified(): PlanStatus {
+        planRequire(proof.isNotBlank() && pendingReceipt?.result == "VERIFIED",
+            "EVIDENCE_MISSING", "没有收到可核实的完成证据。")
+        journal.settle(scope, taskId)
+        return status("VERIFIED_DONE", "已核对：" + CloudDisplay.text(proof, "结果已在手机上复核"))
+    }
+
+    /** STATUS never consumes another preflight. Any action already sent into Android
+     * must have an authentic receipt or remain uncertain, not get replayed. */
+    private suspend fun reconnect(live: CloudApi, human: Boolean): PlanStatus? {
+        val cursor = recovery.status(live, expires, ::running, ::recovering)
+        traceCheckpoint(cursor.mode)
+        if (cursor.revised) expanded = false
+        if (pendingStep < cursor.step && cursor.state != "VERIFIED_DONE") pendingReceipt = null
+        resumeHeld = false
+        when (cursor.mode) {
+            "NEW" -> step = 1
+            "TERMINAL" -> return when (cursor.state) {
+                "VERIFIED_DONE" -> verified()
+                "CANCELLED" -> status("CANCELLED", "上次任务已停止。")
+                "UNKNOWN" -> status("UNKNOWN", "操作结果待核实，未重复执行。")
+                else -> status("FAILED", "上次任务未达到目标。")
+            }
+            "BLOCKED" -> {
+                if (cursor.state == "PAUSED_FOR_HUMAN") {
+                    holdReason = "USER_PROHIBITION"
+                    return status("PAUSED_FOR_HUMAN", "已暂停，无法覆盖本次限制，请停止任务。")
+                }
+                return status(if (issued) "UNKNOWN" else "FAILED", "上次操作无法安全恢复，未重复执行。")
+            }
+            "HELD" -> {
+                if (!human) return status("PAUSED_FOR_HUMAN", "请先在手机上处理，再点击继续。")
+                require(cursor.state == "PAUSED_FOR_HUMAN" && holdReason != "USER_PROHIBITION")
+                step = cursor.step + 1
+                resumeHeld = true
+                pendingReceipt = null
+            }
+            "RECEIPT", "REPLAN" -> {
+                require(cursor.state == "RUNNING")
+                if (pendingReceipt == null && cursor.mode == "RECEIPT") {
+                    val missing = beforeCall
+                    require(missing != null && cursor.step == pendingStep)
+                    pendingReceipt = when {
+                        !called -> missing
+                        issued -> missing.copy(result = "UNKNOWN", reason = "PLAN_INTERRUPTED")
+                        else -> {
+                            val prior = beforeFrame
+                            val observed = screen.stable()
+                            if (prior == null || observed.obscured || tool == "input_text")
+                                missing.copy(result = "UNKNOWN", reason = "PLAN_INTERRUPTED")
+                            else if (observed.same(prior)) missing.copy(reason = "NO_EFFECT")
+                            else {
+                                if (tool == "open_app") landed = observed.pkg != app.packageName
+                                missing.copy(result = "APPLIED", reason = "")
+                            }
+                        }
+                    }
+                }
+                if (pendingReceipt != null) {
+                    require(pendingStep == cursor.step)
+                    step = cursor.step + 1
+                } else {
+                    step = cursor.step
+                    if (cursor.wait > 0 && recovery.note.isEmpty()) delay(cursor.wait)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun expandForNote() {
+        if (expanded || recovery.note.isEmpty() || recovery.checkpoint.isEmpty()) return
+        val more = PlanApplications.resolve(app, recovery.note).filterNot { next ->
+            apps.any { old -> next.pkg == old.pkg } || PlanPrivacy.prohibits(goal, next.label) ||
+                PlanPrivacy.prohibits(goal, next.pkg)
+        }
+        apps = (apps + more).take(8)
+        screen = V2PlanScreen(app, source, apps, goal, valid)
+        expanded = true
+    }
+
+    private suspend fun reportHalt(live: CloudApi, r: PlanReceipt, message: String): PlanStatus {
+        stage = "REPORT_TERMINAL"
+        holdReason = r.reason
+        val result = live.planV2(body(null, step, r), onProgress = { update ->
+            if (app.packageName.endsWith(".dev") && running() && update.step == step)
+                V2PlanPublicAudit.record(taskId, update)
+        })
+        val state = planState(result, taskId, step)
+        return status(if (state == "UNKNOWN" && !touched) "FAILED" else state, message)
+    }
+
+    suspend fun execute(addition: String = "", resuming: Boolean = false): PlanStatus {
         if (app.packageName.endsWith(".dev")) journal.removeLegacyRotation(scope)
         progress("正在核对本机状态")
         val live = client.restrictedTo(::running)
         try {
+            if (addition.isNotEmpty()) {
+                require(acceptingRevision && PlanPrivacy.validGoal(addition))
+                recovery.enqueue(addition)
+                goal += "；补充要求：" + addition
+            }
             delay(300)
-            var frame = screen.stable()
-            planRequire(!frame.obscured && frame.pkg == app.packageName, "STALE_ENTRY", "请在 Mika 首页开始任务。")
-            for (index in 1..31) {
-                requireCurrent()
-                step = index
-                label = if (proof.isBlank()) "规划下一步" else "确认结果"
-                summary = if (proof.isBlank()) "正在规划第 " + index.coerceAtMost(30) + " 步" else "正在核对最终回执"
-                if (proof.isBlank() && step <= 30) timeline = timeline + PlanTimelineStep(step, label, summary)
-                progress(summary)
-                attempted = true
-                stage = "PLAN"
-                tool = "none"
-                val round = recovery.plan(live, taskId, index, frame, screen, expires, mayRefresh = {
-                    running() && !issued && !touched && proof.isEmpty()
-                }) { observation, resumeOf ->
-                    val first = index == 1 && resumeOf == null
-                    live.planV2(body(observation, index, pendingReceipt, resumeOf),
-                        consent.distillHeader.takeIf { first }, consent.reuseHeader.takeIf { first }, ::streamed)
-                }
-                frame = round.frame
-                val response = round.response
-                val started = round.started
-                val received = SystemClock.elapsedRealtime()
-                requireCurrent()
-                currentCoroutineContext().ensureActive()
-                if ("state" in response) {
-                    val state = planState(response, taskId, index)
-                    return when {
-                        state == "VERIFIED_DONE" && pendingReceipt?.result == "VERIFIED" && proof.isNotBlank() -> {
-                            journal.settle(scope, taskId)
-                            status(state, "已核对：" + CloudDisplay.text(proof, "结果已在手机上复核"))
-                        }
-                        state == "PAUSED_FOR_HUMAN" -> status(state, "等待你接管操作。")
-                        else -> status(when {
-                            state == "CANCELLED" -> state
-                            state == "UNKNOWN" && (issued || touched) -> state
-                            else -> "FAILED"
-                        }, "没有取得完整的完成证据，未重复执行。")
-                    }
-                }
-                check(index <= 30 && proof.isEmpty() && received - started in 0..70_000L)
-                stage = "ACTION_DECODE"
-                val action = PlanProposal(response, taskId, frame, index)
-                tool = action.type
-                require(used.add(action.id))
-                presentAction(tool)
-                consent = consent.accepted(response)
-                val deadline = minOf(received + 60_000L, expires)
-                val target = frame.items.firstOrNull { it.ref == action.targetRef }
+            var resync = attempted
+            var human = resuming
+            var frame: PlanFrame? = null
+            if (!attempted) step = 1
+            while (true) {
                 try {
-                    noChange = ""
-                    stage = "GUARD"
-                    frame = apply(live, frame, action, deadline)
-                    pendingReceipt = PlanReceipt(action.id, when {
-                        proof.isNotBlank() -> "VERIFIED"
-                        noChange.isNotEmpty() -> "NO_CHANGE"
-                        else -> "APPLIED"
-                    }, noChange, target?.resource.orEmpty())
-                    pendingReceipt?.let { presentReceipt(it.result, it.reason) }
-                } catch (e: PlanHalt) {
-                    val verdict = when {
-                        e.verdict == "HELD" || e.verdict == "REJECTED" -> e.verdict
-                        issued && touched -> "UNKNOWN"
-                        else -> e.verdict
+                    requireCurrent()
+                    if (resync) {
+                        reconnect(live, human)?.let { return it }
+                        frame = null
+                        resync = false
                     }
-                    // PlanHalt.reason is a local constant, never a provider response or node text.
-                    Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool stage=$stage" +
-                        " result=$verdict reason=${e.reason} unresolved=$issued")
-                    val r = PlanReceipt(action.id, verdict, e.reason, target?.resource.orEmpty())
-                    presentReceipt(verdict, e.reason)
-                    stage = "REPORT_TERMINAL"
-                    val result = live.planV2(body(null, index + 1, r), onProgress = { update ->
-                        if (app.packageName.endsWith(".dev") && running() && update.step == index + 1)
-                            V2PlanPublicAudit.record(taskId, update)
-                    })
-                    val state = planState(result, taskId, index + 1)
-                    return status(if (state == "UNKNOWN" && !touched) "FAILED" else state, e.userMessage)
+                    val pending = pendingReceipt
+                    if (pending != null && pending.result in setOf("HELD", "UNKNOWN", "FAILED", "REJECTED")) {
+                        return reportHalt(live, pending, "上次操作的结果需要你核实，未重复操作。")
+                    }
+                    expandForNote()
+                    val observed = frame ?: screen.stable()
+                    if (recovery.checkpoint.isEmpty()) {
+                        planRequire(!observed.obscured && observed.pkg == app.packageName,
+                            "STALE_ENTRY", "请在 Mika 首页开始任务。")
+                    }
+                    val index = step
+                    require(index in 1..2049)
+                    val steering = recovery.note.isNotEmpty() && recovery.checkpoint.isNotEmpty()
+                    label = when {
+                        steering -> "更新目标"
+                        proof.isBlank() -> "规划下一步"
+                        else -> "确认结果"
+                    }
+                    summary = when {
+                        steering -> "正在结合新要求和之前的发现调整目标。"
+                        proof.isBlank() -> "正在规划第 " + index + " 步"
+                        else -> "正在核对最终回执"
+                    }
+                    progressAfterSearch = ""
+                    if (proof.isBlank() && index <= 2048) {
+                        if (timeline.lastOrNull()?.step == index) timeline = timeline.dropLast(1)
+                        timeline = timeline + PlanTimelineStep(index, label, summary)
+                    }
+                    progress(summary)
+                    attempted = true
+                    stage = "PLAN"
+                    tool = "none"
+                    val first = index == 1 && recovery.checkpoint.isEmpty()
+                    val started = SystemClock.elapsedRealtime()
+                    val response = live.planV2(body(observed, index, pendingReceipt),
+                        consent.distillHeader.takeIf { first }, consent.reuseHeader.takeIf { first }, ::streamed)
+                    val received = SystemClock.elapsedRealtime()
+                    requireCurrent()
+                    currentCoroutineContext().ensureActive()
+                    if ("state" in response) {
+                        val state = planState(response, taskId, index)
+                        return when {
+                            state == "VERIFIED_DONE" && pendingReceipt?.result == "VERIFIED" && proof.isNotBlank() -> {
+                                journal.settle(scope, taskId)
+                                status(state, "已核对：" + CloudDisplay.text(proof, "结果已在手机上复核"))
+                            }
+                            state == "PAUSED_FOR_HUMAN" -> status(state, "等待你接管操作。")
+                            else -> status(when {
+                                state == "CANCELLED" -> state
+                                state == "UNKNOWN" && (issued || touched) -> state
+                                else -> "FAILED"
+                            }, "没有取得完整的完成证据，未重复执行。")
+                        }
+                    }
+                    check(index <= 2048 && proof.isEmpty() && received - started in 0..120_000L)
+                    stage = "ACTION_DECODE"
+                    val action = PlanProposal(response, taskId, observed, index)
+                    val revised = recovery.accept(response, index, steering)
+                    if (revised) {
+                        expanded = false
+                        traceCheckpoint("REVISED")
+                    } else traceCheckpoint("BOUND")
+                    resumeHeld = false
+                    human = false
+                    tool = action.type
+                    require(used.add(action.id))
+                    pendingReceipt = null
+                    beforeCall = null
+                    beforeFrame = null
+                    pendingStep = index
+                    called = false
+                    consent = consent.accepted(response)
+                    if (recovery.note.isNotEmpty()) {
+                        // The first request was still being bound when the user amended.
+                        // Retire this unspent proposal; never execute it under the old goal.
+                        resync = true
+                        continue
+                    }
+                    presentAction(tool)
+                    val deadline = minOf(received + 60_000L, expires)
+                    val target = observed.items.firstOrNull { it.ref == action.targetRef }
+                    try {
+                        noChange = ""
+                        stage = "GUARD"
+                        frame = apply(live, observed, action, deadline)
+                        pendingReceipt = PlanReceipt(action.id, when {
+                            proof.isNotBlank() -> "VERIFIED"
+                            noChange.isNotEmpty() -> "NO_CHANGE"
+                            else -> "APPLIED"
+                        }, noChange, target?.resource.orEmpty())
+                        pendingReceipt?.let { presentReceipt(it.result, it.reason) }
+                        recovery.progressed()
+                        step++
+                    } catch (e: PlanHalt) {
+                        val verdict = if (issued && touched) "UNKNOWN" else e.verdict
+                        Log.i("MikaPlanV2", "task_id=" + taskId + " step=" + step + " action=" + tool +
+                            " stage=" + stage + " result=" + verdict + " reason=" + e.reason + " unresolved=" + issued)
+                        val r = PlanReceipt(action.id, verdict, e.reason, target?.resource.orEmpty())
+                        pendingReceipt = r
+                        presentReceipt(verdict, e.reason)
+                        step++
+                        return reportHalt(live, r, e.userMessage)
+                    }
+                } catch (e: PlanHalt) {
+                    if (e.verdict == "HELD") return status("PAUSED_FOR_HUMAN", e.userMessage)
+                    throw e
+                } catch (e: Exception) {
+                    recovery.backoff(e, ::recovering)
+                    resync = true
+                    frame = null
                 }
             }
-            error("STEP_LIMIT")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -363,7 +535,7 @@ internal class V2PlanEngine(
                 "USER_INPUT_NEEDED", "GOAL_AMBIGUOUS" -> "请明确目标应用、操作对象及要达到的结果。"
                 else -> "没有找到可安全完成目标的路径。"
             }
-            throw PlanHalt("NO_PATH", why, "FAILED")
+            throw PlanHalt("NO_PATH", why, if (a.reason in setOf("USER_INPUT_NEEDED", "GOAL_AMBIGUOUS", "NO_PROGRESS")) "HELD" else "FAILED")
         }
         if (a.type == "finish") {
             stage = "FINAL_EVIDENCE"
@@ -429,6 +601,8 @@ internal class V2PlanEngine(
         })
         requireCurrent()
         stage = "PREFLIGHT"
+        beforeCall = PlanReceipt(a.id, "NO_CHANGE", "NOT_ISSUED", target?.resource.orEmpty())
+        beforeFrame = frame
         val receipt = live.planStatusV2(taskId, a.id)
         planRequire(planState(receipt, taskId, step) == "RUNNING", "STALE_TASK", "任务已停止，未执行旧步骤。")
         currentCoroutineContext().ensureActive()
@@ -462,6 +636,7 @@ internal class V2PlanEngine(
                         issued = true
                         touched = true
                     }
+                    called = true
                     handed = true
                     stage = "ANDROID_CALL"
                 }, route = { tapRoute = it })

@@ -4,78 +4,101 @@ import android.os.SystemClock
 import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudHttpError
 import com.wangzan101.mika.core.model.ModelError
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.io.IOException
 
 /**
- * This is observation recovery, never native action replay. An old server, an
- * issued proposal, a pending local write or a different page has no fallback.
- * The active engine owns the lease; its in-memory authority is not recreated
- * from the journal after process death. STOP interrupts every wait.
+ * Cloud SQLite is the durable source of truth. Reconnect by task + checkpoint;
+ * never replay an HTTP POST carrying a stale frame or consume preflight twice.
+ * A checkpoint is NOT a reusable grant after the local device lease is lost.
  */
-internal class V2PlanRecovery {
-    class Round(val frame: PlanFrame, val started: Long, val response: JsonObject)
+internal class V2PlanRecovery(private val task: String) {
+    var checkpoint = ""
+        private set
+    var revision = 1
+        private set
+    var acceptedStep = 0
+        private set
+    var note = ""
+        private set
+    private var retry = 0
 
-    private var refreshed = 0
+    fun enqueue(text: String) {
+        if (text.isBlank()) return
+        note = listOf(note, text).filter(String::isNotBlank).joinToString("；")
+        require(note.codePointCount(0, note.length) <= 512 && revision < 33)
+    }
+
+    fun accept(value: JsonObject, index: Int, requireRevision: Boolean): Boolean {
+        require(value["task_id"] == JsonPrimitive(task) && value["step"] == JsonPrimitive(index))
+        val cp = value["checkpoint_id"] as? JsonPrimitive ?: error("missing checkpoint")
+        require(cp.isString && Regex("cp_[a-f0-9]{32}").matches(cp.content))
+        val number = value["goal_revision_id"] as? JsonPrimitive ?: error("missing revision")
+        val next = requireNotNull(number.intOrNull)
+        val revised = next == revision + 1
+        require(!number.isString && index >= acceptedStep && next in 1..33 &&
+            (next == revision && !requireRevision || revised && note.isNotEmpty()))
+        if (revised) note = ""
+        acceptedStep = index
+        revision = next
+        checkpoint = cp.content
+        return revised
+    }
+
+    fun progressed() { retry = 0 }
 
     private fun recoverable(e: Exception): Boolean = when (e) {
-        is ModelError.Network -> true
+        is CancellationException -> false
+        is IOException, is ModelError.Network -> true
         is CloudHttpError -> when (e.status) {
+            408, 502, 503, 504 -> true
             429 -> e.code == "MODEL_UPSTREAM_RATE_LIMITED"
-            503 -> e.code == "MODEL_UPSTREAM_UNAVAILABLE" || e.code == "MODEL_UNAVAILABLE"
-            504 -> e.code == "MODEL_UPSTREAM_TIMEOUT"
+            409 -> e.code in setOf("PLAN_CHANGED_OR_EXPIRED", "PLAN_BUSY", "TASK_BUSY", "PLANNING_IN_PROGRESS",
+                "STALE_CHECKPOINT", "CHECKPOINT_MISMATCH", "PLAN_PENDING")
             else -> false
         }
         else -> false
     }
 
-    // A dropped STATUS may be read again. Never poll the single-use native
-    // preflight (the status call here deliberately has no action ID).
-    private suspend fun checkpoint(api: CloudApi, taskId: String, index: Int): Long? = withTimeoutOrNull(12_000) {
-        repeat(3) { attempt ->
-            val state = try {
-                api.planStatusV2(taskId)
-            } catch (e: ModelError.Network) {
-                if (attempt == 2) return@withTimeoutOrNull null
-                delay(1_000L shl attempt)
-                return@repeat
-            }
-            if (planState(state, taskId, index) != "RUNNING") return@withTimeoutOrNull null
-            val wait = state["next_observation_in_ms"] as? JsonPrimitive ?: return@withTimeoutOrNull null
-            if (wait.isString) return@withTimeoutOrNull null
-            return@withTimeoutOrNull wait.longOrNull?.takeIf { it in 0L..595_000L }
-        }
-        null
+    suspend fun backoff(e: Exception, update: () -> Unit) {
+        currentCoroutineContext().ensureActive()
+        if (!recoverable(e) || retry >= 8) throw e
+        update()
+        delay(650L shl (retry++).coerceAtMost(4))
     }
 
-    suspend fun plan(
-        api: CloudApi, taskId: String, index: Int, initial: PlanFrame, screen: V2PlanScreen,
-        expires: Long, mayRefresh: () -> Boolean, submit: suspend (PlanFrame, String?) -> JsonObject,
-    ): Round {
-        var frame = initial
-        var resumeOf: String? = null
-        while (true) {
+    data class Status(val step: Int, val mode: String, val state: String, val revised: Boolean, val wait: Long)
+
+    suspend fun status(api: CloudApi, expires: Long, current: () -> Boolean, update: () -> Unit): Status {
+        var poll = 0
+        while (current() && SystemClock.elapsedRealtime() < expires) {
             currentCoroutineContext().ensureActive()
-            val started = SystemClock.elapsedRealtime()
-            try {
-                return Round(frame, started, submit(frame, resumeOf))
+            val value = try {
+                api.planStatusV2(task)
             } catch (e: Exception) {
-                if (!recoverable(e) || refreshed >= 2 || index !in 1..30 || !mayRefresh()) throw e
-                val wait = checkpoint(api, taskId, index) ?: throw e
-                if (!mayRefresh() || SystemClock.elapsedRealtime() + wait >= expires) throw e
-                delay(wait)
-                if (!mayRefresh()) throw e
-                val fresh = screen.stable()
-                if (!mayRefresh() || !frame.same(fresh) || fresh.id == frame.id) throw e
-                resumeOf = frame.id
-                frame = fresh
-                refreshed++
+                if (e is CloudHttpError && e.status == 404 && checkpoint.isEmpty())
+                    return Status(1, "NEW", "RUNNING", false, 0)
+                if (!recoverable(e)) throw e
+                update()
+                // Poll STATUS only, no new model call or native action while offline.
+                delay(800L shl (poll++).coerceAtMost(5))
+                continue
             }
+            val state = planState(value, task)
+            val index = requireNotNull((value["step"] as? JsonPrimitive)?.intOrNull)
+            val mode = (value["checkpoint_mode"] as? JsonPrimitive)?.content.orEmpty()
+            require(index in 1..2049 && mode in setOf("REPLAN", "RECEIPT", "HELD", "TERMINAL", "BLOCKED"))
+            val revised = accept(value, index, false)
+            val wait = (value["next_observation_in_ms"] as? JsonPrimitive)?.longOrNull ?: 0L
+            return Status(index, mode, state, revised, wait.coerceIn(0, 75_000))
         }
+        throw PlanHalt("SESSION_CHANGED", "任务已停止或已过期。")
     }
 }

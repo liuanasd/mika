@@ -709,7 +709,7 @@ private fun PlanCard(
             }
             if (plan.running || plan.canResume) {
                 if (plan.held || edit) {
-                    Text("继续或补充将重新发起任务，已执行的操作不会撤销。", fontSize = 12.sp, color = Muted)
+                    Text("继续或补充会保留进度，已执行的操作不会撤销。", fontSize = 12.sp, color = Muted)
                 }
                 if (edit) {
                     OutlinedTextField(amendment, { amendment = it; rejected = false },

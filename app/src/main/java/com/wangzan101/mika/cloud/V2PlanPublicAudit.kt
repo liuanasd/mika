@@ -10,6 +10,8 @@ import com.wangzan101.mika.core.cloud.PlanProgress
  */
 internal object V2PlanPublicAudit {
     private val announcements = setOf(
+        "目标已更新" to "已更新目标，保留之前的发现和当前页面。",
+        "检查重复路径" to "最近几个页面反复出现，正在核对是否有新发现。",
         "理解目标" to "正在理解你的目标，结合当前画面寻找入口。",
         "尝试其他路径" to "页面没有明显变化，正在寻找其他办法。",
         "核对页面" to "正在查看打开的页面，寻找目标入口。",
