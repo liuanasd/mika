@@ -71,7 +71,7 @@ internal object V33PlanProjection {
             val ref = "e" + (controls.size + 1)
             val role = if (glyph == null) "OcrText" else V36Glyphs.ROLE
             val item = PlanControl(ref, "", text, role, true, false, true, "", null,
-                false, "", false, glyph?.shape?.guardWords.orEmpty(), bounds1000 = normalized, glyph = glyph)
+                false, "", false, glyph?.shape?.actionLabel.orEmpty(), bounds1000 = normalized, glyph = glyph)
             proof += UiElement(ref, item.role, text, box.centerX(), box.centerY(),
                 listOf(box.left, box.top, box.right, box.bottom), null, true, false, true)
             val size = item.projected().toString().toByteArray().size + 1

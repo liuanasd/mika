@@ -218,7 +218,7 @@ internal object PlanPrivacy {
         val label = item.role == "OcrText" && item.text.isNotBlank() && item.glyph == null
         val shape = item.glyph?.shape
         val icon = item.role == V36Glyphs.ROLE && shape != null && item.text.isEmpty() &&
-            item.actionLabel == shape.guardWords && item.clickable && item.scrollable
+            item.actionLabel == shape.actionLabel && item.clickable && item.scrollable
         planRequire((label || icon) && item.bounds1000.size == 4 && !item.editable &&
             item.checked == null && !item.protectedParent && item.resource.isEmpty() &&
             safeLabel(item.text, 160) && !protected(item.text),

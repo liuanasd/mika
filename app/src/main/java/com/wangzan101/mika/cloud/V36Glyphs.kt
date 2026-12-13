@@ -25,8 +25,12 @@ internal object V36Glyphs {
         LEFT("左箭头 向左 返回 上一步 left arrow previous back"),
         UP("上箭头 向上 up arrow"),
         DOWN("下箭头 向下 down arrow"),
-        PLUS("加号 添加 新建 add plus"),
-        CHECK("对号 勾选 确认 同意 check confirm accept"),
+        PLUS("添加 加号 新建 add plus"),
+        CHECK("同意 对号 勾选 确认 check confirm accept");
+
+        // Match explicit prohibitions against every synonym, but classify potential writes
+        // using only the canonical local verb. E.g. forward also means "send a message".
+        val actionLabel: String get() = guardWords.substringBefore(' ')
     }
     data class Box(val x: Int, val y: Int, val w: Int, val h: Int)
     data class Stroke(val x: Float, val y: Float, val endX: Float, val endY: Float) {
