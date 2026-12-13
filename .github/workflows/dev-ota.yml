@@ -53,6 +53,17 @@ jobs:
         with:
           cache-provider: basic
 
+      # NDK/CMake intermediate cache so Kotlin-only changes do not recompile C/C++.
+      - name: Cache NDK .cxx intermediates
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/.cxx
+            core/.cxx
+          key: cxx-${{ runner.os }}-ndk28c-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake', 'app/src/main/cpp/**', 'core/src/main/cpp/**') }}
+          restore-keys: |
+            cxx-${{ runner.os }}-ndk28c-
+
       # Fixed development signing key. The same key every run => seamless OTA overwrite
       # after the first one-time reinstall. Never commit the keystore; it lives in Secrets.
       - name: Install fixed dev keystore
@@ -82,7 +93,10 @@ jobs:
       - name: Build dev APK
         env:
           MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
-        run: ./gradlew :app:assembleDebug -PdevInstall --stacktrace --console=plain
+        # The app module's Kotlin IR + JVM codegen needs a large heap; the 3g default
+        # OOMs during ASM frame analysis. The 16GB runner comfortably gives the Kotlin
+        # daemon 8g (Gradle itself 2g), so codegen finishes without GC thrash.
+        run: ./gradlew :app:assembleDebug -PdevInstall --stacktrace --console=plain -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
 
       - name: Package and checksum
         id: pkg
