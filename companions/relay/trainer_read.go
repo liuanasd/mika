@@ -19,6 +19,25 @@ var trainerReadROM = []string{"OriginOS", "HyperOS", "ColorOS", "HarmonyOS", "On
 var trainerReadStatus = []string{stateVerified, stateFailed, stateCancelled, planV2Unknown, stateFalse, statePartial, stateScope}
 var trainerObstacles = []string{"none", "page_cycle", "no_change", "model", "blocked", "unresolved", "other"}
 
+// Optional, paired Unix seconds in UTC. Never reinterpret a malformed or
+// incomplete window as the historical, unbounded-in-time request.
+func trainerWindow(kind string, q url.Values) (from, to int64, valid bool) {
+	if !q.Has("from_ts") && !q.Has("to_ts") {
+		return 0, 0, true
+	}
+	if (kind != "trajectories" && kind != "metrics") || q.Get("status") == "pending_review" {
+		return 0, 0, false
+	}
+	parse := func(key string) (int64, bool) {
+		v := q.Get(key)
+		n, err := strconv.ParseInt(v, 10, 64)
+		return n, len(q[key]) == 1 && err == nil && n > 0 && strconv.FormatInt(n, 10) == v
+	}
+	from, okFrom := parse("from_ts")
+	to, okTo := parse("to_ts")
+	return from, to, okFrom && okTo && to > from && to-from <= 86400
+}
+
 func validTrainerRead(kind string, q url.Values) bool {
 	pending := kind == "metrics" && q.Get("status") == "pending_review"
 	for key, values := range q {
@@ -64,27 +83,13 @@ func validTrainerRead(kind string, q url.Values) bool {
 				return false
 			}
 		case "from_ts", "to_ts":
-			// v4.4 C10-1: incremental daily window query (trajectories only).
-			if kind != "trajectories" {
-				return false
-			}
-			n, e := strconv.ParseInt(v, 10, 64)
-			if e != nil || n <= 0 || strconv.FormatInt(n, 10) != v {
-				return false
-			}
+			// Validated as a pair below.
 		default:
 			return false
 		}
 	}
-	// v4.4 C10-1: reject inverted windows; never fall back to a full scan.
-	if fs, ts := q.Get("from_ts"), q.Get("to_ts"); fs != "" && ts != "" {
-		f, _ := strconv.ParseInt(fs, 10, 64)
-		t, _ := strconv.ParseInt(ts, 10, 64)
-		if f > t {
-			return false
-		}
-	}
-	return true
+	_, _, valid := trainerWindow(kind, q)
+	return valid
 }
 
 // classifyFailureCause is a deterministic failure attributor for daily learning.
@@ -113,21 +118,21 @@ type trainerAction struct {
 	To     string `json:"to,omitempty"`
 }
 type trainerTrajectory struct {
-	ID         string          `json:"trajectory_id"`
-	Package    string          `json:"package_ref"`
-	ROM        string          `json:"rom_family"`
-	API        int             `json:"android_api"`
-	AppVersion string          `json:"app_version"`
-	Status     string          `json:"status"`
-	Obstacle   string          `json:"obstacle_type"`
+	ID         string `json:"trajectory_id"`
+	Package    string `json:"package_ref"`
+	ROM        string `json:"rom_family"`
+	API        int    `json:"android_api"`
+	AppVersion string `json:"app_version"`
+	Status     string `json:"status"`
+	Obstacle   string `json:"obstacle_type"`
 	// v4.4 C10-1: deterministic cause for non-verified runs, attributed on read
 	// so daily learning can group failures without a second inference.
-	Cause      string          `json:"failure_cause,omitempty"`
-	Web        bool            `json:"web_search"`
-	Steered    bool            `json:"steered"`
-	Steps      int             `json:"steps"`
-	Archived   int             `json:"archived_steps"`
-	Actions    []trainerAction `json:"actions"`
+	Cause    string          `json:"failure_cause,omitempty"`
+	Web      bool            `json:"web_search"`
+	Steered  bool            `json:"steered"`
+	Steps    int             `json:"steps"`
+	Archived int             `json:"archived_steps"`
+	Actions  []trainerAction `json:"actions"`
 }
 
 func trainerObstacle(t *planV2Trace) string {
@@ -195,12 +200,29 @@ func (c *controlPlane) trainerProjection(s *trainerSample) trainerTrajectory {
 	return out
 }
 
+// Select only rowids for the requested terminal interval before LIMIT. The
+// extra row is the first unconsumed candidate, not part of this page. Using
+// this exact id set for the protected read avoids a second sparse time scan
+// and keeps the page and its continuation on the same SQLite snapshot.
+// ?1: exclusive cursor; ?2: inclusive from (0 = legacy); ?3: exclusive to;
+// ?4: maximum number of candidates that can reach the trace reader.
+const trainerPageSQL = `WITH candidates AS MATERIALIZED (
+ SELECT r.rowid AS seq FROM control_trainer_runs r
+ WHERE r.rowid < ?1 AND (?2 = 0 OR EXISTS (
+   SELECT 1 FROM control_tasks t
+   WHERE t.id = r.task_id AND t.tenant_id = r.tenant_id AND t.device_id = r.device_id
+    AND t.terminal_at >= ?2 AND t.terminal_at < ?3
+ ))
+ ORDER BY r.rowid DESC LIMIT (?4 + 1)
+)
+SELECT (SELECT json_group_array(seq) FROM (SELECT seq FROM candidates ORDER BY seq DESC LIMIT ?4)),
+ COALESCE((SELECT seq FROM candidates ORDER BY seq DESC LIMIT 1 OFFSET ?4), 0)`
+
 // A row in the historical index is NEVER sufficient. Recheck signed grant,
 // revocation, expiry, device, exact app signer/version and witness on every
-// export. The single trainer lane and this bounded candidate window keep both
-// sparse filters and long trajectories off the unbounded scan path.
+// export. Only the bounded page above can reach the trace and JSON filters.
 const trainerReadSQL = `WITH recent AS MATERIALIZED (
- SELECT rowid AS seq,* FROM control_trainer_runs WHERE rowid<? ORDER BY rowid DESC LIMIT ?
+ SELECT rowid AS seq,* FROM control_trainer_runs WHERE rowid IN (SELECT value FROM json_each(?))
 )
 SELECT r.seq,r.task_id,r.package_name,r.rom_family,r.android_api,r.app_version,r.kind,
  r.asset_id,r.version,r.hit,r.outcome,r.burst_executed,r.burst_broken,r.regression,
@@ -245,6 +267,10 @@ func (s *trainerSample) read(rows *sql.Rows) error {
 }
 func (c *controlPlane) trainerRead(ctx context.Context, kind string, q url.Values) (any, error) {
 	const scan = 64
+	from, to, ok := trainerWindow(kind, q)
+	if !ok {
+		return nil, errors.New("invalid trainer window")
+	}
 	cursor := int64(1<<63 - 1)
 	if q.Has("cursor") {
 		cursor, _ = strconv.ParseInt(q.Get("cursor"), 10, 64)
@@ -261,17 +287,12 @@ func (c *controlPlane) trainerRead(ctx context.Context, kind string, q url.Value
 	if kind == "metrics" && q.Get("status") == "pending_review" {
 		return trainerPending(ctx, tx, q.Get("kind"), cursor, limit)
 	}
-	var floor int64
-	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(seq),0) FROM
- (SELECT rowid seq FROM control_trainer_runs WHERE rowid<? ORDER BY rowid DESC LIMIT ?)`, cursor, scan+1).Scan(&floor); e != nil {
+	var page string
+	var firstUnconsumed int64
+	if e = tx.QueryRowContext(ctx, trainerPageSQL, cursor, from, to, scan).Scan(&page, &firstUnconsumed); e != nil {
 		return nil, e
 	}
-	var more bool
-	if e = tx.QueryRowContext(ctx, `SELECT count(*)>? FROM
- (SELECT rowid FROM control_trainer_runs WHERE rowid<? ORDER BY rowid DESC LIMIT ?)`, scan, cursor, scan+1).Scan(&more); e != nil {
-		return nil, e
-	}
-	rows, e := tx.QueryContext(ctx, trainerReadSQL, cursor, scan, kind == "metrics", kind == "metrics")
+	rows, e := tx.QueryContext(ctx, trainerReadSQL, page, kind == "metrics", kind == "metrics")
 	if e != nil {
 		return nil, e
 	}
@@ -281,8 +302,8 @@ func (c *controlPlane) trainerRead(ctx context.Context, kind string, q url.Value
 	groups := map[trainerKey]*trainerTotals{}
 	var keys []trainerKey
 	counts := map[string]int{}
-	if more {
-		output["next_cursor"] = strconv.FormatInt(floor+1, 10)
+	if firstUnconsumed > 0 {
+		output["next_cursor"] = strconv.FormatInt(firstUnconsumed+1, 10)
 	}
 	for rows.Next() {
 		var s trainerSample
