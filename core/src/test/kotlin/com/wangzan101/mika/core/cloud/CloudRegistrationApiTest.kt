@@ -7,6 +7,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -38,6 +40,7 @@ class CloudRegistrationApiTest {
         assertEquals(token to "dev_abc", binding)
         assertEquals(listOf("/api/v1/auth/challenge", "/api/v1/auth/register"), sent.map { it.url.encodedPath })
         for (request in sent) {
+            assertEquals("unit.invalid", request.url.host)
             assertNull(request.header("Authorization"))
             val buffer = Buffer()
             request.body!!.writeTo(buffer)
@@ -45,6 +48,69 @@ class CloudRegistrationApiTest {
             assertEquals(JsonPrimitive(fingerprint), fields["fingerprint"])
             assertEquals(JsonPrimitive(Base64.getEncoder().encodeToString(key)), fields["public_key"])
             if (request.url.encodedPath.endsWith("register")) assertEquals(JsonPrimitive(challenge), fields["challenge"])
+        }
+    }
+
+    @Test fun onlyEnrollmentGoesDirectAndOnlyCarriesPublicProof() = runTest {
+        val sent = mutableListOf<Request>()
+        var credentialReads = 0
+        val client = CloudApi(fingerprint, 89, { credentialReads++; "test-credential" },
+            http = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                sent.add(request)
+                val data = when (request.url.encodedPath) {
+                    "/api/v1/auth/challenge" -> """{"challenge":"$challenge"}"""
+                    "/api/v1/auth/register" -> """{"deviceToken":"$token","deviceId":"dev_abc"}"""
+                    "/api/v1/auth/device" -> """{"device_id":"dev_abc"}"""
+                    else -> """{"versionCode":89,"versionName":"dev","min_supported_versionCode":80,"release_notes":"","apk_download_url":"https://unit.invalid/a"}"""
+                }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200)
+                    .message("test").body(data.toResponseBody("application/json".toMediaType())).build()
+            }.build())
+        client.registerDevice(key, client.deviceChallenge(key), byteArrayOf(9))
+        assertEquals(0, credentialReads)
+        val direct = "https://mika-relay.tail049c43.ts.net/api/v1/auth"
+        assertEquals(listOf("$direct/challenge", "$direct/register"), sent.map { it.url.toString() })
+        for (request in sent) {
+            assertEquals("POST", request.method)
+            assertEquals(setOf("Accept", "X-Mika-Version-Code"), request.headers.names())
+            val bytes = Buffer()
+            request.body!!.writeTo(bytes)
+            val body = bytes.readUtf8()
+            assertFalse(body.contains("test-credential"))
+            val fields = CloudWorkflow.wire.parseToJsonElement(body) as JsonObject
+            val expected = if (request.url.encodedPath.endsWith("/challenge")) setOf("public_key", "fingerprint")
+                else setOf("public_key", "fingerprint", "challenge", "signature")
+            assertEquals(expected, fields.keys)
+        }
+        assertEquals("dev_abc", client.device().id)
+        assertEquals(89, client.latest().versionCode)
+        assertEquals("${CloudApi.DEFAULT_BASE}/api/v1/auth/device", sent[2].url.toString())
+        assertEquals("Bearer test-credential", sent[2].header("Authorization"))
+        assertEquals("${CloudApi.DEFAULT_BASE}/api/v1/app/latest", sent[3].url.toString())
+        assertNull(sent[3].header("Authorization"))
+    }
+
+    @Test fun enrollmentTransportDoesNotReplayProofOnRedirectOrHttpAuthDemand() = runTest {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", server.url("/unexpected")))
+            server.enqueue(MockResponse().setResponseCode(401).setHeader("WWW-Authenticate", "Basic realm=fixture"))
+            server.enqueue(MockResponse().setResponseCode(500))
+            val client = CloudApi(fingerprint, 89, { error("no bearer allowed") },
+                http = OkHttpClient.Builder().followRedirects(true).authenticator { _, response ->
+                    response.request.newBuilder().header("Authorization", "unexpected").build()
+                }.addInterceptor { chain ->
+                    // A local transport fixture exercises OkHttp's actual follow-up policy.
+                    val request = chain.request()
+                    chain.proceed(request.newBuilder().url(server.url(request.url.encodedPath)).build())
+                }.build())
+            for (status in listOf(307, 401)) {
+                val error = runCatching { client.registerDevice(key, nonce, byteArrayOf(9)) }.exceptionOrNull()
+                assertEquals(status, (error as CloudHttpError).status)
+            }
+            assertEquals(2, server.requestCount)
+            repeat(2) { assertNull(server.takeRequest().getHeader("Authorization")) }
         }
     }
 

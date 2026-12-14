@@ -196,6 +196,12 @@ class CloudApi private constructor(
                 }
             }.build()
         val decisionTransport = bounded(2_048L)
+        // Registration exchanges only install proof. Do not inherit origin cookies,
+        // HTTP authentication, or any redirect path to another origin.
+        val registrationTransport by lazy {
+            decisionTransport.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES)
+                .authenticator(okhttp3.Authenticator.NONE).build()
+        }
         val statusTransport = bounded(16_384L)
     }
 
@@ -642,7 +648,14 @@ class CloudApi private constructor(
                                  onProgress: ((PlanProgress) -> Unit)? = null,
                                  lockV1: Boolean = false): String? {
         requireCurrentSession()
-        val url = network.origin.newBuilder().addPathSegments("api/v1/$path")
+        // The existing :8091 proxy excludes these two POSTs. Only unauthenticated
+        // enrollment uses Relay's direct HTTPS route; injected origins stay local.
+        val registration = path == "auth/challenge" || path == "auth/register"
+        if (registration) require(!auth && payload != null && expectedDeviceToken == null && taskId == null)
+        val origin = if (registration && network.origin == DEFAULT_BASE.toHttpUrl()) {
+            REGISTRATION_ORIGIN
+        } else network.origin
+        val url = origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
         val request = Request.Builder().url(url.build())
             .header("Accept", "application/json").header("X-Mika-Version-Code", clientVersion.toString())
@@ -737,14 +750,16 @@ class CloudApi private constructor(
         val isStep = path == "agent/step"
         if (isStep) request.header("Connection", "close")
         val prepared = request.build()
+        if (registration) check(prepared.method == "POST" &&
+            prepared.headers.names() == setOf("Accept", "X-Mika-Version-Code"))
         // A request already handed to the OS cannot be recalled by these checks. Never consume a stale reply.
         requireCurrentSession()
         val transport = when {
             isStep && planV2 -> network.planTransport
             isStep -> network.stepTransport
             path == "tasks/status" -> network.statusTransport
-            knowledge || experiencePolicy || negotiate || path == "tasks/state" ||
-                path == "auth/challenge" || path == "auth/register" -> network.decisionTransport
+            registration -> network.registrationTransport
+            knowledge || experiencePolicy || negotiate || path == "tasks/state" -> network.decisionTransport
             else -> network.transport
         }
         if (stillQueued != null && (path != "tasks/dispatch" || !stillQueued()))
@@ -792,6 +807,7 @@ class CloudApi private constructor(
         fun validIntent(input: String): Boolean = input.isNotBlank() && input.codePointCount(0, input.length) <= MAX_INTENT &&
             !input.contains('\u0000')
         const val DEFAULT_BASE = "https://mika.152.32.201.122.sslip.io:8091"
+        private val REGISTRATION_ORIGIN = "https://mika-relay.tail049c43.ts.net".toHttpUrl()
         private val JSON = "application/json; charset=utf-8".toMediaType()
         private val SCREEN_QUESTION_FIELDS = setOf("screen_question", "frame_id", "app_package",
             "app_version", "controls", "perception_level", "image_base64")
