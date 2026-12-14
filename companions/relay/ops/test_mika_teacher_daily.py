@@ -2,6 +2,10 @@
 import datetime as dt
 import http.server
 import json
+import os
+import time
+from unittest.mock import patch
+import mika_teacher_review as review
 from pathlib import Path
 import subprocess
 import sys
@@ -31,6 +35,8 @@ class DailyWiringTest(unittest.TestCase):
         self.token.write_text(KEY + "\n")
         self.token.chmod(0o600)
         self.calls = []
+        self.review_key = "mkrv_" + "c" * 64
+        self.pending = []
         self.behavior = "eligible"
         self.active = 0
         self.maximum = 0
@@ -47,7 +53,8 @@ class DailyWiringTest(unittest.TestCase):
                 query = parse_qs(uri.query)
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
                 route = uri.path.split("/")[-1]
-                authorized = (self.headers.get("Authorization") == "Bearer " + KEY
+                key = test.review_key if route == "metrics" and "status" in query else KEY
+                authorized = (self.headers.get("Authorization") == "Bearer " + key
                               and self.headers.get("Host") == HOST
                               and uri.path == "/api/v1/trainer/" + route)
                 test.calls.append((self.command, route, query, body, authorized))
@@ -64,6 +71,7 @@ class DailyWiringTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
+        self.server_port = server.server_port
         self.config = dict(host=HOST, port=server.server_port, profiles=[PROFILE, PROFILE])
         self.save()
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
@@ -76,7 +84,12 @@ class DailyWiringTest(unittest.TestCase):
         self.path.chmod(0o640)
 
     def reply(self, route, query, body):
+        if route == "metrics" and "status" in query:
+            return 200, dict(pending_review=self.pending)
         if route in ("knowledge", "strategies"):
+            row = dict(body, kind=route, submitted_at=int(time.time()))
+            row["content_digest"] = review.content_digest(row)
+            self.pending.append(row)
             if self.behavior == "uncertain":
                 return 503, {}
             return 201, dict(asset_id=body["asset_id"], version=1, status="pending_review", duplicate=False)
@@ -98,12 +111,14 @@ class DailyWiringTest(unittest.TestCase):
             return 200, dict(echo, trajectories=[] if self.behavior == "empty" else rows)
         return 404, {}
 
-    def invoke(self, submit=False, expected=0):
+    def invoke(self, submit=False, expected=0, timer=False):
         args = [sys.executable, "-B", "-E", "-s", launcher.__file__,
                 "--profiles-file", str(self.path), "--submitter-token-file", str(self.token),
                 "--state-dir", str(self.state)]
         if submit:
             args.append("--submit")
+        if timer:
+            args.append("--require-timer")
         ret = subprocess.run(args, timeout=10, capture_output=True, text=True)
         self.assertEqual(ret.returncode, expected, ret.stderr)
         for token in (KEY, "org.example", "relay.invalid", "trajectory_id", "daily_", "backtrack"):
@@ -112,6 +127,52 @@ class DailyWiringTest(unittest.TestCase):
         self.assertNotIn("org.example", ret.stderr)
         self.assertTrue(all(c[4] for c in self.calls))
         return json.loads(ret.stdout) if expected == 0 else None
+
+    def test_timer_and_review_correlation(self):
+        # Simulated manager metadata and server, real isolated CLI processes;
+        # not a real service activation, device outcome or reviewed release.
+        invocation = "7" * 32
+        with patch.dict(os.environ, TRIGGER_UNIT="different.timer", INVOCATION_ID=invocation,
+                        TRIGGER_TIMER_REALTIME_USEC=str(int(time.time() * 1000000))):
+            self.invoke(submit=True, timer=True, expected=2)
+            self.assertFalse(self.calls or list(self.state.glob("*.claim")))
+            os.environ["TRIGGER_UNIT"] = "mika-teacher-daily.timer"
+            result = self.invoke(submit=True, timer=True)
+        self.assertEqual(len(result["pending_commitments"]), 2)
+        token = self.root / "review"
+        token.write_text(self.review_key)
+        token.chmod(0o600)
+
+        def verify(summary, ok=False, extra=()):
+            before = len(self.calls)
+            cmd = [sys.executable, "-B", "-E", "-s", review.__file__, "--host", HOST, "--port",
+                   str(self.server_port), "--reviewer-token-file", str(token), "--verify-daily",
+                   result["date"], invocation, *extra]
+            r = subprocess.run(cmd, input=json.dumps(summary), text=True, capture_output=True, timeout=10)
+            self.assertEqual(r.returncode, 0 if ok else 2, r.stderr)
+            self.assertTrue(all(c[4] and c[:2] == ("GET", "metrics") for c in self.calls[before:]))
+            for secret in (KEY, self.review_key, invocation, PROFILE["package_name"], "daily_", "content_digest"):
+                self.assertNotIn(secret, r.stdout + r.stderr)
+            if ok:
+                out = json.loads(r.stdout)
+                self.assertEqual(out["pending_matched"], 2)
+                self.assertFalse(out["scheduler_attested"] or out["approval_verified"])
+                self.assertTrue(out["read_only"])
+
+        verify(result, ok=True)
+        verify(result, extra=("--apply",))
+        verify(dict(result, dry_run=True))
+        verify(dict(result, invocation_sha256="f"*64))
+        verify(dict(result, pending_commitments=[result["pending_commitments"][0]]*2))
+        verify(dict(result, trigger_ts=1))
+        verify(dict(result, outcomes=dict(insufficient_evidence=2), pending_commitments=[]))
+        original = self.pending.pop()
+        verify(result)
+        self.pending.append(dict(original, content_digest="0"*64))
+        verify(result)
+        self.pending[-1] = dict(original, submitted_at=result["start_ts"] - 1)
+        self.pending[-1]["content_digest"] = review.content_digest(self.pending[-1])
+        verify(result)
 
     def test_default_yesterday_deduplicated_two_kinds_no_writes(self):
         def yesterday():

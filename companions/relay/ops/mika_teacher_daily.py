@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import datetime as dt
+import hashlib
 import http.client
 import json
 import os
@@ -94,10 +95,26 @@ def claim(directory, date):
     return path
 
 
+def timer_context(start):
+    # Reported activation metadata, NOT proof of systemd provenance. Verify
+    # against the independent system journal on the host before review.
+    invocation = os.environ.get("INVOCATION_ID", "")
+    trigger = os.environ.get("TRIGGER_TIMER_REALTIME_USEC", "")
+    if (os.environ.get("TRIGGER_UNIT") != "mika-teacher-daily.timer"
+            or not re.fullmatch(r"[0-9a-f]{32}", invocation) or int(invocation, 16) == 0
+            or not re.fullmatch(r"[1-9][0-9]{14,17}", trigger)
+            or not 0 <= start - int(trigger) // 1000000 <= 150):
+        raise ValueError("timer metadata unavailable")
+    return dict(invocation_sha256=hashlib.sha256(invocation.encode()).hexdigest(),
+                trigger_ts=int(trigger) // 1000000, start_ts=start, pending_commitments=[])
+
+
 def run(args):
+    start = int(time.time())
+    evidence = timer_context(start) if args.require_timer else {}
     host, port, profiles = read_profiles(args.profiles_file)
     key = load_key(checked(args.submitter_token_file), teacher.SUBMITTER)
-    yesterday = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date() - dt.timedelta(days=1)
+    yesterday = dt.datetime.fromtimestamp(start, ZoneInfo("Asia/Shanghai")).date() - dt.timedelta(days=1)
     date = yesterday.isoformat()
     window = teacher.day_window(date)
     receipt = claim(args.state_dir, date) if args.submit else None
@@ -116,7 +133,11 @@ def run(args):
                 or data.get("status") != "pending_review"):
             raise ValueError("not a single pending draft")
         wrote = True
-        return exchange(host, port, route, key, data=data)
+        reply = exchange(host, port, route, key, data=data)
+        if evidence and reply[0] == 201:
+            evidence["pending_commitments"].append(
+                teacher.private_commitment(date, evidence["invocation_sha256"], kind, data))
+        return reply
 
     for profile in profiles:
         for kind in KINDS:
@@ -126,6 +147,11 @@ def run(args):
     # No profile identifiers, tickets, hints, request bodies or credentials.
     summary = dict(date=date, **window, dry_run=not args.submit, profiles=len(profiles),
                    outcomes=outcomes, requests=MAX_REQUESTS - remaining, scan_complete=True)
+    if evidence:
+        evidence["finish_ts"] = int(time.time())
+        if not 0 <= evidence["finish_ts"] - start <= 150:
+            raise ValueError("clock or activation drift")
+        summary.update(evidence)
     if receipt is not None:
         fd = os.open(receipt, os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "a", encoding="ascii") as stream:
@@ -140,6 +166,8 @@ def main():
     cli.add_argument("--profiles-file", required=True)
     cli.add_argument("--submitter-token-file", required=True)
     cli.add_argument("--state-dir", help="private 0700 directory required for --submit")
+    cli.add_argument("--require-timer", action="store_true",
+                     help="require fresh manager timer metadata before any read, claim or submission")
     cli.add_argument("--submit", action="store_true", help="submit pending drafts, never approve")
     args = cli.parse_args()
     if args.submit and not args.state_dir:

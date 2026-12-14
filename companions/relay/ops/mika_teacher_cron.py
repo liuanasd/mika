@@ -80,6 +80,13 @@ def pages(request, route, filters):
     raise ValueError("incomplete scan")
 
 
+def private_commitment(date, invocation, kind, card):
+    # No identifiers, tokens or application metadata in the journal.
+    raw = json.dumps(["mika-private-daily-v1", date, invocation, kind, card],
+                     sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def proposal(profile, kind, obstacle):
     if kind == "knowledge":
         extra = dict(hint=HINTS[obstacle])
@@ -146,8 +153,8 @@ def daily(profile, request, submit=False, kind="knowledge", *, date=None):
         status, raw = request(kind, data=card)
         if status not in (200, 201):
             raise ValueError("review submission failed")
-        reply = json.loads(raw)
-        if reply["asset_id"] != card["asset_id"] or reply["version"] != card["version"]:
+        reply = json.loads(raw, object_pairs_hook=unique_fields)
+        if type(reply["version"]) is not int or reply["asset_id"] != card["asset_id"] or reply["version"] != card["version"]:
             raise ValueError("review response mismatch")
         if status == 201 and reply["status"] == "pending_review" and reply["duplicate"] is False:
             result["outcome"] = "pending_review"

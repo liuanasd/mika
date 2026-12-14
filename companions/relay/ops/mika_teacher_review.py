@@ -10,7 +10,7 @@ import sys
 import time
 from urllib.parse import urlencode
 
-from mika_teacher_cron import HINTS, PACKAGE, PAGE_LIMIT, ROMS, day_window, pages, proposal, unique_fields
+from mika_teacher_cron import HINTS, PACKAGE, PAGE_LIMIT, ROMS, day_window, pages, private_commitment, proposal, unique_fields
 from open_seed_importer import verify_approval_digest, evaluate_canary_health
 from trainer_probe import HOST, exchange, load_key
 
@@ -232,12 +232,70 @@ def canary_review_gate(candidate_sha256, approved_sha256, score, sample_count):
     return evaluate_canary_health(score, sample_count)
 
 
+def verify_daily(request, day, invocation, raw):
+    """Cross-check a producer summary against an isolated review credential.
+    The operator supplies the independently verified journal invocation.
+    This is read-only: a claim is never an approval or an online receipt.
+    """
+    if len(raw) > 4096 or not re.fullmatch(r"[0-9a-f]{32}", invocation) or int(invocation, 16) == 0:
+        raise ValueError("invalid activation evidence")
+    claim = json.loads(raw, object_pairs_hook=unique_fields)
+    run_id = hashlib.sha256(invocation.encode()).hexdigest()
+    window = day_window(day)
+    fields = {"date", "from_ts", "to_ts", "dry_run", "profiles", "outcomes", "requests",
+              "scan_complete", "invocation_sha256", "trigger_ts", "start_ts", "finish_ts",
+              "pending_commitments"}
+    if (not isinstance(claim, dict) or set(claim) != fields or claim["invocation_sha256"] != run_id
+            or claim["date"] != day or claim["dry_run"] is not False or claim["scan_complete"] is not True
+            or any(type(claim[k]) is not int for k in
+                   ("profiles", "requests", "from_ts", "to_ts", "start_ts", "finish_ts", "trigger_ts"))
+            or not 1 <= claim["profiles"] <= 8 or not 4 * claim["profiles"] <= claim["requests"] <= 256
+            or any(claim[k] != v for k, v in window.items())):
+        raise ValueError("unverified producer")
+    start, end, trigger = (claim[k] for k in ("start_ts", "finish_ts", "trigger_ts"))
+    if (not window["to_ts"] <= trigger <= start < window["to_ts"] + 86400
+            or not 0 <= end - start <= 150 or start - trigger > 150 or end > int(time.time())):
+        raise ValueError("activation outside the day")
+    counts, proofs = claim["outcomes"], claim["pending_commitments"]
+    if (not isinstance(counts, dict) or set(counts) - {"pending_review", "already_recorded", "insufficient_evidence"}
+            or any(type(n) is not int or n < 1 for n in counts.values())
+            or sum(counts.values()) != 2 * claim["profiles"] or not isinstance(proofs, list)
+            or not proofs or counts.get("pending_review") != len(proofs)
+            or any(not isinstance(v, str) or not TICKET.fullmatch(v) for v in proofs)
+            or len(set(proofs)) != len(proofs)
+            or claim["requests"] < 4 * claim["profiles"] + len(proofs) + counts.get("already_recorded", 0)):
+        raise ValueError("no independently matchable new candidates")
+    expected, matched = set(proofs), set()
+    deadline = time.monotonic() + 30
+
+    def read(route, *, query):
+        if route != "metrics" or time.monotonic() >= deadline:
+            raise ValueError("review timeout")
+        return request(route, query=query)
+
+    for _, row, obstacle in queue(read):
+        if "content_digest" not in row or not start <= row["submitted_at"] <= end:
+            continue
+        card = proposal({k: row[k] for k in PROFILE}, row["kind"], obstacle)
+        proof = private_commitment(day, run_id, row["kind"], card)
+        if proof in expected:
+            if proof in matched:
+                raise ValueError("duplicate queue row")
+            matched.add(proof)
+    if matched != expected:
+        raise ValueError("pending queue mismatch")
+    return dict(date=day, **window, pending_matched=len(matched), outcome="pending_queue_matched",
+                read_only=True, scheduler_attested=False, approval_verified=False)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--host", required=True)
     cli.add_argument("--port", type=int, default=18787)
     cli.add_argument("--reviewer-token-file", required=True)
     group = cli.add_mutually_exclusive_group()
+    group.add_argument("--verify-daily", nargs=2, metavar=("YYYY-MM-DD", "INVOCATION_ID"),
+                       help="correlate one timer summary from stdin to its new pending rows (read-only)")
     group.add_argument("--compare", nargs=2, metavar=("TICKET", "YYYY-MM-DD"),
                        help="compare a completed Shanghai day to its previous day (read-only)")
     group.add_argument("--approve", metavar="TICKET")
@@ -245,7 +303,7 @@ def main():
     group.add_argument("--decision-stdin", action="store_true", help="one independent reviewer JSON decision")
     cli.add_argument("--apply", action="store_true", help="commit one exact decision; otherwise preview")
     args = cli.parse_args()
-    if args.compare and args.apply:
+    if (args.compare or args.verify_daily) and args.apply:
         cli.error("comparison is read-only")
     if not HOST.fullmatch(args.host) or not 1 <= args.port <= 65535:
         cli.error("invalid relay")
@@ -254,7 +312,9 @@ def main():
     def request(route, **kwargs):
         return exchange(args.host, args.port, route, key, **kwargs)
 
-    if args.compare:
+    if args.verify_daily:
+        result = verify_daily(request, *args.verify_daily, sys.stdin.buffer.read(4097))
+    elif args.compare:
         result = compare(request, *args.compare)
     elif args.decision_stdin:
         result = decide(request, apply=args.apply, **parse_decision(sys.stdin.buffer.read(257)))
