@@ -62,7 +62,11 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 		}
 	}
 	if strings.HasPrefix(mode, "cap") {
-		f.exec("INSERT INTO control_trainer_strategy_limits VALUES('trial',2,?,1)", c.trainerScopeBinding(&tr, in.ROMFamily, in.AndroidAPI))
+		limit := 1
+		if mode == "cap_interruptions" {
+			limit = 6
+		}
+		f.exec("INSERT INTO control_trainer_strategy_limits VALUES('trial',2,?,?)", c.trainerScopeBinding(&tr, in.ROMFamily, in.AndroidAPI), limit)
 	}
 	run.Hint = c.trainerRecallWithin(ctx, &in, &run, 2*time.Second)
 	if run.Hint == "" || run.Trace.TrainerContext == nil {
@@ -142,6 +146,26 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 		}
 		in.Controls = []planV2Node{{Ref: "e1", Text: "Reader list", Role: "TextView", Resource: pkg + ":id/title", Clickable: true}}
 		receive("APPLIED", "")
+		if mode == "cap_interruptions" {
+			// A normal five-step navigation plus two legitimate, exogenous
+			// dismissals. The sixth step is an applied navigation, not a
+			// rejected, protected, unissued or failed action.
+			run.Offered = &in
+			for _, label := range []string{"Reader list", "Close announcement", "Dismiss invitation", "Details"} {
+				in.Controls[0].Text = label
+				if code := c.checkPlanV2Action(&in, &run, planV2Action{Type: "tap", Ref: "e1"}); code != "" {
+					t.Fatal("not a live clickable target", code)
+				}
+				issue("tap")
+				in.Burst.Page = digest(label)
+				receive("APPLIED", "")
+				if run.Trace.State != stateRunning {
+					t.Fatal("limit triggered early")
+				}
+			}
+			issue("back")
+			receive("APPLIED", "")
+		}
 		if strings.HasPrefix(mode, "cap") {
 			if run.Trace.TrainerLimitStop != "trial" || run.Trace.FailureCode != "STEP_LIMIT" {
 				t.Fatal("did not hit scoped cap")
@@ -161,15 +185,23 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 				if !c.liveBurst(ctx, tx, &run.Trace) {
 					t.Fatal("five eligible independent samples did not arm the real burst gate")
 				}
-				if mode == "burst_failure" {
+				if mode == "burst_failure" || mode == "burst_unissued" || mode == "burst_other_stop" {
 					// The device reports this exact navigation as ineffective.
 					// Running out of a durable session is not a terminal failure.
-					receive("NO_CHANGE", "NO_EFFECT")
+					reason := "NO_EFFECT"
+					if mode == "burst_unissued" {
+						reason = "NOT_ISSUED"
+					}
+					receive("NO_CHANGE", reason)
 					if run.Trace.State != stateRunning || !run.Trace.BurstBroken {
 						t.Fatal("ineffective burst must first return control to the planner")
 					}
 					issue("fail")
-					receive("FAILED", "NO_PATH")
+					reason = "NO_PATH"
+					if mode == "burst_other_stop" {
+						reason = "APP_UNAVAILABLE"
+					}
+					receive("FAILED", reason)
 					if !run.Trace.BurstBroken || run.Trace.State != stateFailed || run.Trace.FailureCode != "FAILED" {
 						t.Fatal("exact burst failure not recognized")
 					}
@@ -319,8 +351,8 @@ func TestC10VerifiedActionNotAdvicePresenceOrGatewayFailover(t *testing.T) {
 		})
 	}
 }
-func TestC10OnlyAttributableRegressionRollsBack(t *testing.T) {
-	for _, mode := range []string{"cap", "cap_edit"} {
+func TestC10BudgetExhaustionIsDiagnosticOnly(t *testing.T) {
+	for _, mode := range []string{"cap", "cap_edit", "cap_interruptions"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newLearningFixture(t)
 			f.card("navigation", "knowledge", "third_party", "OriginOS", 36, "123", 1, "canary")
@@ -328,19 +360,64 @@ func TestC10OnlyAttributableRegressionRollsBack(t *testing.T) {
 			f.card("trial", "strategies", "third_party", "OriginOS", 36, "123", 2, "canary")
 			tr := f.learningRun(1, mode)
 			f.replayLearning(tr)
+			if mode == "cap_interruptions" {
+				f.countLearning("control_plan_v2_ledger WHERE json_extract(receipt_json,'$.Result')='APPLIED'", 6)
+				f.countLearning("control_plan_v2_ledger WHERE json_extract(receipt_json,'$.ActionType')='tap'", 4)
+			}
+			f.countLearning("control_plan_v2 WHERE state='FAILED' AND json_extract(trace_json,'$.TrainerLimitStop')='trial'", 1)
+			f.countLearning("control_feedback WHERE error_code='STEP_LIMIT' AND worker_status='v2_recorded'", 1)
 			f.countLearning("control_trainer_assets WHERE version=1 AND confidence=60", 2)
-			if mode == "cap" {
-				f.checkLearningDay(learningDay, 0, 1, 0, 1)
-				f.countLearning("control_trainer_runs WHERE regression=1 AND asset_id='trial' AND version=2", 1)
+			f.countLearning("control_trainer_assets WHERE version=2 AND confidence=60 AND status='canary'", 1)
+			f.countLearning("control_trainer_events", 0)
+			f.countLearning("control_learning_jobs", 0)
+			f.countLearning("control_trainer_runs WHERE hit=1 OR regression=1", 0)
+		})
+	}
+}
+
+func TestC10OnlyAttributableRegressionRollsBack(t *testing.T) {
+	for _, mode := range []string{"burst_failure", "burst_unissued", "burst_other_stop"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newLearningFixture(t)
+			f.card("navigation", "knowledge", "third_party", "OriginOS", 36, "123", 1, "active")
+			f.card("co_selected", "strategies", "third_party", "OriginOS", 36, "123", 1, "canary")
+			mutate := func(kind, body string, want int) {
+				t.Helper()
+				if _, status := f.c.trainerMutation(context.Background(), kind, []byte(body)); status != want {
+					t.Fatal("fixture mutation", status)
+				}
+			}
+			// Publish a compatible successor, then take it through the
+			// normal two-receipt promotion and five independent live edges.
+			mutate("knowledge", `{"asset_id":"navigation","version":2,"package_name":"org.example.reader","rom_family":"OriginOS","android_api":36,"app_version":"123","scope":"third_party","intent":"search","hint":"row_title"}`, 201)
+			for n := 1; n <= 5; n++ {
+				f.learningRun(n, "verified")
+			}
+			f.countLearning("control_trainer_assets WHERE version=2 AND status='active' AND confidence=85", 1)
+			// Establish the allowed 60-point starting score *before* the
+			// failed trial through the bounded operator evaluation protocol.
+			for _, delta := range []int{-20, -5} {
+				mutate("evaluations", fmt.Sprintf(`{"asset_id":"navigation","version":2,"operation":"adjust","delta":%d}`, delta), 200)
+			}
+			f.countLearning("control_trainer_assets WHERE version=2 AND status='active' AND confidence=60", 1)
+			tr := f.learningRun(6, mode)
+			f.replayLearning(tr)
+			f.countLearning("control_feedback WHERE status='FAILED' AND worker_status='v2_recorded'", 1)
+			f.countLearning("control_trainer_assets WHERE version=1 AND confidence=60", 2)
+			if mode == "burst_failure" {
+				f.checkLearningDay(learningDay, 5, 1, 5, 1)
+				f.countLearning("control_trainer_runs WHERE regression=1 AND asset_id='navigation' AND version=2", 1)
 				f.countLearning("control_trainer_assets WHERE version=2 AND confidence=35 AND status='degraded'", 1)
-				f.countLearning("control_trainer_events WHERE operation='rollback'", 1)
-				fallback := f.learningRun(2, "selection")
-				if len(fallback.TrainerHits) != 2 || fallback.TrainerHits[1].Version != 1 || fallback.TrainerHits[1].Status != "active" {
-					t.Fatal("scoped fallback lost")
+				f.countLearning("control_trainer_events WHERE operation='rollback' AND asset_id='navigation' AND version=2", 1)
+				next := f.learningRun(7, "selection")
+				if len(next.TrainerHits) != 2 || next.TrainerHits[0].Version != 1 || next.TrainerHits[0].ID != "navigation" ||
+					next.TrainerHits[0].Status != "active" || next.TrainerHits[1].ID != "co_selected" {
+					t.Fatal("compatible fallback or unrelated strategy lost")
 				}
 			} else {
-				f.countLearning("control_trainer_assets WHERE version=2 AND confidence=60 AND status='canary'", 1)
-				f.countLearning("control_learning_jobs", 0)
+				f.checkLearningDay(learningDay, 5, 0, 5, 0)
+				f.countLearning("control_trainer_assets WHERE version=2 AND status='active' AND confidence=60", 1)
+				f.countLearning("control_trainer_events WHERE operation='rollback' OR operation='regression'", 0)
 				f.countLearning("control_trainer_runs WHERE regression=1", 0)
 			}
 		})

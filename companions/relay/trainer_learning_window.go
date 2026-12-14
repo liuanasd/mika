@@ -11,6 +11,12 @@ import (
 // revision may score an older proposal. Pre-checkpoint clients have no ledger:
 // their signed receipts remain observable but cannot establish an experiment.
 func trainerTerminalAt(ctx context.Context, tx *sql.Tx, t *planV2Trace, source string) int64 {
+	// External UI interruptions can consume even a correctly scoped limit.
+	// Keep the diagnostic trace, but don't label the cap as an asset hit,
+	// positive evidence or a regression for either selected kind.
+	if t.TrainerLimitStop != "" || t.FailureCode == "STEP_LIMIT" {
+		return 0
+	}
 	if source != "device_terminal_feedback" || !t.Durable || t.Revision != 1 || len(t.Steps) == 0 ||
 		t.State != stateVerified && t.State != stateFailed || t.Confirmed != (t.State == stateVerified) ||
 		t.AppPackage != t.EntryPackage || t.AppVersion != t.EntryVersion || t.SigningDigest != t.EntrySigningDigest ||
@@ -121,24 +127,21 @@ func trainerObserved(t *planV2Trace, h trainerHit) bool {
 // A generic STEP_LIMIT, failed verification, provider outage, user stop or
 // uncertain edit is not evidence against every co-selected card.
 func trainerRegression(t *planV2Trace, h trainerHit) bool {
-	if t.State != stateFailed || !t.TrainerContext.Advised || len(t.Steps) == 0 {
+	// A broken burst alone is not proof: withdrawal, a stale page or an
+	// early stop also break it. Require the same exact, issued navigation,
+	// an explicit device NO_EFFECT and the immediately related NO_PATH
+	// terminal. No interruption, quota, unissued action or later side effect
+	// may be converted into a penalty for this or a co-selected card.
+	if t.State != stateFailed || t.FailureCode != "FAILED" || t.TrainerLimitStop != "" ||
+		t.TrainerContext == nil || !t.TrainerContext.Advised || len(t.Steps) != 3 ||
+		h.Kind != "knowledge" || h.Status != "active" || !h.Burst || h.Streak < 5 ||
+		!t.BurstBroken || t.BurstExecuted || t.BurstAdmission != "receipt_not_eligible" {
 		return false
 	}
-	last := t.Steps[len(t.Steps)-1]
-	if t.TrainerLimitStop != "" {
-		return h.Kind == "strategies" && t.TrainerLimitStop == h.ID && t.FailureCode == "STEP_LIMIT" &&
-			h.MaxSteps > 0 && last.Number == h.MaxSteps && h.MaxSteps < t.stepLimit() && last.Result == "APPLIED" &&
-			(last.ActionType == "open_app" || last.ActionType == "scroll" || last.ActionType == "back")
-	}
-	// breakBurst also runs on withdrawal, stale pages and early termination.
-	// Only a device-reported no-effect of the issued exact navigation counts.
-	if h.Kind != "knowledge" || h.Status != "active" || !h.Burst || h.Streak < 5 || !t.BurstBroken || t.BurstExecuted ||
-		t.BurstAdmission != "receipt_not_eligible" || len(t.Steps) < 2 {
-		return false
-	}
-	edge := t.Steps[1]
-	return edge.Number == 2 && edge.AppPackage == h.Package && edge.ActionType == "tap" &&
-		edge.Result == "NO_CHANGE" && edge.ReasonSource == "device_reported" && edge.Reason == "NO_EFFECT"
+	launch, edge, stop := t.Steps[0], t.Steps[1], t.Steps[2]
+	return launch.ActionType == "open_app" && launch.Result == "APPLIED" &&
+		edge.ActionType == "tap" && edge.Result == "NO_CHANGE" && edge.ReasonSource == "device_reported" && edge.Reason == "NO_EFFECT" &&
+		stop.ActionType == "fail" && stop.Result == "FAILED" && stop.ReasonSource == "device_reported" && stop.Reason == "NO_PATH"
 }
 
 // Older databases may have counted a selected but unused hint. Before a

@@ -109,7 +109,7 @@ CREATE TABLE control_steps(task_id TEXT,step_id TEXT,PRIMARY KEY(task_id,step_id
 	}
 	// Even a *newer active* private version must not hide public v1 from
 	// other actors. Restore the original canary fixture before exercising
-	// the actual regression transition below.
+	// the actual capped terminal receipt below.
 	f.exec("UPDATE control_trainer_assets SET status='active' WHERE asset_id='qa_strategy' AND version=2")
 	for _, changed := range []string{"goal", "tenant", "device", "signer", "rom", "api"} {
 		d := run
@@ -164,8 +164,8 @@ CREATE TABLE control_steps(task_id TEXT,step_id TEXT,PRIMARY KEY(task_id,step_id
 	f.tx(func(tx *sql.Tx) {
 		var event, status string
 		var confidence int
-		if e := tx.QueryRow(`SELECT t.operation,a.status,a.confidence FROM control_trainer_events t JOIN control_trainer_assets a USING(asset_id,version) WHERE t.asset_id=? AND t.version=2 ORDER BY t.id DESC LIMIT 1`, a.ID).Scan(&event, &status, &confidence); e != nil || event != "rollback" || status != "degraded" || confidence != 35 {
-			t.Fatalf("rollback absent: %s %s %d %v", event, status, confidence, e)
+		if e := tx.QueryRow(`SELECT t.operation,a.status,a.confidence FROM control_trainer_events t JOIN control_trainer_assets a USING(asset_id,version) WHERE t.asset_id=? AND t.version=2 ORDER BY t.id DESC LIMIT 1`, a.ID).Scan(&event, &status, &confidence); e != nil || event != "publish" || status != "canary" || confidence != 60 {
+			t.Fatalf("a budget diagnostic incorrectly changed the trial: %s %s %d %v", event, status, confidence, e)
 		}
 		if e := tx.QueryRow(`SELECT confidence FROM control_trainer_assets WHERE asset_id='qa_knowledge'`).Scan(&confidence); e != nil || confidence != 60 {
 			t.Fatalf("co-selected knowledge paid strategy failure: %d %v", confidence, e)
@@ -179,5 +179,11 @@ CREATE TABLE control_steps(task_id TEXT,step_id TEXT,PRIMARY KEY(task_id,step_id
 	in.TaskID = next.Trace.TaskID
 	in.Step = 1
 	in.Receipt = nil
+	testRecall(&next, &in, 2, 1)
+	// The operator may still explicitly retire a diagnostic-only trial.
+	// This is distinct from automatic device-evidence rollback.
+	if _, status := f.c.trainerMutation(ctx, "evaluations", []byte(`{"asset_id":"qa_strategy","version":2,"operation":"stale"}`)); status != 200 {
+		t.Fatal("explicit retirement failed", status)
+	}
 	testRecall(&next, &in, 1, 0)
 }

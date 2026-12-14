@@ -155,7 +155,7 @@ type planV2Trace struct {
 	TrainerHits      []trainerHit        `json:",omitempty"`
 	TrainerContext   *trainerContext     `json:",omitempty"`
 	TrainerAdmission string              `json:",omitempty"` // closed technical reason; no prompt or UI values
-	TrainerLimitStop string              `json:",omitempty"` // sole strategy charged for a real scoped budget exhaustion
+	TrainerLimitStop string              `json:",omitempty"` // private diagnostic only: budget exhaustion is not an asset verdict
 	ExperienceV1     bool                `json:",omitempty"`
 	ExperienceOn     bool                `json:",omitempty"`
 	ExperienceEpoch  int64               `json:",omitempty"`
