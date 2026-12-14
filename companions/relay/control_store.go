@@ -196,6 +196,9 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err = migrateControlTasksDeviceCancel(ctx, db); err != nil {
 		return fail(err)
 	}
+	if err = repairLegacyTaskForeignKeys(ctx, db); err != nil {
+		return fail(err)
+	}
 	if err = ensureTenantSchema(ctx, db); err != nil {
 		return fail(err)
 	}
