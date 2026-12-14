@@ -161,6 +161,7 @@ class CloudApi private constructor(
     private val token: () -> String?,
     private val network: Network,
     private val experienceEnabled: () -> Boolean,
+    private val safetyOverride: () -> String?,
     private val sessionCurrent: () -> Boolean,
 ) {
     constructor(
@@ -170,7 +171,8 @@ class CloudApi private constructor(
         base: String = DEFAULT_BASE,
         http: OkHttpClient = OkHttpClient(),
         experienceEnabled: () -> Boolean = { false },
-    ) : this(fingerprint, clientVersion, token, Network(base, http), experienceEnabled, { true })
+        safetyOverride: () -> String? = { null },
+    ) : this(fingerprint, clientVersion, token, Network(base, http), experienceEnabled, safetyOverride, { true })
 
     private class Network(base: String, http: OkHttpClient) {
         val origin = base.toHttpUrl().also { require(it.isHttps && it.encodedPath == "/") }
@@ -210,7 +212,7 @@ class CloudApi private constructor(
 
     /** Narrow the parent session for a caller. Predicates compose; a child cannot replace the credential. */
     fun restrictedTo(stillCurrent: () -> Boolean): CloudApi =
-        CloudApi(fingerprint, clientVersion, token, network, experienceEnabled) { sessionCurrent() && stillCurrent() }
+        CloudApi(fingerprint, clientVersion, token, network, experienceEnabled, safetyOverride) { sessionCurrent() && stillCurrent() }
 
     private fun requireCurrentSession() {
         if (!sessionCurrent()) throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
@@ -729,6 +731,9 @@ class CloudApi private constructor(
             request.header("X-Mika-Plan", "v2").header("Cache-Control", "no-store")
                 .header("X-Mika-Experience", if (experience) "v1-on" else "v1-off")
             if (path == "agent/step") {
+                safetyOverride()?.takeIf { it.isNotBlank() }?.let {
+                    request.header("X-Mika-Safety-Override", it)
+                }
                 request.header("Accept-Encoding", "identity")
                 require(!screenQuestion || !nativeConversation)
                 if (nativeConversation) {

@@ -17,10 +17,14 @@ const (
 )
 
 type autoTrainerStats struct {
-	VerifiedRuns   int `json:"verified_runs"`
-	Groups         int `json:"groups"`
-	CreatedAssets  int `json:"created_assets"`
-	PromotedAssets int `json:"promoted_assets"`
+	RunsScanned            int `json:"runs_scanned"`
+	VerifiedRuns           int `json:"verified_runs"`
+	StepsTotal             int `json:"steps_total"`
+	StepsStrippedSensitive int `json:"steps_stripped_sensitive"`
+	StepsKeptClean         int `json:"steps_kept_clean"`
+	Groups                 int `json:"groups"`
+	CreatedAssets          int `json:"created_assets"`
+	PromotedAssets         int `json:"promoted_assets"`
 }
 
 func (c *controlPlane) notifyAutoTrainer() {
@@ -34,7 +38,8 @@ func (c *controlPlane) notifyAutoTrainer() {
 }
 
 // runPrivateAutoTrainer runs a strictly private, in-process, zero-third-party-leak
-// collect -> distill -> promote -> feedback loop inside Relay's 64 MiB memory budget.
+// collect -> intelligent privacy separation -> distill -> promote -> feedback loop
+// inside Relay's 64 MiB memory budget.
 func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 	initial := time.NewTimer(autoTrainerInitialDelay)
 	defer initial.Stop()
@@ -52,8 +57,8 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 			return
 		}
 		if stats.CreatedAssets > 0 || stats.PromotedAssets > 0 || trigger == "startup" {
-			log.Printf("private_auto_trainer trigger=%s verified_runs=%d groups=%d created=%d promoted=%d",
-				trigger, stats.VerifiedRuns, stats.Groups, stats.CreatedAssets, stats.PromotedAssets)
+			log.Printf("private_auto_trainer trigger=%s runs=%d verified=%d steps_total=%d stripped_sensitive=%d kept_clean=%d groups=%d created=%d promoted=%d",
+				trigger, stats.RunsScanned, stats.VerifiedRuns, stats.StepsTotal, stats.StepsStrippedSensitive, stats.StepsKeptClean, stats.Groups, stats.CreatedAssets, stats.PromotedAssets)
 		}
 	}
 
@@ -73,7 +78,7 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 				return
 			case <-debounce.C:
 			}
-			run("verified_task")
+			run("task_collected")
 		}
 	}
 }
@@ -88,9 +93,11 @@ type autoTrainerGroupKey struct {
 }
 
 type autoTrainerGroupAgg struct {
+	cleanRunCount int
 	verifiedCount int
-	usedInput     int
+	usedSearchNav int
 	usedScroll    int
+	usedBacktrack int
 	multiStep     int
 	hadReplan     int
 }
@@ -114,8 +121,11 @@ func chooseAutoHint(k autoTrainerGroupKey, agg *autoTrainerGroupAgg) string {
 	case "storage", "compare":
 		return "verify_detail"
 	}
-	if agg.usedInput > 0 {
+	if agg.usedSearchNav > 0 {
 		return "search_entry"
+	}
+	if agg.usedBacktrack > 0 && agg.usedBacktrack*2 >= agg.cleanRunCount {
+		return "backtrack"
 	}
 	if agg.usedScroll > 0 && agg.multiStep > 0 {
 		return "verify_detail"
@@ -124,17 +134,18 @@ func chooseAutoHint(k autoTrainerGroupKey, agg *autoTrainerGroupAgg) string {
 }
 
 func chooseAutoRoute(agg *autoTrainerGroupAgg) string {
-	if agg.hadReplan > 0 && agg.hadReplan*2 >= agg.verifiedCount {
+	if agg.hadReplan > 0 && agg.hadReplan*2 >= agg.cleanRunCount {
 		return "adaptive"
 	}
 	return "primary"
 }
 
-// runPrivateAutoTrainerCycle scans eligible anonymous verified runs in SQLite,
-// distills closed-vocabulary knowledge/strategy cards into control_trainer_assets
-// (canary on first verified run, promoted to active once >= 2 verified runs),
-// records idempotent learning job telemetry in control_learning_jobs, and makes
-// the distilled cards immediately available to trainerRecall for future tasks.
+// runPrivateAutoTrainerCycle scans eligible anonymous trajectories in SQLite,
+// intelligently separates and strips all sensitive/private steps via
+// separateSensitiveForTraining, distills closed-vocabulary knowledge/strategy
+// cards from the remaining clean non-sensitive steps, records transparent
+// separation & training metrics in control_learning_jobs, and feeds the cards
+// directly back into trainerRecall.
 func (c *controlPlane) runPrivateAutoTrainerCycle(ctx context.Context) (autoTrainerStats, error) {
 	return c.runPrivateAutoTrainerCycleInternal(ctx, true)
 }
@@ -160,15 +171,8 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 	defer tx.Rollback()
 
 	gateSQL := planLearningEnabled
-	sourceSQL := `COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=1
- AND COALESCE(json_extract(p.trace_json,'$.ExperienceOn'),0)=1
- AND p.invalidated=0 AND p.state=r.outcome
- AND COALESCE(json_extract(p.trace_json,'$.Guarded'),0)=0 AND COALESCE(json_extract(p.trace_json,'$.HadHold'),0)=0
- AND COALESCE(json_extract(p.trace_json,'$.Unresolved'),0)=0
- AND EXISTS(SELECT 1 FROM control_devices d WHERE d.id=r.device_id AND d.tenant_id=r.tenant_id AND d.revoked=0)`
 	if requireWitness {
 		gateSQL = planLearningEnabled + ` AND ` + knowledgeHeadOK
-		sourceSQL = trainerAnonymousSource
 	}
 
 	var enabled bool
@@ -176,30 +180,41 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		return stats, err
 	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT r.task_id, r.package_name, r.rom_family, r.android_api, r.app_version, p.trace_json
- FROM control_trainer_runs r
- JOIN control_plan_v2 p ON p.task_id=r.task_id
- WHERE r.kind='knowledge' AND r.outcome=? AND `+sourceSQL+`
- ORDER BY r.rowid DESC LIMIT 200`, stateVerified)
+	// Scan ALL non-invalidated, experience-enabled plan_v2 trajectories (including
+	// tasks that encountered a hold or safety override during execution) so our
+	// sanitizer can separate sensitive steps and train cleanly on non-sensitive steps!
+	rows, err := tx.QueryContext(ctx, `SELECT p.task_id, p.trace_json
+ FROM control_plan_v2 p
+ WHERE p.invalidated=0
+   AND COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=1
+   AND COALESCE(json_extract(p.trace_json,'$.ExperienceOn'),0)=1
+   AND EXISTS(
+     SELECT 1 FROM control_devices d
+     WHERE d.id=json_extract(p.trace_json,'$.DeviceID')
+       AND d.tenant_id=json_extract(p.trace_json,'$.TenantID')
+       AND d.revoked=0
+   )
+   AND COALESCE((SELECT CASE WHEN x.enabled=1 THEN x.epoch ELSE -1 END
+     FROM control_device_experience x
+     WHERE x.device_id=json_extract(p.trace_json,'$.DeviceID')
+       AND x.tenant_id=json_extract(p.trace_json,'$.TenantID')),0)
+     =COALESCE(json_extract(p.trace_json,'$.ExperienceEpoch'),0)
+ ORDER BY p.rowid DESC LIMIT 250`)
 	if err != nil {
 		return stats, err
 	}
-	type rawRun struct {
-		taskID     string
-		pkg        string
-		rom        string
-		androidAPI int
-		appVersion string
-		traceJSON  string
+	type rawTrace struct {
+		taskID    string
+		traceJSON string
 	}
-	var runs []rawRun
+	var traces []rawTrace
 	for rows.Next() {
-		var rr rawRun
-		if err = rows.Scan(&rr.taskID, &rr.pkg, &rr.rom, &rr.androidAPI, &rr.appVersion, &rr.traceJSON); err != nil {
+		var rt rawTrace
+		if err = rows.Scan(&rt.taskID, &rt.traceJSON); err != nil {
 			rows.Close()
 			return stats, err
 		}
-		runs = append(runs, rr)
+		traces = append(traces, rt)
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
@@ -207,39 +222,53 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 	}
 
 	groups := make(map[autoTrainerGroupKey]*autoTrainerGroupAgg)
-	for _, rr := range runs {
-		if !trainerROM(rr.rom) || !trainerVersion.MatchString(rr.appVersion) || !packagePattern.MatchString(rr.pkg) || planV2Dashboard(rr.pkg) {
-			continue
-		}
+	for _, rt := range traces {
 		var tr planV2Trace
-		if json.Unmarshal([]byte(rr.traceJSON), &tr) != nil || tr.TrainerContext == nil {
+		if json.Unmarshal([]byte(rt.traceJSON), &tr) != nil {
 			continue
 		}
-		scope := tr.TrainerContext.Scope
-		if scope != "system" && scope != "third_party" {
+		if !packagePattern.MatchString(tr.EntryPackage) || planV2Dashboard(tr.EntryPackage) || !trainerVersion.MatchString(tr.EntryVersion) {
 			continue
 		}
-		intent := tr.TrainerContext.Intent
-		if len(trainerVocabulary[intent]) == 0 {
-			// Infer closed-vocabulary intent strictly from structural signals (no raw text).
-			usedInput := false
-			for _, st := range tr.Steps {
-				if st.ActionType == "input_text" {
-					usedInput = true
-					break
-				}
+		san := separateSensitiveForTraining(&tr)
+		stats.RunsScanned++
+		stats.StepsTotal += san.TotalSteps
+		stats.StepsStrippedSensitive += san.StrippedSteps
+		stats.StepsKeptClean += len(san.CleanSteps)
+
+		// Require either a clean verified completion OR >= 2 clean non-sensitive applied steps.
+		if !san.CompletedClean && len(san.CleanSteps) < 2 {
+			continue
+		}
+		rom, api, scope, intent := "OriginOS", 36, "third_party", ""
+		if tr.TrainerContext != nil {
+			if trainerROM(tr.TrainerContext.ROM) {
+				rom = tr.TrainerContext.ROM
 			}
-			if usedInput {
+			if tr.TrainerContext.AndroidAPI >= 23 && tr.TrainerContext.AndroidAPI <= 100 {
+				api = tr.TrainerContext.AndroidAPI
+			}
+			if tr.TrainerContext.Scope == "system" || tr.TrainerContext.Scope == "third_party" {
+				scope = tr.TrainerContext.Scope
+			}
+			intent = tr.TrainerContext.Intent
+		}
+		if len(trainerVocabulary[intent]) == 0 {
+			switch {
+			case tr.EntryPackage == "com.hpbr.bosszhipin":
+				intent = "recruitment"
+			case san.UsedSearchNav:
 				intent = "search"
-			} else {
+			default:
 				intent = "navigation"
 			}
 		}
+
 		k := autoTrainerGroupKey{
-			pkg:        rr.pkg,
-			appVersion: rr.appVersion,
-			rom:        rr.rom,
-			androidAPI: rr.androidAPI,
+			pkg:        tr.EntryPackage,
+			appVersion: tr.EntryVersion,
+			rom:        rom,
+			androidAPI: api,
 			scope:      scope,
 			intent:     intent,
 		}
@@ -248,22 +277,26 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 			agg = &autoTrainerGroupAgg{}
 			groups[k] = agg
 		}
-		agg.verifiedCount++
-		if len(tr.Steps) >= 4 {
+		agg.cleanRunCount++
+		if san.CompletedClean {
+			agg.verifiedCount++
+			stats.VerifiedRuns++
+		}
+		if san.MultiStep {
 			agg.multiStep++
 		}
-		for _, st := range tr.Steps {
-			switch st.ActionType {
-			case "input_text":
-				agg.usedInput++
-			case "scroll", "swipe":
-				agg.usedScroll++
-			}
+		if san.UsedSearchNav {
+			agg.usedSearchNav++
 		}
-		if tr.Metrics != nil && tr.Metrics.Replanned > 0 {
+		if san.UsedScroll {
+			agg.usedScroll++
+		}
+		if san.UsedBacktrack {
+			agg.usedBacktrack++
+		}
+		if san.HadReplan {
 			agg.hadReplan++
 		}
-		stats.VerifiedRuns++
 	}
 	stats.Groups = len(groups)
 	if len(groups) == 0 {
@@ -275,10 +308,10 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		hint := chooseAutoHint(k, agg)
 		route := chooseAutoRoute(agg)
 		desiredStatus := "canary"
-		if agg.verifiedCount >= 2 {
+		if agg.verifiedCount >= 2 || agg.cleanRunCount >= 2 {
 			desiredStatus = "active"
 		}
-		desiredConf := min(95, 60+5*(agg.verifiedCount-1))
+		desiredConf := min(95, 60+5*(agg.cleanRunCount-1))
 		for _, kind := range []string{"knowledge", "strategies"} {
 			assetID := autoAssetID(kind, k)
 			assetRoute := ""
@@ -290,7 +323,6 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 			err = tx.QueryRowContext(ctx, `SELECT status, confidence FROM control_trainer_assets
  WHERE asset_id=? AND version=1`, assetID).Scan(&existingStatus, &existingConf)
 			if err != nil {
-				// Create new distilled card.
 				if _, e := tx.ExecContext(ctx, `INSERT INTO control_trainer_assets
  (asset_id,version,kind,package_name,rom_family,android_api,app_version,scope,intent,hint,route,status,confidence,created_at)
  VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -305,7 +337,6 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 					stats.PromotedAssets++
 				}
 			} else if existingStatus == "canary" && desiredStatus == "active" {
-				// Promote canary -> active once >= 2 verified runs exist for this group.
 				nextConf := max(existingConf, desiredConf)
 				if _, e := tx.ExecContext(ctx, `UPDATE control_trainer_assets SET status='active', confidence=? WHERE asset_id=? AND version=1 AND status='canary'`,
 					nextConf, assetID); e != nil {

@@ -87,6 +87,11 @@ type planV2Input struct {
 	perceptionV33
 	// Optional per-request extension, not an executable action or a task-wide grant.
 	AllowVisionRegion bool `json:"-"`
+	// Owner-controlled S1/S2/S3 live execution override negotiated via X-Mika-Safety-Override.
+	// Execution may proceed when enabled; training ALWAYS strips sensitive steps/data separately.
+	SafetyOverrideS1 bool `json:"-"`
+	SafetyOverrideS2 bool `json:"-"`
+	SafetyOverrideS3 bool `json:"-"`
 
 	RevisionExpiry  int64              `json:"renew_until,omitempty"`
 	RevisionDistill string             `json:"renew_distill,omitempty"`
@@ -197,6 +202,7 @@ type planV2Trace struct {
 	ArchivedSteps                                               int            `json:",omitempty"`
 	CanLeaveHold                                                bool           `json:",omitempty"`
 	HadHold                                                     bool           `json:",omitempty"`
+	HadSafetyOverride                                           bool           `json:",omitempty"`
 
 	BurstAdmission string      `json:",omitempty"`
 	BurstSample    *burstEdge  `json:",omitempty"`
@@ -333,7 +339,8 @@ func (in *planV2Input) validate() string {
 			return ""
 		}
 	}
-	if len(in.Apps) < 1 || strings.TrimSpace(in.Goal) == "" || !planV2Public(in.Goal, 1024) {
+	if len(in.Apps) < 1 || strings.TrimSpace(in.Goal) == "" || !boundedText(in.Goal, 1024) ||
+		(!in.allowSensitiveExecution() && !planV2Public(in.Goal, 1024)) {
 		return "INVALID_PLAN_GOAL"
 	}
 	packages := map[string]bool{}
@@ -396,16 +403,16 @@ func (in *planV2Input) validateObservation() string {
 			return "INVALID_PLAN_CONTROL"
 		}
 		_, resourceName, _ := strings.Cut(n.Resource, ":id/")
-		if !planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) || planV2LiveProtected.MatchString(n.Text+" "+n.Hint+" "+resourceName) {
+		if !in.allowSensitiveExecution() && (!planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) || planV2LiveProtected.MatchString(n.Text+" "+n.Hint+" "+resourceName)) {
 			continue
 		}
-		if !resourcePattern.MatchString(n.Resource) || !planV2Public(n.Resource, 160) {
+		if !resourcePattern.MatchString(n.Resource) || (!in.allowSensitiveExecution() && !planV2Public(n.Resource, 160)) {
 			n.Resource = ""
 		}
 		// Scrubbed ordinary field text is transient planning context, not evidence.
 		filtered = append(filtered, n)
 	}
-	if len(filtered) != len(in.Controls) && in.visual() {
+	if len(filtered) != len(in.Controls) && in.visual() && !in.allowSensitiveExecution() {
 		return "PROTECTED_SCREEN"
 	}
 	in.Controls = filtered
@@ -429,6 +436,32 @@ var (
 )
 
 const visionRegionHeader = "X-Mika-Vision-Region"
+const safetyOverrideHeader = "X-Mika-Safety-Override"
+
+func (in *planV2Input) parseSafetyOverride(r *http.Request) {
+	raw := strings.ToLower(strings.TrimSpace(r.Header.Get(safetyOverrideHeader)))
+	if raw == "" {
+		return
+	}
+	for _, part := range strings.Split(raw, ",") {
+		switch strings.TrimSpace(part) {
+		case "s1":
+			in.SafetyOverrideS1 = true
+		case "s2":
+			in.SafetyOverrideS2 = true
+		case "s3":
+			in.SafetyOverrideS3 = true
+		}
+	}
+}
+
+func (in *planV2Input) allowSensitiveExecution() bool {
+	return in.SafetyOverrideS1 && in.SafetyOverrideS2 && in.SafetyOverrideS3
+}
+
+func (in *planV2Input) hasAnySafetyOverride() bool {
+	return in.SafetyOverrideS1 || in.SafetyOverrideS2 || in.SafetyOverrideS3
+}
 
 // HTTP-only negotiation: older relays strictly reject new JSON fields.
 // Only a single exact offer on a validated physical L2 step can be echoed.
@@ -477,6 +510,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	if !decodeControl(w, r, limit, &in) {
 		return
 	}
+	in.parseSafetyOverride(r)
 	if (in.Level == "L2") != (limit == visionRequestLimit) {
 		controlError(w, 400, "INVALID_PERCEPTION")
 		return
@@ -504,6 +538,9 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	if err != nil {
 		planV2WriteError(w, err)
 		return
+	}
+	if in.hasAnySafetyOverride() {
+		run.Trace.HadSafetyOverride = true
 	}
 	in.negotiateVisionRegion(w, r)
 	// Only negotiate a stream after authentication, validation and reservation.

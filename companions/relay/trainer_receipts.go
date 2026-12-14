@@ -8,9 +8,16 @@ import (
 
 // Called after saving the authenticated terminal trace, within the same tx.
 // Optional telemetry failures must not turn a completed task into a retry.
+// Even when a task encountered a hold or safety override during live execution,
+// we still record eligible non-sensitive structural runs so the private sanitizer
+// can strip sensitive steps and train exclusively on the remaining clean steps.
 func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2Trace, source string) error {
-	if t.TrainerContext == nil || (!t.LearningAllowed && !t.ExperienceOn) || t.Guarded || t.HadHold || t.Unresolved != 0 || t.Revision < 1 ||
-		(t.State != stateVerified && t.State != stateFailed && t.State != stateCancelled) || !c.trainerConsent(ctx, tx, t, "distill") {
+	if t.TrainerContext == nil || (!t.LearningAllowed && !t.ExperienceOn) || t.Unresolved != 0 || t.Revision < 1 ||
+		(t.State != stateVerified && t.State != stateFailed && t.State != stateCancelled && t.State != stateHuman) || !c.trainerConsent(ctx, tx, t, "distill") {
+		return nil
+	}
+	sanitized := separateSensitiveForTraining(t)
+	if len(sanitized.CleanSteps) == 0 {
 		return nil
 	}
 	if t.State == stateVerified && (!t.Confirmed || source != "device_terminal_feedback" || len(t.Steps) == 0 ||
@@ -26,7 +33,7 @@ func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2T
 		}
 	}
 	_, e := tx.ExecContext(ctx, "RELEASE trainer_receipt")
-	if e == nil && t.State == stateVerified {
+	if e == nil && len(sanitized.CleanSteps) >= 2 {
 		c.notifyAutoTrainer()
 	}
 	return e

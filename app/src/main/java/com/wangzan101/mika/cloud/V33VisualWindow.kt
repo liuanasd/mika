@@ -29,6 +29,7 @@ import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.cap.phone.a11y.OverlayExclusion
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.VisualWindowEvents
+import com.wangzan101.mika.settings.SafetyPreferences
 
 /** Closed local codes. Never include names, packages, bounds, model data or exception text. */
 internal enum class CaptureDetail {
@@ -264,7 +265,7 @@ internal object V33VisualWindow {
         return LayerProof(other.id,target.layer,other.layer,Rect(bounds),decision,barBottom,shape.edge,role,candidate)
     }
 
-    private val unsafeSurface = Regex("""(?i)(?:chat_body|message_(?:preview|text|body)|conversation_body|sender_name|account_name|email_address|mail_body|private[_-]?key|auth[_-]?code|pay[_-]?code|contact_name|address_book)""")
+    private val unsafeSurface = Regex("""(?i)(?:private[_-]?key|auth[_-]?code|pay[_-]?code|password_input|otp_code|sms_code)""")
     private val privatePkg = Regex("""(?i)(?:^|[._])(?:mms|messaging|gmail|mail|email|contacts|dialer|bank\w*|wallet|alipay\w*|authenticator\w*|pay|crypto\w*|password\w*|keychain|credentials?)(?:$|[._])""")
     private val imageRole = Regex("""(?i)(?:ImageView|ImageButton|TextureView|SurfaceView|VideoView)$""")
     private val editableRole = Regex("""(?i)(?:EditText|TextInputEditText|AutoCompleteTextView)$""")
@@ -322,9 +323,11 @@ internal object V33VisualWindow {
             try {
                 val pkg=root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: uncertain(CaptureDetail.NO_OWNER)
                 if (root.windowId!=w.id || expected!=null && pkg!=expected) changed(CaptureDetail.OWNER_CHANGED)
-                if (pkg==app.packageName && !allowOwnForVoice || privatePkg.containsMatchIn(pkg) ||
+                val safetyPolicy = SafetyPreferences.current()
+                if (pkg==app.packageName && !allowOwnForVoice) refuse("STOP_PRIVATE_SURFACE")
+                if (!safetyPolicy.allowAllSensitive && (privatePkg.containsMatchIn(pkg) ||
                     PlanApplications.sensitivePackage(app,pkg) || app.phone.smsLogin.isPrivate(pkg) ||
-                    DevPrivacyFence.privateApp(pkg) || policy.denial(pkg)!=null) refuse("STOP_PRIVATE_SURFACE")
+                    DevPrivacyFence.privateApp(pkg) || policy.denial(pkg)!=null)) refuse("STOP_PRIVATE_SURFACE")
                 val pm=app.packageManager
                 val version=pm.getPackageInfo(pkg,0).longVersionCode
                 val screen=service.getSystemService(android.hardware.display.DisplayManager::class.java)
@@ -507,19 +510,25 @@ internal object V33VisualWindow {
                         InputType.TYPE_CLASS_NUMBER -> p==InputType.TYPE_NUMBER_VARIATION_PASSWORD
                         else -> false
                     }
-                    if(n.isPassword || fieldPassword || Build.VERSION.SDK_INT>=34 && n.isAccessibilityDataSensitive)
-                        refuse("PROTECTED_SCREEN")
-                    if(DevPrivacyFence.protectedNode(n) || PlanPrivacy.hiddenId(id) || unsafeSurface.containsMatchIn(id)) {
-                        // protectedNode (password / private app) is always hard; a resource-id-only hit
-                        // that is neither S1 nor S2 may be left with BACK.
-                        val soft = !DevPrivacyFence.protectedNode(n) && PlanPrivacy.surfaceClass(id) == "OTHER"
-                        refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
-                    }
+                    val safety = SafetyPreferences.current()
                     val labels=listOfNotNull(n.text,n.contentDescription,n.hintText,n.paneTitle)
-                    val privateLabels = labels.filter { V33VisualPolicy.privateText(it.toString().trim()) }
-                    if(privateLabels.isNotEmpty()) {
-                        val soft = privateLabels.all { PlanPrivacy.surfaceClass(it.toString().trim()) == "OTHER" }
-                        refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                    if (labels.any { AntiBanController.isRiskControlPrompt(it.toString().trim()) }) {
+                        refuse("STOP_PRIVATE_SURFACE")
+                    }
+                    if (!safety.allowAllSensitive) {
+                        if(!safety.allowS1 && (n.isPassword || fieldPassword || Build.VERSION.SDK_INT>=34 && n.isAccessibilityDataSensitive))
+                            refuse("PROTECTED_SCREEN")
+                        if(DevPrivacyFence.protectedNode(n) || PlanPrivacy.hiddenId(id) || (!safety.allowS1 && unsafeSurface.containsMatchIn(id))) {
+                            // protectedNode (password / private app) is always hard; a resource-id-only hit
+                            // that is neither S1 nor S2 may be left with BACK.
+                            val soft = !DevPrivacyFence.protectedNode(n) && PlanPrivacy.surfaceClass(id) == "OTHER"
+                            refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                        }
+                        val privateLabels = labels.filter { V33VisualPolicy.privateText(it.toString().trim()) }
+                        if(privateLabels.isNotEmpty()) {
+                            val soft = privateLabels.all { PlanPrivacy.surfaceClass(it.toString().trim()) == "OTHER" }
+                            refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                        }
                     }
                     if(labels.any { V33VisualPolicy.publicToken(it.toString().trim()) }) publicAnchor=true
                     val rect=Rect().also(n::getBoundsInScreen)

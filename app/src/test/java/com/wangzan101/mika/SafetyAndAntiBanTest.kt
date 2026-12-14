@@ -49,7 +49,10 @@ class SafetyAndAntiBanTest {
         assertFalse(DevPrivacyFence.isUnsafeInputText("123456", "请输入验证码"))
 
         SafetyPreferences.overrideForTest(SafetyPolicy(allowS1 = true, allowS2 = true, allowS3 = true))
+        assertEquals("s1,s2,s3", SafetyPreferences.current().overrideHeaderValue())
+        assertTrue(SafetyPreferences.current().allowAllSensitive)
         assertFalse(PlanPrivacy.protected("确认支付"))
+        assertTrue(PlanPrivacy.safeLabel("user@example.com 13800138000"))
         // Anti-bot / CAPTCHA risk control is ALWAYS detected and never bypassed:
         assertTrue(AntiBanController.isRiskControlPrompt("请拖动滑块完成拼图验证"))
         assertTrue(AntiBanController.isRiskControlPrompt("操作过于频繁，请稍后再试"))

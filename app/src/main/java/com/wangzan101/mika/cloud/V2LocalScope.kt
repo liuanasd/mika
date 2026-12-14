@@ -59,10 +59,11 @@ internal object PlanApplications {
 
     private fun eligible(app: MikaApp, pkg: String, label: String): Boolean {
         val policy = app.appAccess.current()
+        val allowAll = SafetyPreferences.current().allowAllSensitive
         return pkg.length in 3..128 && packagePattern.matches(pkg) && pkg != app.packageName &&
-            !pkg.startsWith("com.wangzan101.mika") && !excluded.containsMatchIn(pkg) &&
-            label.length in 1..96 && PlanPrivacy.safeLabel(label) && !PlanPrivacy.protected(label) &&
-            policy.denial(pkg) == null && policy.classifications[pkg]?.category != AppCategory.Finance
+            !pkg.startsWith("com.wangzan101.mika") && (allowAll || !excluded.containsMatchIn(pkg)) &&
+            label.length in 1..96 && (allowAll || (PlanPrivacy.safeLabel(label) && !PlanPrivacy.protected(label))) &&
+            (allowAll || (policy.denial(pkg) == null && policy.classifications[pkg]?.category != AppCategory.Finance))
     }
 
     /** Never choose based on a workflow, exact supported task, or a backend-provided app list. */
@@ -89,7 +90,8 @@ internal object PlanApplications {
     }
 
     fun sensitivePackage(app: MikaApp, pkg: String) =
-        excluded.containsMatchIn(pkg) || app.appAccess.current().classifications[pkg]?.category == AppCategory.Finance
+        !SafetyPreferences.current().allowAllSensitive &&
+            (excluded.containsMatchIn(pkg) || app.appAccess.current().classifications[pkg]?.category == AppCategory.Finance)
 
     /** A foreground handoff is evidence, not a new launch capability. Pin Android's identity
      * for this task. Package-name affinity and provider-proposed labels are not authority. */
@@ -204,9 +206,13 @@ internal object PlanPrivacy {
             else -> ""
         }
     }
-    fun safeLabel(text: String, limit: Int = 320): Boolean = text.codePointCount(0, text.length) <= limit && !secrets.containsMatchIn(text) &&
-        !secrets.containsMatchIn(Normalizer.normalize(text, Normalizer.Form.NFKC)) &&
-        SensitiveFilter.hitPortrait(text) == null && text.none { it.isISOControl() }
+    fun safeLabel(text: String, limit: Int = 320): Boolean {
+        if (text.codePointCount(0, text.length) > limit || text.any { it.isISOControl() }) return false
+        if (SafetyPreferences.current().allowAllSensitive) return true
+        return !secrets.containsMatchIn(text) &&
+            !secrets.containsMatchIn(Normalizer.normalize(text, Normalizer.Form.NFKC)) &&
+            SensitiveFilter.hitPortrait(text) == null
+    }
     fun validGoal(text: String) = CloudApi.validIntent(text) && safeLabel(text, CloudApi.MAX_INTENT) && !protected(text)
 
     fun prohibits(goal: String, target: String, recordOnly: Boolean = false): Boolean {
@@ -281,6 +287,12 @@ internal object PlanPrivacy {
         val target = labels.joinToString(" ") { PlanApplications.folded(it) }
         val history = recordSurface(item.text, item.role, item.resource)
         val danger = IrreversibleDetector.matchName(item.text)
+        if (policy.allowAllSensitive) {
+            return if (input != null) !item.search else
+                item.checked != null || commit.matches(PlanApplications.folded(item.text)) ||
+                    !history && (mutate.containsMatchIn(target) || outbound.containsMatchIn(target) ||
+                        destructive.containsMatchIn(target) || danger != null)
+        }
         if (!policy.allowS2 && (danger == IrrevAction.pay || danger == IrrevAction.order))
             throw PlanHalt("FINANCIAL_ACTION", "涉及财产操作，请亲自处理。")
         if (item.protectedParent || protected(target) || input != null && (!safeLabel(input, 160) || protected(input)))

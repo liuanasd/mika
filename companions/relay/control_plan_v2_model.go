@@ -598,7 +598,7 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 	switch a.Type {
 	case "open_app":
 		app, ok := run.Offered.app(a.Package)
-		if !ok || a.Package == in.Package || planV2Protected.MatchString(app.Label) {
+		if !ok || a.Package == in.Package || (!in.allowSensitiveExecution() && planV2Protected.MatchString(app.Label)) {
 			return "APP_PROPOSAL_OUT_OF_SCOPE"
 		}
 		return ""
@@ -619,7 +619,7 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 			return "UNKNOWN_TARGET_REF"
 		}
 	}
-	if planV2Protected.MatchString(n.Text + " " + n.Resource) {
+	if !in.allowSensitiveExecution() && planV2Protected.MatchString(n.Text+" "+n.Resource) {
 		return "PROTECTED_TARGET"
 	}
 	switch a.Type {
@@ -642,11 +642,13 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 			return "INVALID_SCROLL"
 		}
 	case "input_text":
-		if !n.Editable || !planV2Public(a.Text, 160) || strings.TrimSpace(a.Text) == "" || planV2Protected.MatchString(a.Text) {
+		if !n.Editable || strings.TrimSpace(a.Text) == "" || !boundedText(a.Text, 160) ||
+			(!in.allowSensitiveExecution() && (!planV2Public(a.Text, 160) || planV2Protected.MatchString(a.Text))) {
 			return "INVALID_FIELD_VALUE"
 		}
 	case "finish":
-		if !n.canProve() || !planV2Public(a.Text, 320) || strings.TrimSpace(a.Text) == "" || len(run.Trace.Steps) == 0 {
+		if !n.canProve() || strings.TrimSpace(a.Text) == "" || !boundedText(a.Text, 320) ||
+			(!in.allowSensitiveExecution() && !planV2Public(a.Text, 320)) || len(run.Trace.Steps) == 0 {
 			return "RESULT_REQUIRES_VISIBLE_PROOF"
 		}
 		proof := c.planV2Proof(in, n)

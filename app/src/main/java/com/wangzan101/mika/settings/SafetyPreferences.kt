@@ -18,13 +18,28 @@ data class SafetyPolicy(
     val allowS3: Boolean = false,
     val antiBanEnabled: Boolean = true,
 ) {
+    val allowAllSensitive: Boolean get() = allowS1 && allowS2 && allowS3
+
+    fun overrideHeaderValue(): String? {
+        val parts = buildList {
+            if (allowS1) add("s1")
+            if (allowS2) add("s2")
+            if (allowS3) add("s3")
+        }
+        return if (parts.isEmpty()) null else parts.joinToString(",")
+    }
+
     fun allowedSummary(): String {
         val enabled = buildList {
             if (allowS1) add("S1")
             if (allowS2) add("S2")
             if (allowS3) add("S3")
         }
-        return if (enabled.isEmpty()) "默认全部关闭（严格保护）" else "已由你允许：${enabled.joinToString(" / ")}"
+        return when {
+            enabled.isEmpty() -> "默认全部关闭（严格保护）"
+            allowAllSensitive -> "已全部允许（执行放行 · 训练自动脱敏）"
+            else -> "已由你允许：${enabled.joinToString(" / ")}"
+        }
     }
 }
 

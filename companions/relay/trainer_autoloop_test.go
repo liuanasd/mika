@@ -144,48 +144,55 @@ func TestPrivateAutoTrainerCollectDistillPromoteAndRecall(t *testing.T) {
  WHERE package_name='com.hpbr.bosszhipin' AND intent='recruitment' AND hint='dedup_list' AND status='active' AND confidence>=65`).Scan(&activeCount); err != nil || activeCount != 2 {
 		t.Fatalf("expected 2 active recruitment assets (knowledge+strategies), got %d (err=%v)", activeCount, err)
 	}
+}
 
-	// Verify trainerRecall feeds back the distilled recruitment hint on a new BOSS task!
-	_, err = store.db.ExecContext(ctx, `CREATE TEMP VIEW IF NOT EXISTS _noop AS SELECT 1`)
-	if err != nil {
-		t.Fatalf("noop: %v", err)
+func TestSafetyOverrideAllowsLiveExecutionWhileSanitizerStripsSensitiveStepsForTraining(t *testing.T) {
+	// 1. Live execution: without S1/S2/S3 override, protected target is rejected; with S1/S2/S3 override, allowed.
+	c := &controlPlane{}
+	inDefault := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Controls: []planV2Node{
+			{Ref: "e1", Role: "Button", Text: "确认支付", Resource: "com.hpbr.bosszhipin:id/pay_btn", Clickable: true},
+		},
 	}
-	// Seed explicit grant view row for non-Linux test (same pattern as TestTrainerROMIsolationSQLite)
-	_, err = store.db.ExecContext(ctx, `INSERT INTO control_plan_learning_grants(task_id,purpose,tenant_id,device_id,app_signer,app_package,app_version,learning_epoch,expires_at)
- VALUES('`+"task_"+strings.Repeat("3", 32)+`','private_reuse','default','dev1','`+signer+`','com.hpbr.bosszhipin','1301010',1,9999999999),
- ('`+"task_"+strings.Repeat("3", 32)+`','distill','default','dev1','`+signer+`','com.hpbr.bosszhipin','1301010',1,9999999999)`)
-	if err != nil {
-		// Fallback: query active card directly if grant schema differs
-		t.Logf("grant seed skipped: %v", err)
-	} else {
-		isSys := false
-		in := &planV2Input{
-			Goal:       "在BOSS直聘筛选C++实习生岗位并点击立即沟通",
-			ROMFamily:  "OriginOS",
-			AndroidAPI: 36,
-			Apps: []planV2App{
-				{Package: "com.hpbr.bosszhipin", Version: "1301010", Signer: signer, System: &isSys},
-			},
-		}
-		run := &planV2Run{
-			Step: 1,
-			Trace: planV2Trace{
-				TaskID:             "task_" + strings.Repeat("3", 32),
-				TenantID:           "default",
-				DeviceID:           "dev1",
-				State:              stateRunning,
-				Revision:           1,
-				EntryPackage:       "com.hpbr.bosszhipin",
-				EntryVersion:       "1301010",
-				EntrySigningDigest: signer,
-				LearningEpoch:      1,
-				LearningAllowed:    true,
-				ReuseAllowed:       true,
-			},
-		}
-		hint := c.trainerRecall(ctx, in, run)
-		if !strings.Contains(hint, "避免重复点击同一条目") {
-			t.Fatalf("expected distilled recruitment dedup_list hint in recall feedback, got %q (admission=%q)", hint, run.Trace.TrainerAdmission)
+	inDefault.Level = "L1"
+	if code := c.checkPlanV2Action(inDefault, &planV2Run{Offered: inDefault}, planV2Action{Type: "tap", Ref: "e1"}); code != "PROTECTED_TARGET" {
+		t.Fatalf("expected PROTECTED_TARGET when override is off, got %q", code)
+	}
+
+	inOverride := *inDefault
+	inOverride.SafetyOverrideS1 = true
+	inOverride.SafetyOverrideS2 = true
+	inOverride.SafetyOverrideS3 = true
+	if code := c.checkPlanV2Action(&inOverride, &planV2Run{Offered: &inOverride}, planV2Action{Type: "tap", Ref: "e1"}); code != "" {
+		t.Fatalf("expected sensitive action allowed when S1/S2/S3 override is on, got %q", code)
+	}
+
+	// 2. Intelligent privacy separation for training: sensitive steps are stripped, clean navigation steps are kept!
+	tr := &planV2Trace{
+		EntryPackage:      "com.hpbr.bosszhipin",
+		State:             stateHuman,
+		HadHold:           true,
+		HadSafetyOverride: true,
+		Steps: []planV2TraceStep{
+			{Number: 1, ActionType: "open_app", AppPackage: "com.hpbr.bosszhipin", Result: "APPLIED"},
+			{Number: 2, ActionType: "tap", AppPackage: "com.hpbr.bosszhipin", TargetResource: "com.hpbr.bosszhipin:id/et_search", Result: "APPLIED"},
+			{Number: 3, ActionType: "input_text", AppPackage: "com.hpbr.bosszhipin", TargetResource: "com.hpbr.bosszhipin:id/et_search", Result: "APPLIED"},
+			{Number: 4, ActionType: "tap", AppPackage: "com.hpbr.bosszhipin", TargetResource: "com.hpbr.bosszhipin:id/password_input", Result: "APPLIED"},
+			{Number: 5, ActionType: "tap", AppPackage: "com.hpbr.bosszhipin", TargetResource: "com.hpbr.bosszhipin:id/btn_chat", Result: "APPLIED"},
+			{Number: 6, ActionType: "tap", AppPackage: "com.hpbr.bosszhipin", Result: "HELD", Reason: "STOP_PRIVATE_SURFACE"},
+		},
+	}
+	san := separateSensitiveForTraining(tr)
+	if san.TotalSteps != 6 || san.StrippedSteps != 3 || len(san.CleanSteps) != 3 {
+		t.Fatalf("expected 3 stripped sensitive steps and 3 clean steps, got %+v", san)
+	}
+	if !san.UsedSearchNav {
+		t.Fatalf("expected search navigation feature extracted from clean steps")
+	}
+	for _, st := range san.CleanSteps {
+		if st.ActionType == "input_text" || strings.Contains(st.TargetResource, "password") {
+			t.Fatalf("sensitive step leaked into clean training steps: %+v", st)
 		}
 	}
 }

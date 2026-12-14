@@ -531,8 +531,9 @@ internal class V2PlanScreen(
                 val s = value.toString()
                 digest.update((s.length.toString() + ":" + s).toByteArray())
             }
-            val blocked = sensitive || !PlanPrivacy.safeLabel(combined.trim(), 960) ||
-                noBody.containsMatchIn(resource.substringAfterLast('/'))
+            val blocked = !SafetyPreferences.current().allowAllSensitive &&
+                (sensitive || !PlanPrivacy.safeLabel(combined.trim(), 960) ||
+                    noBody.containsMatchIn(resource.substringAfterLast('/')))
             if (!blocked && !loadingIndicator && !n.isClickable && n.isVisibleToUser &&
                 (className == "ProgressBar" || V36Loading.isProgress(name))) loadingIndicator = true
             row.directlyBlocked = blocked
@@ -1355,7 +1356,7 @@ internal class V2PlanScreen(
                 planRequire(live.taps.containsKey(dispatchRef), "NO_ACTION_SUPPORT", "当前控件不能点击。")
             if (action != null) {
                 planRequire(node != null && node.windowId == frame.window && node.isVisibleToUser && node.isEnabled &&
-                    !node.isPassword && node.packageName?.toString() == frame.pkg &&
+                    (SafetyPreferences.current().allowS1 || !node.isPassword) && node.packageName?.toString() == frame.pkg &&
                     (input != null && node.isEditable || node.actionList.any { it.id == action }), "NO_ACTION_SUPPORT", "当前控件不支持需要的操作。")
             }
             currentCoroutineContext().ensureActive()

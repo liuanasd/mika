@@ -181,7 +181,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private fun cloudApi(fingerprint: String, token: () -> String? = { null }) =
         CloudApi(fingerprint, BuildConfig.VERSION_CODE, token,
             http = V33DevPerception.withImageOutageProbe(app, NetProxy.shared.client()),
-            experienceEnabled = { experienceSetting.value?.active == true })
+            experienceEnabled = { experienceSetting.value?.active == true },
+            safetyOverride = { com.wangzan101.mika.settings.SafetyPreferences.current().overrideHeaderValue() })
 
     // Public OTA remains reachable even when AndroidKeyStore is unavailable.
     private val publicApi by lazy { cloudApi("") }
