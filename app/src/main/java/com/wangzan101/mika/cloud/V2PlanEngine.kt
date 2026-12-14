@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cloud
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.accessibilityservice.AccessibilityService
 import android.os.SystemClock
 import android.util.Log
@@ -87,8 +88,8 @@ internal fun planState(response: JsonObject, taskId: String, step: Int? = null):
 
 /** A pending mutation is attached to the exact effect, never to the whole device. Previously
  * issued commands are never replayed. Legacy device-wide rows are inert; these keys are disjoint. */
-internal class PlanJournal(app: MikaApp) {
-    private val prefs = app.getSharedPreferences("mika-plan-journal-v2", Context.MODE_PRIVATE)
+internal class PlanJournal(private val prefs: SharedPreferences) {
+    constructor(app: Context) : this(app.getSharedPreferences("mika-plan-journal-v2", Context.MODE_PRIVATE))
     private fun prefix(scope: String) = "effect:${planHash(scope.toByteArray())}:"
 
     @Synchronized fun unresolved(scope: String, task: String) =

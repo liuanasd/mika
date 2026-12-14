@@ -90,8 +90,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     var revision by remember { mutableIntStateOf(0) }
     var notice by remember(consentScope) { mutableStateOf<String?>(null) }
     var unlocking by remember { mutableStateOf(false) }
-    // The wish blocked by a residual lock; retried once the user force-ends it.
-    var retryWish by remember(consentScope) { mutableStateOf<String?>(null) }
     val task by app.taskState.state.collectAsState()
     val busy by app.taskState.busy.collectAsState()
     val accessible by ScreenAccessibility.instance.collectAsState()
@@ -246,10 +244,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     else app.cloud.submitIntent(sent, dashboardEntry = true)
                 if (result == null) {
                     if (again == null && draft.trim() == sent) app.cloud.inputCoordinator.clearDraft()
-                    retryWish = null
                     notice = if (devicePlanner) null else "云端已受理。执行进度与最终结果见任务回执。"
                 } else {
-                    if (result == "DEVICE_BUSY") retryWish = sent
                     notice = cloudError(result)
                 }
             } finally { pending = false }
@@ -561,11 +557,11 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 }
             }
             // DEVICE_BUSY conflict: the cloud names a residual lock for this device while nothing
-            // runs here. One explicit tap ends it and retries the blocked wish; no auto-cancel.
+            // runs here. Cancellation releases the lock, not a grant to submit another task.
             state.residualTask?.takeIf { !planBusy && !busy }?.let { residual ->
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("云端仍有一个本设备的残留任务（${userStatus(residual.status)}），会拒绝新任务。",
+                    Text("本机有云端残留任务（${userStatus(residual.status)}）。操作结果待核实，结束任务不会自动重试。",
                         color = Ink, fontSize = 13.sp)
                     Text("任务 ID：${residual.taskId}", color = Muted, fontSize = 11.sp)
                     TextButton(onClick = {
@@ -573,22 +569,14 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                             unlocking = true; notice = null
                             scope.launch {
                                 try {
-                                    val err = app.cloud.forceEndResidualTask(residual.taskId, device)
-                                    if (err == null) {
-                                        notice = "残留任务已结束，可以重新提交。"
-                                        val wish = retryWish
-                                        retryWish = null
-                                        if (wish != null) start(wish)
-                                    } else {
-                                        // A newly displayed holder must never inherit this retry.
-                                        retryWish = null
-                                        notice = cloudError(err)
-                                    }
+                                    notice = stopResidualFromDashboard(
+                                        residual, device, app.cloud::forceEndResidualTask, ::cloudError,
+                                    )
                                 } finally { unlocking = false }
                             }
                         }
                     }, enabled = !unlocking && !pending) {
-                        Text(if (unlocking) "正在结束残留任务…" else "强制结束残留任务并重试")
+                        Text(if (unlocking) "正在结束残留任务…" else "结束云端残留任务")
                     }
                 }
             }

@@ -19,7 +19,11 @@ import java.io.IOException
  * never replay an HTTP POST carrying a stale frame or consume preflight twice.
  * A checkpoint is NOT a reusable grant after the local device lease is lost.
  */
-internal class V2PlanRecovery(private val task: String, startedAt: Long) {
+internal class V2PlanRecovery(
+    private val task: String,
+    startedAt: Long,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+) {
     companion object {
         // Controller and Relay independently cap the entire transcript at 3072 code points.
         const val MAX_REVISIONS = 3072
@@ -98,7 +102,7 @@ internal class V2PlanRecovery(private val task: String, startedAt: Long) {
 
     suspend fun status(api: CloudApi, expires: Long, current: () -> Boolean, update: () -> Unit): Status {
         var poll = 0
-        while (current() && SystemClock.elapsedRealtime() < expires) {
+        while (current() && elapsedRealtime() < expires) {
             currentCoroutineContext().ensureActive()
             val value = try {
                 api.planStatusV2(task)
