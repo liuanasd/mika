@@ -59,6 +59,11 @@ func (f cancelWireFixture) post(path, protocol string, lock bool, body any, want
 
 func (f cancelWireFixture) start(protocol, tag string) string {
 	f.t.Helper()
+	return f.startAt(protocol, tag, 1)
+}
+
+func (f cancelWireFixture) startAt(protocol, tag string, epoch int64) string {
+	f.t.Helper()
 	task := "task_" + strings.Repeat(tag, 32)
 	if protocol == "v1" {
 		seedRunningTask(f.t, f.g.control.store, task, f.device)
@@ -73,7 +78,7 @@ func (f cancelWireFixture) start(protocol, tag string) string {
 			f.t.Fatal("missing V2 observation")
 		}
 	}
-	f.check(task, stateRunning, 1, 0)
+	f.check(task, stateRunning, epoch, 0)
 	return task
 }
 
@@ -133,33 +138,33 @@ func TestCancelKeyCannotReplayAcrossTasksHTTP(t *testing.T) {
 		for _, second := range []string{"v1", "v2"} {
 			t.Run(first+"-then-"+second, func(t *testing.T) {
 				f := newCancelWireFixture(t)
-				cancel := func(task, protocol, key string, want int) string {
+				cancel := func(task, protocol, key string, epoch int64, want int) string {
 					t.Helper()
 					body := cancelWireBody(task, protocol)
-					body["expected_lock_epoch"] = 1
+					body["expected_lock_epoch"] = epoch
 					body["cancel_idempotency_key"] = key
 					return f.post("tasks/state", protocol, true, body, want)
 				}
 				const key = "8e91f094-e0a9-4fb2-aec0-a2fd94ebca21"
 				a := f.start(first, "a")
-				original := cancel(a, first, key, 200)
+				original := cancel(a, first, key, 1, 200)
 				if !strings.Contains(original, a) || !strings.Contains(original, stateCancelled) {
 					t.Fatalf("wrong cancellation receipt: %s", original)
 				}
 				f.check(a, stateCancelled, 2, 1)
-				b := f.start(second, "b")
-				conflict := cancel(b, second, key, 409)
+				b := f.startAt(second, "b", 3)
+				conflict := cancel(b, second, key, 3, 409)
 				if !strings.Contains(conflict, `"code":"CANCEL_IDEMPOTENCY_CONFLICT"`) || strings.Contains(conflict, a) {
 					t.Fatalf("wrong conflict receipt: %s", conflict)
 				}
-				f.check(b, stateRunning, 1, 0)
-				if replay := cancel(a, first, key, 200); replay != original {
+				f.check(b, stateRunning, 3, 0)
+				if replay := cancel(a, first, key, 1, 200); replay != original {
 					t.Fatal("conflicting request overwrote original receipt")
 				}
 				f.check(a, stateCancelled, 2, 1)
-				f.check(b, stateRunning, 1, 0)
-				cancel(b, second, strings.Repeat("b", 80), 200)
-				f.check(b, stateCancelled, 2, 1)
+				f.check(b, stateRunning, 3, 0)
+				cancel(b, second, strings.Repeat("b", 80), 3, 200)
+				f.check(b, stateCancelled, 4, 1)
 			})
 		}
 	}

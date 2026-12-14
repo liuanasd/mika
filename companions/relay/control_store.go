@@ -87,6 +87,30 @@ INSERT INTO control_settings(key,value) SELECT 'dispatch_paused','0'
 CREATE TABLE IF NOT EXISTS control_dispatch_gate_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
 `
 
+// M01: install only after both tenant_id and lock_epoch exist. All three
+// producers (V1, parent dispatch and V2) insert one holder in a write
+// transaction. The existing partial unique index admits only one winner.
+// A covering index finds the previous high water mark, skipping at most
+// the new row. Failed transactions, retries and same-task session rollovers
+// never consume a generation. Existing rows are not renumbered.
+const deviceLockEpochSchema = `
+CREATE INDEX IF NOT EXISTS idx_control_tasks_device_epoch
+ ON control_tasks(device_id,tenant_id,lock_epoch);
+CREATE TRIGGER IF NOT EXISTS control_device_lock_epoch_v1
+ AFTER INSERT ON control_tasks
+ WHEN NEW.status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')
+ BEGIN
+  UPDATE control_tasks SET lock_epoch=MAX(NEW.lock_epoch,COALESCE((
+   SELECT t.lock_epoch+1 FROM control_tasks t
+   WHERE t.device_id=NEW.device_id AND t.tenant_id=NEW.tenant_id AND t.rowid<>NEW.rowid
+   ORDER BY t.lock_epoch DESC LIMIT 1
+  ),1)) WHERE rowid=NEW.rowid;
+  -- Leave one exact signed integer for the guarded cancellation update.
+  SELECT RAISE(ABORT,'LOCK_EPOCH_EXHAUSTED') FROM control_tasks
+   WHERE rowid=NEW.rowid AND (typeof(lock_epoch)<>'integer' OR lock_epoch>=9223372036854775807);
+ END;
+`
+
 //go:embed flywheel_schema.sql
 var flywheelSchema string
 
@@ -266,7 +290,7 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err != nil {
 		return fail(err)
 	}
-	if _, err = tx.ExecContext(ctx, generalGuardAuditSchema+scopedGeneralSchema+claimReceiptSchema+pauseReceiptSchema+observedIssueSchema+planV2Schema); err != nil {
+	if _, err = tx.ExecContext(ctx, deviceLockEpochSchema+generalGuardAuditSchema+scopedGeneralSchema+claimReceiptSchema+pauseReceiptSchema+observedIssueSchema+planV2Schema); err != nil {
 		_ = tx.Rollback()
 		return fail(err)
 	}
@@ -416,6 +440,7 @@ func migrateControlTasksDeviceCancel(ctx context.Context, db *sql.DB) error {
 	request_hash TEXT NOT NULL, workflow_id TEXT NOT NULL, workflow_version INTEGER NOT NULL,
 	input TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, claimed_at INTEGER, claim_id TEXT,
 	quota_day TEXT NOT NULL, step_count INTEGER NOT NULL DEFAULT 0,
+	tenant_id TEXT NOT NULL DEFAULT 'default',
 	terminal_source TEXT CHECK(terminal_source IN ('authenticated_device_state','device_terminal_feedback','relay_queue_expiry','relay_claim_expiry','relay_hold_timeout','device_cancel')),
 	terminal_at INTEGER CHECK(terminal_at > 0),
 	lock_epoch INTEGER NOT NULL DEFAULT 1,
