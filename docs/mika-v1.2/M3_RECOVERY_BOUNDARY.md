@@ -16,7 +16,7 @@
 
 ## 查询已发起的父任务，不是再次发起
 
-在既有所有者入口 `POST /api/v1/admin/parents` 使用 `operation=inspect_checkpoint`，另带原 `tenant_id`、`device_id`、`workflow_id`、`request_id`。创建响应丢失时可不传 `parent_id`，有该值则必须吻合。不要带 `input` 或 `slots`。不增加公网路由、设备权限或客户端工作流界面。
+在既有所有者入口 `POST /api/v1/admin/parents` 使用 `operation=inspect_checkpoint`，另带创建时的 JSON 字段 `"tenant_id"`、`"device_id"`、`"workflow_id"` 和 `"request_id"`（映射见 `companions/relay/orchestration_http.go` 的 `parentCommand.RequestID`）。创建响应丢失时可不传 `parent_id`，有该值则必须吻合。不要带 `input` 或 `slots`。不增加公网路由、设备权限或客户端工作流界面。
 
 - 在单一只读查询快照中验证当前设备与用户租户归属、首槽唯一绑定、后续槽仍待授权、原目标与完整计划摘要。缺项、串租户、撤销设备或绑定不一致，不返回原任务载荷，也不创建新任务。丢失响应时可重做同一只读查询，不得换请求 ID 重发业务。
 - 分开返回历史父/槽状态、子任务状态、终态来源、登记步数和收到模型响应的轮数。后者不是原生执行次数。`RELAY_CANCEL_ONLY` / `RELAY_EXPIRY_ONLY` 只说明云端处置；`HOLD_REVIEW_REQUIRED`、`UNRESOLVED_MODEL_TURN`、`RECONCILE_REQUIRED` 均须人工核对，不可解锁。缺失守卫计数是 `NOT_REPORTED`，不是零。

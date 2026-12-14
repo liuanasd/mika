@@ -11,7 +11,7 @@
 | 问这一屏 | 分别用整屏与小框，验证只使用实际区域内的安全信息、只回答不发动作；撤销、换窗、受保护、画面过期不发送。 |
 | 灵动岛 | 真机目视并操作：本地语音波形、取消/松开发送、追加与排队分开、仅任务/一直显示、全屏隐藏。暂停、拒绝、停止后不得偷偷执行遗留动作。 |
 | 首页纯对话 | 只问答和许可范围内的联网直答可收到 COMPLETED 与 final_message，不签发动作或设备回执。连续追问使用限长对话；明确操作请求回到正常设备验真。 |
-| Phase 4 连发 | 旧提交没有的诊断不能补造。重新执行同目标，取手机第 2 步的闭码、Relay `BurstAdmission`、5 个完全同等样本、真实 `bursts` 与 `burst_breaks`。同目标比较 3 指标。 |
+| Phase 4 连发 | 旧提交没有的诊断不能补造。重新执行同目标，取手机第 2 步的闭码、Relay 轨迹字段 `planV2Trace.BurstAdmission`（定义见 `companions/relay/control_plan_v2.go`）、5 个完全同等样本、真实 `bursts` 与 `burst_breaks`。同目标比较 3 指标。 |
 | Trainer 回退 | 独占测试包与版本；真实稳定 v1，真实劣化 v2，通过获准的故障类型自动产生降权及 `rollback`，下一真实执行重新命中 v1。普通 FAILED、手工 stale/adjust、运维二进制恢复不算。清理临时包与试验卡。 |
 | 发布 | 部署前 SQLite `quick_check=ok` 与备份摘要，线上峰值 <64 MiB 且无 OOM/panic/locked。所有门禁通过才推目标分支；三方签收前不打正式 Release。 |
 

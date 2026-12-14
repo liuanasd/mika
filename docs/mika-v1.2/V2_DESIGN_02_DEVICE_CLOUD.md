@@ -276,7 +276,7 @@
 | 字段 | 用途 |
 |---|---|
 | `task_id` | 当前任务 |
-| `task_revision` | 用户目标版本 |
+| `scope.task_revision` | 控制协议中的用户目标版本（见 [WIRE](CONTROL_WIRE_V2.md)）；当前规划请求传输字段为 `goal_revision_id`，见 `V2PlanEngine.kt` |
 | `lease_epoch` | 当前设备执行租约 |
 | `stop_epoch` | 停止代次 |
 | `action_id` | 动作唯一标识 |
@@ -351,7 +351,7 @@ RESULT_UNKNOWN      结果暂时无法确认
 
 ### 6.3 动态修改任务
 
-用户修改目标时，立即增加 `task_revision`。
+用户修改目标时，按控制协议推进 `scope.task_revision`，旧修订下的动作不得直接沿用。
 
 用户停止任务时，本地先增加 `stop_epoch`，使未执行的旧指令立即失效，再同步云端。
 

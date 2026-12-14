@@ -8,10 +8,12 @@
 
 参考过 fork（yangzhanyu1994/Mika）的四分之一圆弧菜单：方向对，但那边出过按钮重叠、崩溃后回滚，而且每个按钮一个浮层窗口，在无障碍浮层上风险大。我们只借「扇形」这个形状，入口和实现自己定。
 
-## 现在的样子（读代码确认过）
+## 2026-11-29 的实现快照（历史背景）
+
+本节记录设计当时的行为。当前版本改用顶部灵动岛，手势见 `app/capsule/IslandGestures.kt`，浮层切换见 `app/capsule/CapsuleController.kt`。
 
 - 胶囊和卡片都是经无障碍服务加的浮层窗口（`cap/phone/a11y/OverlayHost`），不需要「显示在其他应用上层」权限；`CapsuleController` 管两块窗口：胶囊本身、`panelWindow`（卡片）。
-- 手势（`CapsuleGestures.kt`、DoubleTap.kt，后者已随本设计删掉）：
+- 旧版手势（当时由 CapsuleGestures.kt 和 DoubleTap.kt 处理，现已移除）：
   - 单击：等双击时限过去才算单击，然后 `expand()` 展开卡片。空闲时是空闲卡片，有提醒角标时先把提醒写进今天的提醒对话再展开。
   - 双击：`previewScreen()` 截当前屏放进卡片预览，问这一屏。
   - 长按：按住说话（`CapsuleTalkOps.beginTalk`），松手发出。

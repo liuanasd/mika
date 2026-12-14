@@ -12,11 +12,11 @@
 | 需求/出处 | 数据与调用边界 | 实际检查与剩余条件 | 后续证据 |
 |---|---|---|---|
 | MIKA-SEC-001 / J.1 / AUD-04 | 永久拒绝、不可经普通审批或提示词解除 | 已纠正旧 `SystemPrompt.lockedCoreProtocol()` 冲突 wording，仍需检查全部旧提示词、所有实际端口及原生硬闸。文案不是权限。 | QA-G01/G02/G09/G10；最终集中跑新增 `SystemPromptTest`，真实按钮/旁路手动隔离 |
-| CL-R01/R09、F-R02 / AUD-02 | `ActionProposal`、即将执行时的设备可信事实、单一仲裁器和 STOP fence | `ClosedExecutionGate` 只返回拒绝；dispatcher 外有前置启动、回放、感知和远程端口。不得以候选匹配作为许可或加新版失败转旧版。 | QA-B01/B03/B07/D01–04，经原生派发前后的同一动作时序 |
+| CL-R01/R09、F-R02 / AUD-02 | 设计中的动作提议（ActionProposal）、即将执行时的设备可信事实、单一仲裁器和 STOP fence | `ClosedExecutionGate` 只返回拒绝；dispatcher 外有前置启动、回放、感知和远程端口。不得以候选匹配作为许可或加新版失败转旧版。 | QA-B01/B03/B07/D01–04，经原生派发前后的同一动作时序 |
 | MIKA-CLOUD-006/G05 / AUD-03 | Page/记忆/工具输出是数据；来源由可信宿主证明 | B03.3b 编译器骨架尚未证明宿主来源，旧提示路径仍需迁移。 | QA-G03/E07/E08/H10；实际序列化隔离与拒绝 |
 | MIKA-DATA-001/G10 / AUD-05 | `SECRET_PRESENT`、`consent_rev`、当前窗口代数 | 打开 App、等待、读屏等也要覆盖前置副作用；隐私必须在采集前执行。 | QA-G07/G10/K10，真机脱敏计数与零多余采集 |
-| MIKA-CTRL-001 / AUD-07/08 | `task_rev`、`lease_epoch`、`stop_epoch`、取消来源 | B05 的最小本地 STOP/接管/修订先于 B16；B16 前凭据全禁用或已证隔离，不因 UI 排期延期保护。 | QA-B02–B10/D08/D10 |
-| 知识复用 / AUD-11 | `KnowledgeRef`、用途、租户、撤销水位、页面兼容性 | 首次复用必须与运行时校验、失效和撤销一起交付；不能由经验启用权限。 | QA-H07/H08/H09/I09/I10 |
+| MIKA-CTRL-001 / AUD-07/08 | 任务修订号（原稿简写 task_rev，控制协议见 `scope.task_revision`）、`lease_epoch`、`stop_epoch`、取消来源 | B05 的最小本地 STOP/接管/修订先于 B16；B16 前凭据全禁用或已证隔离，不因 UI 排期延期保护。 | QA-B02–B10/D08/D10 |
+| 知识复用 / AUD-11 | 设计中的知识引用（KnowledgeRef）、用途、租户、撤销水位、页面兼容性 | 首次复用必须与运行时校验、失效和撤销一起交付；不能由经验启用权限。 | QA-H07/H08/H09/I09/I10 |
  
 ### 真实宿主追踪（同一固定快照）
 - `TaskRunCloud.prepare`（约 91–94 行）在最终 dispatcher 前已可打开应用、等待、读页面；`AgentLoop`（约 741–846 行）存在另外的首步回放与直接启动。

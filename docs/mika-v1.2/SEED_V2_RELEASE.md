@@ -111,7 +111,7 @@ PIN=5b61ddea8d0ec9aa7e1b41a38e0ff45d7ef478a5e520d7c3fb539a0418c2d074
 
 | 核心外置范围 | 正式前提与分母 | 本轮执行 |
 |---|---|---|
-| [AndroidWorld](https://github.com/google-research/android_world/tree/55ddaf5edc6f6c25673aed343907d5b9dca66f84) | Pixel 6 / Android 13 API 33 官方 AVD，`AndroidWorldAvd` + gRPC 8554。91 + 25 = 116 种模板；不同参数 3 轮，共 348 个计划位置 | NOT_RUN |
+| [AndroidWorld](https://github.com/google-research/android_world/tree/55ddaf5edc6f6c25673aed343907d5b9dca66f84) | 外部评测环境：Pixel 6 / Android 13 API 33；AVD 实例名为 AndroidWorldAvd，gRPC 端口为 8554。91 + 25 = 116 种模板；不同参数 3 轮，共 348 个计划位置 | NOT_RUN |
 | [AndroidLab](https://github.com/THUDM/Android-Lab/tree/4bfe108cf3883b710e8e5c6fba288161c830e504) | 9 份配置、138 项固定任务；3 轮独立重置共 414 个位置，不能说 414 道新题。优先 [Linux x86_64 + KVM + Docker](https://github.com/THUDM/Android-Lab/blob/4bfe108cf3883b710e8e5c6fba288161c830e504/docs/prepare_for_linux.md)；[Mac arm64 AVD](https://github.com/THUDM/Android-Lab/blob/4bfe108cf3883b710e8e5c6fba288161c830e504/docs/prepare_for_mac.md) 有官方兼容警告 | NOT_RUN |
 | Mika 自建 | [原 120 项](QA_EXECUTION_REGISTER.tsv)、[E-v2 25 项](APPENDIX_E_V2_QA.md)、[V2 31 项](V2_REAL_DEVICE.tsv) 及本批增量各自保留编号、重叠映射和分母 | 本批 NOT_RUN |
 | UIAutomator + ADB | 真实 iQOO 11S、Mika 自身执行、现有 VPS 与真实云模型；仅获准安装、状态观测、监控及受控故障，不代点、代填、代结单 | 本批 NOT_RUN |

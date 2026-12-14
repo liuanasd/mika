@@ -441,9 +441,9 @@
 | DEV+HANDOFF | `docs/install-with-agent.md` | `8d2c188d34dbfb2ea34cc3315e9cc0dbb7b8a45c` | INVENTORY_ONLY |
 | DEV+HANDOFF | `docs/mcp.en.md` | `5e91e973a38ef1601ba1a7f9da7f4d8d7366c901` | INVENTORY_ONLY |
 | DEV+HANDOFF | `docs/mcp.md` | `02bbf741753d20908d54ba4d3e62556f7cf97d53` | INVENTORY_ONLY |
-| HANDOFF | `docs/mika-v1.2-handoff/architecture-v1.2.md` | `cf193fad1c6a7457bc26587f764bf3c799490dc8` | SELECTED_SECTIONS_AND_ID_SCAN |
-| HANDOFF | `docs/mika-v1.2-handoff/engineering-v1.2.md` | `861bd50bf2ae0760381871bd58e6c2d84115710a` | SELECTED_SECTIONS_AND_QA_SCAN |
-| HANDOFF | `docs/mika-v1.2-handoff/HANDOFF.md` | `ae1805c62120dbbb0c5fb10c1f9eb9cae0a56c0b` | BODY_REVIEWED |
+| HANDOFF | [历史快照：docs/mika-v1.2-handoff/architecture-v1.2.md](https://github.com/liuanasd/mika/blob/baba9ed82703808f276588b6d99214494ceabb24/docs/mika-v1.2-handoff/architecture-v1.2.md) | `cf193fad1c6a7457bc26587f764bf3c799490dc8` | SELECTED_SECTIONS_AND_ID_SCAN |
+| HANDOFF | [历史快照：docs/mika-v1.2-handoff/engineering-v1.2.md](https://github.com/liuanasd/mika/blob/baba9ed82703808f276588b6d99214494ceabb24/docs/mika-v1.2-handoff/engineering-v1.2.md) | `861bd50bf2ae0760381871bd58e6c2d84115710a` | SELECTED_SECTIONS_AND_QA_SCAN |
+| HANDOFF | [历史快照：docs/mika-v1.2-handoff/HANDOFF.md](https://github.com/liuanasd/mika/blob/baba9ed82703808f276588b6d99214494ceabb24/docs/mika-v1.2-handoff/HANDOFF.md) | `ae1805c62120dbbb0c5fb10c1f9eb9cae0a56c0b` | BODY_REVIEWED |
 | DEV | `docs/mika-v1.2/BASELINE_AUDIT.md` | `ffae1aa70dabd297c750aaa8831367a77c93b9b9` | INVENTORY_ONLY |
 | DEV | `docs/mika-v1.2/CONTROL_ICD_V2.md` | `382bd4a97d198a1b6487edf4409af9b3bc1d86e0` | SELECTED_SECTIONS |
 | DEV | `docs/mika-v1.2/CONTROL_REFS_V2.md` | `2839aa1255608e5dba0d6e4176fd1d0f99a05e8d` | INVENTORY_ONLY |
