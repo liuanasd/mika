@@ -54,9 +54,11 @@ type trainerContext struct {
 	AndroidAPI int
 }
 type trainerHit struct {
-	RoutedAction                              string `json:",omitempty"` // server-only action ID, not the model or payload
-	MaxSteps                                  int    `json:",omitempty"` // immutable actor-scoped strategy only
-	capBinding                                string // rederived from live trace, never persisted/wired
+	Trial                                     *strategyTrial `json:",omitempty"`
+	trialReference                            string         // transient private identifier, never persisted
+	RoutedAction                              string         `json:",omitempty"` // server-only action ID, not the model or payload
+	MaxSteps                                  int            `json:",omitempty"` // immutable actor-scoped strategy only
+	capBinding                                string         // rederived from live trace, never persisted/wired
 	ID                                        string
 	Version                                   int
 	Kind, Intent, Hint, Route, Status         string
@@ -248,6 +250,7 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 			return ""
 		}
 		if s := c.trainerLiveHint(ctx, tx, t); s != "" {
+			c.trialReference(ctx, tx, run)
 			return s
 		}
 		t.TrainerHits = nil
@@ -300,6 +303,7 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 		t.TrainerHits = nil
 	} else {
 		record("hit")
+		c.trialReference(ctx, tx, run)
 	}
 	return s
 }

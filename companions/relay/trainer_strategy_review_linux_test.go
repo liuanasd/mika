@@ -18,6 +18,7 @@ import (
 // real preflights and terminal receipts. Only UI observations/model replies
 // are synthetic. No seeded assets, hits, score rows or production credentials.
 type strategyPairFixture struct {
+	pins *planV2Gateway
 	cancelWireFixture
 	master, draft, review string
 	now                   time.Time
@@ -119,22 +120,48 @@ func (f *strategyPairFixture) task(n int, mode string) string {
 	sys := false
 	const pkg = "org.example.reader"
 	in := planV2Input{TaskID: fmt.Sprintf("task_%032x", n), Step: 1, GoalRevision: 1, Goal: "search", ROMFamily: "OriginOS", AndroidAPI: 36, Package: "com.wangzan101.mika.dev", Version: "89", Capabilities: []string{"open_app", "observe", "back", "finish", "fail"}, Apps: []planV2App{{Package: pkg, Label: "Reader", Version: "123", Signer: digest("fixture-app"), System: &sys}}}
-	if mode == "goal" {
+	if mode == "goal" || mode == "adverse_goal" {
 		in.Goal = "search another"
 	}
-	if mode == "signer" {
+	if mode == "signer" || mode == "adverse_signer" {
 		in.Apps[0].Signer = digest("different-app")
 	}
-	frame := func() string { return fmt.Sprintf("%032x", n*10+in.Step) }
+	frame := func() string {
+		if mode == "adverse_reused_frame" && in.Step == 5 {
+			return fmt.Sprintf("%032x", 45)
+		}
+		return fmt.Sprintf("%032x", n*10+in.Step)
+	}
 	step := func(a planV2Action) {
 		t.Helper()
 		up := newStepUpstream("test-local-only")
+		if f.pins != nil {
+			up.gateway = f.pins
+		}
+		retried := false
 		up.client.Transport = v33ReplyTransport(func(r *http.Request) (*http.Response, error) {
 			if r.URL.String() != localModelEndpoint {
 				return nil, fmt.Errorf("unexpected destination")
 			}
+			if mode == "adverse_retry" && a.Type == "fail" && !retried {
+				retried = true
+				return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
 			act, _ := json.Marshal(a)
-			body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": string(act)}, "finish_reason": "stop"}}})
+			var model string
+			if f.pins != nil {
+				var request struct{ Model string }
+				pairMust(t, json.NewDecoder(r.Body).Decode(&request))
+				p, ok := f.pins.snapshot().profile(request.Model)
+				if !ok {
+					t.Fatal("unknown supplied alias")
+				}
+				model = p.modelID
+				if mode == "adverse_model" && a.Type == "fail" {
+					model = "different-model"
+				}
+			}
+			body, _ := json.Marshal(map[string]any{"model": model, "choices": []any{map[string]any{"message": map[string]any{"content": string(act)}, "finish_reason": "stop"}}})
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
 		})
 		f.g.control.upstream = up
@@ -166,12 +193,37 @@ func (f *strategyPairFixture) task(n int, mode string) string {
 	if mode == "target" {
 		in.Controls[0].Resource = pkg + ":id/another"
 	}
-	step(planV2Action{Type: "finish", Ref: "e1", Text: "Reader details"})
-	in.Receipt.Result = "VERIFIED"
+	want := stateVerified
+	if strings.HasPrefix(mode, "adverse") {
+		if mode == "adverse_content" {
+			in.Controls[0].Text = "different on same resource"
+		}
+		step(planV2Action{Type: "back"})
+		in.Receipt.Result, in.Receipt.Reason = "NO_CHANGE", "NO_EFFECT"
+		reason := "NO_SAFE_PATH"
+		switch mode {
+		case "adverse_changed":
+			in.Controls[0].Text = "different after action"
+		case "adverse_notissued":
+			in.Receipt.Reason = "PAGE_CHANGED"
+		case "adverse_missing":
+			reason = "MISSING_CAPABILITY"
+		case "adverse_default":
+			reason = ""
+		}
+		step(planV2Action{Type: "fail", Reason: reason})
+		in.Receipt.Result, in.Receipt.Reason = "FAILED", "NO_PATH"
+		in.Controls, in.Apps, in.Capabilities = nil, nil, nil
+		in.Goal, in.Package, in.Version = "", "", ""
+		want = stateFailed
+	} else {
+		step(planV2Action{Type: "finish", Ref: "e1", Text: "Reader details"})
+		in.Receipt.Result = "VERIFIED"
+	}
 	in.FrameID = frame()
 	var reply struct{ State string }
 	pairMust(t, json.Unmarshal(f.request("agent/step", f.token, &in, 200), &reply))
-	if reply.State != stateVerified {
+	if reply.State != want {
 		t.Fatalf("unverified %d", n)
 	}
 	return in.TaskID

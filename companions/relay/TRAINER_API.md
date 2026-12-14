@@ -123,6 +123,54 @@ promotion while the operator decides. Automated rollback would require repeated
 matched trials with predeclared objective failure criteria, controlled starting
 state, timing/cache isolation and a trustworthy independent outcome witness.
 
+#### Explicit automatic rollback experiment (off by default)
+
+This is separate from manual cost review. On the same private evaluations
+route an operator (`mktr_` only) may use **arm_strategy** instead of
+`bind_strategy`, with the same fields. This grants one narrowly defined
+experiment for 24 hours. It requires an unscored backup canary (60), the
+previous active adaptive version of the **same** asset, and the latest
+successful active receipt for that actor from the preceding 24 hours,
+completed before submission of the candidate. Version metadata including
+scope, hint, app version and platform must match. Configured primary/backup
+must have distinct protected backend and model pins. Approval of a draft
+never arms this path. **disarm_strategy** with just `asset_id` and `version`
+revokes a live arm without changing the score. A new trial needs a new
+reviewed version, not a recycled arm. Neither verb executes a phone task.
+
+- Control: a short (at most five steps) authenticated native read ending in
+  an independently re-read terminal control. Only open, observe and back
+  before finish. The old adaptive route was used on an applied action;
+  the last successful decision had no repeated page or cycle.
+- Trial: the same actor, app signature, normalized goal, grants and consent
+  epochs. Each actual metered request must have gone directly to the pinned
+  alternate with matching response identity. No fallback, retry, vision,
+  multi-card advice, write, hold, revision, budget failure or external data.
+  After launch, match every control-page digest and preceding action against
+  the authorized baseline. Re-key fresh observations using the old task ID
+  only in memory. On the page that previously supported a verified read,
+  the alternate instead issued a checked **back** with explicit NO_EFFECT,
+  then an explicit NO_SAFE_PATH decision on the unchanged controls with
+  device NO_PATH failure. Missing capability, defaulted failure, different
+  content or an effective return is not a sample.
+- Three separate non-overlapping sessions are needed: distinct task IDs,
+  issued action IDs and fresh terminal frame IDs. Recheck both prior
+  authenticated ledgers, live authority, keyed witnesses, exact arm, current
+  canary, config and control in the final receipt transaction. The first
+  two exposures do not change the score. The third applies one -25,
+  60→35 (<40), degrading **only the approved shared canary**. The rollback
+  event carries a keyed evidence commitment and the older compatible
+  version remains eligible. Audit failure rolls back the whole learning
+  savepoint; normal task completion stays authoritative. Restore via a
+  separately reviewed new version, never by resurrecting an old receipt.
+- No arm, no valid control or unsettled authority means no automatic
+  strategy penalty. Live promotion still uses its existing ≥2 success rule;
+  an intervening score change, promotion or operator decision invalidates
+  this arm. This limited comparison is not a randomized trial, proof of
+  provider infrastructure, or a general verdict on all failures. No cost
+  signal, generic NO_EFFECT or provider error can suffice. No production
+  schedule, deployment or device outcome is implied.
+
 ### Device preference (V2 anonymous experience)
 
 The authenticated device negotiates `X-Mika-Experience: v1-on` or `v1-off` on V2 steps and state calls. Omitted header preserves the older protocol. An eligible current client starts on by default. `GET /api/v1/auth/device` returns `experience_enabled`; authenticated `POST /api/v1/telemetry/feedback` with `X-Mika-Experience-Policy: v1` accepts only `{"enabled":boolean}`. No per-task or revision signature is required for this lane. The preference is device/tenant bound, not shared between devices.

@@ -354,6 +354,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		markDecision("validated_proposal")
 		run.noteTrainerRoute(physical, round, usingImage)
+		c.noteStrategyTrial(in, run, physical, response, a, round, usingImage)
 		var admission string
 		a.summary, admission = classifyPlanV2Summary(a.summary, a.Text, spec.Messages)
 		for _, option := range a.alternates {

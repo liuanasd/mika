@@ -40,6 +40,7 @@ func readStrategyReviewAsset(ctx context.Context, tx *sql.Tx, id string, version
 }
 
 type strategyReviewProof struct {
+	Control string `json:"-"` // derived from the trace, not a change to legacy review MACs
 	// Scope is the server MAC over tenant, device, signer, goal key,
 	// exact application/platform and consent epochs. Never returned.
 	Scope, Anchor, TraceDigest string
@@ -77,20 +78,15 @@ func (c *controlPlane) strategyReviewProof(ctx context.Context, tx *sql.Tx, a st
 		!trainerLive(ctx, tx, h) || !c.trainerConsent(ctx, tx, &t, "distill") || !c.trainerConsent(ctx, tx, &t, "private_reuse") {
 		return proof, sql.ErrNoRows
 	}
-	m := t.Metrics
-	if m == nil || m.Version != 1 || m.Incomplete || m.Outages != 0 || m.Resumes != 0 || m.Replanned != 0 ||
-		m.RefCorrections != 0 || m.ReplyCorrections != 0 || m.PageCycleStops != 0 || m.PageCycleHints != 0 ||
-		len(m.Calls) != len(t.Steps) || m.Attempts != len(t.Steps) || m.Settled != len(t.Steps) {
+	if !cleanTrialCalls(&t) {
 		return proof, sql.ErrNoRows
 	}
-	for i, s := range t.Steps {
-		call := m.Calls[i]
-		if call.Step != i+1 || call.Status != 200 || call.Overflow || call.Fast || call.Route != "primary" ||
-			call.DecisionAdmission != "validated_proposal" || call.WebContextBytes != 0 ||
-			(i < len(t.Steps)-1 && (s.Result != "APPLIED" || !slices.Contains([]string{"open_app", "observe", "back", "scroll"}, s.ActionType))) {
+	for _, s := range t.Steps[:len(t.Steps)-1] {
+		if s.Result != "APPLIED" || !slices.Contains([]string{"open_app", "observe", "back", "scroll"}, s.ActionType) {
 			return proof, sql.ErrNoRows
 		}
 	}
+	proof.Control = c.trialControl(&t)
 	proof.Scope = c.trainerScopeBinding(&t, h.ROM, h.AndroidAPI)
 	if resource := t.Steps[len(t.Steps)-1].TargetResource; resource != "" {
 		proof.Anchor = c.planV2MAC("trainer-review-anchor-v1", proof.Scope, resource)
@@ -99,9 +95,26 @@ func (c *controlPlane) strategyReviewProof(ctx context.Context, tx *sql.Tx, a st
 	if proof.Scope == "" || proof.Anchor == "" || proof.Started < a.Published || proof.Terminal <= 0 || proof.Terminal < proof.Started {
 		return proof, sql.ErrNoRows
 	}
-	proof.Calls = len(m.Calls)
+	proof.Calls = len(t.Metrics.Calls)
 	proof.TraceDigest = digest(raw)
 	return proof, nil
+}
+
+func cleanTrialCalls(t *planV2Trace) bool {
+	m := t.Metrics
+	if m == nil || m.Version != 1 || m.Incomplete || m.Outages != 0 || m.Resumes != 0 || m.Replanned != 0 ||
+		m.RefCorrections != 0 || m.ReplyCorrections != 0 || m.PageCycleStops != 0 || m.PageCycleHints != 0 ||
+		len(m.Calls) != len(t.Steps) || m.Attempts != len(t.Steps) || m.Settled != len(t.Steps) {
+		return false
+	}
+	for i := range t.Steps {
+		call := m.Calls[i]
+		if call.Step != i+1 || call.Status != 200 || call.Overflow || call.Fast || call.Route != "primary" ||
+			call.DecisionAdmission != "validated_proposal" || call.WebContextBytes != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func strategyReviewMAC(key []byte, domain string, values ...any) string {
@@ -116,7 +129,7 @@ func strategyReviewAction(raw []byte) string {
 	var envelope struct {
 		Operation string `json:"operation"`
 	}
-	if json.Unmarshal(raw, &envelope) == nil && slices.Contains([]string{"bind_strategy", "compare_strategy", "retire_strategy"}, envelope.Operation) {
+	if json.Unmarshal(raw, &envelope) == nil && slices.Contains([]string{"bind_strategy", "compare_strategy", "retire_strategy", "arm_strategy", "disarm_strategy"}, envelope.Operation) {
 		return envelope.Operation
 	}
 	return ""
@@ -128,14 +141,18 @@ func (c *controlPlane) reviewStrategy(ctx context.Context, op string, raw, opera
 	var id, baselineTask, trialTask, approval, verb string
 	var baseline, version int
 	fields := map[string]any{"operation": &verb, "asset_id": &id, "version": &version, "baseline_version": &baseline, "baseline_task_id": &baselineTask}
-	if op != "bind_strategy" {
+	beforeTrial := op == "bind_strategy" || op == "arm_strategy"
+	if op == "disarm_strategy" {
+		delete(fields, "baseline_task_id")
+		delete(fields, "baseline_version")
+	} else if !beforeTrial {
 		fields["candidate_task_id"] = &trialTask
 	}
 	if op == "retire_strategy" {
 		fields["review_digest"] = &approval
 	}
-	if !trainerRead(raw, fields) || verb != op || !trainerAssetKey.MatchString(id) || baseline <= 0 || version <= baseline ||
-		!planV2TaskID.MatchString(baselineTask) || op != "bind_strategy" && (!planV2TaskID.MatchString(trialTask) || trialTask == baselineTask) ||
+	if !trainerRead(raw, fields) || verb != op || !trainerAssetKey.MatchString(id) || version <= baseline || op != "disarm_strategy" && (baseline <= 0 ||
+		!planV2TaskID.MatchString(baselineTask) || !beforeTrial && (!planV2TaskID.MatchString(trialTask) || trialTask == baselineTask)) ||
 		op == "retire_strategy" && !validDigest(approval) {
 		return nil, 400
 	}
@@ -160,11 +177,20 @@ func (c *controlPlane) reviewStrategy(ctx context.Context, op string, raw, opera
 		}
 		return nil, 409
 	}
-	base, err := readStrategyReviewAsset(ctx, tx, id, baseline, "active")
+	candidate, err := readStrategyReviewAsset(ctx, tx, id, version, "canary")
 	if err != nil {
 		return fail(err)
 	}
-	candidate, err := readStrategyReviewAsset(ctx, tx, id, version, "canary")
+	if op == "disarm_strategy" {
+		if candidate.LastOperation != "strategy_armed" || candidate.Score != 60 || !currentOperator() {
+			return nil, 409
+		}
+		if trainerEvent(ctx, tx, id, version, "strategy_disarmed", "canary", "canary", 60, c.now().Unix(), "", 0) != nil || tx.Commit() != nil {
+			return nil, 503
+		}
+		return map[string]any{"operation": op, "status": "canary", "version": version}, 200
+	}
+	base, err := readStrategyReviewAsset(ctx, tx, id, baseline, "active")
 	if err != nil {
 		return fail(err)
 	}
@@ -182,16 +208,27 @@ func (c *controlPlane) reviewStrategy(ctx context.Context, op string, raw, opera
 	}
 	binding := strategyReviewMAC(operator, "preregister", base, before, candidate.trainerAsset, candidate.Published)
 	report := map[string]any{"operation": op, "baseline_version": baseline, "version": version, "baseline_calls": before.Calls, "status": "canary"}
-	if op == "bind_strategy" {
+	if beforeTrial {
 		// Only the original, unscored trial can be bound. The next verified
 		// score event is its one opportunity; no retrospective rebinding.
 		if candidate.Score != 60 || (candidate.LastOperation != "publish" && candidate.LastOperation != "approve") {
 			return nil, 409
 		}
+		event := "strategy_bound"
+		if op == "arm_strategy" {
+			route := c.currentTrialConfig()
+			if route == "" || base.Route != "adaptive" || candidate.Route != "backup" || !validDigest(before.Control) || now-before.Terminal >= 86400 || !c.latestTrialControl(ctx, tx, baselineTask, id, baseline) {
+				return nil, 409
+			}
+			event = "strategy_armed"
+			binding = trialAuthority(operator, base, before, candidate, now, route)
+			report["samples_required"] = 3
+			report["expires_at"] = now + 86400
+		}
 		if !currentOperator() {
 			return nil, 401
 		}
-		if err = trainerEvent(ctx, tx, id, version, "strategy_bound", "canary", "canary", 60, now, binding, baseline); err != nil || tx.Commit() != nil {
+		if err = trainerEvent(ctx, tx, id, version, event, "canary", "canary", 60, now, binding, baseline); err != nil || tx.Commit() != nil {
 			return nil, 503
 		}
 		return report, 200

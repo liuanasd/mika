@@ -61,8 +61,9 @@ func (c *controlPlane) trainerWrite(ctx context.Context, tx *sql.Tx, t *planV2Tr
 		if !reuse || len(c.redeemKey) < 16 || !h.matchesTerminal(t) || !trainerLive(ctx, tx, h) {
 			h = trainerHit{}
 		}
-		regression := h.ID != "" && at > 0 && trainerRegression(t, h)
-		if !regression && (at == 0 || !trainerObserved(t, h)) {
+		trial := c.decideTrial(ctx, tx, t, h, at)
+		regression := trial.Rollback != "" || (h.ID != "" && at > 0 && trainerRegression(t, h))
+		if !regression && !trial.Exposure && (at == 0 || !trainerObserved(t, h)) {
 			h = trainerHit{}
 		}
 		hit := h.ID != ""
@@ -101,7 +102,7 @@ func (c *controlPlane) trainerWrite(ctx context.Context, tx *sql.Tx, t *planV2Tr
 		if e = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_trainer_assets SET status=?,confidence=? WHERE asset_id=? AND version=? AND status=?`, status, score, h.ID, h.Version, h.Status)); e != nil {
 			return e
 		}
-		if e = trainerEvent(ctx, tx, h.ID, h.Version, op, h.Status, status, score, c.now().Unix(), "", 0); e != nil {
+		if e = trainerEvent(ctx, tx, h.ID, h.Version, op, h.Status, status, score, c.now().Unix(), trial.Rollback, trial.Baseline); e != nil {
 			return e
 		}
 	}
