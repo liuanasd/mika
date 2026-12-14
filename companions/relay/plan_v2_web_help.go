@@ -17,13 +17,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	planV2HelpHost     = "support.google.com"
 	planV2HelpOrigin   = "https://" + planV2HelpHost
-	planV2HelpMaxBytes = 3 << 20 // decoded, streamed through a 32 KiB reader
+	planV2HelpMaxBytes = maxWebDecodeBytes
 )
 
 // In addition to RFC1918, exclude special-purpose/reserved
@@ -92,17 +93,65 @@ func (s *planV2WebSource) document(ctx context.Context, fence *stepKnowledgeFenc
 	if err != nil || !def.accepts(u, index) {
 		return planV2HelpDocument{}, 0
 	}
-	body, delay := s.publicGET(ctx, fence, cfg, address, "text/html", planV2HelpMaxBytes)
-	if body == nil {
+	raw, delay := s.publicGET(ctx, fence, cfg, address, "text/html")
+	if raw == nil || planV2HelpChallenge.Match(raw) {
 		return planV2HelpDocument{}, delay
 	}
-	defer body.Close()
-	return planV2ReadHelp(body, def, index), 0
+	return planV2ReadHelp(bytes.NewReader(raw), def, index), 0
+}
+
+// A turn may use different adapters, but they all share this one meter.
+// Prevent accidental fan-out even inside an already reserved lookup group.
+type webHTTPUsage struct {
+	used, oversized int
+}
+type webHTTPBudget struct {
+	mu    sync.Mutex
+	busy  bool
+	usage webHTTPUsage
+}
+
+func (b *webHTTPBudget) snapshot() webHTTPUsage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.usage
+}
+func (b *webHTTPBudget) exhausted() bool {
+	return b.snapshot().used >= planV2HTTPMax
+}
+func (b *webHTTPBudget) restore(step int, web []planV2WebEvidence) {
+	prior := 0
+	for _, e := range web {
+		if e.Step == step {
+			prior += min(planV2HTTPMax, max(0, e.HTTPRequests))
+		}
+	}
+	b.mu.Lock()
+	b.usage.used = max(b.usage.used, prior)
+	b.mu.Unlock()
+}
+func (b *webHTTPBudget) begin() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.busy || b.usage.used >= planV2HTTPMax {
+		return false
+	}
+	b.busy = true
+	b.usage.used++
+	return true
+}
+func (b *webHTTPBudget) finish(oversized bool) {
+	b.mu.Lock()
+	if oversized {
+		b.usage.oversized++
+	}
+	b.busy = false
+	b.mu.Unlock()
 }
 
 // Every call constructs a new request. No redirect (including same-host
 // tracking, login or challenge redirects) is allowed to cause a second GET.
-func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFence, cfg planV2WebConfig, address, accept string, maxBytes int64) (io.ReadCloser, time.Duration) {
+func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFence, cfg planV2WebConfig, address, accept string) ([]byte, time.Duration) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil || !cfg.permits(req.URL) || fence == nil || !fence.beforeNetwork(ctx) || cfg != s.config() {
 		return nil, 0
@@ -126,12 +175,19 @@ func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFen
 	if s.transport != nil {
 		client.Transport = s.transport
 	}
+	// Charge every attempted GET, including network errors and throttles.
+	// Hold only this in-memory slot, never a database transaction, over I/O.
+	if ctx.Err() != nil || !fence.web.begin() {
+		return nil, 0
+	}
+	oversized := false
+	defer func() { fence.web.finish(oversized) }()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0
 	}
+	defer resp.Body.Close()
 	if resp.StatusCode == 429 || resp.StatusCode == 503 {
-		resp.Body.Close()
 		delay := time.Minute
 		h := strings.TrimSpace(resp.Header.Get("Retry-After"))
 		if at, err := http.ParseTime(h); err == nil {
@@ -142,11 +198,16 @@ func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFen
 		return nil, delay
 	}
 	mimeType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || resp.StatusCode != 200 || mimeType != accept || resp.ContentLength > maxBytes {
-		resp.Body.Close()
+	oversized = resp.ContentLength > maxWebDecodeBytes
+	if err != nil || resp.StatusCode != 200 || mimeType != accept || oversized {
 		return nil, 0
 	}
-	return resp.Body, 0
+	raw, err := readCompleteWebBody(resp.Body)
+	oversized = err == errSearchTooLarge
+	if err != nil || ctx.Err() != nil || cfg != s.config() {
+		return nil, 0
+	}
+	return raw, 0
 }
 
 type planV2HelpDocument struct {

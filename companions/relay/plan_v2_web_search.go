@@ -27,6 +27,7 @@ var (
 	errSearchTimeout      = errors.New("WEB_SEARCH_TIMEOUT")
 	errSearchThrottled    = errors.New("WEB_SEARCH_RATE_LIMITED")
 	errSearchInvalid      = errors.New("WEB_SEARCH_INVALID")
+	errSearchTooLarge     = errors.New("WEB_SEARCH_RESPONSE_TOO_LARGE")
 	errSearchUnavailable  = errors.New("WEB_SEARCH_UNAVAILABLE")
 )
 
@@ -43,8 +44,10 @@ func readCompleteWebBody(r io.Reader) ([]byte, error) {
 	}
 	if len(raw) == maxWebDecodeBytes {
 		var sentinel [1]byte
-		if _, err := io.ReadFull(r, sentinel[:]); err != io.EOF {
-			return nil, errSearchInvalid
+		if _, err := io.ReadFull(r, sentinel[:]); err == nil {
+			return nil, errSearchTooLarge
+		} else if err != io.EOF {
+			return nil, errSearchUnavailable
 		}
 	}
 	if !utf8.Valid(raw) {
@@ -115,9 +118,9 @@ func (b *httpSearchBackend) Search(ctx context.Context, query string, maxResults
 
 	ctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
-	body, delay := b.source.publicGET(ctx, b.fence, b.cfg, b.cfg.endpoint+"?"+args.Encode(), accept, maxWebDecodeBytes)
+	raw, delay := b.source.publicGET(ctx, b.fence, b.cfg, b.cfg.endpoint+"?"+args.Encode(), accept)
 	b.cooldown = delay
-	if body == nil {
+	if raw == nil {
 		switch {
 		case delay > 0:
 			return nil, errSearchThrottled
@@ -127,15 +130,7 @@ func (b *httpSearchBackend) Search(ctx context.Context, query string, maxResults
 			return nil, errSearchUnavailable
 		}
 	}
-	defer body.Close()
-	raw, err := readCompleteWebBody(body)
-	if ctx.Err() != nil {
-		return nil, errSearchTimeout
-	}
-	if err != nil {
-		return nil, err
-	}
-
+	var err error
 	var results []WebResult
 	if b.cfg.backend == "duckduckgo" {
 		results, err = duckResults(raw)
@@ -279,17 +274,16 @@ func (s *planV2WebSource) configuredSearch(ctx context.Context, fence *stepKnowl
 	if cfg.backend != "searxng" || len(results) == 0 || results[0].Snippet != sanitizeUntrustedWebSnippet("") {
 		return 0
 	}
+	if fence.web.exhausted() {
+		e.Status = "unavailable"
+		return 0
+	}
 	hit := results[0]
 	signalPlanV2Web(ctx, "fetching")
 	e.Status = "unavailable"
-	body, delay := s.publicGET(ctx, fence, cfg, hit.URL, "text/html", maxWebDecodeBytes)
-	if body == nil {
+	raw, delay := s.publicGET(ctx, fence, cfg, hit.URL, "text/html")
+	if raw == nil || planV2HelpChallenge.Match(raw) {
 		return delay
-	}
-	defer body.Close()
-	raw, err := readCompleteWebBody(body)
-	if err != nil || ctx.Err() != nil || planV2HelpChallenge.Match(raw) || s.config() != cfg {
-		return 0
 	}
 	e.Status = "no_match"
 	main := planV2HelpMain.FindSubmatch(raw)

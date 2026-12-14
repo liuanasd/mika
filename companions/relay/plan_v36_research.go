@@ -16,11 +16,12 @@ import (
 var complexPublicLookup = regexp.MustCompile(`(?i)交叉(?:核对|验证|查证)|多[个方]?来源|多源|跨源|深度(?:探索|排障|调研)|\b(?:cross[- ]check|multiple sources|deep research)\b`)
 
 type planV36Research struct {
-	Subgoals  int
-	Lookups   int
-	Sources   int      // distinct hosts, not a claim of independence or correctness
-	Shared    []string `json:",omitempty"`
-	Admission string
+	Subgoals     int
+	Lookups      int
+	HTTPRequests int      `json:",omitempty"`
+	Sources      int      // distinct hosts, not a claim of independence or correctness
+	Shared       []string `json:",omitempty"`
+	Admission    string
 	// v4.4 C09-2: true when no second real model was available and the phase
 	// honestly ran on one model instead of impersonating a multi-AI review.
 	SingleModel bool `json:",omitempty"`
@@ -89,9 +90,11 @@ func researchChecks(cfg planV2WebConfig, q planV2TechQuery, first planV2WebEvide
 // labels. Two answers from one publisher never count as two sources.
 func mergePublicChecks(evidence []planV2WebEvidence, report *planV36Research) {
 	report.Lookups = len(evidence)
+	report.HTTPRequests = 0
 	hosts := map[string]bool{}
 	seen := map[string]string{}
 	for _, e := range evidence {
+		report.HTTPRequests += e.HTTPRequests
 		u, err := url.Parse(e.Source)
 		labels := e.publicLabels()
 		// A SERP snippet is an engine hint, not an independently fetched publisher.
@@ -153,20 +156,26 @@ func researchRequest(parent modelRequest, first planV2WebEvidence, checks []publ
 
 func (u *stepUpstream) research(ctx context.Context, cutoff time.Time, fence *stepKnowledgeFence, t *planV2Trace, step int, q planV2TechQuery, parent modelRequest, allow, deep bool) bool {
 	s := u.web
-	if s == nil || q.terms() == "" || len(t.Web) >= planV2WebLimit || !s.reserve() {
+	if s == nil || fence == nil || q.terms() == "" || len(t.Web) >= planV2WebLimit || !s.reserve() {
 		signalPlanV2Web(ctx, "unavailable")
 		return false
 	}
 	var cooldown time.Duration
 	defer func() { s.release(cooldown) }()
+	// A retry with a fresh authority fence must not refresh the step's web budget.
+	fence.web.restore(step, t.Web)
+	if fence.web.exhausted() {
+		signalPlanV2Web(ctx, "unavailable")
+		return false
+	}
 	// One lookup serializes the whole research group. The original public
 	// adapters still revalidate authority and pinned config before every GET.
 	lookup := func(c publicCheck, until time.Time) bool {
-		if ctx.Err() != nil || cooldown > 0 || len(t.Web) >= planV2WebLimit || t.webConfig != s.config() {
+		if ctx.Err() != nil || fence.web.exhausted() || cooldown > 0 || len(t.Web) >= planV2WebLimit || t.webConfig != s.config() {
 			return false
 		}
 		cooldown = s.lookupOne(ctx, until, fence, t, step, c.q, c.publisher)
-		return cooldown == 0 && !time.Now().Before(s.stackReady)
+		return cooldown == 0 && !fence.web.exhausted() && !time.Now().Before(s.stackReady)
 	}
 	return u.researchGroup(ctx, cutoff, t, q, parent, allow, deep, lookup)
 }
@@ -188,7 +197,8 @@ func researchDeadlines(now, cutoff time.Time) (rankUntil, checkUntil time.Time) 
 // calls. A shared two-slot upstream bounds all callers, not just this group.
 func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *planV2Trace, q planV2TechQuery, parent modelRequest, allow, deep bool, lookup func(publicCheck, time.Time) bool) bool {
 	start := len(t.Web)
-	if !lookup(publicCheck{q: q}, cutoff.Add(-3*time.Second)) || len(t.Web) != start+1 || !allow || len(t.Web) >= planV2WebLimit || ctx.Err() != nil {
+	_, firstUntil := researchDeadlines(time.Now(), cutoff)
+	if !lookup(publicCheck{q: q}, firstUntil) || len(t.Web) != start+1 || !allow || len(t.Web) >= planV2WebLimit || ctx.Err() != nil {
 		return false
 	}
 	first := t.Web[start]

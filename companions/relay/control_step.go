@@ -192,6 +192,8 @@ type sealedStepAnswer struct {
 // Keep this fence local to one turn. Retry/correction requests copy it, not
 // the authority of the previous network attempt. No transaction spans I/O.
 type stepKnowledgeFence struct {
+	// Per-turn public HTTP accounting; never charged against model attempts.
+	web     webHTTPBudget
 	db      *sql.DB
 	current func(context.Context, *sql.Tx) bool
 }

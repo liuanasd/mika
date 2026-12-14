@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"html"
-	"io"
 	"net/url"
 	"regexp"
 	"slices"
@@ -140,15 +139,9 @@ func techLabels(raw string) []string {
 
 // Fetch JSON only from the active search API, never a URL in model output.
 func (s *planV2WebSource) webJSON(ctx context.Context, fence *stepKnowledgeFence, cfg planV2WebConfig, address string, out any) (string, time.Duration) {
-	const bound = 128 << 10
-	body, d := s.publicGET(ctx, fence, cfg, address, "application/json", bound)
-	if body == nil {
+	raw, d := s.publicGET(ctx, fence, cfg, address, "application/json")
+	if raw == nil || json.Unmarshal(raw, out) != nil {
 		return "", d
-	}
-	defer body.Close()
-	raw, err := io.ReadAll(io.LimitReader(body, bound+1))
-	if err != nil || len(raw) > bound || json.Unmarshal(raw, out) != nil {
-		return "", 0
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), 0
@@ -178,7 +171,7 @@ func (s *planV2WebSource) stackPage(ctx context.Context, fence *stepKnowledgeFen
 	now := time.Now()
 	address := planV2StackBase + path + "?" + args.Encode()
 	hash := sha256.Sum256([]byte(address))
-	if now.Before(s.stackReady) || now.Before(s.stackRecent[hash]) {
+	if fence == nil || fence.web.exhausted() || now.Before(s.stackReady) || now.Before(s.stackRecent[hash]) {
 		return page, ""
 	}
 	if s.stackRecent == nil {
@@ -239,6 +232,9 @@ func (s *planV2WebSource) stackSearch(ctx context.Context, fence *stepKnowledgeF
 	}
 	if id == 0 {
 		e.Status = "no_match"
+		return
+	}
+	if fence.web.exhausted() {
 		return
 	}
 	signalPlanV2Web(ctx, "fetching")

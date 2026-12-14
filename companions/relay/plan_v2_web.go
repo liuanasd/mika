@@ -18,7 +18,10 @@ import (
 // This server-only tool runs before issuing any native action.
 // Public terms select reference material, never an action, app target,
 // URL supplied by the planner, free-form search string, or device path.
-const planV2WebLimit = 3
+const (
+	planV2WebLimit = 3 // logical queries
+	planV2HTTPMax  = 4 // physical search and publisher requests per step
+)
 
 type planV2WebSource struct {
 	path string
@@ -110,6 +113,10 @@ func (s *planV2WebSource) release(cooldown time.Duration) {
 	defer s.mu.Unlock()
 	s.busy = false
 	s.next = time.Now().Add(max(2*time.Second, cooldown))
+	// A hot configuration switch cannot evade an upstream throttle.
+	if s.stackReady.After(s.next) {
+		s.next = s.stackReady
+	}
 }
 
 // A second, local veto for explicit no-web constraints. No goal or
@@ -250,24 +257,27 @@ func planV2WebRequest(response modelResponse) (planV2TechQuery, bool) {
 }
 
 type planV2WebEvidence struct {
-	Step          int
-	Revision      int `json:",omitempty"`
-	ReusedAtStep  int `json:",omitempty"`
-	At            int64
-	Topic, Status string
-	Backend       string           `json:",omitempty"`
-	SearchStatus  string           `json:",omitempty"`
-	SearchSHA256  string           `json:",omitempty"`
-	Question      string           `json:",omitempty"`
-	Fallback      string           `json:",omitempty"`
-	Query         string           `json:",omitempty"`
-	Index         string           `json:",omitempty"`
-	IndexSHA256   string           `json:",omitempty"`
-	Source        string           `json:",omitempty"`
-	SnippetOnly   bool             `json:",omitempty"`
-	SourceSHA256  string           `json:",omitempty"`
-	Labels        []string         `json:",omitempty"`
-	Research      *planV36Research `json:",omitempty"`
+	Step                int
+	Revision            int `json:",omitempty"`
+	ReusedAtStep        int `json:",omitempty"`
+	At                  int64
+	Topic, Status       string
+	HTTPRequests        int              `json:",omitempty"`
+	HTTPBudgetExhausted bool             `json:",omitempty"`
+	ResponseOversized   bool             `json:",omitempty"`
+	Backend             string           `json:",omitempty"`
+	SearchStatus        string           `json:",omitempty"`
+	SearchSHA256        string           `json:",omitempty"`
+	Question            string           `json:",omitempty"`
+	Fallback            string           `json:",omitempty"`
+	Query               string           `json:",omitempty"`
+	Index               string           `json:",omitempty"`
+	IndexSHA256         string           `json:",omitempty"`
+	Source              string           `json:",omitempty"`
+	SnippetOnly         bool             `json:",omitempty"`
+	SourceSHA256        string           `json:",omitempty"`
+	Labels              []string         `json:",omitempty"`
+	Research            *planV36Research `json:",omitempty"`
 }
 
 func (e planV2WebEvidence) current(t *planV2Trace) bool {
@@ -354,7 +364,7 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 	def, hasHelp := planV2HelpTopics[q.topic]
 	cfg := t.webConfig
 	query := q.terms()
-	if query == "" || len(t.Web) >= planV2WebLimit || cfg.backend == "" || cfg != s.config() {
+	if fence == nil || query == "" || len(t.Web) >= planV2WebLimit || cfg.backend == "" || cfg != s.config() {
 		return
 	}
 	if cfg.backend == "android_help" || publisher {
@@ -384,7 +394,14 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 	op, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	e := planV2WebEvidence{Step: step, Revision: t.Revision, At: time.Now().Unix(), Topic: q.topic, Query: query, Backend: cfg.backend, Status: "unavailable"}
-	defer func() { t.Web = append(t.Web, e) }()
+	before := fence.web.snapshot()
+	defer func() {
+		after := fence.web.snapshot()
+		e.HTTPRequests = after.used - before.used
+		e.HTTPBudgetExhausted = after.used >= planV2HTTPMax
+		e.ResponseOversized = after.oversized > before.oversized
+		t.Web = append(t.Web, e)
+	}()
 	signalPlanV2Web(ctx, "searching")
 	if publisher {
 		e.Fallback = "android_help"
@@ -404,7 +421,7 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 		}
 		// An Android publisher reference is not evidence for a named
 		// third-party app. Never pretend a fallback was the primary hit.
-		if cfg.backend != "public_tech" || !hasHelp || q.app != "" || op.Err() != nil || cooldown > 0 || time.Now().Before(s.stackReady) {
+		if fence.web.exhausted() || cfg.backend != "public_tech" || !hasHelp || q.app != "" || op.Err() != nil || cooldown > 0 || time.Now().Before(s.stackReady) {
 			return
 		}
 		e.Fallback = "android_help"
@@ -420,6 +437,9 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 	e.IndexSHA256 = doc.sha
 	if doc.path == "" {
 		e.Status = "no_match"
+		return
+	}
+	if fence.web.exhausted() {
 		return
 	}
 	signalPlanV2Web(ctx, "fetching")
