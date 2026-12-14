@@ -90,7 +90,6 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     var revision by remember { mutableIntStateOf(0) }
     var notice by remember(consentScope) { mutableStateOf<String?>(null) }
     var unlocking by remember { mutableStateOf(false) }
-    var unlockNotice by remember(consentScope) { mutableStateOf<String?>(null) }
     // The wish blocked by a residual lock; retried once the user force-ends it.
     var retryWish by remember(consentScope) { mutableStateOf<String?>(null) }
     val task by app.taskState.state.collectAsState()
@@ -571,23 +570,26 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     Text("任务 ID：${residual.taskId}", color = Muted, fontSize = 11.sp)
                     TextButton(onClick = {
                         if (!unlocking && !pending) {
-                            unlocking = true; unlockNotice = null
+                            unlocking = true; notice = null
                             scope.launch {
                                 try {
-                                    val err = app.cloud.forceEndResidualTask(residual.taskId)
+                                    val err = app.cloud.forceEndResidualTask(residual.taskId, device)
                                     if (err == null) {
-                                        unlockNotice = "残留任务已结束，可以重新提交。"
+                                        notice = "残留任务已结束，可以重新提交。"
                                         val wish = retryWish
                                         retryWish = null
                                         if (wish != null) start(wish)
-                                    } else unlockNotice = cloudError(err)
+                                    } else {
+                                        // A newly displayed holder must never inherit this retry.
+                                        retryWish = null
+                                        notice = cloudError(err)
+                                    }
                                 } finally { unlocking = false }
                             }
                         }
                     }, enabled = !unlocking && !pending) {
                         Text(if (unlocking) "正在结束残留任务…" else "强制结束残留任务并重试")
                     }
-                    unlockNotice?.let { Text(it, color = Muted, fontSize = 12.sp) }
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {

@@ -11,6 +11,7 @@ import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.core.cloud.CloudApi
+import com.wangzan101.mika.core.cloud.cancelResidual
 import com.wangzan101.mika.core.cloud.CloudConversationReply
 import com.wangzan101.mika.core.cloud.CloudConversationTurn
 import com.wangzan101.mika.core.agent.TaskState
@@ -86,6 +87,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     val receipts = history.entries
     // Serializes legacy withdrawal and submissions with claims; never blocks STOP.
     private val reviewLane = Mutex()
+    // Serialize account publications so an earlier read cannot erase a newly observed holder.
+    private val accountLane = Mutex()
     internal val consentBook = KnowledgeConsentBook(app)
     internal val inputCoordinator = SharedInputCoordinator()
     internal val plans = V2PlanController(app, inputCoordinator)
@@ -238,16 +241,16 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         refreshAccount()
     }
 
-    private suspend fun refreshAccount(expected: ClaimIdentity? = null) {
+    private suspend fun refreshAccount(expected: ClaimIdentity? = null): CloudDevice? = accountLane.withLock {
         val (epoch, credential) = synchronized(this) {
-            if (expected != null && !matchesIdentity(expected)) return
-            identityEpoch to (deviceToken ?: return)
+            if (expected != null && !matchesIdentity(expected)) return null
+            identityEpoch to (deviceToken ?: return null)
         }
         try {
             val beforeRead = experienceSetting.value
-            val account = api.device(credential)
+            val account = api.deviceWithLock(credential)
             synchronized(this) {
-                if (identityEpoch !== epoch) return
+                if (identityEpoch !== epoch) return null
                 if (state.value.device?.id == account.id && state.value.device?.stopCapability != account.stopCapability)
                     retireClaimIdentity()
                 else setClaimOwner(account.id)
@@ -257,18 +260,20 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 if (prefs.getString("receipt_scope", null) != scope) prefs.edit().putString("receipt_scope", scope).apply()
                 // The handset needs an authenticated account, not a catalog, to submit a natural-language goal.
                 // A residual is the cloud's own active task for this device while nothing runs here.
-                val residual = account.activeTask?.takeIf { active == null && pending.isEmpty() && !plans.busy }
+                val residual = if (active != null || pending.isNotEmpty() || plans.busy) null
+                    else account.activeTask ?: state.value.residualTask?.takeIf { account.lockState != "FREE" }
                 mutable.update { it.copy(device = account, error = null,
                     accountVerifiedAtMs = System.currentTimeMillis(), accountReachable = true, residualTask = residual) }
             }
             // Do not expose a previous account's wishes before this device's
             // identity is verified. Keystore IO runs outside the identity lock.
             if (devicePlanner) CloudReceiptHistory.scopeKey(account.id)?.let(plans::restoreHistory)
+            account
         } catch (e: CancellationException) {
             throw e
         } catch (e: CloudHttpError) {
             synchronized(this) {
-                if (identityEpoch !== epoch) return
+                if (identityEpoch !== epoch) return null
                 if (e.status == 401) {
                     setClaimCredential(null)
                     setClaimOwner(null)
@@ -280,19 +285,22 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                         accountVerifiedAtMs = null, accountReachable = false) }
                 } else mutable.update { it.copy(error = e.code, accountReachable = false) }
             }
+            null
         } catch (e: Exception) {
             synchronized(this) {
                 if (identityEpoch === epoch) mutable.update { it.copy(error = code(e), accountReachable = false) }
             }
+            null
         }
     }
 
-    /** v4.4 C03-2: a strict refresh succeeds only on a reachable, error-free account
-     * read. 503 / network failure returns false so callers never fake an unlock.
-     * Private because ClaimIdentity is private-in-class; only forceEndResidualTask calls it. */
-    private suspend fun refreshAccountStrict(origin: ClaimIdentity): Boolean {
-        refreshAccount(origin)
-        return state.value.accountReachable == true && state.value.error == null
+    /** Use the actual response from this request, never a cached reachable flag. */
+    private suspend fun refreshAccountStrict(origin: ClaimIdentity): CloudDevice {
+        val result = refreshAccount(origin)
+        return synchronized(this) {
+            result?.takeIf { matchesIdentity(origin) && state.value.device == it &&
+                it.id == origin.owner && it.lockState in setOf("BUSY", "FREE") }
+        } ?: throw CloudHttpError(503, "LOCK_STATE_UNAVAILABLE")
     }
 
     /** Refresh only nonterminal IDs already witnessed by this device, never list unknown tasks. */
@@ -464,42 +472,41 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     /** One-tap unlock from the DEVICE_BUSY conflict UI. Ends only this device's own residual
      * cloud task (never a run live in this process), reconciles the local receipt, then the
      * caller may retry. Null means the cloud confirms the device is free again. */
-    internal suspend fun forceEndResidualTask(taskId: String): String? = withContext(Dispatchers.IO) {
+    internal suspend fun forceEndResidualTask(taskId: String, observed: CloudDevice?): String? = withContext(Dispatchers.IO) {
         if (!CloudTaskReceipt.ID.matches(taskId)) return@withContext "INVALID_GOAL"
-        val origin = synchronized(this@MikaCloudRuntime) {
-            if (active?.taskId == taskId || pending.values.any { it.assignment.taskId == taskId } || plans.busy)
-                return@withContext "TASK_LIVE_LOCALLY"
-            ClaimIdentity(state.value.device?.id ?: return@withContext "DEVICE_NOT_ACTIVATED",
-                identityEpoch, deviceToken ?: return@withContext "DEVICE_NOT_ACTIVATED")
-        }
-        val bound = identityApi(origin)
+        if (observed?.activeTask?.taskId != taskId) return@withContext "RESIDUAL_END_UNCONFIRMED"
+        fun idle() = active == null && pending.isEmpty() && !plans.busy && !app.taskState.busy.value
+        fun sameHolder() = state.value.device?.id == observed.id && state.value.residualTask == observed.activeTask &&
+            state.value.device?.activeTask == observed.activeTask && state.value.device?.lockEpoch == observed.lockEpoch
+        if (!reviewLane.tryLock()) return@withContext "TASK_LIVE_LOCALLY"
         try {
-            // Plan-v2 cancel covers RUNNING / PAUSED_FOR_HUMAN runs; the legacy cancel covers the
-            // control-plane row including QUEUED. Both are device-scoped and idempotent.
-            // v4.4 C03-2: carry the observed lock generation + a per-attempt idempotency key so a
-            // crashed retry can never double-issue, and a stale generation answers 409.
-            val epoch = state.value.device?.lockEpoch ?: 0L
-            val idemKey = java.util.UUID.randomUUID().toString()
-            val cancelErr = runCatching { bound.cancelPlanV2(taskId, epoch, idemKey) }.exceptionOrNull()
-            val legacyErr = runCatching { bound.cancelTask(taskId, epoch, idemKey) }.exceptionOrNull()
-            val refreshed = refreshAccountStrict(origin)
-            if (!refreshed) return@withContext "LOCK_STATE_UNAVAILABLE"
-            val still = state.value.residualTask
-            if (still != null && still.taskId == taskId) {
-                return@withContext if (cancelErr != null && legacyErr != null) "RESIDUAL_CANCEL_FAILED" else "RESIDUAL_END_UNCONFIRMED"
+            val origin = synchronized(this@MikaCloudRuntime) {
+                if (!idle()) return@withContext "TASK_LIVE_LOCALLY"
+                if (!sameHolder()) return@withContext "RESIDUAL_END_UNCONFIRMED"
+                ClaimIdentity(observed.id, identityEpoch, deviceToken ?: return@withContext "DEVICE_NOT_ACTIVATED")
             }
+            val bound = identityApi(origin).restrictedTo {
+                synchronized(this@MikaCloudRuntime) { idle() && sameHolder() }
+            }
+            val proof = bound.cancelResidual(observed) { refreshAccountStrict(origin) }
+                ?: return@withContext "RESIDUAL_END_UNCONFIRMED"
             synchronized(this@MikaCloudRuntime) {
                 if (!matchesIdentity(origin)) return@withContext "DEVICE_NOT_ACTIVATED"
+                val current = state.value
+                if (!idle() || current.device != proof.account || current.residualTask != null ||
+                    current.accountReachable != true || current.error != null) return@withContext "RESIDUAL_END_UNCONFIRMED"
                 latchLocalStop(taskId)
-                val row = receipts.value.firstOrNull { it.taskId == taskId }
-                if (row != null && row.inProgress)
-                    history.record(origin.owner, CloudTaskReceipt(taskId, row.workflowId, row.workflowVersion, "CANCELLED"))
+                proof.legacyReceipt?.let { receipt ->
+                    if (receipts.value.any { it.taskId == taskId && it.inProgress }) history.record(origin.owner, receipt)
+                }
             }
             null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             code(e)
+        } finally {
+            reviewLane.unlock()
         }
     }
     /** Explicitly submitted, already redacted preview. No action, task or

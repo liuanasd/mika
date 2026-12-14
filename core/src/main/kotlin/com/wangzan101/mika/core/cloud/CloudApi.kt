@@ -2,6 +2,7 @@ package com.wangzan101.mika.core.cloud
 
 import com.wangzan101.mika.core.model.HttpSupport
 import com.wangzan101.mika.core.model.ModelError
+import com.wangzan101.mika.core.model.RawResponse
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
@@ -230,6 +231,17 @@ class CloudApi private constructor(
     suspend fun device(expectedDeviceToken: String?): CloudDevice =
         read("auth/device", expectedDeviceToken = expectedDeviceToken)
 
+    /** Only this read negotiates lock ownership. Old clients and unrelated account
+     * reads keep their previous wire contract. An old Relay can still serve the
+     * account, but a missing acknowledgement never authorizes a forced stop. */
+    suspend fun deviceWithLock(expectedDeviceToken: String): CloudDevice {
+        if (clientVersion < 89) return device(expectedDeviceToken).copy(lockState = "UNKNOWN", lockEpoch = null)
+        var negotiated = false
+        val raw = checkNotNull(exchange("auth/device", null, expectedDeviceToken = expectedDeviceToken,
+            lockV1 = true, onLockHeader = { negotiated = it }))
+        return decodeDeviceLock(raw, negotiated)
+    }
+
     /** Device preference, not a task grant. Only accept an exact, authenticated echo of this change. */
     suspend fun setExperience(enabled: Boolean, expectedDeviceToken: String) {
         require(network.origin == DEFAULT_BASE.toHttpUrl() && clientVersion >= SCOPED_MIN_VERSION)
@@ -343,6 +355,7 @@ class CloudApi private constructor(
         val body = wire.parseToJsonElement(raw) as JsonObject
         check(body.toString() == raw.trimEnd('\r', '\n') &&
             body["task_id"] == JsonPrimitive(taskId) && body["status"] == JsonPrimitive("CANCELLED"))
+        if (lockV1) check(body["lock_epoch"] == JsonPrimitive(expectedLockEpoch + 1))
         return relayCancellation(raw, taskId)
     }
 
@@ -438,6 +451,27 @@ class CloudApi private constructor(
                 fetch()
             }
         } ?: throw CloudHttpError(504, "STATUS_UNAVAILABLE")
+        return parseStatusRead(body, taskId)
+    }
+
+    /** Read-only discovery by the already displayed ID. A Plan V2 projection
+     * intentionally has no legacy workflow; never invent one for local history. */
+    internal suspend fun residualStatus(taskId: String): ResidualStatus {
+        require(CloudTaskReceipt.ID.matches(taskId))
+        val body = checkNotNull(exchange("tasks/status", null, taskId = taskId))
+        val root = wire.parseToJsonElement(body) as JsonObject
+        if ("step" in root) return planResidualStatus(root, body, taskId)
+        val read = parseStatusRead(body, taskId)
+        val status = when (read.observation) {
+            CloudStatusRead.Observation.ACTIVE -> "RUNNING"
+            CloudStatusRead.Observation.WAITING -> "PAUSED_FOR_HUMAN"
+            null -> read.task.status
+        }
+        require(status != "CANCELLED" || read.relayCancellation)
+        return ResidualStatus(status, legacy = read.task)
+    }
+
+    private fun parseStatusRead(body: String, taskId: String): CloudStatusRead {
         // The control projection is a compact Go JSON object, not a model's
         // free-form result. Reject duplicate keys and coerced authority fields.
         val root = wire.parseToJsonElement(body) as JsonObject
@@ -631,7 +665,9 @@ class CloudApi private constructor(
             onProgress = onProgress, lockV1 = lockV1)
             ?: throw CloudHttpError(502, "PLAN_EMPTY_REPLY")
         require(raw.length <= 8_192)
-        return wire.parseToJsonElement(raw) as JsonObject
+        val response = wire.parseToJsonElement(raw) as JsonObject
+        if (lockV1) require(response.toString() == raw.trimEnd('\r', '\n'))
+        return response
     }
 
     private suspend inline fun <reified T> read(path: String, payload: JsonObject? = null, auth: Boolean = true,
@@ -646,7 +682,7 @@ class CloudApi private constructor(
                                  screenQuestion: Boolean = false, nativeConversation: Boolean = false,
                                  distillHeader: String? = null, reuseHeader: String? = null,
                                  onProgress: ((PlanProgress) -> Unit)? = null,
-                                 lockV1: Boolean = false): String? {
+                                 lockV1: Boolean = false, onLockHeader: ((Boolean) -> Unit)? = null): String? {
         requireCurrentSession()
         // The existing :8091 proxy excludes these two POSTs. Only unauthenticated
         // enrollment uses Relay's direct HTTPS route; injected origins stay local.
@@ -778,6 +814,12 @@ class CloudApi private constructor(
                 requireCurrentSession()
                 if (token() != credential) throw CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")
                 onProgress?.invoke(update)
+            }
+        } else if (onLockHeader != null) {
+            check(lockV1 && path == "auth/device")
+            HttpSupport.execute(transport, prepared) {
+                onLockHeader(it.headers("X-Mika-Lock") == listOf("v1"))
+                RawResponse(it.code, it.header("retry-after"), it.body?.string().orEmpty())
             }
         } else HttpSupport.execute(transport, prepared)
         requireCurrentSession()
