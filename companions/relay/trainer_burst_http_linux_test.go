@@ -24,6 +24,13 @@ func TestC10BurstRegressionHTTP(t *testing.T) {
 			t.Setenv("MIKA_PLAN_V2_MAX_STEPS", "2048")
 			f := newCancelWireFixture(t)
 			c := f.g.control
+			// Keep the production deadline independent of test-host scheduling.
+			// The same selector and real live checks still run on every step.
+			// TestC10LiveSelectorRetainsIndependentDeadline exercises the unmodified limit.
+			if c.trainerSelectorBudget != 100*time.Millisecond {
+				t.Fatal("unexpected production selection deadline")
+			}
+			c.trainerSelectorBudget = 2 * time.Second
 			db := c.store.db
 			now := c.now()
 			c.now = func() time.Time { return now }

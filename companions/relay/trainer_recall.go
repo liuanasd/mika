@@ -180,8 +180,14 @@ func trainerCheckProfile(in *planV2Input, t *planV2Trace) bool {
 	return valid
 }
 
+const trainerSelectionDeadline = 100 * time.Millisecond
+
 func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *planV2Run) string {
-	return c.trainerRecallWithin(ctx, in, run, 100*time.Millisecond)
+	budget := c.trainerSelectorBudget
+	if budget <= 0 {
+		budget = trainerSelectionDeadline
+	}
+	return c.trainerRecallWithin(ctx, in, run, budget)
 }
 
 // The production entry point retains its original hard budget. SQLite

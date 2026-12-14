@@ -17,6 +17,8 @@ import (
 )
 
 type controlPlane struct {
+	trainerSelectorBudget time.Duration // process-local; never read from a request or environment
+
 	trainerTokenFile string
 	trainerLane      chan struct{}
 	store            *controlStore
@@ -48,7 +50,8 @@ type controlIdentity struct {
 
 func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstream *stepUpstream) *controlPlane {
 	return &controlPlane{
-		store: store, ownerHash: digest(owner), redeemKey: []byte(owner), otaDir: otaDir, publicURL: publicURL,
+		trainerSelectorBudget: trainerSelectionDeadline,
+		store:                 store, ownerHash: digest(owner), redeemKey: []byte(owner), otaDir: otaDir, publicURL: publicURL,
 		stopOrigin: time.Now(), stopSecret: []byte(secret()),
 		now: time.Now, upstream: upstream, limits: make(map[string]limitEntry),
 		stepIngress: make(chan struct{}, 1), trainerLane: make(chan struct{}, 1),
