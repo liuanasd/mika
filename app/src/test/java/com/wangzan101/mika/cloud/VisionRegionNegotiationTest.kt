@@ -72,4 +72,20 @@ class VisionRegionNegotiationTest {
             assertThrows(IllegalArgumentException::class.java) { VisionRegion.decode(reply(action = action), true, 0) }
         }
     }
+
+    @Test
+    fun centerRoundsOnceAcrossInclusivePixelsOfAnOffsetHalfOpenCrop() {
+        // x=942/1000, y=100/1000. Truncating size*x gives (1017,204)
+        // instead of (1016,205) before adding the crop origin.
+        assertEquals(1036f to 235f, mapNormalizedRegionToDisplayPx(
+            920, 80, 964, 120, 20, 30, 1080, 2048,
+        ))
+        // Keep the half-unit center, then round the final pixel, never twice.
+        assertEquals(501f to 6f, mapNormalizedRegionToDisplayPx(
+            500, 0, 501, 1000, 0, 6, 1001, 1,
+        ))
+        assertEquals(1449f to 19f, mapNormalizedRegionToDisplayPx(
+            999, 999, 1000, 1000, 11, 10, 1440, 10,
+        ))
+    }
 }

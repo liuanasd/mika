@@ -59,7 +59,9 @@ internal fun mapNormalizedRegionToDisplayPx(
     require(xMin in 0..999 && xMax in (xMin + 1)..1000) { "INVALID_X_REGION" }
     require(yMin in 0..999 && yMax in (yMin + 1)..1000) { "INVALID_Y_REGION" }
     require(cropWidth > 0 && cropHeight > 0) { "INVALID_CROP" }
-    val cx = cropLeft + ((xMin + xMax) / 2000f) * cropWidth
-    val cy = cropTop + ((yMin + yMax) / 2000f) * cropHeight
-    return cx to cy
+    // A half-open crop has size-1 intervals between physical pixel centers.
+    // Preserve half-unit centers; round to the nearest pixel exactly once.
+    fun center(origin: Int, size: Int, lo: Int, hi: Int): Float =
+        (origin + ((lo + hi) * (size - 1L) + 1000L) / 2000L).toFloat()
+    return center(cropLeft, cropWidth, xMin, xMax) to center(cropTop, cropHeight, yMin, yMax)
 }
