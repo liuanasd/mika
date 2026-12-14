@@ -320,7 +320,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	} else if p.Action == "finish" || p.Action == "fail" || (r.Result != "APPLIED" && r.Result != "NO_CHANGE") {
 		state = stateFailed
 		code = "UNVERIFIED"
-	} else if run.Step >= t.stepLimit() {
+	} else if run.Session == nil && run.Step >= t.stepLimit() {
 		state = stateFailed
 		code = "STEP_LIMIT"
 	} else if x := c.trainerCapReached(ctx, tx, in, run); x != "" {
@@ -453,12 +453,12 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 	var binding string
 	var invalid, proven, durable bool
 	var step int
-	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, COALESCE(d.step_no,p.step_no_v2,p.step_no),d.task_id IS NOT NULL,
+	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, `+planV2LogicalStep+`,d.task_id IS NOT NULL,
 		EXISTS(SELECT 1 FROM control_feedback f WHERE f.task_id=p.task_id AND f.status=p.state
 		AND p.state='VERIFIED_DONE' AND f.worker_status='v2_recorded' AND json_extract(f.report,'$.confirmed')=1
 		AND json_extract(p.trace_json,'$.Confirmed')=1 AND json_extract(p.trace_json,'$.Guarded')=0
-		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')+COALESCE(json_extract(p.trace_json,'$.ArchivedSteps'),0)=COALESCE(d.step_no,p.step_no_v2,p.step_no)
-		AND (d.task_id IS NULL OR (SELECT count(*) FROM control_plan_v2_ledger l WHERE l.task_id=p.task_id)=d.step_no)
+		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')+COALESCE(json_extract(p.trace_json,'$.ArchivedSteps'),0)=`+planV2LogicalStep+`
+		AND (d.task_id IS NULL OR (SELECT count(*) FROM control_plan_v2_ledger l WHERE l.task_id=p.task_id)=`+planV2LogicalStep+`)
 		AND json_extract(p.trace_json,'$.Steps[#-1].Result')='VERIFIED')
 		FROM control_plan_v2 p LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id WHERE p.task_id=?`, task.ID).Scan(&binding, &invalid, &step, &durable, &proven)
 	if errors.Is(err, sql.ErrNoRows) {

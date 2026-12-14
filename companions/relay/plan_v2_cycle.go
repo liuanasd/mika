@@ -62,7 +62,7 @@ func (c *controlPlane) checkPlanV2Cycle(ctx context.Context, tx *sql.Tx, in *pla
 	p.NavigationMAC = c.planV2NavigationMAC(t, in, out.planV2Action)
 	width, edges := t.PagePeriod, t.NavHistory
 	if p.NavigationMAC == "" || (width != 2 && width != 3) || t.PageCycleSince <= 0 ||
-		run.Step-t.PageCycleSince < width || len(edges) < 2*width || run.Step >= t.stepLimit() ||
+		run.Step-t.PageCycleSince < width || len(edges) < 2*width ||
 		!slices.Contains(in.Capabilities, "fail") {
 		return nil
 	}

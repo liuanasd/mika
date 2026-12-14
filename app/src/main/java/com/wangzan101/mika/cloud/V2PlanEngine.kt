@@ -141,8 +141,8 @@ internal class V2PlanEngine(
     private val devPerception = V33DevPerception.start(app)
     internal val secondary = SecondarySession(app, source, taskId, valid)
     private var screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary)
-    private val expires = SystemClock.elapsedRealtime() + 8 * 60 * 60_000L
-    private val recovery = V2PlanRecovery(taskId)
+    private val recovery = V2PlanRecovery(taskId, SystemClock.elapsedRealtime())
+    private val expires get() = recovery.expires
     private var pendingStep = 0
     private val burst = V2Burst()
     private var beforeCall: PlanReceipt? = null
@@ -157,7 +157,7 @@ internal class V2PlanEngine(
     private var holdReason = ""
     val unresolved: Boolean get() = issued
     val revision get() = recovery.revision
-    val acceptingRevision get() = recovery.note.isEmpty() && proof.isEmpty() && revision < 32
+    val acceptingRevision get() = recovery.note.isEmpty() && proof.isEmpty() && revision < V2PlanRecovery.MAX_REVISIONS
 
     private val used = mutableSetOf<String>()
     private val effects = mutableSetOf<String>()
@@ -592,7 +592,7 @@ internal class V2PlanEngine(
                             "STALE_ENTRY", "请在 Mika 首页开始任务。")
                     }
                     val index = step
-                    require(index in 1..2049)
+                    require(index > 0)
                     val steering = recovery.note.isNotEmpty() && recovery.checkpoint.isNotEmpty()
                     label = when {
                         steering -> "更新目标"
@@ -605,9 +605,10 @@ internal class V2PlanEngine(
                         else -> "正在核对最终回执"
                     }
                     progressAfterSearch = ""
-                    if (proof.isBlank() && index <= 2048) {
+                    if (proof.isBlank() && index < Int.MAX_VALUE) {
                         if (timeline.lastOrNull()?.step == index) timeline = timeline.dropLast(1)
-                        timeline = timeline + PlanTimelineStep(index, label, summary)
+                        // Bound the UI replay, not the logical step or the remote receipt ledger.
+                        timeline = timeline.takeLast(2047) + PlanTimelineStep(index, label, summary)
                     }
                     progress(summary)
                     attempted = true
@@ -644,7 +645,7 @@ internal class V2PlanEngine(
                             }, "没有取得完整的完成证据，未重复执行。")
                         }
                     }
-                    check(index <= 2048 && proof.isEmpty() && received - started in 0..120_000L)
+                    check(index < Int.MAX_VALUE && proof.isEmpty() && received - started in 0..120_000L)
                     stage = "ACTION_DECODE"
                     // v4.4 C04-2: resolve {{slot:*}} on-device only; missing value holds for human.
                     val decodedResponse = if (response.string("action_type") == "input_text") {
@@ -654,7 +655,8 @@ internal class V2PlanEngine(
                     } else response
                     val action = PlanProposal(decodedResponse, taskId, observed, index, regionOffered)
                     visionAvailable = response["vision_available"] == JsonPrimitive(true)
-                    val revised = recovery.accept(response, index, steering)
+                    require(used.add(action.id))
+                    val revised = recovery.accept(response, index, steering, received)
                     if (revised || steering) {
                         burst.clear()
                         waitingOnPage = 0
@@ -679,7 +681,6 @@ internal class V2PlanEngine(
                     resumeHeld = false
                     human = false
                     tool = action.type
-                    require(used.add(action.id))
                     pendingReceipt = null
                     beforeCall = null
                     beforeFrame = null

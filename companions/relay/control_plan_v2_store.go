@@ -230,9 +230,13 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	return nil
 }
 
+// Keep the v1/v2 columns and their rollback constraints intact. Only the
+// checkpoint counter resets; projections and ledger proofs are global.
+const planV2LogicalStep = `COALESCE(d.step_no+COALESCE(json_extract(p.trace_json,'$.SessionBase'),0),p.step_no_v2,p.step_no)`
+
 func (c *controlPlane) readPlanV2(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, task string, run *planV2Run) (string, error) {
 	var trace, pending, state, scope string
-	err := tx.QueryRowContext(ctx, `SELECT p.trace_json,p.pending_json,t.status,COALESCE(d.step_no,p.step_no_v2,p.step_no),t.created_at,t.request_hash
+	err := tx.QueryRowContext(ctx, `SELECT p.trace_json,p.pending_json,t.status,`+planV2LogicalStep+`,t.created_at,t.request_hash
   FROM control_plan_v2 p JOIN control_tasks t ON t.id=p.task_id
   LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id
   WHERE t.id=? AND t.device_id=? AND t.tenant_id=? AND p.binding_hash=CASE WHEN d.task_id IS NOT NULL THEN ? WHEN p.step_no_v2 IS NULL THEN ? ELSE ? END AND p.invalidated=0
@@ -271,6 +275,14 @@ func planV2ExtendedStep(step int) any {
 }
 
 func savePlanV2(ctx context.Context, tx *sql.Tx, run *planV2Run) error {
+	if t := &run.Trace; t.SessionEpoch > 1 {
+		if err := requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_user_tasks
+ SET status=CASE WHEN ?='RUNNING' THEN 'ACTIVE' ELSE ? END,user_goal_revision=?
+ WHERE user_task_id=? AND device_id=? AND tenant_id=? AND session_epoch=? AND active_session_id=?
+ AND status IN ('ACTIVE','PAUSED_FOR_HUMAN')`, t.State, t.State, t.Revision, t.TaskID, t.DeviceID, t.TenantID, t.SessionEpoch, t.sessionName())); err != nil {
+			return err
+		}
+	}
 	trace, _ := json.Marshal(run.Trace)
 	pending, _ := json.Marshal(run.Pending)
 	return requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2 SET trace_json=?,pending_json=?,state=?,step_no=?,step_no_v2=?
@@ -443,9 +455,6 @@ func (c *controlPlane) currentPlanV2(ctx context.Context, tx *sql.Tx, r *http.Re
 	if c.planV2Bound(ctx, tx, r, id) != nil || dispatchPaused(ctx, tx) {
 		return false
 	}
-	// v4.4 C05-1: an exhausted inference session rolls over instead of terminating
-	// a still-active user task (R5). Best-effort; terminal user tasks fall through.
-	c.rolloverExhaustedSession(ctx, run)
 	if !run.planV2Live(c.now()) {
 		return false
 	}
@@ -458,8 +467,8 @@ func (c *controlPlane) currentPlanV2(ctx context.Context, tx *sql.Tx, r *http.Re
   LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id
   JOIN control_steps s ON s.task_id=p.task_id WHERE p.task_id=? AND t.device_id=? AND t.tenant_id=?
   AND t.claim_id=t.id AND t.claimed_at=t.created_at AND t.request_hash=? AND p.binding_hash=? AND p.invalidated=0
-  AND t.status='RUNNING' AND p.state='RUNNING' AND COALESCE(d.step_no,p.step_no_v2,p.step_no)=? AND t.step_count=? AND s.step_id=? AND s.finished=0
+  AND t.status='RUNNING' AND p.state='RUNNING' AND `+planV2LogicalStep+`=? AND t.step_count=? AND s.step_id=? AND s.finished=0
   AND COALESCE(d.checkpoint_id,'')=? AND COALESCE(d.goal_revision_id,1)=?)`,
-		in.TaskID, id.id, id.tenant, scope, binding, in.Step, in.Step, run.Pending.ID, run.checkpointID(), run.Trace.Revision).Scan(&live)
+		in.TaskID, id.id, id.tenant, scope, binding, in.Step, in.Step, run.Pending.ID, run.checkpointID(), run.Trace.Revision-run.Trace.RevisionBase).Scan(&live)
 	return err == nil && live
 }

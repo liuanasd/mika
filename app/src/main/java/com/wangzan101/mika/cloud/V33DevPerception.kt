@@ -29,7 +29,7 @@ internal class V33DevPerception private constructor(private val app: Context) {
             "PROOF", "L1_GATE", "REFRESH", "NO_EFFECT", "STAGNANT", "L1_READY", "SPARSE" -> route
             else -> "UNAVAILABLE"
         }
-        step = index.coerceIn(1, 2049)
+        step = index.coerceAtLeast(1)
         record("route=$key gate=$gate controls=" + controls.coerceIn(0, 80) + " waits=" + waits.coerceIn(0, 2))
     }
 

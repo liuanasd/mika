@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -21,9 +20,12 @@ import (
 const (
 	planV2SessionSteps    = 2048          // single-session step guard: triggers rollover, never terminates the user task
 	planV2SessionLifetime = 8 * time.Hour // single-session lifetime guard: triggers rollover, never terminates the user task
-	planV2MaxReplans      = 8
-	planV2MaxRevisions    = 32 // per-session revision window; cross-session user_goal_revision is monotonic
-	planV2StageLength     = 12
+	// A live fresh frame before the expiry leaves room for one ordinary
+	// 30-minute human hold plus an outstanding action. STATUS cannot renew.
+	planV2SessionLead  = 32 * time.Minute
+	planV2MaxReplans   = 8
+	planV2MaxRevisions = 32 // per-session revision window; cross-session user_goal_revision is monotonic
+	planV2StageLength  = 12
 )
 
 const planV2SessionSchema = `
@@ -79,6 +81,7 @@ type planV2Session struct {
 	Replans       int
 	Tree          planV2GoalTree
 	Replacing     string
+	priorRevision int
 }
 
 type planV2GoalTree struct {
@@ -110,7 +113,7 @@ func (in *planV2Input) validCheckpoint() bool {
 	if in.GoalRevision == 0 {
 		return in.CheckpointID == "" && in.RevisionNote == "" && !in.ResumeHeld && in.Step <= planV2MaxSteps+1
 	}
-	if in.GoalRevision < 1 || in.GoalRevision > planV2MaxRevisions || in.ResumeOf != "" {
+	if in.GoalRevision < 1 || in.GoalRevision > 3072 || in.ResumeOf != "" {
 		return false
 	}
 	if in.CheckpointID == "" {
@@ -151,11 +154,14 @@ func (run *planV2Run) initializePlanV2Session(in *planV2Input, scope string) {
 func (run *planV2Run) loadPlanV2Session(ctx context.Context, tx *sql.Tx, scope string) error {
 	s := &planV2Session{RootScope: scope}
 	err := tx.QueryRowContext(ctx, `SELECT checkpoint_id,expires_at,replans FROM control_plan_v2_checkpoint
- WHERE task_id=? AND goal_revision_id=? AND step_no=?`, run.Trace.TaskID, run.Trace.Revision, run.Step).Scan(&s.ID, &s.ExpiresAt, &s.Replans)
-	if err != nil || !planV2CP.MatchString(s.ID) || s.ExpiresAt < run.Created+int64(planV2SessionLifetime/time.Second) ||
+ WHERE task_id=? AND goal_revision_id=? AND step_no=?`, run.Trace.TaskID, run.Trace.Revision-run.Trace.RevisionBase, run.Step-run.Trace.SessionBase).Scan(&s.ID, &s.ExpiresAt, &s.Replans)
+	if err != nil || run.Trace.SessionBase < 0 || run.Trace.RevisionBase < 0 ||
+		run.Step > run.Trace.stepLimit() || (run.Trace.SessionBase > 0 && run.Trace.SessionEpoch < 2) ||
+		!planV2CP.MatchString(s.ID) || s.ExpiresAt < run.Created+int64(planV2SessionLifetime/time.Second) ||
 		s.Replans < 0 || s.Replans > planV2MaxReplans {
 		return errPlanV2Stale
 	}
+	s.priorRevision = run.Trace.Revision - run.Trace.RevisionBase
 	run.Session = s
 	return nil
 }
@@ -170,7 +176,7 @@ func (run *planV2Run) checkpointMode(now time.Time) string {
 		return "BLOCKED"
 	}
 	if run.Trace.State == stateHuman {
-		if run.Trace.CanLeaveHold && run.Step < run.Trace.stepLimit() {
+		if run.Trace.CanLeaveHold && (run.Session != nil || run.Step < run.Trace.stepLimit()) {
 			return "HELD"
 		}
 		return "BLOCKED"
@@ -313,13 +319,14 @@ func (c *controlPlane) matchPlanV2Session(ctx context.Context, tx *sql.Tx, r *ht
 
 func (c *controlPlane) advancePlanV2Session(ctx context.Context, tx *sql.Tx, in *planV2Input, run *planV2Run) error {
 	s, t := run.Session, &run.Trace
-	if !run.planV2Live(c.now()) || in.Step > t.stepLimit() || t.ArchivedSteps+len(t.Steps) != in.Step-1 {
+	now := c.now()
+	if !run.planV2Live(now) || t.ArchivedSteps+len(t.Steps) != in.Step-1 {
 		return errPlanV2Stale
 	}
+	if err := c.rolloverExhaustedSession(ctx, tx, run, in, now); err != nil {
+		return err
+	}
 	if in.RevisionNote != "" {
-		if t.Revision >= planV2MaxRevisions {
-			return planV2Error{409, "GOAL_REVISION_LIMIT"}
-		}
 		t.Revision++
 		t.RevisionStep = in.Step
 		s.Tree.Revisions = append(s.Tree.Revisions, planV2Revision{t.Revision, in.Step, in.RevisionNote})
@@ -393,8 +400,8 @@ func (c *controlPlane) persistPlanV2Session(ctx context.Context, tx *sql.Tx, in 
 		_, err = tx.ExecContext(ctx, `INSERT INTO control_plan_v2_checkpoint(task_id,checkpoint_id,goal_revision_id,step_no,page_mac,expires_at,replans,goal_tree)
    VALUES(?,?,?,?,?,?,?,?)`, in.TaskID, s.ID, t.Revision, in.Step, t.PageMAC, s.ExpiresAt, s.Replans, tree)
 	} else {
-		err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2_checkpoint SET checkpoint_id=?,goal_revision_id=?,step_no=?,page_mac=?,replans=?,goal_tree=?
-    WHERE task_id=? AND checkpoint_id=? AND goal_revision_id=?`, s.ID, t.Revision, in.Step, t.PageMAC, s.Replans, tree, in.TaskID, prior, in.GoalRevision))
+		err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_plan_v2_checkpoint SET checkpoint_id=?,goal_revision_id=?,step_no=?,page_mac=?,replans=?,goal_tree=?,expires_at=?
+    WHERE task_id=? AND checkpoint_id=? AND goal_revision_id=?`, s.ID, t.Revision-t.RevisionBase, in.Step-t.SessionBase, t.PageMAC, s.Replans, tree, s.ExpiresAt, in.TaskID, prior, s.priorRevision))
 	}
 	if err != nil {
 		return err
@@ -427,73 +434,75 @@ type rolloverResult struct {
 	UserGoalRevision int
 }
 
-func rolloverInferenceSession(ctx context.Context, db *sql.DB, userTaskID, oldSessionID string, goalTree []byte) (rolloverResult, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return rolloverResult{}, err
-	}
-	defer tx.Rollback()
-	var epoch, rev int
-	var status string
-	err = tx.QueryRowContext(ctx, `SELECT session_epoch, user_goal_revision, status FROM control_user_tasks WHERE user_task_id=?`, userTaskID).Scan(&epoch, &rev, &status)
-	if err != nil {
-		return rolloverResult{}, err
-	}
-	if status != "ACTIVE" && status != "PAUSED_FOR_HUMAN" {
-		return rolloverResult{}, errors.New("USER_TASK_ALREADY_TERMINAL")
-	}
-	nextEpoch := epoch + 1
-	nextSess := userTaskID + "-s" + strconv.Itoa(nextEpoch)
-	_, err = tx.ExecContext(ctx, `UPDATE control_user_tasks SET active_session_id=?, session_epoch=?, goal_tree_json=?, updated_at=? WHERE user_task_id=?`,
-		nextSess, nextEpoch, goalTree, time.Now().Unix(), userTaskID)
-	if err != nil {
-		return rolloverResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return rolloverResult{}, err
-	}
-	return rolloverResult{
-		UserTaskID:       userTaskID,
-		PreviousSession:  oldSessionID,
-		NextSessionID:    nextSess,
-		SessionEpoch:     nextEpoch,
-		UserGoalRevision: rev,
-	}, nil
+func (t *planV2Trace) sessionName() string {
+	return t.TaskID + "-s" + strconv.Itoa(max(1, t.SessionEpoch))
 }
 
-// rolloverExhaustedSession is the live wiring for R5: when the current inference
-// session hits its step or lifetime guard, roll over (1:1 user_task_id=task_id for
-// old clients) and extend the checkpoint so the still-active user task is never
-// terminated merely because one model session expired. Returns true if rolled.
-func (c *controlPlane) rolloverExhaustedSession(ctx context.Context, run *planV2Run) bool {
-	if run.Session == nil || run.Trace.State != stateRunning {
-		return false
-	}
-	now := c.now()
-	if now.Unix() < run.Session.ExpiresAt && run.Step < run.Trace.StepLimit {
-		return false
-	}
-	taskID := run.Trace.TaskID
-	tree, err := json.Marshal(run.Session.Tree)
-	if err != nil || len(tree) > 32768 {
-		tree = []byte("{}")
-	}
-	db := c.store.db
-	// Old clients without a user_task_id map 1:1 onto the control task.
-	_, _ = db.ExecContext(ctx, `INSERT OR IGNORE INTO control_user_tasks
- (user_task_id,device_id,tenant_id,active_session_id,session_epoch,user_goal_revision,status,goal_tree_json,evidence_json,created_at,updated_at)
- SELECT ?,t.device_id,t.tenant_id,?,1,?,'ACTIVE',?,'[]',?,? FROM control_tasks t WHERE t.id=?`,
-		taskID, run.Session.ID, run.Trace.Revision, string(tree), now.Unix(), now.Unix(), taskID)
-	res, err := rolloverInferenceSession(ctx, db, taskID, run.Session.ID, tree)
+// Use the calling reservation's transaction. Opening another connection
+// while holding the only one blocks the final issue of every full session.
+func rolloverInferenceSession(ctx context.Context, tx *sql.Tx, t *planV2Trace, now int64) (rolloverResult, error) {
+	epoch := max(1, t.SessionEpoch)
+	next := t.TaskID + "-s" + strconv.Itoa(epoch+1)
+	res, err := tx.ExecContext(ctx, `UPDATE control_user_tasks SET active_session_id=?,session_epoch=?,updated_at=?
+ WHERE user_task_id=? AND device_id=? AND tenant_id=? AND active_session_id=? AND session_epoch=?
+ AND user_goal_revision=? AND status='ACTIVE'`, next, epoch+1, now, t.TaskID, t.DeviceID, t.TenantID, t.sessionName(), epoch, t.Revision)
 	if err != nil {
-		return false // terminal user task or retryable storage error: leave normal flow
+		return rolloverResult{}, err
 	}
-	newExpiry := now.Unix() + int64(planV2SessionLifetime/time.Second)
-	_, _ = db.ExecContext(ctx, `UPDATE control_plan_v2_checkpoint SET expires_at=? WHERE task_id=?`, newExpiry, taskID)
-	_, _ = db.ExecContext(ctx, `INSERT OR IGNORE INTO control_plan_v2_handoff
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return rolloverResult{}, errPlanV2Stale
+	}
+	return rolloverResult{t.TaskID, t.sessionName(), next, epoch + 1, t.Revision}, nil
+}
+
+// Once the old receipt is accounted for (or an unchecked proposal was
+// retired), a new authenticated frame can renew an active session. No
+// extension for STATUS, stale device binding, stop, unknown write, expired
+// lease or outstanding checked action. The ordinary checkpoint rotation
+// re-seals the same tree in this transaction and invalidates the old grant.
+func (c *controlPlane) rolloverExhaustedSession(ctx context.Context, tx *sql.Tx, run *planV2Run, in *planV2Input, now time.Time) error {
+	t, s := &run.Trace, run.Session
+	wrapRevision := in.RevisionNote != "" && t.Revision-t.RevisionBase >= planV2MaxRevisions
+	if run.Step == 0 || (in.Step <= t.stepLimit() && !wrapRevision && s.ExpiresAt-now.Unix() > int64(planV2SessionLead/time.Second)) {
+		return nil
+	}
+	if !run.planV2Live(now) || !planV2CP.MatchString(s.ID) || (run.Pending.Checked && in.Receipt == nil && !in.ResumeHeld) {
+		return errPlanV2Stale
+	}
+	if t.SessionEpoch == 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO control_user_tasks
+ (user_task_id,device_id,tenant_id,active_session_id,session_epoch,user_goal_revision,status,created_at,updated_at)
+ SELECT id,device_id,tenant_id,?,1,?,'ACTIVE',created_at,? FROM control_tasks
+ WHERE id=? AND device_id=? AND tenant_id=? AND status='RUNNING' ON CONFLICT(user_task_id) DO NOTHING`,
+			t.sessionName(), t.Revision, now.Unix(), t.TaskID, t.DeviceID, t.TenantID); err != nil {
+			return err
+		}
+	}
+	if in.ResumeHeld && t.SessionEpoch > 1 {
+		// matchPlanV2Session already resolved the exact unexpired hold here.
+		if err := requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_user_tasks SET status='ACTIVE'
+ WHERE user_task_id=? AND status='PAUSED_FOR_HUMAN' AND active_session_id=?`, t.TaskID, t.sessionName())); err != nil {
+			return err
+		}
+	}
+	result, err := rolloverInferenceSession(ctx, tx, t, now.Unix())
+	if err != nil {
+		return err
+	}
+	// Never copy plaintext goals, selected text, screenshots or grants into
+	// M03. The task-keyed encrypted tree/facts and append-only ledger stay
+	// authoritative. This handoff is a non-sensitive cursor into that state.
+	if _, err = tx.ExecContext(ctx, `INSERT INTO control_plan_v2_handoff
  (task_id,session_seq,last_checkpoint_id,goal_tree_json,verified_facts_json,created_at)
- VALUES(?,?,?,?,?,?)`, taskID, res.SessionEpoch, res.PreviousSession, string(tree), "[]", now.Unix())
-	run.Session.ID = res.NextSessionID
-	run.Session.ExpiresAt = newExpiry
-	return true
+ VALUES(?,?,?,json_object('revision',?,'through_step',?),
+ json_object('count',(SELECT count(*) FROM control_plan_v2_facts WHERE task_id=?)),?)`,
+		t.TaskID, result.SessionEpoch, s.ID, t.Revision, in.Step-1, t.TaskID, now.Unix()); err != nil {
+		return err
+	}
+	t.SessionEpoch, t.SessionBase = result.SessionEpoch, in.Step-1
+	if wrapRevision {
+		t.RevisionBase = t.Revision
+	}
+	s.ExpiresAt = now.Unix() + int64(planV2SessionLifetime/time.Second)
+	return nil
 }

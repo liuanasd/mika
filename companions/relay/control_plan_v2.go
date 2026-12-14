@@ -48,7 +48,7 @@ func (t planV2Trace) stepLimit() int {
 	if t.StepLimit < 1 || t.StepLimit > planV2SessionSteps || (!t.Durable && t.StepLimit > planV2MaxSteps) {
 		return 15
 	} // pre-upgrade
-	return t.StepLimit
+	return t.SessionBase + t.StepLimit
 }
 
 type planV2App struct {
@@ -164,6 +164,9 @@ type planV2Trace struct {
 	reusedWeb        bool                // exact same-revision public lookup, not a new fetch
 	webConfig        planV2WebConfig
 
+	// The authenticated wire step and ledger keys never wrap. Only the
+	// existing checkpoint columns use bounded session-local counters.
+	SessionBase, RevisionBase, SessionEpoch                     int               `json:",omitempty"`
 	StepLimit                                                   int               `json:",omitempty"`
 	PageMAC                                                     string            `json:",omitempty"`
 	Unchanged                                                   bool              `json:",omitempty"`
@@ -293,7 +296,7 @@ func (in *planV2Input) validate() string {
 		return "INVALID_RESUME_FRAME"
 	}
 	if !planV2TaskID.MatchString(in.TaskID) || !planV2Frame.MatchString(in.FrameID) ||
-		in.Step < 1 || in.Step > planV2SessionSteps+1 || (in.Step == 1 && in.Receipt != nil) ||
+		in.Step < 1 || in.Step > 1<<31-1 || (in.Step == 1 && in.Receipt != nil) ||
 		(in.Step > 1 && in.Receipt == nil && in.CheckpointID == "") ||
 		len(in.Capabilities) > len(planV2ActionTypes) {
 		return "INVALID_PLAN_FRAME"

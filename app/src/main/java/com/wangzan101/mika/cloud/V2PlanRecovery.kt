@@ -19,7 +19,20 @@ import java.io.IOException
  * never replay an HTTP POST carrying a stale frame or consume preflight twice.
  * A checkpoint is NOT a reusable grant after the local device lease is lost.
  */
-internal class V2PlanRecovery(private val task: String) {
+internal class V2PlanRecovery(private val task: String, startedAt: Long) {
+    companion object {
+        // Controller and Relay independently cap the entire transcript at 3072 code points.
+        const val MAX_REVISIONS = 3072
+        private const val SESSION_MS = 8 * 60 * 60_000L
+        private const val RENEW_LEAD_MS = 32 * 60_000L
+    }
+
+    // Local monotonic watchdog, never compared with Relay wall time. A fresh
+    // grant can renew it only while valid; a STATUS poll or a replay cannot.
+    var expires = startedAt + SESSION_MS
+        private set
+    private var lastGrantAt = startedAt
+
     var checkpoint = ""
         private set
     var revision = 1
@@ -33,18 +46,25 @@ internal class V2PlanRecovery(private val task: String) {
     fun enqueue(text: String) {
         if (text.isBlank()) return
         note = listOf(note, text).filter(String::isNotBlank).joinToString("；")
-        require(note.codePointCount(0, note.length) <= 512 && revision < 33)
+        require(note.codePointCount(0, note.length) <= 512 && revision < MAX_REVISIONS)
     }
 
-    fun accept(value: JsonObject, index: Int, requireRevision: Boolean): Boolean {
+    fun accept(value: JsonObject, index: Int, requireRevision: Boolean, grantedAt: Long? = null): Boolean {
         require(value["task_id"] == JsonPrimitive(task) && value["step"] == JsonPrimitive(index))
         val cp = value["checkpoint_id"] as? JsonPrimitive ?: error("missing checkpoint")
         require(cp.isString && Regex("cp_[a-f0-9]{32}").matches(cp.content))
         val number = value["goal_revision_id"] as? JsonPrimitive ?: error("missing revision")
         val next = requireNotNull(number.intOrNull)
         val revised = next == revision + 1
-        require(!number.isString && index >= acceptedStep && next in 1..33 &&
+        require(!number.isString && index > 0 && index - acceptedStep in 0..1 && next in 1..MAX_REVISIONS &&
             (next == revision && !requireRevision || revised && note.isNotEmpty()))
+        if (grantedAt != null) {
+            require(grantedAt in lastGrantAt until expires && cp.content != checkpoint)
+            if (acceptedStep > 0 && index > acceptedStep && expires - grantedAt <= RENEW_LEAD_MS) {
+                expires = grantedAt + SESSION_MS
+            }
+            lastGrantAt = grantedAt
+        }
         if (revised) note = ""
         acceptedStep = index
         revision = next
@@ -94,7 +114,7 @@ internal class V2PlanRecovery(private val task: String) {
             val state = planState(value, task)
             val index = requireNotNull((value["step"] as? JsonPrimitive)?.intOrNull)
             val mode = (value["checkpoint_mode"] as? JsonPrimitive)?.content.orEmpty()
-            require(index in 1..2049 && mode in setOf("REPLAN", "RECEIPT", "HELD", "TERMINAL", "BLOCKED"))
+            require(index > 0 && mode in setOf("REPLAN", "RECEIPT", "HELD", "TERMINAL", "BLOCKED"))
             val revised = accept(value, index, false)
             val wait = (value["next_observation_in_ms"] as? JsonPrimitive)?.longOrNull ?: 0L
             return Status(index, mode, state, revised, wait.coerceIn(0, 75_000))
