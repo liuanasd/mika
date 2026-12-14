@@ -1194,17 +1194,18 @@ internal class V2PlanScreen(
             delay(250)
         }
         val refreshed = inspect()
-        if (field(refreshed)?.isFocused != true || com.wangzan101.mika.DevPrivacyFence.unsafeInput(proposal.text)) return false
+        val bound = field(refreshed)?.takeIf { it.isFocused } ?: return false
+        if (com.wangzan101.mika.DevPrivacyFence.protectedNode(bound) ||
+            com.wangzan101.mika.DevPrivacyFence.unsafeInput(proposal.text, bound)) return false
         // The system clipboard is global; the side task must not borrow the owner's clipboard.
         if (displayId != Display.DEFAULT_DISPLAY) return false
         val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return false
         val mark = "mika:" + newPlanId()
         var borrowed = false
+        var previousClip: ClipData? = null
         return try {
-            // Android 10+ can claim the clipboard is empty when our process is unfocused.
-            // Use only the visible task card. Never request clipboard contents, save or restore
-            // another app's data. Decline paste if the clipboard is busy or the island is hidden.
-            val bound = requireNotNull(field(refreshed))
+            // Locally snapshot and restore any previous clipboard content without logging
+            // or sending it to the cloud, so normal paste input works even when clipboard is non-empty.
             val pasted = app.capsule.withPasteIndicator(cleaning = false) {
                 checkLease()
                 fun sameEditor() = bound.refresh() && bound.isFocused && bound.isEditable && bound.isEnabled &&
@@ -1212,7 +1213,8 @@ internal class V2PlanScreen(
                     bound.packageName?.toString() == live.frame.pkg && (bound.isShowingHintText || bound.text.isNullOrBlank()) &&
                     !com.wangzan101.mika.DevPrivacyFence.protectedNode(bound) &&
                     SystemClock.elapsedRealtime() < expires
-                if (clipboard.hasPrimaryClip() || !sameEditor()) false else {
+                if (!sameEditor()) false else {
+                    previousClip = if (clipboard.hasPrimaryClip()) runCatching { clipboard.primaryClip }.getOrNull() else null
                     val clip = ClipData.newPlainText(mark, proposal.text)
                     clip.description.extras = PersistableBundle().apply {
                         putBoolean("android.content.extra.IS_SENSITIVE", true)
@@ -1235,7 +1237,10 @@ internal class V2PlanScreen(
             if (borrowed) withContext(NonCancellable) {
                 runCatching {
                     app.capsule.withPasteIndicator(cleaning = true) {
-                        if (clipboard.primaryClipDescription?.label == mark) clipboard.clearPrimaryClip()
+                        if (clipboard.primaryClipDescription?.label == mark) {
+                            val prior = previousClip
+                            if (prior != null) clipboard.setPrimaryClip(prior) else clipboard.clearPrimaryClip()
+                        }
                         true
                     }
                 }

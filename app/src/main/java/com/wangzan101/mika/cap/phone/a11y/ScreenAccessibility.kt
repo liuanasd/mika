@@ -31,6 +31,7 @@ open class ScreenAccessibility : AccessibilityService() {
     // check alone is not authority to continue a previous cloud execution.
     @Volatile internal var cloudConnection: Any? = null
         private set
+    @Volatile private var serviceBound: Boolean = false
 
     private class DisplayEvent(val displayId: Int, val event: AccessibilityEvent)
 
@@ -39,32 +40,39 @@ open class ScreenAccessibility : AccessibilityService() {
         cloudConnection = null
         settingsWindow = null
         super.onServiceConnected()
-        // 不少 App 把显示结果的文字控件标成「对无障碍不重要」,不读它们就看不到结果;配置文件里已声明,
-        // 这里再按运行时补一次,防止系统沿用旧的服务配置
-        serviceInfo?.let { info ->
-            if (info.flags and AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS == 0) {
-                info.flags = info.flags or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
-                serviceInfo = info
-            }
-        }
+        serviceBound = true
         cloudConnection = Any()
         _instance.value = this
-        splash = MainSplashSkip(this) { pkg ->
-            val app = application as? com.wangzan101.mika.MikaApp
-            app != null && com.wangzan101.mika.settings.FeatureFlags.get(this).splashSkip() &&
-                app.appAccess.current().denial(pkg) == null && !app.phone.smsLogin.privateLoginActive
+        // 不少 App 把显示结果的文字控件标成「对无障碍不重要」,不读它们就看不到结果;配置文件里已声明,
+        // 这里再按运行时补一次,防止系统沿用旧的服务配置；包裹异常防止厂商 ROM 抛错导致 _instance 漏赋值。
+        runCatching {
+            serviceInfo?.let { info ->
+                if (info.flags and AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS == 0) {
+                    info.flags = info.flags or AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                    serviceInfo = info
+                }
+            }
         }
+        splash = runCatching {
+            MainSplashSkip(this) { pkg ->
+                val app = application as? com.wangzan101.mika.MikaApp
+                app != null && com.wangzan101.mika.settings.FeatureFlags.get(this).splashSkip() &&
+                    app.appAccess.current().denial(pkg) == null && !app.phone.smsLogin.privateLoginActive
+            }
+        }.getOrNull()
         // 配对时读码、引导页打勾都看它;连上和断开各记一句,排查「明明开着却当没开」
         Log.i(TAG, "accessibility service connected")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         Log.i(TAG, "accessibility service unbound")
+        serviceBound = false
         clearInstance()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        serviceBound = false
         clearInstance()
         super.onDestroy()
     }
@@ -91,6 +99,10 @@ open class ScreenAccessibility : AccessibilityService() {
     fun overlays(): OverlayHost = overlayHost ?: OverlayHost(this).also { overlayHost = it }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        if (instance.value == null && serviceBound) {
+            if (cloudConnection == null) cloudConnection = Any()
+            _instance.compareAndSet(null, this)
+        }
         if (instance.value !== this) return
         // 只数主屏上的用户交互,不留文字等内容;回锁义务据此判断用户有没有接着用手机
         if (event.eventType in MAIN_INTERACTIONS && displayOf(event) == Display.DEFAULT_DISPLAY) {

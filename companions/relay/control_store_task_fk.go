@@ -192,3 +192,23 @@ func repairTaskChild(ctx context.Context, tx *sql.Tx, table string) error {
 	}
 	return nil
 }
+
+// verifySchemaForeignKeyTargets performs a millisecond-level metadata-only check
+// on startup to confirm no table references a non-existent parent table. It does
+// not run a full-DB PRAGMA foreign_key_check on routine startup so legacy rows
+// cannot block boot or spike memory above the 64 MiB limit.
+func verifySchemaForeignKeyTargets(ctx context.Context, db *sql.DB) error {
+	var child, parent string
+	err := db.QueryRowContext(ctx, `SELECT s.name, f."table"
+ FROM sqlite_schema s, pragma_foreign_key_list(s.name) f
+ WHERE s.type='table'
+   AND NOT EXISTS(SELECT 1 FROM sqlite_schema p WHERE p.type='table' AND p.name=f."table" COLLATE NOCASE)
+ LIMIT 1`).Scan(&child, &parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("dangling foreign key metadata: table %s references missing parent %s", child, parent)
+}

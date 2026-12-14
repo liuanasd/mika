@@ -6,14 +6,14 @@ import (
 	"testing"
 )
 
-func TestDecodeBoundedWebBodyCapsAt64KiB(t *testing.T) {
-	big := bytes.Repeat([]byte("A"), 100*1024)
+func TestDecodeBoundedWebBodyCapsAtLimit(t *testing.T) {
+	big := bytes.Repeat([]byte("A"), maxWebDecodeBytes+64*1024)
 	out, err := decodeBoundedWebBody(bytes.NewReader(big))
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if len(out) != 64*1024 {
-		t.Fatalf("expected 65536 bytes, got %d", len(out))
+	if len(out) != maxWebDecodeBytes {
+		t.Fatalf("expected %d bytes, got %d", maxWebDecodeBytes, len(out))
 	}
 }
 

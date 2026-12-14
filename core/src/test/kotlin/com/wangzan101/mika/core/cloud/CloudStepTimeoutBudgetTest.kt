@@ -45,6 +45,13 @@ class CloudStepTimeoutBudgetTest {
         // Control decisions use a tighter deadline than ordinary dispatch requests.
         assertEquals(Budget(20_000, 60_000, 50_000, 7_000L, null), budgets.getValue("/api/v1/tasks/state"))
         assertEquals(Budget(20_000, 60_000, 50_000, 55_000L, null), budgets.getValue("/api/v1/tasks/dispatch"))
+
+        // Plan v2 steps need readTimeout > 65s to cover the 50s Relay inference budget + failover/proxy margin.
+        val planApi = CloudApi("test", 1, { "test" }, http = http)
+        planApi.planV2(kotlinx.serialization.json.buildJsonObject {})
+        val planStep = budgets.getValue("/api/v1/agent/step")
+        assertTrue("planV2 readTimeout must exceed 65s, got ${planStep.read}", planStep.read > 65_000)
+        assertEquals(Budget(10_000, 15_000, 75_000, 85_000L, "close"), planStep)
     }
 
     @Test fun transientFailureAndNextStepAttemptGetDifferentTcpConnectionsWithoutDrainingNormalPool() {

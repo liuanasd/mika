@@ -23,7 +23,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.capsule.CapsuleMode
@@ -68,12 +70,19 @@ internal fun rememberMikaPermissionReadiness(app: MikaApp): MikaPermissionReadin
         prefs.registerOnSharedPreferenceChangeListener(listener)
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    LifecycleStartEffect(app) {
-        status = AndroidPermissionGuide.inspect(app)
-        background = prefs.getBoolean(key, false)
-        onStopOrDispose {}
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(app, prefs, key, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START || event == Lifecycle.Event.ON_RESUME) {
+                status = AndroidPermissionGuide.inspect(app)
+                background = prefs.getBoolean(key, false)
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
-    return MikaPermissionReadiness(service != null, status.overlayGranted, background, status.ignoringBatteryOpt)
+    val accessibilityReady = service != null || status.accessibilityAlive
+    return MikaPermissionReadiness(accessibilityReady, status.overlayGranted, background, status.ignoringBatteryOpt)
 }
 
 @Composable

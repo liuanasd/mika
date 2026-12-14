@@ -2,18 +2,38 @@ package com.wangzan101.mika.cloud
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
-private const val NUM = "[1-8一二两三四五六七八]"
-private fun amount(s: String) = if (s == "两") 2 else s.toIntOrNull() ?: ("一二三四五六七八".indexOf(s) + 1)
-private const val GROUP_STEM = "(?:请|帮我)?在我(?:选|选择)的(?:目录|文件夹)(?:中|里)(?:新建|创建) *"
-private val groupPrefix = Regex("""$GROUP_STEM[0-9一二两三四五六七八九十]+ *组空文件夹""")
-private val grouped = Regex("""$GROUP_STEM($NUM) *组空文件夹 *[，,] *分别(?:为|是)? *($NUM *个(?: *[、，,] *$NUM *个){1,7})[。！!]?""")
-private val unit = Regex("""($NUM) *个""")
-private val reduce = Regex("""第 *($NUM) *组改(?:为|成) *($NUM) *个""")
-private val cancel = Regex("""取消第 *($NUM) *组""")
-private val append = Regex("""再加 *[1一] *组 *($NUM) *个""")
+private const val MAX_GROUP_ITEMS = 64
+private const val MAX_GROUP_COUNT = 32
+private const val MAX_GROUP_REVISIONS = 32
+
+private val cnDigits = mapOf('零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+
+private fun parsePositiveCount(raw: String): Int? {
+    val s = raw.trim()
+    if (s.isEmpty()) return null
+    s.toIntOrNull()?.let { return it.takeIf { n -> n > 0 } }
+    if (s == "十") return 10
+    if (s.length == 1) return cnDigits[s[0]]?.takeIf { it > 0 }
+    if (s.contains('十')) {
+        val parts = s.split('十')
+        if (parts.size != 2) return null
+        val tens = if (parts[0].isEmpty()) 1 else cnDigits[parts[0].singleOrNull()] ?: return null
+        val ones = if (parts[1].isEmpty()) 0 else cnDigits[parts[1].singleOrNull()] ?: return null
+        return (tens * 10 + ones).takeIf { it > 0 }
+    }
+    return null
+}
+
+private const val NUM_TOKEN = "[0-9]+|[一二两三四五六七八九十]{1,3}"
+private const val GROUP_STEM = "(?:请|帮我)?在我(?:选|选择)的(?:目录|文件夹)(?:中|里)(?:新建|创建)\\s*"
+private val groupPrefix = Regex("""$GROUP_STEM(?:$NUM_TOKEN)\s*组空文件夹""")
+private val grouped = Regex("""$GROUP_STEM($NUM_TOKEN)\s*组空文件夹\s*[，,:：]?\s*(?:分别(?:为|是)?|每组)?\s*((?:$NUM_TOKEN)\s*个(?:\s*[、，,和与]\s*(?:$NUM_TOKEN)\s*个)+)[。！!]?""")
+private val unit = Regex("""($NUM_TOKEN)\s*个""")
+private val reduce = Regex("""第\s*($NUM_TOKEN)\s*组改(?:为|成)\s*($NUM_TOKEN)\s*个""")
+private val cancel = Regex("""取消第\s*($NUM_TOKEN)\s*组""")
+private val append = Regex("""再加\s*(?:1|一)\s*组\s*($NUM_TOKEN)\s*个""")
 internal const val SETTLE_GROUPS = "按现状结单"
 internal const val GROUP_MODE = "subgoals_v1"
 
@@ -21,9 +41,9 @@ internal const val GROUP_MODE = "subgoals_v1"
 internal fun isGroupedFolderWish(text: String) = groupPrefix.matchAt(text.trim(), 0) != null
 internal fun folderGroups(text: String): List<Int>? {
     val match = grouped.matchEntire(text.trim()) ?: return null
-    val declared = match.groupValues[1]
-    val counts = unit.findAll(match.groupValues[2]).map { amount(it.groupValues[1]) }.toList()
-    return counts.takeIf { it.size == amount(declared) && it.sum() <= 8 }
+    val declared = parsePositiveCount(match.groupValues[1]) ?: return null
+    val counts = unit.findAll(match.groupValues[2]).mapNotNull { parsePositiveCount(it.groupValues[1]) }.toList()
+    return counts.takeIf { it.size == declared && it.size in 2..MAX_GROUP_COUNT && it.sum() in 2..MAX_GROUP_ITEMS }
 }
 
 internal fun picksFolder(text: String) = folderCount(text) != null || folderGroups(text) != null
@@ -57,27 +77,29 @@ internal class FolderBatch private constructor(
     fun observed() = FolderBatch(goals, owners + requireNotNull(next).id, revision)
 
     fun revise(text: String): FolderBatch? {
-        if (revision >= 8 || next == null) return null
+        if (revision >= MAX_GROUP_REVISIONS || next == null) return null
         val update = goals.toMutableList()
-        val added = append.matchEntire(text)
+        val added = append.matchEntire(text.trim())
         if (added != null) {
-            if (goals.size >= 8) return null
-            update += FolderSubgoal(amount(added.groupValues[1]))
+            if (goals.size >= MAX_GROUP_COUNT) return null
+            val n = parsePositiveCount(added.groupValues[1]) ?: return null
+            update += FolderSubgoal(n)
         } else {
-            val change = reduce.matchEntire(text)
-            val match = change ?: cancel.matchEntire(text) ?: return null
-            val i = amount(match.groupValues[1]) - 1
+            val trimmed = text.trim()
+            val change = reduce.matchEntire(trimmed)
+            val match = change ?: cancel.matchEntire(trimmed) ?: return null
+            val i = (parsePositiveCount(match.groupValues[1]) ?: return null) - 1
             val g = goals.getOrNull(i)?.takeUnless { it.cancelled } ?: return null
             update[i] = if (change == null) {
                 if (done(g) != 0) return null
                 g.copy(cancelled = true)
             } else {
-                val n = amount(change.groupValues[2])
+                val n = parsePositiveCount(change.groupValues[2]) ?: return null
                 if (n >= g.required || n < done(g)) return null
                 g.copy(required = n)
             }
         }
-        return FolderBatch(update, owners, revision + 1).takeIf { it.required <= 8 }
+        return FolderBatch(update, owners, revision + 1).takeIf { it.required <= MAX_GROUP_ITEMS }
     }
 
     fun signingSuffix(operation: String, pending: String) = listOf(operation, pending,
@@ -95,11 +117,18 @@ internal class FolderBatch private constructor(
         fun from(goal: String) = folderGroups(goal)?.let { counts ->
             FolderBatch(counts.map { FolderSubgoal(it) }, emptyList(), 1)
         }
+
+        fun ofCounts(counts: List<Int>): FolderBatch? {
+            if (counts.isEmpty() || counts.size > MAX_GROUP_COUNT || counts.any { it <= 0 } || counts.sum() > MAX_GROUP_ITEMS) return null
+            return FolderBatch(counts.map { FolderSubgoal(it) }, emptyList(), 1)
+        }
     }
 }
 
 /** This window exists only between an authenticated ticket and its single-use preflight.
- * No response means continue unless the owner held it. A held timeout is never consent. */
+ * When not held, continue immediately with zero artificial delay. When held by the owner,
+ * wait cleanly until the owner submits an edit/resume or the task stops—never kill on a
+ * short fixed pause timer. */
 internal class FolderEditWindow(val batch: FolderBatch) {
     val id = newPlanId()
     private val answer = CompletableDeferred<String>()
@@ -120,14 +149,17 @@ internal class FolderEditWindow(val batch: FolderBatch) {
 
     suspend fun await(current: () -> Boolean): String? {
         try {
-            withTimeoutOrNull(1_800) { answer.await() }
             synchronized(this) {
-                if (!held) { closed = true; return null }
+                if (!held) {
+                    closed = true
+                    return null
+                }
             }
-            val text = withTimeoutOrNull(35_000) {
-                while (!answer.isCompleted) { check(current()); delay(200) }
-                answer.await()
-            } ?: error("folder edit expired")
+            while (!answer.isCompleted) {
+                check(current())
+                delay(100)
+            }
+            val text = answer.await()
             return text.ifEmpty { null }
         } finally {
             synchronized(this) { closed = true }

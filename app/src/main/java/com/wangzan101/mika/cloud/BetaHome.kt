@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -218,6 +219,8 @@ private fun BetaPermissions(accessibility: Boolean) {
     fun notificationsEnabled() = context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
     var notifications by remember { mutableStateOf(notificationsEnabled()) }
     var battery by remember { mutableStateOf(BatteryOptimizationGuide.isIgnoringBatteryOptimizations(context)) }
+    var accessibilityResumed by remember { mutableStateOf(accessibility || ScreenAccessibility.instance.value != null) }
+    LaunchedEffect(accessibility) { accessibilityResumed = accessibility }
     var notificationsRequested by rememberSaveable { mutableStateOf(false) }
     val requestNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         notifications = notificationsEnabled()
@@ -227,13 +230,14 @@ private fun BetaPermissions(accessibility: Boolean) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 notifications = notificationsEnabled()
                 battery = BatteryOptimizationGuide.isIgnoringBatteryOptimizations(context)
+                accessibilityResumed = ScreenAccessibility.instance.value != null
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
     BetaCard("设备权限") {
-        PermissionRow("无障碍服务", accessibility) { AndroidPermissionGuide.openAccessibilitySettings(context) }
+        PermissionRow("无障碍服务", accessibility || accessibilityResumed) { AndroidPermissionGuide.openAccessibilitySettings(context) }
         run {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {

@@ -326,6 +326,9 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err := (&controlPlane{store: store}).ensureDeviceIdentitySchema(ctx); err != nil {
 		return fail(err)
 	}
+	if err := verifySchemaForeignKeyTargets(ctx, db); err != nil {
+		return fail(err)
+	}
 	return store, nil
 }
 

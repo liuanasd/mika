@@ -61,7 +61,7 @@ internal class FolderOutcome(
         })
         val root = tag("root:$parent")
         val prefix = "Mika-" + newPlanId().take(16)
-        val names = (1..8).map { "$prefix-$it" }
+        fun nameFor(index: Int) = "$prefix-${index + 1}"
         val created = mutableListOf<String>()
         val actions = mutableSetOf<String>()
         val link = api.restrictedTo(current)
@@ -75,7 +75,8 @@ internal class FolderOutcome(
             val ids = entries.map { it.id }.toSet()
             val target = batch?.required ?: count
             check(entries.size <= 512 - target + created.size && entries.size == ids.size && ids.none { it.isBlank() || it == parent })
-            names.take(target).forEachIndexed { i, name ->
+            (0 until target).forEach { i ->
+                val name = nameFor(i)
                 val matches = entries.filter { it.name.equals(name, ignoreCase = true) }
                 if (i < created.size) {
                     val entry = matches.single()
@@ -88,8 +89,8 @@ internal class FolderOutcome(
 
         var operation = "next"
         val checkpoints = mutableSetOf<String>()
-        // At most 8 creations + 7 acknowledged revisions + one final verification.
-        for (round in 1..16) {
+        // Bounded by max items + revisions + final verification.
+        for (round in 1..96) {
             if (round > 1) delay(300)
             inspect()
             observed(created.size)
@@ -170,7 +171,7 @@ internal class FolderOutcome(
             // A delayed preflight must not mask revocation, collision or any change
             // in the direct-child set observed immediately before the check.
             check(inspect() == before)
-            val name = names[step - 1]
+            val name = nameFor(step - 1)
             // A pending ordinal in this tree blocks a second invocation even with a new random name.
             val key = planHash("saf-mkdir-v1:$parent:$step".toByteArray())
             fence()

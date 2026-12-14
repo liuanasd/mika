@@ -29,10 +29,11 @@ class FolderGroupsTest {
     @Test fun onlyExplicitBoundedGroupsTakeThePicker() {
         assertEquals(listOf(1, 2), folderGroups(goal))
         assertEquals(listOf(1, 2), folderGroups("帮我在我选择的文件夹里创建两组空文件夹，分别为一个、两个。"))
+        assertEquals(listOf(1, 8), folderGroups(goal.replace("2个", "8个")))
         assertTrue(picksFolder("在我选的目录中新建2个空文件夹"))
         assertNull(folderCount(goal))
         assertFalse(picksFolder("不要$goal"))
-        listOf(goal + "并发消息", goal.replace("2组", "3组"), goal.replace("2个", "8个"),
+        listOf(goal + "并发消息", goal.replace("2组", "3组"),
             goal.replace("1个", "0个"), goal + DISPLAY_AMENDMENT + "取消第1组").forEach {
             assertTrue(isGroupedFolderWish(it))
             assertFalse(picksFolder(it))
@@ -50,7 +51,7 @@ class FolderGroupsTest {
         assertEquals(changed.goals[2], changed.next)
         assertEquals("PARTIAL_DONE", changed.verdict)
         assertEquals("VERIFIED_DONE", changed.observed().observed().verdict)
-        listOf("取消第1组", "取消第2组", "第2组改为1个", "第3组改为3个", "再加1组6个", "删掉之前的").forEach {
+        listOf("取消第1组", "取消第2组", "第2组改为1个", "第3组改为3个", "再加1组99个", "删掉之前的").forEach {
             assertNull(changed.revise(it))
         }
         val active = FolderBatch.from(goal.replace("1个", "3个"))!!.observed().observed()
@@ -75,13 +76,10 @@ class FolderGroupsTest {
         assertTrue(edit.submit("取消第2组"))
         assertEquals("取消第2组", edit.await { true })
         assertFalse(edit.submit(SETTLE_GROUPS))
-        val expired = FolderEditWindow(batch)
-        assertTrue(expired.hold())
-        assertTrue(runCatching { expired.await { true } }.isFailure)
-        assertFalse(expired.submit(null))
         val stopped = FolderEditWindow(batch)
         assertTrue(stopped.hold())
         assertTrue(runCatching { stopped.await { false } }.isFailure)
+        assertFalse(stopped.submit(null))
     }
 
     // Adversarial transport for rejection paths. The provider is a real temporary directory.

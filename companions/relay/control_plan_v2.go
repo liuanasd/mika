@@ -28,7 +28,7 @@ const (
 	planV2Deadline = 10 * time.Minute
 	// One bounded reservation including failover and model-only corrections.
 	// Stream heartbeats never extend this budget or the native TTL at issue.
-	planV2InferenceBudget = 35 * time.Second
+	planV2InferenceBudget = 50 * time.Second
 	planV2MaxCalls        = 3
 	planV2TTL             = 60 * time.Second
 	planV2Unknown         = "UNKNOWN"
@@ -75,10 +75,11 @@ type planV2Node struct {
 }
 
 type planV2Receipt struct {
-	ActionID string `json:"action_id"`
-	Result   string `json:"result"`
-	Reason   string `json:"reason,omitempty"`
-	Resource string `json:"target_resource,omitempty"`
+	ActionID string            `json:"action_id"`
+	Result   string            `json:"result"`
+	Reason   string            `json:"reason,omitempty"`
+	Resource string            `json:"target_resource,omitempty"`
+	Subgoal  *subgoalReceiptV1 `json:"subgoal_receipt_v1,omitempty"`
 }
 
 type planV2Input struct {
@@ -157,6 +158,7 @@ type planV2Output struct {
 // widget labels, input values, account, frame contents or app inventory.
 type planV2Trace struct {
 	FolderV1         *folderProgressV1   `json:",omitempty"`
+	Subgoals         []subgoalProgressV1 `json:",omitempty"`
 	TrainerHits      []trainerHit        `json:",omitempty"`
 	TrainerContext   *trainerContext     `json:",omitempty"`
 	TrainerAdmission string              `json:",omitempty"` // closed technical reason; no prompt or UI values
@@ -226,6 +228,11 @@ var (
 	// sensitive surfaces and content *before* submitting any observation.
 	planV2Secret    = regexp.MustCompile(`(?i)-----BEGIN |[0-9][0-9 -]{11,}[0-9]|(?:密码|口令|验证码|助记词|私钥|password|otp|card number|token|api[-_ ]?key)\s*[:=：]\s*\S`)
 	planV2Protected = regexp.MustCompile(`(?i)转账|支付|付款|汇款|信用卡|银行卡|密码|口令|登录验证|身份认证|验证码|助记词|私钥|人脸识别|安全绑定|实名认证|借款|贷款|买入|卖出|提现|入金|充值|password|passcode|pay(?:ment| now)|transfer funds|wire money|seed phrase|private key|bank card|security code`)
+	// Live screen / control blocking is strictly scoped to genuine S1/S2 surfaces
+	// (credentials, OTP/biometrics, real payments/transfers). Persistence-only
+	// anchor redaction (privateObservationAnchor) must never drop ordinary live
+	// controls or reject L2 screenshots as PROTECTED_SCREEN.
+	planV2LiveProtected = regexp.MustCompile(`(?i)转账|支付|付款|汇款|信用卡|银行卡|密码|口令|登录验证|验证码|校验码|动态码|助记词|私钥|人脸识别|指纹验证|生物认证|提现|借款|贷款|password|passcode|passwd|pay(?:ment| now)|transfer funds|wire money|seed phrase|private key|bank card|credit card|security code|verification code|(?:^|[^a-z])(?:otp|cvv|cvc|2fa|mfa)(?:$|[^a-z])`)
 )
 
 func planV2Public(s string, max int) bool {
@@ -317,7 +324,7 @@ func (in *planV2Input) validate() string {
 		return "INVALID_PLAN_FRAME"
 	}
 	if r := in.Receipt; r != nil {
-		if !planV2ActionID.MatchString(r.ActionID) || (!in.negative() && r.Result != "APPLIED" && r.Result != "NO_CHANGE" && r.Result != "VERIFIED") {
+		if !planV2ActionID.MatchString(r.ActionID) || (!in.negative() && r.Result != "APPLIED" && r.Result != "NO_CHANGE" && r.Result != "VERIFIED") || !r.Subgoal.valid() {
 			return "INVALID_PLAN_RECEIPT"
 		}
 		// A local stop/hold must be reportable without exposing an untrusted
@@ -389,7 +396,7 @@ func (in *planV2Input) validateObservation() string {
 			return "INVALID_PLAN_CONTROL"
 		}
 		_, resourceName, _ := strings.Cut(n.Resource, ":id/")
-		if !planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) || privateObservationAnchor.MatchString(resourceName) || planV2Protected.MatchString(n.Text+" "+n.Hint+" "+resourceName) {
+		if !planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) || planV2LiveProtected.MatchString(n.Text+" "+n.Hint+" "+resourceName) {
 			continue
 		}
 		if !resourcePattern.MatchString(n.Resource) || !planV2Public(n.Resource, 160) {
@@ -416,7 +423,10 @@ func (c *controlPlane) planV2MAC(scope string, values ...any) string {
 }
 
 // Bound decoded frames before body allocation across planner and questions.
-var visionIngress = make(chan struct{}, 1)
+var (
+	visionIngress     = make(chan struct{}, 1)
+	visionIngressWait = 2500 * time.Millisecond
+)
 
 const visionRegionHeader = "X-Mika-Vision-Region"
 
@@ -445,10 +455,15 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 			controlError(w, 409, "OCR_NEEDED")
 			return
 		}
+		timer := time.NewTimer(visionIngressWait)
 		select {
 		case visionIngress <- struct{}{}:
+			timer.Stop()
 			defer func() { <-visionIngress }()
-		default:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 			controlError(w, 409, "OCR_NEEDED")
 			return
 		}

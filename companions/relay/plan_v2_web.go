@@ -485,7 +485,9 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 // v4.4 C09-1: configurable, key-free general web search. Responses are strictly
 // bounded to 64 KiB (VPS 64 MiB red line) and every snippet is wrapped as untrusted
 // data so web content can never inject planner instructions or device actions.
-const maxWebDecodeBytes = 64 * 1024
+// Bounded web response budget: 384 KiB fits real DuckDuckGo/help HTML pages
+// while remaining a tiny fraction of the 64 MiB Relay memory ceiling.
+const maxWebDecodeBytes = 384 * 1024
 
 type WebResult struct {
 	Title   string `json:"title"`

@@ -198,12 +198,26 @@ func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFen
 		return nil, delay
 	}
 	mimeType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	oversized = resp.ContentLength > maxWebDecodeBytes
-	if err != nil || resp.StatusCode != 200 || mimeType != accept || oversized {
+	if err != nil || resp.StatusCode != 200 || mimeType != accept {
 		return nil, 0
 	}
-	raw, err := readCompleteWebBody(resp.Body)
-	oversized = err == errSearchTooLarge
+	var raw []byte
+	if accept == "text/html" && (cfg.backend == "duckduckgo" || cfg.backend == "searxng") {
+		// Reject absurd multi-megabyte streams upfront, otherwise stream-read up
+		// to maxWebDecodeBytes so real DuckDuckGo/search HTML pages parse cleanly.
+		if resp.ContentLength > 4*1024*1024 {
+			oversized = true
+			return nil, 0
+		}
+		raw, err = readBoundedHTMLBody(resp.Body)
+	} else {
+		oversized = resp.ContentLength > maxWebDecodeBytes
+		if oversized {
+			return nil, 0
+		}
+		raw, err = readCompleteWebBody(resp.Body)
+		oversized = err == errSearchTooLarge
+	}
 	if err != nil || ctx.Err() != nil || cfg != s.config() {
 		return nil, 0
 	}

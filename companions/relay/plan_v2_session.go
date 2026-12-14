@@ -23,7 +23,7 @@ const (
 	// A live fresh frame before the expiry leaves room for one ordinary
 	// 30-minute human hold plus an outstanding action. STATUS cannot renew.
 	planV2SessionLead  = 32 * time.Minute
-	planV2MaxReplans   = 8
+	planV2MaxReplans   = 60
 	planV2MaxRevisions = 32 // per-session revision window; cross-session user_goal_revision is monotonic
 	planV2StageLength  = 12
 )
@@ -504,6 +504,7 @@ func (c *controlPlane) rolloverExhaustedSession(ctx context.Context, tx *sql.Tx,
 	if wrapRevision {
 		t.RevisionBase = t.Revision
 	}
+	s.Replans = 0
 	s.ExpiresAt = now.Unix() + int64(planV2SessionLifetime/time.Second)
 	return nil
 }

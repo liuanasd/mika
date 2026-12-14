@@ -24,7 +24,7 @@ internal fun AndroidScreen.inWebView(node: AccessibilityNodeInfo) = ancestorOrSe
  * 其余结果用 [AsciiTextKeys] 三态表示。选择失败时不发删除或粘贴,避免只删一个字符或在光标处插入。
  */
 internal fun AndroidScreen.inputText(node: AccessibilityNodeInfo, text: String): Int? {
-    if (DevPrivacyFence.enabled) return AsciiTextKeys.NOT_SENT
+    if (DevPrivacyFence.protectedNode(node) || DevPrivacyFence.unsafeInput(text, node)) return AsciiTextKeys.NOT_SENT
     if (!node.refresh() || !visibleInputTarget(node)) return AsciiTextKeys.NOT_SENT
     val before = node.text?.toString().orEmpty()
     fun selectAll(): Boolean {
@@ -59,7 +59,7 @@ internal fun AndroidScreen.inputText(node: AccessibilityNodeInfo, text: String):
 
 /** 持有全局剪贴板锁同步执行;设置后不论结果都尽量留底,只有确认恢复完成才清除持有标记和加密留底。 */
 internal fun AndroidScreen.withClipboardText(text: String, action: () -> Int): Int? {
-    if (DevPrivacyFence.enabled) return null
+    if (DevPrivacyFence.unsafeInput(text)) return null
     // 副屏输入时若用户在主屏刚做过操作（可能正在复制粘贴），先短暂让出 120ms 再原子借用剪贴板，减少主屏冲突。
     if (!mainScreenMode && ScreenAccessibility.lastMainTapAt > 0L &&
         SystemClock.uptimeMillis() - ScreenAccessibility.lastMainTapAt < 1_200L
@@ -85,8 +85,8 @@ internal fun AndroidScreen.withClipboardText(text: String, action: () -> Int): I
 
 internal fun AndroidScreen.setText(node: AccessibilityNodeInfo, text: String): Boolean {
     if (!node.refresh() || !visibleInputTarget(node)) return false
-    if (DevPrivacyFence.enabled && (DevPrivacyFence.unsafeInput(text) || DevPrivacyFence.protectedNode(node) ||
-            !node.isEditable || !node.isEnabled || inWebView(node))) return false
+    if (DevPrivacyFence.enabled && (DevPrivacyFence.unsafeInput(text, node) || DevPrivacyFence.protectedNode(node) ||
+            !node.isEditable || !node.isEnabled)) return false
     val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
     return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
 }

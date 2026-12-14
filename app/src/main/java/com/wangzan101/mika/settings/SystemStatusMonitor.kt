@@ -1,7 +1,9 @@
 package com.wangzan101.mika.settings
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.AppOpsManager
 import android.app.NotificationManager
+import android.view.accessibility.AccessibilityManager
 import com.wangzan101.mika.task.TaskService
 import android.content.ComponentName
 import android.content.Context
@@ -45,6 +47,12 @@ class SystemStatusMonitor(context: Context, private val shell: BuiltinShellContr
     private val a11ySetting = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean) = refresh()
     }
+    private val a11yManager: AccessibilityManager?
+        get() = app.getSystemService(AccessibilityManager::class.java)
+    private val a11yStateListener = AccessibilityManager.AccessibilityStateChangeListener { refresh() }
+    private val a11yServicesListener: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        AccessibilityManager.AccessibilityServicesStateChangeListener { refresh() }
+    } else null
 
     fun start() {
         if (scope != null) return
@@ -52,6 +60,17 @@ class SystemStatusMonitor(context: Context, private val shell: BuiltinShellContr
         app.contentResolver.registerContentObserver(
             Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, a11ySetting,
         )
+        app.contentResolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.ACCESSIBILITY_ENABLED), false, a11ySetting,
+        )
+        runCatching {
+            a11yManager?.addAccessibilityStateChangeListener(a11yStateListener, main)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                (a11yServicesListener as? AccessibilityManager.AccessibilityServicesStateChangeListener)?.let {
+                    a11yManager?.addAccessibilityServicesStateChangeListener(it)
+                }
+            }
+        }
         ScreenAccessibility.instance.onEach { refresh() }.launchIn(s)
         // 引导页要实时跟着系统开关走:用户在系统设置里打开后,回来就看到下一步
         app.contentResolver.registerContentObserver(DeveloperSettings.developerOptionsUri, false, a11ySetting)
@@ -68,6 +87,14 @@ class SystemStatusMonitor(context: Context, private val shell: BuiltinShellContr
         scope?.cancel()
         scope = null
         app.contentResolver.unregisterContentObserver(a11ySetting)
+        runCatching {
+            a11yManager?.removeAccessibilityStateChangeListener(a11yStateListener)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                (a11yServicesListener as? AccessibilityManager.AccessibilityServicesStateChangeListener)?.let {
+                    a11yManager?.removeAccessibilityServicesStateChangeListener(it)
+                }
+            }
+        }
     }
 
     fun refresh() {
@@ -127,9 +154,17 @@ class SystemStatusMonitor(context: Context, private val shell: BuiltinShellContr
 
     private fun accessibilityState(): AccessibilityState {
         if (ScreenAccessibility.instance.value != null) return AccessibilityState.On
+        val me = ComponentName(app, MikaAccessibilityService::class.java)
+        val enabledByManager = runCatching {
+            a11yManager?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                ?.any { info ->
+                    val si = info.resolveInfo?.serviceInfo
+                    si != null && si.packageName == me.packageName && si.name == me.className
+                } == true
+        }.getOrDefault(false)
+        if (enabledByManager) return AccessibilityState.EnabledNotRunning
         val enabled = Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
             .orEmpty().split(':').mapNotNull { ComponentName.unflattenFromString(it.trim()) }
-        val me = ComponentName(app, MikaAccessibilityService::class.java)
         return if (me in enabled) AccessibilityState.EnabledNotRunning else AccessibilityState.Off
     }
 

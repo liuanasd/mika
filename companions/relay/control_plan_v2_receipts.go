@@ -251,6 +251,9 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		if err := c.observePlanV2Foreground(in, t); err != nil {
 			return err
 		}
+		if r.Subgoal != nil {
+			t.recordSubgoalReceipt(r.Subgoal)
+		}
 	}
 	if in.negative() {
 		switch r.Result {
@@ -311,7 +314,9 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 			// requested effect, task and revision. A page MAC, APPLIED tap,
 			// or unbound M03 counter cannot prove delivery. Keep the Android
 			// wire state compatible; audit the missing evidence below.
-			if verdict == stateVerified && run.needsOutcomeProof(in) {
+			if sgVerdict, hasSubgoals := t.subgoalVerdict(); hasSubgoals {
+				verdict = sgVerdict
+			} else if verdict == stateVerified && run.needsOutcomeProof(in) {
 				verdict = stateFailed
 			}
 			if verdict != stateVerified {

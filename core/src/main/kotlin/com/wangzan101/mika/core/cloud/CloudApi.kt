@@ -178,8 +178,8 @@ class CloudApi private constructor(
             .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
         // Only inference uses this private, zero-idle pool. Scoped views reuse the same clients.
         val stepTransport = transport.forCloudStep()
-        val planTransport = stepTransport.newBuilder().readTimeout(65, TimeUnit.SECONDS)
-            .callTimeout(70, TimeUnit.SECONDS).build()
+        val planTransport = stepTransport.newBuilder().readTimeout(75, TimeUnit.SECONDS)
+            .callTimeout(85, TimeUnit.SECONDS).build()
         // Do not allow an optional privacy operation to occupy an unbounded
         // exchange. Check even decompressed/chunked responses before string().
         private fun bounded(max: Long) = transport.newBuilder()

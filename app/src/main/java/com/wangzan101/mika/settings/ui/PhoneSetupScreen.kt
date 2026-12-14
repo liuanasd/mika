@@ -151,6 +151,12 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
     // 自动操作没成:这次引导剩下的都走手动
     var assistFailed by rememberSaveable { mutableStateOf(false) }
 
+    LaunchedEffect(status.accessibility, accessibilityFirst) {
+        if (status.accessibility == AccessibilityState.On && !accessibilityFirst) {
+            accessibilityConfirmationPending = false
+        }
+    }
+
     var diagnosticsOpen by rememberSaveable { mutableStateOf(false) }
     var usbAsked by rememberSaveable { mutableStateOf(false) }
     var stalledMs by remember { mutableLongStateOf(0L) }

@@ -291,8 +291,10 @@ func TestV89SearchCompressedAndArticleLimits(t *testing.T) {
 				z.Close()
 			})
 			tr := runSearchTest(t, s, f)
-			if n.Load() != tc.expected || len(tr.Web) != 1 || tr.Web[0].Status != "unavailable" || tr.Web[0].SourceSHA256 != "" {
-				t.Fatalf("compressed overflow accepted: %+v requests=%d", tr.Web, n.Load())
+			// Large HTML pages (> maxWebDecodeBytes) are safely truncated at the
+			// bounded decode cap so top search cards / help text still parse.
+			if n.Load() != tc.expected || len(tr.Web) != 1 || tr.Web[0].Status != "found" || !validDigest(tr.Web[0].SourceSHA256) {
+				t.Fatalf("bounded HTML prefix extraction failed: %+v requests=%d", tr.Web, n.Load())
 			}
 		})
 	}

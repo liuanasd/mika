@@ -35,8 +35,26 @@ func decodeBoundedWebBody(r io.Reader) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, maxWebDecodeBytes))
 }
 
-// The public helper returns a bounded prefix. Network evidence, in contrast,
-// requires a complete body: a valid prefix plus trailing bytes is not valid.
+// readBoundedHTMLBody reads at most maxWebDecodeBytes of UTF-8 HTML so large
+// search/help pages (such as DuckDuckGo HTML) can still extract top result
+// cards without exceeding the 64 MiB memory budget.
+func readBoundedHTMLBody(r io.Reader) ([]byte, error) {
+	raw, err := decodeBoundedWebBody(r)
+	if err != nil {
+		return nil, errSearchUnavailable
+	}
+	// Trim any partial UTF-8 sequence at the truncation boundary (at most 3 bytes).
+	for n := 0; n < 3 && len(raw) > 0 && !utf8.Valid(raw); n++ {
+		raw = raw[:len(raw)-1]
+	}
+	if !utf8.Valid(raw) {
+		return nil, errSearchInvalid
+	}
+	return raw, nil
+}
+
+// The public helper returns a bounded prefix. Structured JSON evidence requires
+// a complete body: a valid prefix plus trailing bytes is not valid JSON.
 func readCompleteWebBody(r io.Reader) ([]byte, error) {
 	raw, err := decodeBoundedWebBody(r)
 	if err != nil {
