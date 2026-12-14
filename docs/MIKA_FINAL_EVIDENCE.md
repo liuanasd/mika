@@ -4,7 +4,7 @@
 
 ## 1. 审核口径
 
-范围：[机主指定全量基线](https://share.gemini.google/kN5HkRSf2nB1)、12 月 14 日六项交付要求及其后补充。工作分支为 `review/mika-v2-rectification-20261212`，原始基线 `3dd285b040329268900093c785c86626c48c7bf3`。验收顺序：源码修完并复审，同一 Git SHA 全量门禁过后，先备份并部署 Relay，才签名编译 Dev APK；外网双 OTA 和实物一致才对授权 iQOO 11S 同签覆盖。真机行为由机主实际测试。MuMu、`tools/test_eng/` 不在本轮；不动 Caddy、443、Funnel、历史 v81/v82，不清 SQLite，不新增付费 API/重型依赖，不换 Dev 签名。
+范围：[机主指定全量基线](https://share.gemini.google/kN5HkRSf2nB1)、12 月 14 日六项交付要求及其后补充。工作分支为 `review/mika-v2-rectification-20261212`，原始基线 `3dd285b040329268900093c785c86626c48c7bf3`。验收顺序：源码修完并复审，同一 Git SHA 全量门禁过后，先备份并部署 Relay，才签名编译 Dev APK；外网双 OTA 和实物一致才对授权 iQOO 11S 同签覆盖。真机行为由机主实际测试。本轮不跑 MuMu，也不新增测试工程师自动化套件；不动 Caddy、443、Funnel、历史 v81/v82，不清 SQLite，不新增付费 API/重型依赖，不换 Dev 签名。
 
 审计状态的含义：`PASS_LOCAL` 源码加隔离运行通过，`BLOCKED` 有具体未满足项，`NOT_RUN` 未执行，`PENDING_MANUAL_QA` 同候选真机手测待做。标签不互相替代。待发 APK、VPS 二进制、签名和 OTA 不能填猜测值。
 
