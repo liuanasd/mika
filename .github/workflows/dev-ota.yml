@@ -18,6 +18,14 @@ on:
         required: true
         type: boolean
         default: false
+      release_status:
+        description: "Set DEV_OTA_READY only after owner release prerequisites pass; never indicates final acceptance"
+        required: true
+        type: choice
+        options:
+          - HOLD
+          - DEV_OTA_READY
+        default: HOLD
       release_notes:
         description: "OTA release notes"
         required: false
@@ -37,13 +45,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Require explicit Dev readiness before a publish run
+        if: ${{ inputs.publish }}
+        env:
+          RELEASE_STATUS: ${{ inputs.release_status }}
+        run: test "$RELEASE_STATUS" = DEV_OTA_READY
+
       - name: Configure pinned deployment SSH
         env:
           SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
           KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          [[ -n "$SSH_KEY" && -n "$KNOWN_HOSTS" ]]
           install -d -m 700 ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
@@ -56,8 +73,13 @@ jobs:
           RELAY_SHA: ${{ inputs.relay_sha256 }}
         run: |
           set -euo pipefail
+          [[ "$VPS_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$VPS_USER" != root && -n "$VPS_HOST" ]]
           [[ "$RELAY_SHA" =~ ^[0-9a-f]{64}$ ]]
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10             "${VPS_USER}@${VPS_HOST}"             "systemctl is-active --quiet mika-relay && printf '%s  %s\n' '$RELAY_SHA' /opt/mika-relay/mika-relay | sha256sum --check --status"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "${VPS_USER}@${VPS_HOST}" \
+            "python3 -I -B - '$RELAY_SHA' '$GITHUB_SHA'" < tools/ci/verify_live_relay.py |
+            python3 -I -B tools/ci/verify_live_relay.py --check-stdin "$RELAY_SHA" "$GITHUB_SHA"
 
   build_dev_apk:
     name: Build dev APK
@@ -217,6 +239,7 @@ jobs:
           SUM=$(sha256sum "dist/${NAME}" | cut -d' ' -f1)
           AAPT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0/aapt"
           BADGING=$("$AAPT" dump badging "dist/${NAME}")
+          grep -Eq "^native-code: .*'arm64-v8a'" <<< "$BADGING"
           PACKAGE_LINE=$(printf '%s\n' "$BADGING" | sed -n '/^package: /p')
           [[ "$PACKAGE_LINE" == *"name='com.wangzan101.mika.dev'"* ]]
           [[ "$PACKAGE_LINE" == *"versionCode='$VC'"* ]]
@@ -264,7 +287,7 @@ jobs:
   publish_dev_ota:
     name: Publish dev OTA
     needs: build_dev_apk
-    if: ${{ inputs.publish && github.ref == 'refs/heads/review/mika-v2-rectification-20261212' }}
+    if: ${{ inputs.publish && inputs.release_status == 'DEV_OTA_READY' && github.ref == 'refs/heads/review/mika-v2-rectification-20261212' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -297,6 +320,7 @@ jobs:
           printf '%s  %s\n' "$EXPECTED_APK_SHA256" "dist/$APK_NAME" | sha256sum --check --status
           SIGNER=$(apksigner verify --print-certs "dist/$APK_NAME" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
           test "$SIGNER" = "$PIN"
+          test "$(unzip -p "dist/$APK_NAME" assets/mika-build/git_sha.txt)" = "$GITHUB_SHA"
 
       - name: Configure pinned deployment SSH
         env:
@@ -304,7 +328,7 @@ jobs:
           KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          [[ -n "$SSH_KEY" && -n "$KNOWN_HOSTS" ]]
           install -d -m 700 ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
@@ -323,6 +347,7 @@ jobs:
           NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
+          [[ "$VPS_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$VPS_USER" != root && -n "$VPS_HOST" ]]
           [[ "$RELAY_SHA" =~ ^[0-9a-f]{64}$ ]]
           OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
           HOST="${VPS_USER}@${VPS_HOST}"
@@ -338,7 +363,11 @@ jobs:
           verify() {
             python3 "$OPS/verify_dev_ota.py" --primary "$PRIMARY" --mirror "$MIRROR" --download-url "$PIN_URL" "$@"
           }
-          ssh "${OPTS[@]}" "$HOST"             "systemctl is-active --quiet mika-relay && printf '%s  %s\n' '$RELAY_SHA' /opt/mika-relay/mika-relay | sha256sum --check --status"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          ssh "${OPTS[@]}" "$HOST" \
+            "python3 -I -B - '$RELAY_SHA' '$GITHUB_SHA'" < tools/ci/verify_live_relay.py |
+            python3 -I -B tools/ci/verify_live_relay.py --check-stdin "$RELAY_SHA" "$GITHUB_SHA"
           verify > dist/live-before.json
           python3 - <<'PY_OTA'
           import json, os
