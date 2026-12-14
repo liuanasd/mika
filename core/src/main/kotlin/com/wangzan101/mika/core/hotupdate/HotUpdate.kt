@@ -101,17 +101,15 @@ class HotUpdateSlotManager(
 
     fun state() = slots.state()
 
-    fun slotDir(slot: Slot): File = slots.locked { s ->
-        when {
-            slot == s.activeSlot -> slots.active(s)
-            s.pendingReleaseId != null -> slots.pending(s)
-            else -> slots.directory(slot, s.previousGeneration)
-        }
-    }
-
+    /** Only journaled, verified resources may override the assets bundled in the APK. */
     fun activeDir(): File = slots.locked { s ->
+        // A missing journal or a rollback to builtin can leave pre-migration
+        // files in slot_a. Preserve them, but never expose them as APK assets.
+        if (s.activeReleaseId == "builtin") {
+            throw HotUpdateRejected("no_active_resources", "Use APK-bundled resources")
+        }
         val dir = slots.active(s)
-        if (s.activeReleaseId != "builtin" && !verifyDisk(dir, s.activeReleaseId)) {
+        if (!verifyDisk(dir, s.activeReleaseId)) {
             throw HotUpdateRejected("invalid_active", "Refusing to serve an unverified slot")
         }
         dir

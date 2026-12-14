@@ -186,6 +186,19 @@ class OtaAndABSlotTest {
         }
     }
 
+    @Test fun builtinFallbackNeverServesUnsignedLegacyFiles() {
+        val dir = temp.newFolder("resource-fallback")
+        val old = File(dir, "slot_a/config/runtime.json")
+        assertTrue(old.parentFile!!.mkdirs())
+        old.writeText("{}")
+        val manager = HotUpdateSlotManager(dir, rfcPublicKey())
+        assertEquals("builtin", manager.checkStartupHealth().activeReleaseId)
+        assertEquals("no_active_resources", assertThrows(HotUpdateRejected::class.java) {
+            manager.activeDir()
+        }.code)
+        assertEquals("{}", old.readText())
+    }
+
     @Test fun resourceManifestWithWrongSignatureNeverPublishesAFile() {
         val resourceDir = temp.newFolder("resources")
         val manager = HotUpdateSlotManager(resourceDir, rfcPublicKey())

@@ -80,7 +80,6 @@ internal class FileSlotStore(
 
     fun startup(
         validate: (File, String) -> Boolean,
-        requireCleanTrial: Boolean = false,
         checkStable: Boolean = true,
     ): HotUpdateState = locked { s ->
         if (s.phase == SlotPhase.STABLE && checkStable && s.activeReleaseId != "builtin" &&
@@ -90,13 +89,11 @@ internal class FileSlotStore(
             return@locked rollback("startup_self_check")
         }
         if (s.phase != SlotPhase.TRIAL) return@locked s
-        when {
-            clock() - s.activatedAtMs <= HotUpdateSlotManager.TRIAL_CRASH_WINDOW_MS ->
-                rollback("crash_within_60s")
-            requireCleanTrial -> rollback("unconfirmed_startup")
-            !passes { validate(active(s), s.activeReleaseId) } -> rollback("startup_self_check")
-            else -> s
-        }
+        // The process that began the trial must record success. A later process
+        // cannot distinguish a long healthy run from an early crash followed by downtime.
+        if (clock() - s.activatedAtMs <= HotUpdateSlotManager.TRIAL_CRASH_WINDOW_MS) {
+            rollback("crash_within_60s")
+        } else rollback("unconfirmed_startup")
     }
 
     fun outcome(success: Boolean, validate: (File, String) -> Boolean): HotUpdateState = locked { s ->

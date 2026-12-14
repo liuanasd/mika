@@ -72,7 +72,7 @@ class ApkUpdateSlots(root: File, clock: () -> Long = System::currentTimeMillis) 
         if (s.phase != SlotPhase.PENDING_CONFIRM) {
             // A rolled-back cache can refer to an older APK. Never treat it as an OS downgrade.
             val cachedCode = version(slots.active(s))
-            return@locked slots.startup(check, requireCleanTrial = true,
+            return@locked slots.startup(check,
                 checkStable = cachedCode == null || cachedCode == installedCode)
         }
         val candidate = version(slots.pending(s))
