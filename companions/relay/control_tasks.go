@@ -498,8 +498,24 @@ func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	lockV1 := r.Header.Get("X-Mika-Lock") == "v1"
-	if lockV1 && replayCancel(w, ctx, tx, identity, idemKey, taskID) {
-		return
+	if lockV1 {
+		// A negotiated cancel cannot shed the Plan V2 binding (or replay
+		// its receipt) by dropping X-Mika-Plan. Legacy tasks may have the
+		// same ID shape, so use the actual plan row, never a prefix.
+		var native bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM control_plan_v2 p
+            JOIN control_tasks t ON t.id=p.task_id WHERE t.id=? AND t.device_id=? AND t.tenant_id=?)`,
+			taskID, identity.id, identity.tenant).Scan(&native); err != nil {
+			controlStorageError(w)
+			return
+		}
+		if native {
+			controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
+			return
+		}
+		if replayCancel(w, ctx, tx, identity, idemKey, taskID, nil) {
+			return
+		}
 	}
 	var current, workflowID string
 	if identity.cutoverOnly && !currentCutoverClaim(ctx, tx, r, identity, taskID) {
@@ -1007,13 +1023,21 @@ var errCancelKeyConflict = errors.New("cancel idempotency key belongs to another
 
 // The key is unique per tenant and device across both task protocols. A key
 // owned by another task is a conflict, not a cache miss or a cancel receipt.
-func replayCancel(w http.ResponseWriter, ctx context.Context, tx *sql.Tx, id controlIdentity, key, taskID string) bool {
+func replayCancel(w http.ResponseWriter, ctx context.Context, tx *sql.Tx, id controlIdentity, key, taskID string, residual *planV2Run) bool {
 	body, ok, err := cancelIdempotencyLookup(ctx, tx, id, key, taskID)
 	switch {
 	case errors.Is(err, errCancelKeyConflict):
 		controlError(w, http.StatusConflict, "CANCEL_IDEMPOTENCY_CONFLICT")
 	case err != nil:
 		controlStorageError(w)
+	case residual != nil && (ok || residual.Trace.State == stateCancelled):
+		// Never echo cached checkpoint fields across versions, nor a stale
+		// tombstone while the actual VC88 row is still running.
+		if !ok || residual.Trace.State != stateCancelled {
+			controlError(w, http.StatusConflict, "PLAN_STATE_CHANGED")
+		} else {
+			writeJSON(w, http.StatusOK, planV2Status(taskID, residual.Step, stateCancelled))
+		}
 	case ok:
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)

@@ -458,7 +458,9 @@ class CloudApi private constructor(
      * intentionally has no legacy workflow; never invent one for local history. */
     internal suspend fun residualStatus(taskId: String): ResidualStatus {
         require(CloudTaskReceipt.ID.matches(taskId))
-        val body = checkNotNull(exchange("tasks/status", null, taskId = taskId))
+        // Only VC89's explicit residual lookup opts into VC88 control-only
+        // cleanup. Normal history, step, resume and preflight stay version-bound.
+        val body = checkNotNull(exchange("tasks/status", null, taskId = taskId, lockV1 = clientVersion == 89))
         val root = wire.parseToJsonElement(body) as JsonObject
         if ("step" in root) return planResidualStatus(root, body, taskId)
         val read = parseStatusRead(body, taskId)

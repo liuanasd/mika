@@ -449,6 +449,27 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 // The caller already checked the owner or authenticated device and tenant
 // in this snapshot. Preserve the v1 status URL for diagnostics but do not
 // manufacture a legacy read receipt or expose any fields usable for dispatch.
+// VC89 may retire a VC88 residual after an in-place upgrade. Callers must
+// first verify the live device in this transaction. Only the version input to
+// the old MAC changes; the request, token, fingerprint, tenant, device, task,
+// invalidation check and durable/extended domain stay bound. Never call this
+// from execution, resume or preflight, or accept a caller-selected old version.
+func (c *controlPlane) readVC88Residual(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, task string, run *planV2Run) error {
+	lock := r.Header.Values("X-Mika-Lock")
+	if id.owner || id.cutoverOnly || id.version != 89 || len(lock) != 1 || lock[0] != "v1" {
+		return sql.ErrNoRows
+	}
+	id.version = 88 // local copy only
+	if _, err := c.readPlanV2(ctx, tx, r, id, task, run); err != nil {
+		return err
+	}
+	switch run.Trace.State {
+	case stateRunning, stateHuman, stateCancelled:
+		return nil
+	}
+	return sql.ErrNoRows
+}
+
 func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w http.ResponseWriter, r *http.Request, id controlIdentity, task controlTask) bool {
 	var binding string
 	var invalid, proven, durable bool
@@ -473,8 +494,21 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 		wanted = c.planV2SessionBinding(r, id)
 	}
 	if !id.owner && (invalid || binding != wanted) {
-		controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
-		return true
+		var old planV2Run
+		if invalid || r.URL.RawQuery != "task_id="+task.ID {
+			controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
+			return true
+		}
+		err = c.readVC88Residual(ctx, tx, r, id, task.ID, &old)
+		if errors.Is(err, sql.ErrNoRows) {
+			controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
+			return true
+		}
+		if err != nil || old.Step != step || old.Trace.State != task.Status {
+			controlStorageError(w)
+			return true
+		}
+		w.Header().Set("X-Mika-Lock", "v1")
 	}
 	if task.Status == stateVerified && !proven {
 		controlStorageError(w)
@@ -547,11 +581,26 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		planV2WriteError(w, err)
 		return
 	}
-	if lockV1 && in.State == stateCancelled && replayCancel(w, ctx, tx, id, in.CancelIdempotencyKey, in.TaskID) {
-		return
-	}
 	var run planV2Run
 	_, err = c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
+	var residual *planV2Run
+	if lockV1 && in.State == stateCancelled {
+		// Negotiated cancellations name an observed row. Never turn a missing,
+		// invalidated or differently bound one into a successful startup STOP.
+		if errors.Is(err, sql.ErrNoRows) && in.ExpectedState == "" && in.Status == "" {
+			err = c.readVC88Residual(ctx, tx, r, id, in.TaskID, &run)
+			if err == nil {
+				residual = &run
+			}
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
+			return
+		}
+		if err == nil && replayCancel(w, ctx, tx, id, in.CancelIdempotencyKey, in.TaskID, residual) {
+			return
+		}
+	}
 	if in.ExpectedState != "" && (errors.Is(err, sql.ErrNoRows) || err == nil && run.Trace.State != in.ExpectedState) {
 		controlError(w, 409, "PLAN_STATE_CHANGED")
 		return
@@ -567,9 +616,6 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 				c.planV2MAC("stop", id.tenant, id.id, in.TaskID), now.Add(planV2SessionLifetime).Unix())
 		}
 		run.Trace.State = stateCancelled
-		if lockV1 {
-			cancelGen, _ = deviceLockEpoch(ctx, tx, id)
-		}
 	} else if err == nil && in.State == stateCancelled && (run.Trace.State == stateRunning || run.Trace.State == stateHuman) {
 		// In this same transaction reserve the generation before creating any
 		// terminal state. The stale response must never see our own speculative
@@ -638,7 +684,9 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		}
 	}
 	status := planV2Status(in.TaskID, run.Step, run.Trace.State)
-	run.addPlanV2Checkpoint(status, c.now())
+	if residual == nil {
+		run.addPlanV2Checkpoint(status, c.now())
+	}
 	if run.Session != nil && in.State == "STATUS" && in.ActionID == "" && dispatchPaused(ctx, tx) && run.Trace.State == stateRunning {
 		status["checkpoint_mode"] = "BLOCKED"
 		delete(status, "next_observation_in_ms")

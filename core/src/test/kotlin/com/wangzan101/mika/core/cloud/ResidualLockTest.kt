@@ -49,7 +49,10 @@ class ResidualLockTest {
             assertEquals(listOf("auth/device", "tasks/status", "tasks/state", "tasks/status", "auth/device"),
                 sent.map { it.url.encodedPath.removePrefix("/api/v1/") })
             assertTrue(sent.all { it.header("Authorization") == "Bearer unit-session" })
-            assertTrue(sent.filter { it.url.encodedPath.endsWith("status") }.all { it.url.queryParameter("task_id") == task })
+            assertTrue(sent.filter { it.url.encodedPath.endsWith("status") }.all {
+                it.method == "GET" && it.url.querySize == 1 && it.url.queryParameter("task_id") == task &&
+                    it.header("X-Mika-Lock") == "v1" && it.header("X-Mika-Plan") == null
+            })
             assertTrue(sent.filter { it.url.encodedPath.endsWith("device") }.all { it.header("X-Mika-Lock") == "v1" })
             val call = sent.single { it.method == "POST" }
             assertEquals("v1", call.header("X-Mika-Lock"))
@@ -60,6 +63,17 @@ class ResidualLockTest {
             assertEquals(JsonPrimitive(4), obj["expected_lock_epoch"])
             assertEquals(JsonPrimitive("CANCELLED"), obj[if (plan) "state" else "status"])
             assertFalse((obj["cancel_idempotency_key"] as JsonPrimitive).content.isBlank())
+        }
+    }
+
+    @Test fun upgradeLookupOnlyNegotiatesForTheApprovedClientAndNeverForHistory() = runBlocking {
+        for (version in listOf(88, 89, 90)) {
+            val wire = Wire(Reply(live), Reply(legacyEnded), version = version)
+            assertEquals("RUNNING", wire.api.residualStatus(task).status)
+            assertEquals("CANCELLED", wire.api.taskStatus(task).status)
+            assertEquals(if (version == 89) "v1" else null, wire.sent.first().header("X-Mika-Lock"))
+            assertNull(wire.sent.last().header("X-Mika-Lock"))
+            assertEquals(2, wire.sent.size)
         }
     }
 
