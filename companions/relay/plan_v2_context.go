@@ -155,12 +155,12 @@ type planV2ContextData struct {
 	Controls     []planV2ContextControl `json:"controls"`
 }
 
-func planV2ProjectContext(in *planV2Input, t planV2Trace, hint string) planV2ContextData {
+func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) planV2ContextData {
 	_, forbidden := explicitGeneralDenials(normalizeAlias(in.Goal))
 	data := planV2ContextData{
 		Web:  t.planV2WebMemory(),
 		Goal: in.Goal, Restrictions: forbidden, Package: in.Package, Step: in.Step,
-		Left: t.trainerPlanningLimit(hint) - in.Step + 1, Capabilities: in.Capabilities,
+		Left: t.trainerPlanningLimit("") - in.Step + 1, Capabilities: in.Capabilities,
 		Apps: make([]planV2ContextApp, 0, len(in.Apps)), Controls: make([]planV2ContextControl, 0, len(in.Controls)),
 		ValidRefs: make(map[string][]string),
 		Older:     make(map[string]int),
@@ -177,8 +177,8 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, hint string) planV2Con
 		}
 		data.Notice = strings.TrimSpace(data.Notice + " 近期页面反复往返（" + cycle + "）。核对是否在收集新事实；若无进展，勿重复原路径，改查其他入口或联网查证。备选路径已穷尽则请用户接管，不要重试可能已生效的操作。")
 	}
-	if hint != "" && planV2Public(hint, 800) {
-		data.Advice = hint
+	if publicAdvice != "" && planV2Public(publicAdvice, 800) {
+		data.Advice = publicAdvice
 	}
 	for _, app := range in.Apps {
 		data.Apps = append(data.Apps, planV2ContextApp{Package: app.Package, Label: app.Label})
@@ -377,7 +377,16 @@ func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Ru
 		run.Trace.webOffered = false
 	}
 	system := stringMessage("system", planV2Grammar(&view, run.Trace))
-	data := planV2ProjectContext(&view, run.Trace, run.Hint)
+	// Both configured model routes are potentially external. Internal experience stays in
+	// the Relay for selection and receipt fencing, regardless of how harmless its text looks.
+	// Only the separately operator-released public corpus can provide prompt advice.
+	var publicAdvice string
+	if run.Pending.ExternalSeedRelease != "" && run.Trace.ExternalSeedEligible &&
+		!run.Trace.LearningAllowed && !run.Trace.ReuseAllowed && run.Trace.LearningEpoch == 0 &&
+		len(run.Trace.TrainerHits) == 0 {
+		publicAdvice = run.Hint
+	}
+	data := planV2ProjectContext(&view, run.Trace, publicAdvice)
 	for {
 		// The inner document is model text, not HTML. Preserve literal
 		// ampersands and comparisons in labels and safe field text.
@@ -419,9 +428,9 @@ func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Ru
 		case min(remaining, target) < 128:
 			return planV2Error{502, "MODEL_BUDGET_EXHAUSTED"}
 		default:
-			if data.Advice == "" {
-				// Omitted advice must not be counted as a hit or revalidated
-				// as if it were sent to the model.
+			if run.Pending.ExternalSeedRelease != "" && data.Advice == "" {
+				// A dropped public seed no longer fences this request. Private advice,
+				// in contrast, still fences local strategy selection and results.
 				run.Hint, run.Pending.ExternalSeedRelease = "", ""
 			}
 			run.Offered = &view
