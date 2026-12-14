@@ -201,7 +201,19 @@ func (c *controlPlane) serveTrainer(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
 	defer cancel()
-	result, status := c.trainerMutation(ctx, kind, body)
+	var result any
+	var status int
+	if op := strategyReviewAction(body); kind == "evaluations" && op != "" {
+		if access != trainerOperator {
+			controlError(w, 403, "TRAINER_SCOPE")
+			return
+		}
+		key := []byte(r.Header.Get("Authorization")[len("Bearer "):])
+		defer clear(key)
+		result, status = c.reviewStrategy(ctx, op, body, key)
+	} else {
+		result, status = c.trainerMutation(ctx, kind, body)
+	}
 	if status < 200 || status >= 300 {
 		if status < 400 || status >= 500 {
 			controlError(w, 503, "TRAINER_UNAVAILABLE")

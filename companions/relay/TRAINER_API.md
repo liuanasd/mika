@@ -8,7 +8,7 @@ Linux: use -trainer-token-file or trainer.token alongside -model-key-file. Use a
 
 * POST knowledge: asset_id, version, package_name, rom_family, android_api, app_version (positive integer string), scope (system or third_party), intent and hint from the server vocabulary. See the daily review contract below for mandatory pending drafts.
 * POST strategies: same with route (primary, backup or adaptive); never a URL, arbitrary prompt, key or action.
-* POST evaluations: asset_id, version, operation (stale, adjust with delta, or merge with merge_into and merge_version). No task ID or client-asserted success counter.
+* POST evaluations: asset_id, version, operation (stale, adjust with delta, or merge with merge_into and merge_version). These legacy verbs accept neither a task ID nor a client-asserted success counter. See the separately gated operator review below.
 * GET trajectories: optional exact package_name, rom_family, status, obstacle_type, web_search and steered (true/false), limit (1–24, default 12), cursor. A single trajectory per eligible terminal task. Returns per-tenant pseudonymous references, technical version metadata, bounded action/result enums and page links. Archived steps are counted, not replayed. Obstacle priority: unresolved, page_cycle, model, no_change, other, none. No raw screen, target, task text, trace, free-form reason, identity or URL. For current signed distillation grants only; holds, protected and revoked records excluded.
 * GET metrics: optional package_name, rom_family, kind (knowledge or strategies), asset_id, version, cursor. Group by kind, asset and version; version 0 represents misses. Each task counts once per kind; never sum counts across kinds. Hit rate uses all eligible tasks of that kind before asset/version filtering. Success requires confirmed VERIFIED_DONE. Average elapsed seconds use creation through terminal; calls use metered tasks only. Burst breaks use bursts, regressions use tasks. Undefined ratios are null.
 
@@ -73,6 +73,55 @@ A full page with `truncated:true` needs another read once entries are decided.
   The helper never turns a draft directly active. Busy, interrupted, conflicting or already decided writes
   require a fresh queue check; the helper never retries an uncertain mutation.
   Non-daily drafts remain available only through the normal operator process.
+
+#### Operator-only review of a routed strategy canary
+
+Only the private operator (`mktr_`), not the producer, independent draft
+reviewer, phone or model, may use the following **POST evaluations** verbs.
+They do not change the older verbs, approval or ≥2 promotion rule. Task IDs
+must already be known from the operator's own authorized sessions. Keep them
+inside the request body, not URLs or logs. There is no new discovery route.
+
+1. Before starting the trial, submit `operation=bind_strategy`, `asset_id`,
+   `version` (latest canary), `baseline_version` (older current active) and
+   `baseline_task_id`. Both versions must be uncapped, on the same platform,
+   app version, scope, intent and hint, differing only in route (backup vs
+   adaptive). The baseline must have run while active and completed before
+   creation of the candidate, including the pending stage. The unscored
+   candidate (60) must already be approved or a permitted legacy canary.
+   A successful bind records one keyed commitment, not a score or a lock.
+2. Use a fresh task started in a **later Unix second**. To preview, submit
+   the same fields with `operation=compare_strategy` plus `candidate_task_id`.
+   Within 24 hours, the **only** scoring event following binding must still
+   be the first verified candidate success (65). No intervening adjustment,
+   approval change or promotion is allowed. A read-only preview returns
+   versions, status, `baseline_calls`, `candidate_calls`, `retire_eligible`
+   and, only if calls increased, a short-lived opaque `review_digest`.
+3. Only upon an explicit operator decision, repeat the comparison fields
+   with `operation=retire_strategy` and that exact `review_digest`. Relay
+   rechecks the live version, state, evidence and authority in the decision
+   transaction. Only this shared canary becomes stale. Its score remains 65;
+   the old active stays eligible. An audit insertion failure rolls back the
+   decision. Replays/conflicts return 409. Do not retry uncertain writes
+   automatically; reconcile privately first.
+
+The evidence consists of separate confirmed device-terminal ledgers, both
+with real routed, applied actions and one validated successful metered call
+per step. The two actor/goal scopes (tenant, device, app signer, normalized
+goal MAC, platform and live consent epochs) and final target resource must
+match. Holds, revisions, unused advice, failed calls, retries, web/burst
+mixing and incomplete evidence do not qualify. The keyed commitment and
+decision bind immutable version contents, event identities and trace digests.
+Only MACs and version references are added to the existing event log. Neither
+task IDs, screen or goal data nor caller-provided outcomes appear in the report.
+
+This is one matched **successful-path call-count comparison**, not a
+randomized holdout, a model-provider identity test or evidence of causal
+regression. A goal/resource match does not certify identical screen content.
+There is no automatic penalty, change to online routing, or freeze of ordinary
+promotion while the operator decides. Automated rollback would require repeated
+matched trials with predeclared objective failure criteria, controlled starting
+state, timing/cache isolation and a trustworthy independent outcome witness.
 
 ### Device preference (V2 anonymous experience)
 
