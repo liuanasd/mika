@@ -21,7 +21,12 @@ import java.io.File
 import android.util.Log
 
 /** App 私有目录里的运行账本；每次转阶段后原子替换，异常重启不会把半份 JSON 当成记录。 */
-class FileRunStateStore(private val file: File) : RunStore {
+class FileRunStateStore internal constructor(
+    private val file: File,
+    private val reportFailure: (String) -> Unit,
+) : RunStore {
+    constructor(file: File) : this(file, { message -> Log.e("MikaRunStore", message) })
+
     private val records = linkedMapOf<RunId, StoredRun>()
     private var writable = true
 
@@ -56,7 +61,7 @@ class FileRunStateStore(private val file: File) : RunStore {
         } catch (_: Exception) {
             // Do not leak JSON/parser excerpts, duplicate private files, or
             // silently resume an incoming message whose old record was lost.
-            Log.e("MikaRunStore", "run ledger unavailable; new admissions blocked")
+            reportFailure("run ledger unavailable; new admissions blocked")
             writable = false
             records.clear()
         }
@@ -87,7 +92,7 @@ class FileRunStateStore(private val file: File) : RunStore {
         } catch (_: Exception) {
             // Keep the original on disk and block admissions. Do not crash
             // every launch or claim an interruption was made durable.
-            Log.e("MikaRunStore", "could not persist interruption checkpoint")
+            reportFailure("could not persist interruption checkpoint")
             emptyList()
         }
     }

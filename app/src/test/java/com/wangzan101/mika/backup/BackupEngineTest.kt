@@ -1,5 +1,6 @@
 package com.wangzan101.mika.backup
 
+import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.settings.AesGcmKeyCipher
 import com.wangzan101.mika.settings.KeyCipher
 import com.wangzan101.mika.settings.McpServerStore
@@ -120,7 +121,15 @@ class BackupEngineTest {
         assertTrue(manifest.entries.any { it.path == "files/proactive/topics.bin" && it.alias == "mika-proactive-topics" })
         assertTrue(manifest.entries.any { it.path == "files/workflows-v1.bin" && it.encrypted && it.alias == "mika-workflows" })
         assertTrue(manifest.entries.any { it.path == "files/saved-checklists-v1.bin" && it.encrypted && it.alias == "mika-saved-checklists" })
-        assertTrue(manifest.entries.any { it.path == "files/sms-login-consent.txt" && it.encrypted && it.alias == "mika-sms-login-profiles" })
+        val sms = "files/sms-login-consent.txt"
+        // The Dev variant never transfers login authority, including on replace.
+        val dev = BuildConfig.APPLICATION_ID.endsWith(".dev")
+        if (dev) {
+            assertTrue(manifest.entries.none { it.path == sms })
+            assertFalse(readZip(zip).containsKey(sms))
+        } else {
+            assertTrue(manifest.entries.any { it.path == sms && it.encrypted && it.alias == "mika-sms-login-profiles" })
+        }
         assertTrue(manifest.skippedProviderKeys.isEmpty())
         assertTrue(manifest.skippedPrefs.isEmpty())
 
@@ -144,7 +153,22 @@ class BackupEngineTest {
         assertEquals("contacts-plain", String(importCipher.decrypt(File(dstFiles, "proactive/contacts.bin").readBytes())))
         assertEquals("""{"templates":[],"runs":[]}""", String(importCipher.decrypt(File(dstFiles, "workflows-v1.bin").readBytes())))
         assertEquals("""[]""", String(importCipher.decrypt(File(dstFiles, "saved-checklists-v1.bin").readBytes())))
-        assertEquals("""{"version":2,"enabled":false}""", String(importCipher.decrypt(File(dstFiles, "sms-login-consent.txt").readBytes())))
+        val profile = File(dstFiles, "sms-login-consent.txt")
+        if (dev) {
+            assertFalse(profile.exists())
+            profile.writeText("device-only")
+            val legacy = readZip(zip).toMutableMap()
+            val injected = BackupEntryInfo(sms, true, "mika-sms-login-profiles")
+            legacy[sms] = """{"version":2,"enabled":false}""".toByteArray()
+            legacy["manifest.json"] = kotlinx.serialization.json.Json.encodeToString(
+                BackupManifest.serializer(), manifest.copy(entries = manifest.entries + injected),
+            ).toByteArray()
+            val error = runCatching { dst.import(ByteArrayInputStream(writeZip(legacy)), replace = true) }.exceptionOrNull()
+            assertTrue(error is BackupException && error.message.orEmpty().contains("SMS login"))
+            assertEquals("device-only", profile.readText())
+        } else {
+            assertEquals("""{"version":2,"enabled":false}""", String(importCipher.decrypt(profile.readBytes())))
+        }
 
         // Prefs: encrypted values were decrypted on export and re-encrypted on import;
         // plain values survive untouched.

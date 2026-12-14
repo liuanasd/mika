@@ -1,107 +1,117 @@
 package com.wangzan101.mika.task
 
-import com.wangzan101.mika.core.run.Attendance
 import com.wangzan101.mika.core.run.ChannelPeer
-import com.wangzan101.mika.core.run.RunOrigin
-import com.wangzan101.mika.core.run.RunProvenance
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
-import java.nio.file.Files
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
+/** Only negative deduplication survives a restart, never a grant or message body. */
 class FileFollowUpStoreTest {
-    private fun item(id: String, conversation: String = "c", text: String = id,
-        source: QueuedSource = QueuedSource.Explicit) = QueuedFollowUp(id, conversation, text, 1L, source)
+    @get:Rule val tmp = TemporaryFolder()
+    private val owner = Any()
+    private val file get() = File(tmp.root, "followups.json")
+    private fun queue() = FollowUpQueue(FileFollowUpQueueStore(file)) { owner }
+    private fun item(id: String, thread: String = "thread-a") = QueuedFollowUp(id, thread, "private text $id", 1L)
 
-    @Test fun saveAndReloadKeepsOrderTextAndSource() {
-        val dir = Files.createTempDirectory("mika-followups").toFile()
-        try {
-            val file = dir.resolve("followups.json")
-            val queue = FollowUpQueue(FileFollowUpQueueStore(file))
-            queue.add(item("a1", "a", "第一件"))
-            queue.add(item("b1", "b", "第二件", QueuedSource.Fallback))
-            queue.add(item("a2", "a", "第三件"))
-            val reopened = FollowUpQueue(FileFollowUpQueueStore(file))
-            assertEquals(listOf("a1", "b1", "a2"), reopened.changes.value.map { it.id })
-            assertEquals(listOf("第一件", "第二件", "第三件"), reopened.changes.value.map { it.text })
-            assertEquals(QueuedSource.Fallback, reopened.changes.value[1].source)
-            assertEquals(1L, reopened.changes.value[0].createdAt)
-        } finally {
-            dir.deleteRecursively()
+    private fun phases(): List<String> {
+        val seals = Json.parseToJsonElement(file.readText()).jsonArray.map { it.jsonObject }
+        val keys = seals.map {
+            assertEquals(setOf("message_digest_v2", "phase"), it.keys)
+            it.getValue("message_digest_v2").jsonPrimitive.content
         }
+        assertTrue(keys.all { it.matches(Regex("[0-9a-f]{64}")) })
+        assertEquals(keys.size, keys.distinct().size)
+        return seals.map { it.getValue("phase").jsonPrimitive.content }
     }
 
-    @Test fun channelFollowUpKeepsItsIdentityAndUnlockPolicyAfterReload() {
-        val dir = Files.createTempDirectory("mika-followups").toFile()
-        try {
-            val file = dir.resolve("followups.json")
-            val peer = ChannelPeer("wechat", "owner", "thread")
-            val item = QueuedFollowUp(
-                "message-2", "thread", "第二项", 2L, QueuedSource.Fallback,
-                provenance = RunProvenance(RunOrigin.Channel, Attendance.Reachable),
-                channelPeer = peer, channelMessageId = "message-2",
-            )
-            assertTrue(FollowUpQueue(FileFollowUpQueueStore(file)).add(item))
-
-            val restored = FollowUpQueue(FileFollowUpQueueStore(file)).changes.value.single()
-
-            assertEquals(item, restored)
-            val authorized = taskUnlockAuthorization(restored.provenance.origin, restored.channelPeer) { candidate ->
-                candidate == peer
-            }
-            assertTrue(requireNotNull(authorized).invoke())
-        } finally {
-            dir.deleteRecursively()
-        }
+    @Test fun orderAndTextStayLiveButReloadRestoresOnlyReplaySeals() {
+        val q = queue()
+        val items = listOf(item("first"), item("second", "thread-b"), item("third"))
+        items.forEach { assertTrue(q.add(it)) }
+        assertEquals(items, q.changes.value)
+        assertEquals(List(3) { "RESERVED" }, phases())
+        val before = file.readBytes()
+        val reopened = queue()
+        assertTrue(reopened.changes.value.isEmpty())
+        assertTrue(reopened.needsReview())
+        items.forEach { assertFalse(reopened.add(it)) }
+        assertArrayEquals(before, file.readBytes())
     }
 
-    @Test fun claimedIsNotPersistedSoACrashRequeuesIt() {
-        val dir = Files.createTempDirectory("mika-followups").toFile()
-        try {
-            val file = dir.resolve("followups.json")
-            val queue = FollowUpQueue(FileFollowUpQueueStore(file))
-            queue.add(item("a1", text = "别丢"))
-            assertEquals(1, queue.claimNext({ true }).size)
-            assertEquals(1, queue.changes.value.count { it.claimed })
-            // 进程在这一刻被杀:重新打开,这一条仍是待处理,不会静默消失
-            val reopened = FollowUpQueue(FileFollowUpQueueStore(file))
-            assertEquals(listOf("a1"), reopened.changes.value.map { it.id })
-            assertFalse(reopened.changes.value.single().claimed)
-        } finally {
-            dir.deleteRecursively()
-        }
+    @Test fun channelPeerAndAuthorityCannotBeRecoveredFromDisk() {
+        val q = queue()
+        val item = item("channel-message").copy(
+            channelPeer = ChannelPeer("wechat", "private-owner", "thread-a"), channelMessageId = "private-id",
+        )
+        assertTrue(q.add(item))
+        assertTrue(q.matchesCurrent(item))
+        assertFalse(q.matchesCurrent(item.copy(channelPeer = null)))
+        assertNull(q.beginHandoff(item.copy(channelMessageId = "other-id")))
+        assertEquals(listOf("RESERVED"), phases())
+        assertFalse(file.readText().contains("private"))
+        val reopened = queue()
+        assertFalse(reopened.matchesCurrent(item))
+        assertNull(reopened.beginHandoff(item))
+        assertTrue(reopened.claimNext({ true }).isEmpty())
+        assertFalse(reopened.add(item.copy(channelPeer = null)))
     }
 
-    @Test fun corruptFileIsPreservedAndQueueStartsEmpty() {
-        val dir = Files.createTempDirectory("mika-followups").toFile()
-        try {
-            val file = dir.resolve("followups.json")
-            file.writeText("not json")
-            val queue = FollowUpQueue(FileFollowUpQueueStore(file))
-            assertTrue(queue.changes.value.isEmpty())
-            // 原文件挪到 .corrupt-* 留着,不拿空队列覆盖
-            assertFalse(file.exists())
-            assertTrue(dir.listFiles().orEmpty().any { it.name.startsWith("followups.json.corrupt-") })
-            // 之后照常能写
-            queue.add(item("a1"))
-            assertEquals(listOf("a1"), FollowUpQueue(FileFollowUpQueueStore(file)).changes.value.map { it.id })
-        } finally {
-            dir.deleteRecursively()
-        }
+    @Test fun claimedOrAmbiguousHandoffIsNotRequeuedAfterCrash() {
+        val q = queue()
+        val item = item("claim")
+        assertTrue(q.add(item))
+        assertEquals(item, q.claimNext({ true }).single())
+        assertTrue(q.changes.value.single().claimed)
+        assertTrue(queue().claimNext({ true }).isEmpty())
+        assertSame(owner, q.beginHandoff(item))
+        assertNull(q.beginHandoff(item))
+        assertEquals(listOf("HANDOFF_UNKNOWN"), phases())
+        val reopened = queue()
+        assertTrue(reopened.needsReview())
+        assertFalse(reopened.add(item))
+        assertNull(reopened.beginHandoff(item))
     }
 
-    @Test fun dropConversationPersists() {
-        val dir = Files.createTempDirectory("mika-followups").toFile()
-        try {
-            val file = dir.resolve("followups.json")
-            val queue = FollowUpQueue(FileFollowUpQueueStore(file))
-            queue.add(item("a1", "a"))
-            queue.add(item("b1", "b"))
-            queue.dropConversation("a")
-            assertEquals(listOf("b1"), FollowUpQueue(FileFollowUpQueueStore(file)).changes.value.map { it.id })
-        } finally {
-            dir.deleteRecursively()
-        }
+    @Test fun corruptFileIsPreservedInPlaceAndQueueStops() {
+        file.writeText("not json")
+        val before = file.readBytes()
+        val q = queue()
+        assertTrue(q.needsReview())
+        assertTrue(q.changes.value.isEmpty())
+        assertFalse(q.add(item("first")))
+        assertTrue(q.claimNext({ true }).isEmpty())
+        assertArrayEquals(before, file.readBytes())
+        assertEquals(listOf(file), tmp.root.listFiles()!!.toList())
+    }
+
+    @Test fun dropConversationRetiresOnlyItsSealsAndAckCannotReplay() {
+        val q = queue()
+        val a = item("first")
+        val b = item("second", "thread-b")
+        assertTrue(q.add(a))
+        assertTrue(q.add(b))
+        q.dropConversation("thread-a")
+        assertEquals(listOf(b), q.changes.value)
+        assertEquals(listOf("RETIRED", "RESERVED"), phases())
+        assertFalse(q.add(a))
+        assertSame(owner, q.beginHandoff(b))
+        q.relayAccepted(b.id)
+        assertEquals(listOf("RETIRED", "RELAY_ACCEPTED"), phases())
+        val reopened = queue()
+        assertFalse(reopened.needsReview())
+        assertFalse(reopened.add(a))
+        assertFalse(reopened.add(b))
+        assertTrue(reopened.add(item("new-request")))
     }
 }

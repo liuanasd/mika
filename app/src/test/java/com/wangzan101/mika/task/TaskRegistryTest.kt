@@ -20,8 +20,9 @@ class TaskRegistryTest {
         val key = "$conversationId/$goal"
     }
 
+    private val owner = Any()
     private var limit = ParallelLimit(2, null)
-    private val registry = TaskRegistry({ limit }, { it.conversationId }, { it.key }) { c, g -> Run(c, g) }
+    private val registry = TaskRegistry({ limit }, { it.conversationId }, { it.key }, followUps = FollowUpQueue { owner }) { c, g -> Run(c, g) }
 
     @Test fun singleDeviceAdmissionHoldsAcrossPauseAndRejectsNewTasksWithoutQueueing() {
         val gate = DeviceTaskAdmission()
@@ -212,8 +213,10 @@ class TaskRegistryTest {
 
     @Test fun messagesAtFinishingBoundaryAreKeptInOrder() {
         val run = (registry.tryStart("thread", "原来的") as StartResult.Started).run
-        assertFalse(registry.deferOrStart("thread", "first", "id-1"))
-        assertFalse(registry.deferOrStart("thread", "second", "id-2"))
+        assertTrue(registry.deferOrStart("thread", "unapproved", "fallback-id"))
+        assertFalse(registry.followUps.containsId("fallback-id"))
+        assertFalse(registry.deferOrStart("thread", "first", "id-1", QueuedSource.Explicit))
+        assertFalse(registry.deferOrStart("thread", "second", "id-2", QueuedSource.Explicit))
         // 对话还有任务:不交出
         assertEquals(emptyList<QueuedFollowUp>(), registry.takeReady())
         registry.onEnded(run)
@@ -228,7 +231,7 @@ class TaskRegistryTest {
         repeat(200) { i ->
             val run = (registry.tryStart("t$i", "原来的") as StartResult.Started).run
             var startedNow = false
-            val t = Thread { startedNow = registry.deferOrStart("t$i", "插话", "id-$i") }
+            val t = Thread { startedNow = registry.deferOrStart("t$i", "插话", "id-$i", QueuedSource.Explicit) }
             t.start()
             registry.onEnded(run)
             t.join()
@@ -241,10 +244,10 @@ class TaskRegistryTest {
     @Test fun deferredMessageStartsWhenItsConversationIsFree() {
         val a = (registry.tryStart("a", "一") as StartResult.Started).run
         registry.tryStart("b", "别的对话")
-        assertFalse(registry.deferOrStart("a", "下一件", "id-a"))
+        assertFalse(registry.deferOrStart("a", "下一件", "id-a", QueuedSource.Explicit))
         registry.onEnded(a)
         assertEquals(listOf("下一件"), registry.takeReady().map { it.text })
-        assertTrue(registry.deferOrStart("c", "空着的对话", "id-c"))
+        assertTrue(registry.deferOrStart("c", "空着的对话", "id-c", QueuedSource.Explicit))
     }
 
     @Test fun sameWorkspaceConversationsSerializeWhileOtherWorkspacesRunInParallel() {

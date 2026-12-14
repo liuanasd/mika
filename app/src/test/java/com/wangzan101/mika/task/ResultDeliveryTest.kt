@@ -8,6 +8,8 @@ import com.wangzan101.mika.core.run.ChannelInputSink
 import com.wangzan101.mika.core.run.ChannelPeer
 import com.wangzan101.mika.core.run.Delivery
 import com.wangzan101.mika.core.run.DeliveryState
+import com.wangzan101.mika.core.run.MemoryOwnerIdentity
+import com.wangzan101.mika.core.run.MemoryOutboxStore
 import com.wangzan101.mika.core.run.Outbox
 import com.wangzan101.mika.core.run.SendOutcome
 import com.wangzan101.mika.i18n.ChineseTexts
@@ -20,6 +22,7 @@ import org.junit.Test
 class ResultDeliveryTest {
     @get:Rule val texts = ChineseTexts()
     private val peer = ChannelPeer("wechat", "owner", "thread")
+    private val active = MemoryOwnerIdentity().apply { bind(peer) }
     private val result = Delivery.Result("result:run", "thread", "完成")
     private fun file(name: String, id: Int) = SharedFile(name, 12L, "Download/Mika/$name", "content://downloads/$id", "a".repeat(64))
 
@@ -35,9 +38,9 @@ class ResultDeliveryTest {
         val outbox = Outbox()
         val channel = RecordingChannel { assertEquals(3, outbox.records().size); SendOutcome.Delivered }
         val image = file("screen.png", 1)
-        ResultDelivery.prepare(outbox, channel, peer, result, listOf(image, file("table.csv", 3), file("photo.JPG", 2), image))
+        val batch = ResultDelivery.prepare(outbox, channel, peer, result, listOf(image, file("table.csv", 3), file("photo.JPG", 2), image))
         assertTrue(channel.sent.isEmpty())
-        assertEquals(DeliveryState.Delivered, ResultDelivery.send(outbox, channel, peer, result))
+        assertEquals(DeliveryState.Delivered, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
         assertEquals(listOf("result:run", "result:run:image:0", "result:run:image:1"), channel.sent.map { it.id })
         assertEquals(image.uri, (channel.sent[1] as Delivery.Image).uri)
         assertEquals(image.sha256, (channel.sent[1] as Delivery.Image).sha256)
@@ -49,41 +52,76 @@ class ResultDeliveryTest {
         val failure = TaskState.Failed("没有打开网页", FailKind.Environment)
         val result = TaskService.resultDelivery("result:plan", peer.threadId, failure, failureStreak = 3)
 
-        ResultDelivery.prepare(outbox, channel, peer, result, emptyList())
+        val batch = ResultDelivery.prepare(outbox, channel, peer, result, emptyList())
         val saved = outbox.pendingRecovery().single().delivery as Delivery.Result
         assertEquals("定时任务已连续失败 3 次", saved.title)
         assertEquals("没有打开网页\n可以在定时任务页暂停或修改这个计划。", saved.text)
-        assertEquals(DeliveryState.Delivered, ResultDelivery.send(outbox, channel, peer, result))
+        assertEquals(DeliveryState.Delivered, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
         assertEquals(listOf(saved), channel.sent)
     }
 
     @Test fun uncertainImageDoesNotResendSuccessfulTextOrImages() = runTest {
         val outbox = Outbox()
         val channel = RecordingChannel { if (it.id.endsWith(":image:1")) SendOutcome.Uncertain else SendOutcome.Delivered }
-        ResultDelivery.prepare(outbox, channel, peer, result, listOf(file("one.png", 1), file("two.jpg", 2)))
-        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result))
+        val batch = ResultDelivery.prepare(outbox, channel, peer, result, listOf(file("one.png", 1), file("two.jpg", 2)))
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
         assertEquals(DeliveryState.Delivered, outbox.get(result.id)?.state)
         assertEquals(DeliveryState.Uncertain, outbox.get("result:run:image:1")?.state)
-        assertEquals("uncertain:result:run", channel.sent.last().id)
+        assertEquals(DeliveryState.Delivered, outbox.get("result:run:image:0")?.state)
+        assertEquals(listOf(result.id, "result:run:image:0", "result:run:image:1"), channel.sent.map { it.id })
+        assertTrue(channel.sent.none { it is Delivery.Notice })
         val sent = channel.sent.toList()
-        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result))
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
         assertEquals(sent, channel.sent)
     }
 
-    @Test fun definiteImageFailureGetsOneRecordedNotice() = runTest {
+    @Test fun definiteImageFailurePersistsThePartButNoNewNoticeOrRetry() = runTest {
         val outbox = Outbox()
         val channel = RecordingChannel { if (it is Delivery.Image) SendOutcome.Failed else SendOutcome.Delivered }
-        ResultDelivery.prepare(outbox, channel, peer, result, listOf(file("one.png", 1)))
-        assertEquals(DeliveryState.Failed, ResultDelivery.send(outbox, channel, peer, result))
-        ResultDelivery.send(outbox, channel, peer, result)
-        assertEquals(listOf(result.id, "result:run:image:0", "failed:result:run"), channel.sent.map { it.id })
+        val batch = ResultDelivery.prepare(outbox, channel, peer, result, listOf(file("one.png", 1)))
+        // The text was acknowledged; a mixed batch is not wholly failed or delivered.
+        repeat(2) {
+            assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
+        }
+        assertEquals(DeliveryState.Delivered, outbox.get(result.id)?.state)
+        assertEquals(DeliveryState.Failed, outbox.get("result:run:image:0")?.state)
+        assertEquals(listOf(result.id, "result:run:image:0"), channel.sent.map { it.id })
+        assertEquals(2, outbox.records().size)
     }
 
     @Test fun textOnlyChannelsDoNotReceiveImageDeliveries() = runTest {
         val outbox = Outbox()
         val channel = RecordingChannel(supportsImages = false)
-        ResultDelivery.prepare(outbox, channel, peer, result, listOf(file("one.png", 1)))
-        assertEquals(DeliveryState.Delivered, ResultDelivery.send(outbox, channel, peer, result))
+        val batch = ResultDelivery.prepare(outbox, channel, peer, result, listOf(file("one.png", 1)))
+        assertEquals(DeliveryState.Delivered, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
+        assertEquals(listOf(result), channel.sent)
+    }
+
+    @Test fun wrongLifetimeRestoredResultAndMissingBatchCannotWriteOrSend() = runTest {
+        val store = MemoryOutboxStore()
+        val outbox = Outbox(store)
+        val channel = RecordingChannel()
+        val batch = ResultDelivery.prepare(outbox, channel, peer, result, emptyList())
+        val initial = store.all()
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result))
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(Outbox(store), channel, peer, result, batch) { true })
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result.copy(restored = true), batch) { true })
+        assertTrue(channel.sent.isEmpty())
+        assertEquals(initial, store.all())
+        assertEquals(DeliveryState.Delivered, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result, batch) { true })
+        assertEquals(listOf(result), channel.sent)
+    }
+
+    @Test fun revokingOwnerBetweenPartsStopsTailEvenAfterRebinding() = runTest {
+        val outbox = Outbox()
+        val channel = RecordingChannel { active.unbind(peer); SendOutcome.Delivered }
+        val batch = ResultDelivery.prepare(outbox, channel, peer, result, listOf(file("private.png", 1)))
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
+        assertEquals(DeliveryState.Delivered, outbox.get(result.id)?.state)
+        assertEquals(DeliveryState.Failed, outbox.get("result:run:image:0")?.state)
+        active.bind(peer)
+        assertEquals(DeliveryState.Uncertain, ResultDelivery.send(outbox, channel, peer, result, batch) { active.isOwner(peer) })
         assertEquals(listOf(result), channel.sent)
     }
 }
