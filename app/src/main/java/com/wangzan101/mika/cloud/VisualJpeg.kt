@@ -7,6 +7,8 @@ import java.io.ByteArrayOutputStream
  * Android encoders may append APP segments (e.g. ICC profiles). The Relay
  * rejects metadata. Strip it on the phone without retaining a second frame. */
 internal object VisualJpeg {
+    const val MAX_BYTES = 80 * 1024
+
     fun stripMetadata(bytes: ByteArray): Int? {
         fun octet(i: Int) = bytes[i].toInt() and 255
         if (bytes.size < 6 || octet(0) != 0xff || octet(1) != 0xd8) return null
@@ -58,7 +60,8 @@ internal object VisualJpeg {
      * (default 80 KiB). Scales down and lowers quality until it fits; every temporary
      * Bitmap copy is recycled in finally so native memory never leaks. The caller
      * retains ownership of [source]; it is never recycled or mutated here. */
-    fun encodeBounded(source: Bitmap, maxBytes: Int = 81_920): ByteArray? {
+    fun encodeBounded(source: Bitmap, maxBytes: Int = MAX_BYTES): ByteArray? {
+        require(maxBytes in 1..MAX_BYTES)
         var scale = 1.0f
         while (scale >= 0.2f) {
             val w = maxOf(1, (source.width * scale).toInt())

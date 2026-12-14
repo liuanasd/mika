@@ -75,12 +75,22 @@ internal object V36Glyphs {
         return listOf(toTip(tail, cross), toTip(side, inset), toTip(side, cross * 2 - inset))
     }
 
+    /** Only this canonical line art can enter the image sink. No source
+     * pixels, storage handle, OCR text or local digest is passed to draw. */
+    fun project(mark: Mark, draw: (Float, Float, Float, Float, Float) -> Unit) {
+        val (x, y, w, h) = mark.box
+        val width = maxOf(2f, minOf(w, h) * .12f)
+        for (line in strokes(mark.shape, w, h, width / 2)) {
+            draw(x + line.x, y + line.y, x + line.endX, y + line.endY, width)
+        }
+    }
+
     /**
      * Extract high-contrast, isolated connected components and prove both directions:
      * all three shaft/head strokes (or both strokes of a check/plus) must be present,
      * and no extraneous ink may be admitted outside those strokes. Do not guess on ties.
      */
-    fun detect(w: Int, h: Int, readRow: (Int, IntArray) -> Unit): List<Mark> {
+    fun detect(w: Int, h: Int, iconsOnly: Boolean = false, readRow: (Int, IntArray) -> Unit): List<Mark> {
         val short = minOf(w, h)
         if (short !in 36..720 || maxOf(w, h) > 2048) return emptyList()
         val colors = ByteArray(w * h)
@@ -88,6 +98,10 @@ internal object V36Glyphs {
         val row = IntArray(w)
         val raw = ByteBuffer.allocate(w * 4)
         val digest = MessageDigest.getInstance("SHA-256")
+        // Without OCR's text veto, require a flat, opaque canvas containing
+        // only admitted glyphs. One bit per pixel, never another bitmap.
+        val unexplained = if (iconsOnly) java.util.BitSet(w * h) else null
+        var background = 0
         try {
             for (y in 0 until h) {
                 readRow(y, row)
@@ -95,6 +109,11 @@ internal object V36Glyphs {
                 digest.update(raw.array())
                 for (x in 0 until w) {
                     val p = row[x]
+                    if (unexplained != null) {
+                        if (p ushr 24 != 255) return emptyList()
+                        if (x == 0 && y == 0) background = p
+                        if (p != background) unexplained.set(y * w + x)
+                    }
                     val luma = 3 * (p ushr 16 and 255) + 6 * (p ushr 8 and 255) + (p and 255)
                     colors[y * w + x] = when {
                         p ushr 24 != 255 -> 0
@@ -152,13 +171,25 @@ internal object V36Glyphs {
                 }
                 if (!isolated) continue
                 val shape = Shape.entries.singleOrNull { s ->
-                    matches(s, box, n, w, queue, colors, visited)
+                    matches(s, box, n, w, queue, colors, visited, iconsOnly)
                 } ?: continue
                 if (result.size >= MAX_MARKS) return emptyList()
+                if (unexplained != null) {
+                    // Mark only this connected stroke plus a single anti-alias
+                    // pixel, never its bounding rectangle (which can hide text).
+                    for (k in 0 until n) {
+                        val p = queue[k]
+                        unexplained.clear(p - w - 1, p - w + 2)
+                        unexplained.clear(p - 1, p + 2)
+                        unexplained.clear(p + w - 1, p + w + 2)
+                    }
+                }
                 result += Mark(shape, box, seal)
             }
+            if (unexplained != null && !unexplained.isEmpty) return emptyList()
             return result
         } finally {
+            unexplained?.clear()
             raw.array().fill(0)
             row.fill(0)
             colors.fill(0)
@@ -167,7 +198,7 @@ internal object V36Glyphs {
     }
 
     private fun matches(s: Shape, box: Box, count: Int, stride: Int, queue: IntArray,
-                        colors: ByteArray, visited: Byte): Boolean {
+                        colors: ByteArray, visited: Byte, iconsOnly: Boolean): Boolean {
         val (left, top, w, h) = box
         if (when (s) {
                 Shape.LEFT, Shape.RIGHT -> h > w * 1.1f
@@ -198,7 +229,7 @@ internal object V36Glyphs {
             val y = queue[i] / stride
             val x = queue[i] - y * stride
             if (path.none { it.distance2(x + .5f - left, y + .5f - top) <= tolerance * tolerance } &&
-                ++outside > count / 100) return false
+                ++outside > (if (iconsOnly) 0 else count / 100)) return false
         }
         return true
     }

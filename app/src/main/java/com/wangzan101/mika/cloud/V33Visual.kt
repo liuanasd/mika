@@ -13,6 +13,7 @@ import android.view.Display
 import com.wangzan101.mika.cap.phone.a11y.PhoneOcr
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.awaitSystemCallback
+import com.wangzan101.mika.core.screen.uistate.VisibleTextLine
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.security.MessageDigest
@@ -166,7 +167,10 @@ internal object V33Visual {
                     val wait = V33VisualPolicy.INTERVAL_MS-(SystemClock.elapsedRealtime()-lastRequest)
                     if(wait>0) delay(wait)
                     val b=V33VisualWindow.inspect(service,expectedPackage,expectedWindow,requested,leaseValid,audit=audit,baseGeneration=baseGeneration)
-                    if(ocrBusy.get()) return@withContext Issued("OCR_UNAVAILABLE")
+                    // Only the native recognizers' old bitmap is occupied. Never reuse
+                    // that bitmap or release its slot until PhoneOcr calls onReleased.
+                    val lane = VisionOcrLane.select(ocrBusy.get(), Build.VERSION.SDK_INT, wantImage, rebindIcons)
+                    if(lane == VisionOcrLane.UNAVAILABLE) return@withContext Issued("OCR_UNAVAILABLE")
                     // Older callbacks do not report secure *window* status. Never export their pixels;
                     // for OCR require independent visible app metadata and reject uniform or ambiguous captures.
                     if(Build.VERSION.SDK_INT<34 && b.controls.size<2) return@withContext Issued(uncertain(CaptureDetail.LEGACY_NO_CONTROL_PROOF))
@@ -178,7 +182,7 @@ internal object V33Visual {
                     val frame=shot.bitmap ?: return@withContext Issued(diagnostic(shot.status,shot.detail),detail=shot.detail)
                     try {
                         if(uniform(frame)) return@withContext Issued(uncertain(CaptureDetail.UNIFORM_BITMAP),detail=CaptureDetail.UNIFORM_BITMAP)
-                        val recognized = try {
+                        val recognized: List<VisibleTextLine> = if (lane == VisionOcrLane.ICONS_ONLY) emptyList() else try {
                             // PhoneOcr takes sole ownership of this copy until both bundled native models finish.
                             withTimeoutOrNull(7_000L) {
                                 val input=frame.copy(Bitmap.Config.ARGB_8888,false)
@@ -230,7 +234,7 @@ internal object V33Visual {
                         // Only per-window captures can prove a non-secure icon canvas. A gesture
                         // rebind re-runs the same local test but does not encode or send a JPEG.
                         val glyphs=if(Build.VERSION.SDK_INT>=34 && (wantImage || rebindIcons)) {
-                            V36Glyphs.detect(frame.width,frame.height) { y,row ->
+                            V36Glyphs.detect(frame.width,frame.height, iconsOnly = recognized.isEmpty()) { y,row ->
                                 frame.getPixels(row,0,frame.width,0,y,frame.width,1)
                             }.filter { glyph ->
                                 val (x,y,w,h)=glyph.box
@@ -255,14 +259,14 @@ internal object V33Visual {
                         // A loading percentage is not a control. Keep just the local boolean;
                         // neither private labels nor the original pixels are made more permissive.
                         val loading = recognized.any { V36Loading.isProgress(it.text) }
-                        // v4.4 C08-1: OCR empty/unavailable no longer blocks multimodal vision. A
-                        // non-private surface still gets a bounded (<=80 KiB) privacy-safe frame
-                        // (white re-typeset canvas, never raw private pixels) for the cloud model.
+                        // Only the checked projection may leave the phone. An empty
+                        // white canvas is not visual evidence and cannot mint an image.
                         val route = decideVisionRoute(isSecureOrPrivate = false,
                             ocrSucceeded = recognized.isNotEmpty(), ocrLineCount = recognized.size)
-                        val safeFrameAllowed = route.action == VisionRouteAction.ALLOW_MULTIMODAL_SAFE_FRAME && !rebindIcons
-                        val jpeg=if(wantImage && Build.VERSION.SDK_INT>=34 && (keep.isNotEmpty() || glyphs.isNotEmpty() || safeFrameAllowed))
-                            project(frame.width,frame.height,keep,glyphs,audit,route.maxBytes) else null
+                        val jpeg = route.encodeIfPresent(Build.VERSION.SDK_INT, wantImage, rebindIcons,
+                            keep.size, glyphs.size) { limit ->
+                            project(frame.width, frame.height, keep, glyphs, audit, limit)
+                        }
                         if(refs.isEmpty() && jpeg==null) return@withContext Issued(diagnostic("OCR_EMPTY",
                             if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES),
                             loadingHint=loading)
@@ -383,14 +387,14 @@ internal object V33Visual {
         ((r.top-base.top).toDouble()*h/base.height()).toInt(),
         kotlin.math.ceil((r.right-base.left).toDouble()*w/base.width()).toInt(),
         kotlin.math.ceil((r.bottom-base.top).toDouble()*h/base.height()).toInt())
-    private fun uniform(b:Bitmap):Boolean {
+    private fun uniform(b:Bitmap, stride:Int = 4):Boolean {
         var lo=255; var hi=0
         // A sparse icon can lie entirely between the old 32x32 sample points.
         val row=IntArray(b.width)
         try {
-            for(y in 0 until b.height step 4) {
+            for(y in 0 until b.height step stride) {
                 b.getPixels(row,0,b.width,0,y,b.width,1)
-                for(x in row.indices step 4) {
+                for(x in row.indices step stride) {
                     val col=row[x]
                     val lum=(Color.red(col)*3+Color.green(col)*6+Color.blue(col))/10
                     lo=min(lo,lum); hi=max(hi,lum)
@@ -403,7 +407,7 @@ internal object V33Visual {
     // A source Bitmap is deliberately not an argument. Only spatial layout, vetted text and
     // known line art can reach this sink. The local frame seal is never painted or encoded.
     private fun project(width:Int,height:Int,tiles:List<Pair<Rect,String>>,glyphs:List<V36Glyphs.Mark>,
-                        audit:V33DevPerception?,maxBytes:Int=V33VisualPolicy.MAX_BYTES):ByteArray? {
+                        audit:V33DevPerception?,maxBytes:Int):ByteArray? {
         val out=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
         try {
             val c=Canvas(out)
@@ -424,42 +428,18 @@ internal object V33Visual {
             }
             for(mark in glyphs) {
                 val (x,y,w,h)=mark.box
-                p.strokeWidth=max(2f,minOf(w,h)*.12f)
                 c.save()
                 c.clipRect(x,y,x+w,y+h)
-                for(line in V36Glyphs.strokes(mark.shape,w,h,p.strokeWidth/2))
-                    c.drawLine(x+line.x,y+line.y,x+line.endX,y+line.endY,p)
+                V36Glyphs.project(mark) { x1, y1, x2, y2, width ->
+                    p.strokeWidth = width
+                    c.drawLine(x1, y1, x2, y2, p)
+                }
                 c.restore()
             }
+            if (uniform(out, stride = 1)) return null
             val encoded = VisualJpeg.encodeBounded(out, maxBytes) ?: return null
             audit?.projection(width, height, encoded.size, 0)
             return encoded
         } finally { out.recycle() }
     }
-}
-
-/** v4.4 C08-1: OCR is an optional collaborator, never a prerequisite for multimodal
- * vision. Only a secure/private surface blocks; OCR failure or zero lines still
- * admits a bounded privacy-safe frame for the cloud multimodal model. */
-internal enum class VisionRouteAction { ALLOW_MULTIMODAL_SAFE_FRAME, BLOCK_PRIVATE_SURFACE }
-
-internal data class VisionRouteDecision(
-    val action: VisionRouteAction,
-    val ocrAttached: Boolean,
-    val maxBytes: Int = 81_920,
-)
-
-internal fun decideVisionRoute(
-    isSecureOrPrivate: Boolean,
-    ocrSucceeded: Boolean,
-    ocrLineCount: Int,
-): VisionRouteDecision {
-    if (isSecureOrPrivate) {
-        return VisionRouteDecision(VisionRouteAction.BLOCK_PRIVATE_SURFACE, ocrAttached = false)
-    }
-    return VisionRouteDecision(
-        action = VisionRouteAction.ALLOW_MULTIMODAL_SAFE_FRAME,
-        ocrAttached = ocrSucceeded && ocrLineCount > 0,
-        maxBytes = 81_920,
-    )
 }
