@@ -68,6 +68,16 @@ class OtaPointerTest(unittest.TestCase):
             self.publish()
         self.verify(88, b"old signed APK")
 
+    def test_corrupt_same_size_rollback_target_blocks_promotion(self):
+        old = self.bootstrap()
+        self.fixture(self.upload, 89, b"next signed APK")
+        (self.ota / "current" / NAME).write_bytes(b"bad signed APK")
+        with self.assertRaisesRegex(ValueError, "rollback APK SHA-256 mismatch"):
+            self.publish()
+        self.assertEqual(ota.read_pointer(self.ota), old)
+        self.assertEqual(ota.manifest(self.static / "latest.json")["versionCode"], 88)
+        self.assertEqual(list((self.ota / "releases").iterdir()), [self.ota / "releases" / old])
+
     def test_non_monotonic_never_changes_current(self):
         self.bootstrap()
         self.fixture(self.upload, 88, b"wrong signed APK")

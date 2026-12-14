@@ -199,10 +199,19 @@ def adopt_existing(ota_root, static_root, apk_name, public_origin, expected_sha,
     return generation
 
 
+def checked_rollback_target(ota_root, generation, apk_name, public_origin):
+    original, meta = checked_generation(ota_root, generation, apk_name, public_origin)
+    if digest(original / apk_name) != meta["sha256"]:
+        raise ValueError("rollback APK SHA-256 mismatch")
+    return meta
+
+
 def publish(ota_root, static_root, apk_name, public_origin, uploaded_apk, uploaded_meta, acl=set_reader_acl):
     require_static_links(ota_root, static_root, apk_name)
     old = read_pointer(ota_root)
-    _, current = checked_generation(ota_root, old, apk_name, public_origin)
+    # A same-size corrupt APK cannot be restored if the public check fails.
+    # Hash it locally under the promotion lock, not over the network.
+    current = checked_rollback_target(ota_root, old, apk_name, public_origin)
     meta = manifest(uploaded_meta)
     verify_manifest(meta, apk_name, public_origin)
     if meta["versionCode"] <= max(88, current["versionCode"]):
@@ -216,9 +225,7 @@ def rollback(ota_root, static_root, apk_name, public_origin, expected, previous)
     require_static_links(ota_root, static_root, apk_name)
     if read_pointer(ota_root) != expected:
         raise ValueError("current generation changed; rollback refused")
-    original, meta = checked_generation(ota_root, previous, apk_name, public_origin)
-    if digest(original / apk_name) != meta["sha256"]:
-        raise ValueError("rollback APK SHA-256 mismatch")
+    checked_rollback_target(ota_root, previous, apk_name, public_origin)
     atomic_link(f"releases/{previous}", ota_root / "current")
 
 
