@@ -1,20 +1,28 @@
 name: Mika Dev OTA
 
-# Fast owner-branch dev build with a fixed signing key, auto-incrementing versionCode,
-# and automatic publication to the VPS OTA channel. Build and publish are split into
-# separate jobs (C01-1) so each can be retried independently; a branch-scoped
-# concurrency group with cancel-in-progress:false serializes versionCode assignment.
+# Owner-branch Dev OTA. Verify the deployed Relay before building, reuse the
+# pinned VC88 signing key, and promote only a tested, explicit generation.
 on:
   workflow_dispatch:
     inputs:
       version_code:
-        description: "Override versionCode (default: 83 + run number, starts at 84)"
-        required: false
-        default: ""
+        description: "Explicit Dev versionCode (89 or higher, greater than the active generation)"
+        required: true
+        type: string
+      relay_sha256:
+        description: "SHA-256 of the already deployed and verified Relay binary"
+        required: true
+        type: string
+      publish:
+        description: "Promote the signed artifact to both verified OTA channels"
+        required: true
+        type: boolean
+        default: false
       release_notes:
         description: "OTA release notes"
         required: false
-        default: "P0-1 residual-lock unlock; P0-2 S1/S2-only hold with BACK-continue."
+        type: string
+        default: "Mika Dev VC89+"
 
 permissions:
   contents: read
@@ -24,8 +32,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify_relay_first:
+    if: github.ref == 'refs/heads/review/mika-v2-rectification-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Configure pinned deployment SSH
+        env:
+          SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+      - name: Verify the deployed compatible Relay before building an APK
+        env:
+          VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
+          VPS_USER: ${{ secrets.MIKA_VPS_DEPLOY_USER }}
+          RELAY_SHA: ${{ inputs.relay_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$RELAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10             "${VPS_USER}@${VPS_HOST}"             "systemctl is-active --quiet mika-relay && printf '%s  %s\n' '$RELAY_SHA' /opt/mika-relay/mika-relay | sha256sum --check --status"
+
   build_dev_apk:
     name: Build dev APK
+    needs: verify_relay_first
     runs-on: ubuntu-latest
     timeout-minutes: 40
     outputs:
@@ -33,6 +69,7 @@ jobs:
       apk_name: ${{ steps.pkg.outputs.name }}
       apk_sha256: ${{ steps.pkg.outputs.sha256 }}
       apk_size: ${{ steps.pkg.outputs.size }}
+      version_name: ${{ steps.pkg.outputs.version_name }}
       build_seconds: ${{ steps.build.outputs.seconds }}
     steps:
       - uses: actions/checkout@v7
@@ -87,13 +124,14 @@ jobs:
           printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
           chmod 600 "${HOME}/.android/debug.keystore"
 
-      - name: Resolve monotonic versionCode
+      - name: Resolve explicit versionCode
         id: ver
+        env:
+          VC: ${{ inputs.version_code }}
         run: |
           set -euo pipefail
-          INPUT="${{ github.event.inputs.version_code }}"
-          if [ -n "${INPUT}" ]; then VC="${INPUT}"; else VC=$(( 83 + GITHUB_RUN_NUMBER )); fi
-          if [ "${VC}" -lt 84 ]; then echo "::error::versionCode must be >= 84 (frozen 83 baseline)."; exit 1; fi
+          [[ "$VC" =~ ^[1-9][0-9]{1,9}$ ]]
+          (( VC >= 89 && VC <= 2147483647 ))
           sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1${VC}/" app/build.gradle.kts
           grep -nE "versionCode = ${VC}" app/build.gradle.kts
           echo "code=${VC}" >> "$GITHUB_OUTPUT"
@@ -119,33 +157,41 @@ jobs:
           END_TS=$(date +%s)
           echo "seconds=$((END_TS - START_TS))" >> "$GITHUB_OUTPUT"
 
-      - name: Package and checksum
+      - name: Package and verify manifest metadata
         id: pkg
+        env:
+          VC: ${{ steps.ver.outputs.code }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          SHA="${GITHUB_SHA::7}"
-          NAME="Mika-Dev-${SHA}.apk"
+          NAME="Mika-Dev-${GITHUB_SHA::7}.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "dist/${NAME}"
           SIZE=$(stat -c%s "dist/${NAME}")
           SUM=$(sha256sum "dist/${NAME}" | cut -d' ' -f1)
+          AAPT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0/aapt"
+          BADGING=$("$AAPT" dump badging "dist/${NAME}")
+          PACKAGE_LINE=$(printf '%s\n' "$BADGING" | sed -n '/^package: /p')
+          [[ "$PACKAGE_LINE" == *"name='com.wangzan101.mika.dev'"* ]]
+          [[ "$PACKAGE_LINE" == *"versionCode='$VC'"* ]]
+          VN=$(printf '%s\n' "$PACKAGE_LINE" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          [[ "$VN" =~ ^[a-zA-Z0-9._-]{1,24}$ ]]
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
           echo "size=${SIZE}" >> "$GITHUB_OUTPUT"
           echo "sha256=${SUM}" >> "$GITHUB_OUTPUT"
-          echo "Built ${NAME} versionCode=${{ steps.ver.outputs.code }} size=${SIZE} sha256=${SUM} build_seconds=${{ steps.build.outputs.seconds }}"
+          echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
+          printf 'APK_OK %s versionCode=%s versionName=%s size=%s sha256=%s\n' "$NAME" "$VC" "$VN" "$SIZE" "$SUM"
 
-      # Fail the build job early if the signer is not the fixed dev key.
-      - name: Verify fixed signer cert
+      - name: Verify fixed VC88 signer cert
         env:
           EXPECTED_SIGNER_SHA256: ${{ secrets.MIKA_DEV_SIGNER_SHA256 }}
         run: |
           set -euo pipefail
+          PIN=be3a31fffe937464a5aa5e65b253a01fa100bb4eb3e002fee343d5a8affc6590
+          test "$EXPECTED_SIGNER_SHA256" = "$PIN"
           APKSIGNER="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0/apksigner"
-          SIGNER=$("${APKSIGNER}" verify --print-certs "dist/${{ steps.pkg.outputs.name }}" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
-          echo "signer=${SIGNER}"
-          if [ -n "${EXPECTED_SIGNER_SHA256}" ]; then
-            test "${SIGNER}" = "${EXPECTED_SIGNER_SHA256}" || { echo "::error::SIGNER_MISMATCH ${SIGNER} != ${EXPECTED_SIGNER_SHA256}"; exit 1; }
-          fi
+          SIGNER=$("$APKSIGNER" verify --print-certs "dist/${{ steps.pkg.outputs.name }}" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+          test "$SIGNER" = "$PIN"
+          echo "SIGNER_OK $SIGNER"
 
       - name: Upload built APK artifact
         uses: actions/upload-artifact@v7
@@ -169,6 +215,7 @@ jobs:
   publish_dev_ota:
     name: Publish dev OTA
     needs: build_dev_apk
+    if: ${{ inputs.publish && github.ref == 'refs/heads/review/mika-v2-rectification-20261212' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -189,103 +236,88 @@ jobs:
       - name: Put apksigner on PATH
         run: echo "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0" >> "$GITHUB_PATH"
 
-      - name: Verify APK signing cert & SHA256 before publish
+      - name: Verify the downloaded artifact again
         env:
           EXPECTED_SIGNER_SHA256: ${{ secrets.MIKA_DEV_SIGNER_SHA256 }}
           APK_NAME: ${{ needs.build_dev_apk.outputs.apk_name }}
           EXPECTED_APK_SHA256: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
-          ACTUAL_SHA=$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')
-          test "${ACTUAL_SHA}" = "${EXPECTED_APK_SHA256}" || { echo "::error::STAGING_SHA_MISMATCH local"; exit 1; }
-          SIGNER=$(apksigner verify --print-certs "dist/${APK_NAME}" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
-          test "${SIGNER}" = "${EXPECTED_SIGNER_SHA256}" || { echo "::error::SIGNER_MISMATCH ${SIGNER}"; exit 1; }
+          PIN=be3a31fffe937464a5aa5e65b253a01fa100bb4eb3e002fee343d5a8affc6590
+          test "$EXPECTED_SIGNER_SHA256" = "$PIN"
+          printf '%s  %s\n' "$EXPECTED_APK_SHA256" "dist/$APK_NAME" | sha256sum --check --status
+          SIGNER=$(apksigner verify --print-certs "dist/$APK_NAME" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+          test "$SIGNER" = "$PIN"
 
-      - name: Configure SSH deploy key and known_hosts
+      - name: Configure pinned deployment SSH
         env:
           SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
           KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
+          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
           install -d -m 700 ~/.ssh
-          printf '%s\n' "${SSH_KEY}" > ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "${KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
-
-      - name: Atomic staging upload and manifest swap
+      - name: Promote one generation and verify both external endpoints
         env:
           VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
           VPS_USER: ${{ secrets.MIKA_VPS_DEPLOY_USER }}
+          RELAY_SHA: ${{ inputs.relay_sha256 }}
           VC: ${{ needs.build_dev_apk.outputs.version_code }}
+          VN: ${{ needs.build_dev_apk.outputs.version_name }}
           SIZE: ${{ needs.build_dev_apk.outputs.apk_size }}
           SUM: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
           NAME: ${{ needs.build_dev_apk.outputs.apk_name }}
-          NOTES: ${{ github.event.inputs.release_notes }}
+          NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
+          [[ "$RELAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
+          HOST="${VPS_USER}@${VPS_HOST}"
           PIN_DIR="/srv/mika-public-ota/releases/41a7dfff23d299b41d8efc3b93f38bec9a0855fc3ddcf507a11f55efa0ba1998"
           PIN_NAME="Mika-v0.6.0-arm64-p-41a7dfff23d2.apk"
-          PIN_URL="https://mika.152.32.201.122.sslip.io:8091/api/v1/app/apk/${PIN_NAME}"
+          ORIGIN="https://mika.152.32.201.122.sslip.io:8091"
+          PRIMARY="$ORIGIN/api/v1/app/latest"
+          MIRROR="https://mika-relay.tail049c43.ts.net/mika-relay/ota/latest.json"
+          PIN_URL="$ORIGIN/api/v1/app/apk/$PIN_NAME"
           RELAY_DIR="/mika-relay/ota"
-          export PIN_URL
-          python3 - <<'PY'
-          import json, os
-          common = {
-              "min_supported_versionCode": 80,
-              "release_notes": os.environ.get("NOTES", ""),
-              "sha256": os.environ["SUM"],
-              "size": int(os.environ["SIZE"]),
-              "versionCode": int(os.environ["VC"]),
-              "versionName": "0.6.4",
+          OPS="companions/relay/ops"
+          export PIN_NAME PIN_URL
+          verify() {
+            python3 "$OPS/verify_dev_ota.py" --primary "$PRIMARY" --mirror "$MIRROR" --download-url "$PIN_URL" "$@"
           }
-          public = dict(common, apk_download_url=os.environ["PIN_URL"])
-          relay = dict(common, filename=os.environ["NAME"])
-          with open("dist/latest.public.json", "w", encoding="utf-8") as f:
-              f.write(json.dumps(public, ensure_ascii=False, separators=(",", ":")) + "\n")
-          with open("dist/latest.relay.json", "w", encoding="utf-8") as f:
-              f.write(json.dumps(relay, ensure_ascii=False, separators=(",", ":")) + "\n")
-          PY
-          SSHOpts="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -i $HOME/.ssh/id_ed25519"
-          scp ${SSHOpts} "dist/${NAME}" "${VPS_USER}@${VPS_HOST}:${PIN_DIR}/.${PIN_NAME}.staging"
-          scp ${SSHOpts} dist/latest.public.json "${VPS_USER}@${VPS_HOST}:${PIN_DIR}/.latest.json.staging"
-          scp ${SSHOpts} dist/latest.relay.json "${VPS_USER}@${VPS_HOST}:${RELAY_DIR}/.latest.json.staging"
-          # One upload; the relay copy is made server-side on the same filesystem.
-          ssh ${SSHOpts} "${VPS_USER}@${VPS_HOST}" bash -s <<REMOTE
-          set -euo pipefail
-          PIN_DIR='${PIN_DIR}'; PIN_NAME='${PIN_NAME}'; RELAY_DIR='${RELAY_DIR}'; NAME='${NAME}'; SUM='${SUM}'
-          trap 'rm -f "\${PIN_DIR}/.\${PIN_NAME}.staging" "\${PIN_DIR}/.latest.json.staging" "\${RELAY_DIR}/.\${NAME}.staging" "\${RELAY_DIR}/.latest.json.staging"' ERR
-          cp -f "\${PIN_DIR}/.\${PIN_NAME}.staging" "\${RELAY_DIR}/.\${NAME}.staging"
-          sha256sum "\${PIN_DIR}/.\${PIN_NAME}.staging" | grep -q "^\${SUM} " || { echo STAGING_SHA_MISMATCH; exit 1; }
-          sha256sum "\${RELAY_DIR}/.\${NAME}.staging" | grep -q "^\${SUM} " || { echo STAGING_SHA_MISMATCH; exit 1; }
-          if [ -f "\${PIN_DIR}/latest.json" ]; then cp -f "\${PIN_DIR}/latest.json" "\${PIN_DIR}/latest.json.bak"; fi
-          if [ -f "\${RELAY_DIR}/latest.json" ]; then cp -f "\${RELAY_DIR}/latest.json" "\${RELAY_DIR}/latest.json.bak"; fi
-          mv -f "\${PIN_DIR}/.\${PIN_NAME}.staging" "\${PIN_DIR}/\${PIN_NAME}"
-          mv -f "\${PIN_DIR}/.latest.json.staging" "\${PIN_DIR}/latest.json"
-          mv -f "\${RELAY_DIR}/.\${NAME}.staging" "\${RELAY_DIR}/\${NAME}"
-          mv -f "\${RELAY_DIR}/.latest.json.staging" "\${RELAY_DIR}/latest.json"
-          chgrp caddy "\${PIN_DIR}/\${PIN_NAME}" "\${PIN_DIR}/latest.json"
-          chmod 640 "\${PIN_DIR}/\${PIN_NAME}" "\${PIN_DIR}/latest.json"
-          chgrp mika-relay "\${RELAY_DIR}/\${NAME}" "\${RELAY_DIR}/latest.json"
-          chmod 640 "\${RELAY_DIR}/\${NAME}" "\${RELAY_DIR}/latest.json"
-          echo "ATOMIC_SWAP_OK versionCode=${VC} sha256=\${SUM}"
-          REMOTE
-          echo "Published versionCode=${VC} sha256=${SUM} to VPS OTA (atomic staging)."
-
-      - name: Verify published public manifest
-        env:
-          VC: ${{ needs.build_dev_apk.outputs.version_code }}
-          SUM: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
-          SIZE: ${{ needs.build_dev_apk.outputs.apk_size }}
-        run: |
-          set -euo pipefail
-          curl -fsS "https://mika.152.32.201.122.sslip.io:8091/api/v1/app/latest" -o dist/live.json
-          python3 - <<'PY'
+          ssh "${OPTS[@]}" "$HOST"             "systemctl is-active --quiet mika-relay && printf '%s  %s\n' '$RELAY_SHA' /opt/mika-relay/mika-relay | sha256sum --check --status"
+          verify > dist/live-before.json
+          python3 - <<'PY_OTA'
           import json, os
-          live = json.load(open("dist/live.json", encoding="utf-8"))
-          assert live["versionCode"] == int(os.environ["VC"]), live
-          assert live["sha256"] == os.environ["SUM"], live
-          assert live["size"] == int(os.environ["SIZE"]), live
-          assert live["apk_download_url"].endswith(".apk"), live
-          print("PUBLIC_MANIFEST_OK", live["versionCode"], live["sha256"])
-          PY
+          before = json.load(open("dist/live-before.json", encoding="utf-8"))
+          vc = int(os.environ["VC"])
+          if vc <= max(88, before["versionCode"]):
+              raise SystemExit("versionCode must exceed the current public release")
+          obj = {"versionCode": vc, "versionName": os.environ["VN"], "min_supported_versionCode": 80,
+                 "release_notes": os.environ.get("NOTES", ""), "sha256": os.environ["SUM"],
+                 "size": int(os.environ["SIZE"]), "filename": os.environ["PIN_NAME"],
+                 "apk_download_url": os.environ["PIN_URL"]}
+          with open("dist/latest.json", "w", encoding="utf-8") as fp:
+              json.dump(obj, fp, ensure_ascii=False, separators=(",", ":"))
+          PY_OTA
+          REMOTE=$(ssh "${OPTS[@]}" "$HOST" "mktemp -d '$RELAY_DIR/.upload.XXXXXXXX'")
+          [[ "$REMOTE" =~ ^/mika-relay/ota/\.upload\.[a-zA-Z0-9]{8}$ ]]
+          cleanup() { ssh "${OPTS[@]}" "$HOST" "rm -f '$REMOTE/artifact.apk' '$REMOTE/latest.json' '$REMOTE/pointer.py'; rmdir '$REMOTE'" || true; }
+          trap cleanup EXIT
+          scp "${OPTS[@]}" "dist/$NAME" "$HOST:$REMOTE/artifact.apk"
+          scp "${OPTS[@]}" dist/latest.json "$HOST:$REMOTE/latest.json"
+          scp "${OPTS[@]}" "$OPS/dev_ota_pointer.py" "$HOST:$REMOTE/pointer.py"
+          RUN="python3 '$REMOTE/pointer.py' --ota-root '$RELAY_DIR' --static-root '$PIN_DIR' --apk-name '$PIN_NAME' --public-origin '$ORIGIN'"
+          ssh "${OPTS[@]}" "$HOST" "$RUN publish --apk '$REMOTE/artifact.apk' --manifest '$REMOTE/latest.json'" > dist/promotion.json
+          read -r OLD NEW < <(python3 -c 'import json; d=json.load(open("dist/promotion.json")); print(d["previous"],d["current"])')
+          [[ "$OLD" =~ ^[1-9][0-9]{0,9}-[0-9a-f]{64}$ && "$NEW" =~ ^[1-9][0-9]{0,9}-[0-9a-f]{64}$ ]]
+          if ! verify --version "$VC" --sha256 "$SUM" --size "$SIZE"; then
+            ssh "${OPTS[@]}" "$HOST" "$RUN rollback --expected '$NEW' --previous '$OLD'"
+            verify
+            exit 1
+          fi
+          echo "DUAL_PUBLIC_MANIFEST_OK git=$GITHUB_SHA vc=$VC vn=$VN sha256=$SUM size=$SIZE relay_sha256=$RELAY_SHA"
