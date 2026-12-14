@@ -404,7 +404,7 @@ internal class V2PlanEngine(
             // gateway capability. An OCR_NEEDED retry is a fresh, text-only offer.
             suspend fun submit(jpeg: String?): PlannedStep {
                 val request = body(frame, index, pendingReceipt, jpeg)
-                val offered = request["vision_region_v1"] == JsonPrimitive(true)
+                val offered = jpeg != null // CloudApi separately verifies the exact HTTP response negotiation.
                 return PlannedStep(frame, live.planV2(request, onProgress = ::streamed), offered)
             }
             return try {

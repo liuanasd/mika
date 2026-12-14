@@ -12,7 +12,6 @@ internal fun JsonObjectBuilder.putPlanPerception(jpeg: String?, cropDisplay: Int
     if (jpeg != null) {
         require(jpeg.isNotBlank() && cropDisplay == 0)
         put("image_base64", jpeg)
-        put("vision_region_v1", true)
     }
 }
 

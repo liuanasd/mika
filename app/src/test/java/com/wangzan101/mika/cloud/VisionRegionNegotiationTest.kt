@@ -23,7 +23,7 @@ class VisionRegionNegotiationTest {
         val l2 = buildJsonObject { putPlanPerception("encoded", 0) }
         val l3 = buildJsonObject { putPlanPerception(null, 0) }
         assertEquals(JsonPrimitive("L2"), l2["perception_level"])
-        assertEquals(JsonPrimitive(true), l2["vision_region_v1"])
+        assertEquals(setOf("perception_level", "image_base64"), l2.keys)
         assertEquals(JsonPrimitive("encoded"), l2["image_base64"])
         assertEquals(JsonPrimitive("L1"), l1["perception_level"])
         assertEquals(JsonPrimitive("L3"), l3["perception_level"])

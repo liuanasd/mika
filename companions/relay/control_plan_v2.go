@@ -84,7 +84,7 @@ type planV2Receipt struct {
 type planV2Input struct {
 	perceptionV33
 	// Optional per-request extension, not an executable action or a task-wide grant.
-	AllowVisionRegion bool `json:"vision_region_v1,omitempty"`
+	AllowVisionRegion bool `json:"-"`
 
 	RevisionExpiry  int64              `json:"renew_until,omitempty"`
 	RevisionDistill string             `json:"renew_distill,omitempty"`
@@ -400,6 +400,18 @@ func (c *controlPlane) planV2MAC(scope string, values ...any) string {
 // Bound decoded frames before body allocation across planner and questions.
 var visionIngress = make(chan struct{}, 1)
 
+const visionRegionHeader = "X-Mika-Vision-Region"
+
+// HTTP-only negotiation: older relays strictly reject new JSON fields.
+// Only a single exact offer on a validated physical L2 step can be echoed.
+func (in *planV2Input) negotiateVisionRegion(w http.ResponseWriter, r *http.Request) {
+	values := r.Header.Values(visionRegionHeader)
+	in.AllowVisionRegion = len(values) == 1 && values[0] == "v1" && in.Level == "L2" && in.Image != ""
+	if in.AllowVisionRegion {
+		w.Header().Set(visionRegionHeader, "v1")
+	}
+}
+
 func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id controlIdentity) {
 	if len(r.Header.Values("X-Mika-Conversation")) != 0 {
 		c.conversationV33(w, r, id)
@@ -440,7 +452,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		controlError(w, http.StatusBadRequest, code)
 		return
 	}
-	if in.negative() && (in.visual() || in.AllowVisionRegion || in.Image != "" || len(in.Controls) != 0) {
+	if in.negative() && (in.visual() || in.Image != "" || len(in.Controls) != 0) {
 		controlError(w, 400, "INVALID_PLAN_FRAME")
 		return
 	}
@@ -460,6 +472,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		planV2WriteError(w, err)
 		return
 	}
+	in.negotiateVisionRegion(w, r)
 	// Only negotiate a stream after authentication, validation and reservation.
 	// These failures and all status/stop requests retain their JSON wire format.
 	reply := newPlanV2ReplyWriter(w, r, in.Step)

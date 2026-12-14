@@ -17,6 +17,7 @@ data class PlanProgress(
     val webSearchStatus: String = "", val modelSummary: Boolean = false,
 )
 
+internal const val VISION_REGION_HEADER = "X-Mika-Vision-Region"
 private const val MAX_PACKET_BYTES = 32_768L
 private const val MAX_STREAM_BYTES = 96_000
 private val publicLabel = Regex("[一-鿿]{2,12}")
@@ -57,13 +58,26 @@ internal suspend fun planV2Exchange(
     http: OkHttpClient, req: Request, frame: JsonObject, progress: (PlanProgress) -> Unit,
 ): RawResponse = HttpSupport.execute(http, req) { response ->
     val source = response.body?.source() ?: throw CloudHttpError(502, "PLAN_EMPTY_REPLY")
+    // HTTP-only negotiation applies to this physical request, not an earlier
+    // device status or stream. Absence keeps legacy refs valid, never boxes.
+    fun checkRegion(result: JsonObject) {
+        if ("vision_region" in result &&
+            (req.headers(VISION_REGION_HEADER) != listOf("v1") ||
+                response.headers(VISION_REGION_HEADER) != listOf("v1"))) {
+            throw CloudHttpError(502, "VISION_REGION_NOT_NEGOTIATED")
+        }
+    }
     val retryAfter = response.header("Retry-After")
     val contentType = response.header("Content-Type").orEmpty().substringBefore(';').trim()
     if (!response.isSuccessful || !contentType.equals("text/event-stream", ignoreCase = true)) {
         // Old servers and errors raised before switching to SSE use JSON. Bound
         // chunked as well as fixed-size bodies before allocating a String.
         if (source.request(MAX_PACKET_BYTES + 1)) throw CloudHttpError(502, "PLAN_REPLY_TOO_LARGE")
-        return@execute RawResponse(response.code, retryAfter, source.readUtf8())
+        val body = source.readUtf8()
+        if (response.isSuccessful && body.isNotBlank()) {
+            checkRegion(CloudWorkflow.wire.parseToJsonElement(body) as JsonObject)
+        }
+        return@execute RawResponse(response.code, retryAfter, body)
     }
     val index = requireNotNull((frame["step"] as? JsonPrimitive)?.intOrNull)
     var event = ""
@@ -101,6 +115,7 @@ internal suspend fun planV2Exchange(
                 require(payload["step_index"] == JsonPrimitive(index))
                 if (kind == "result") {
                     val result = payload["result"] as JsonObject
+                    checkRegion(result)
                     require(result["task_id"] == frame["task_id"] && result["step"] == frame["step"])
                     val stage = payload.publicString("stage_label", publicLabel)
                     val status = payload.publicString("goal_status", publicStatus)

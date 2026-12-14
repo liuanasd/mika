@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -42,15 +43,27 @@ func TestParseVisionRegionReplacesRawPointAndForwardsBox(t *testing.T) {
 func TestVisionRegionNegotiation(t *testing.T) {
 	const raw = `{"action_type":"tap","vision_region":{"display_id":0,"x_min":155,"y_min":125,"x_max":280,"y_max":200,"confidence":0.9}}`
 	for _, tc := range []struct {
-		name, extension string
-		enabled         bool
+		name    string
+		values  []string
+		enabled bool
 	}{
-		{"legacy", `{}`, false}, {"off", `{"vision_region_v1":false}`, false}, {"on", `{"vision_region_v1":true}`, true},
+		{"legacy", nil, false}, {"invalid", []string{"v2"}, false}, {"duplicate", []string{"v1", "v1"}, false},
+		{"joined", []string{"v1, v1"}, false}, {"on", []string{"v1"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := fixtureV36Image(t)
-			if err := json.Unmarshal([]byte(tc.extension), &in); err != nil || in.validateObservation() != "" {
-				t.Fatal("invalid request", err)
+			req := httptest.NewRequest("POST", "/api/v1/agent/step", nil)
+			for _, v := range tc.values {
+				req.Header.Add(visionRegionHeader, v)
+			}
+			w := httptest.NewRecorder()
+			in.negotiateVisionRegion(w, req)
+			if in.AllowVisionRegion != tc.enabled || (w.Header().Get(visionRegionHeader) == "v1") != tc.enabled || in.validateObservation() != "" {
+				t.Fatal("wrong request/response negotiation")
+			}
+			wireIn, err := json.Marshal(in)
+			if err != nil || strings.Contains(string(wireIn), "vision_region") {
+				t.Fatal("capability not wire-compatible")
 			}
 			view := planV2View(&in, 80)
 			run := &planV2Run{Offered: &view}
@@ -104,6 +117,11 @@ func TestVisionRegionNegotiation(t *testing.T) {
 			if _, err := parsePlanV2ActionForFrame(raw, &ocr); err == nil {
 				t.Fatal("OCR accepted region")
 			}
+			downgrade := httptest.NewRecorder()
+			ocr.negotiateVisionRegion(downgrade, req)
+			if ocr.AllowVisionRegion || downgrade.Header().Get(visionRegionHeader) != "" {
+				t.Fatal("OCR accepted image negotiation")
+			}
 			ocr.AllowVisionRegion = true
 			if ocr.validateObservation() == "" {
 				t.Fatal("accepted L3 opt-in")
@@ -148,5 +166,24 @@ func TestVisionRegionMalformedOrAmbiguousNeverDispatches(t *testing.T) {
 	in.Controls = append(in.Controls, planV2Node{Ref: "e3", Role: "OcrText", Bounds: []int{210, 158, 219, 164}})
 	if plane.checkPlanV2Action(&in, run, action) == "" {
 		t.Fatal("ambiguous full frame admitted")
+	}
+}
+
+func TestVisionRegionNeverExtendsStrictRequestJSON(t *testing.T) {
+	// An extension body must not silently opt in when a proxy strips headers.
+	for _, tc := range []struct {
+		body     string
+		accepted bool
+	}{
+		{`{"perception_level":"L2","image_base64":"AQI="}`, true},
+		{`{"perception_level":"L2","image_base64":"AQI=","vision_region_v1":true}`, false},
+	} {
+		r := httptest.NewRequest("POST", "/api/v1/agent/step", strings.NewReader(tc.body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(visionRegionHeader, "v1")
+		var in planV2Input
+		if decodeControl(httptest.NewRecorder(), r, visionRequestLimit, &in) != tc.accepted || in.AllowVisionRegion {
+			t.Fatal("request JSON changed the capability")
+		}
 	}
 }

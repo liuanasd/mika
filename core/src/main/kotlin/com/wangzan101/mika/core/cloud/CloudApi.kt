@@ -740,7 +740,14 @@ class CloudApi private constructor(
                 val image = content["image_base64"] as? JsonPrimitive
                 if (image != null) require(path == "agent/step" && image.isString &&
                     content["perception_level"] == JsonPrimitive("L2") && image.content.length <= 163_840)
-                if (image != null) request.header("X-Mika-Perception", "L2")
+                if (image != null) {
+                    request.header("X-Mika-Perception", "L2")
+                    // Older relays strictly reject unknown JSON fields. An ignored
+                    // offer still uses the existing target_ref-only response.
+                    if (!screenQuestion && !nativeConversation && image.content.isNotBlank()) {
+                        request.header(VISION_REGION_HEADER, "v1")
+                    }
+                }
                 val cap = if (image == null) 49_152 else 214_000
                 require(encoded.toByteArray(Charsets.UTF_8).size <= cap)
             }
