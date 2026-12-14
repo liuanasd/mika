@@ -3,6 +3,8 @@ package com.wangzan101.mika.core.agent
 import com.wangzan101.mika.core.screen.observation.Observation
 import com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE
 import com.wangzan101.mika.core.run.waitOrSteer
+import com.wangzan101.mika.core.safety.gate.isSensitiveNonReplayCode
+import com.wangzan101.mika.core.safety.gate.SensitiveReason
 import com.wangzan101.mika.core.safety.guard.OperationGuards
 import com.wangzan101.mika.core.safety.guard.GuardVerdict
 import com.wangzan101.mika.core.action.ActionExecutor
@@ -117,7 +119,8 @@ class BatchRunner(
                 is ActionOutcome.Refused -> {
                     val hit = out.hit
                     // 应用权限拒绝:把执行入口给的下一步说明一起交给模型,别让它只看到错误码
-                    val message = (out.content["message"] as? JsonPrimitive)?.contentOrNull?.takeIf { appAccessDenied(out.code) }
+                    val message = (out.content["message"] as? JsonPrimitive)?.contentOrNull
+                        ?.takeIf { appAccessDenied(out.code) || isSensitiveNonReplayCode(out.code) }
                     stop = if (hit == null) notRun(out.code, message = message)
                     else notRun(out.code, buildJsonObject { put("action", hit.action.name); put("matched", hit.matched) }, message)
                     break
@@ -128,6 +131,16 @@ class BatchRunner(
             if (exec.content["error"] == JsonPrimitive(NEW_MESSAGE)) {
                 waitedMs += exec.waitMs
                 stop = skipFrom(i)
+                break
+            }
+            val blocked = (exec.content["error"] as? JsonPrimitive)?.contentOrNull
+            if (blocked != null && isSensitiveNonReplayCode(blocked) && exec.content["executed"] == JsonPrimitive(false)) {
+                // Some hard gates produce a recorded refusal as a ToolExecution, not a Refused variant.
+                // Neither those results nor their later siblings may be marked executed or advised for retry.
+                waitedMs += exec.waitMs
+                note(s, exec, out.after)
+                val message = (exec.content["message"] as? JsonPrimitive)?.contentOrNull
+                stop = notRun(blocked, message = message)
                 break
             }
             seen += exec.observations
@@ -230,7 +243,18 @@ class BatchRunner(
                     put("error", "batch_stopped")
                     put("reason", stop.reason)
                     val n = "Step ${stop.index + 1} of ${steps.size}"
-                    if (appAccessDenied(stop.reason)) {
+                    if (isSensitiveNonReplayCode(stop.reason)) {
+                        val detail = (stop.entry["message"] as? JsonPrimitive)?.contentOrNull
+                            ?: "$n is restricted and was not run. Do not retry or seek ordinary approval."
+                        stop.extra["action"]?.let { put("action", it) }
+                        val category = (stop.extra["matched"] as? JsonPrimitive)?.contentOrNull
+                        if (SensitiveReason.entries.any { it.name == category }) {
+                            put("matched", category)
+                        }
+                        put("message", "$detail The remaining steps in this batch were not run.")
+                        put("retryable", false)
+                        put("counts_as_failure", false)
+                    } else if (appAccessDenied(stop.reason)) {
                         // 权限拒绝不是普通的操作失败:不要建议「换个批继续」,把下一步该怎么做说清楚
                         val detail = (stop.entry["message"] as? JsonPrimitive)?.contentOrNull
                             ?: "Step ${stop.index + 1} of ${steps.size} was not run (${stop.reason})."
@@ -242,11 +266,11 @@ class BatchRunner(
                     }
                 }
             }
-            advice?.let { put("advice", it) }
+            if (stop == null || !isSensitiveNonReplayCode(stop.reason)) advice?.let { put("advice", it) }
             put("completed", completed); put("total", steps.size)
             put("steps", JsonArray(done + listOfNotNull(stop?.entry) + stop?.rest.orEmpty()))
             screen?.let { put("screen", it) }
-            if (stop != null) put("recoverable", true)
+            if (stop != null) put("recoverable", !isSensitiveNonReplayCode(stop.reason))
         }
         // 子步的画面已经逐个存过
         // 最后一个子步发给模型的画面(能看图的主模型才有)留给循环,接在整批结果后面

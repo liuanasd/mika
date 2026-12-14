@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.cap.web
 
 import com.wangzan101.mika.core.model.Part
+import com.wangzan101.mika.core.safety.gate.isSensitiveNonReplayCode
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -127,7 +128,7 @@ internal class ScriptCalls(private val callId: String, private val sub: SubActio
         }
         if (!ok) {
             val message = (c["message"] as? JsonPrimitive)?.contentOrNull ?: error ?: "failed"
-            if (error in FATAL) {
+            if (error in FATAL || isSensitiveNonReplayCode(error)) {
                 abortExtra = buildJsonObject { c["action"]?.let { put("action", it) }; c["matched"]?.let { put("matched", it) } }
                 stop(error!!, "mika.$op (action ${steps.size}) stopped the script: $message")
             }
@@ -206,8 +207,10 @@ internal class ScriptCalls(private val callId: String, private val sub: SubActio
                 stopped != null -> {
                     put("ok", false); put("error", stopped.error); put("message", stopped.message + hintFor(stopped.error))
                     abortExtra.forEach { (k, v) -> put(k, v) }
-                    if (stopped.error == "confirmation_required") put("counts_as_failure", false)
-                    put("recoverable", true)
+                    val restricted = isSensitiveNonReplayCode(stopped.error)
+                    if (stopped.error == "confirmation_required" || restricted) put("counts_as_failure", false)
+                    if (restricted) put("retryable", false)
+                    put("recoverable", !restricted)
                 }
                 run is ScriptRun.Done -> {
                     put("ok", true); put("endedBy", "return")
@@ -238,7 +241,8 @@ internal class ScriptCalls(private val callId: String, private val sub: SubActio
         "devtools_unavailable" -> ". Do the steps with web_observe, web_tap and web_type_text instead."
         "script_error" -> ". Fix the script and run it again. The script has no DOM (document, window and the like are undefined): read with mika.query / mika.queryAll / mika.text, act with mika.tap / mika.type / mika.scroll / mika.navigate."
         "blocked_network", "blocked_navigation" -> ". The script stopped: only mika actions may change the page. Observe before going on."
-        else -> ""
+        else -> if (isSensitiveNonReplayCode(error)) ". The script stopped; do not replay this action or run the remaining script steps."
+        else ""
     }
 
     private fun stop(error: String, message: String): Nothing {

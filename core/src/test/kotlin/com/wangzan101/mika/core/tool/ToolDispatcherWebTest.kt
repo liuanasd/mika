@@ -389,7 +389,9 @@ class ToolDispatcherWebTest {
         )
         AgentLoop(m, d(web = web), "BASE", confirmations = ConfirmationGate()).run("下单")
         val r = m.result(3)
-        assertEquals("confirmation_required", r.s("error")); assertEquals("order", r.s("action"))
+        assertEquals("approval_unavailable", r.s("error"))
+        assertEquals("PAYMENT", r.s("matched"))
+        assertEquals("false", r.s("executed"))
         assertTrue(web.calls.none { it.startsWith("tapRef") })
     }
 
@@ -536,7 +538,10 @@ class ToolDispatcherWebTest {
             reply(call("end_not_done", """{"message":"停"}""")),
         )
         AgentLoop(m, d(web = web), "BASE", confirmations = ConfirmationGate()).run("传")
-        assertEquals("confirmation_required", m.result(3).s("error"))
+        val r = m.result(3)
+        assertEquals("approval_unavailable", r.s("error"))
+        assertEquals("PAYMENT", r.s("matched"))
+        assertEquals("false", r.s("executed"))
         assertTrue(web.calls.none { it.startsWith("upload") })
     }
 

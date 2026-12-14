@@ -86,11 +86,11 @@ class ScriptStepsTest {
         val s = steps(d)
         val sid = s.run(Part.ToolCall("c1.1", "web_list_elements", "{}")).content["snapshotId"]!!.jsonPrimitive.content
         val r = s.run(Part.ToolCall("c1.2", "web_tap", """{"ref":"@e2","snapshotId":"$sid"}""")).content
-        assertEquals("confirmation_required", r["error"]!!.jsonPrimitive.content)
+        assertEquals("approval_unavailable", r["error"]!!.jsonPrimitive.content)
         assertEquals(JsonPrimitive(false), r["executed"])
         assertFalse(web.calls.any { it.startsWith("tapRef") })
         assertEquals(1, gates) // 先过关卡再按此刻的屏幕判
-        assertEquals("required", events.filterIsInstance<RunEvent.Confirmation>().single().decision)
+        assertTrue(events.filterIsInstance<RunEvent.Confirmation>().isEmpty())
         assertEquals(1, events.filterIsInstance<RunEvent.ToolResult>().size) // 没执行的不记成工具结果
     }
 
@@ -129,8 +129,11 @@ class ScriptStepsTest {
             b.call("snapshot", JsonObject(emptyMap()))
             b.call("tap", buildJsonObject { put("ref", "@e1") })
             b.call("snapshot", JsonObject(emptyMap()))
-            b.call("tap", buildJsonObject { put("ref", "@e2") })
-            ScriptRun.Done("\"unreachable\"")
+            val stopped = runCatching { b.call("tap", buildJsonObject { put("ref", "@e2") }) }
+            assertTrue(stopped.isFailure)
+            // Even a page script that catches the exception cannot make any further bridge calls.
+            assertTrue(runCatching { b.call("snapshot", JsonObject(emptyMap())) }.isFailure)
+            ScriptRun.Done("\"ignored\"")
         }
         val model = FakeModel(
             ModelReply(listOf(Part.ToolCall("a", "web_navigate", """{"url":"https://shop.example.com/"}""")), StopReason.ToolUse, null),
@@ -141,10 +144,14 @@ class ScriptStepsTest {
         assertEquals(1, web.calls.count { it.startsWith("tapRef") })
         val scripted = events.filterIsInstance<RunEvent.ToolResult>().filter { it.source == "script" }
         assertEquals(listOf("b.1", "b.2", "b.3"), scripted.map { it.callId })
-        assertTrue(events.any { it is RunEvent.Confirmation })
+        assertTrue(events.none { it is RunEvent.Confirmation })
         val result = model.requests[2].last { it.role == Role.Tool }.parts.filterIsInstance<Part.ToolResult>().single()
         val o = Json.parseToJsonElement(result.content).jsonObject
-        assertEquals("confirmation_required", o["error"]!!.jsonPrimitive.content)
+        assertEquals("approval_unavailable", o["error"]?.jsonPrimitive?.content)
+        assertEquals(JsonPrimitive(false), o["ok"])
+        assertEquals(JsonPrimitive(false), o["retryable"])
+        assertEquals(JsonPrimitive(false), o["recoverable"])
+        assertTrue(web.calls.none { it.startsWith("tapRef @e2") })
         // 整个脚本调用本身也照常记一条
         assertTrue(events.filterIsInstance<RunEvent.ToolResult>().any { it.tool == WEB_SCRIPT_TOOL && it.callId == "b" && it.source == "model" })
     }

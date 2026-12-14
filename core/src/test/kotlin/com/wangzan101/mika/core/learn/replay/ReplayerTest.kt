@@ -130,7 +130,11 @@ class ReplayerTest {
         s.pages["home"] = Notes.home + ui("@e5", "button", "提交订单", listOf(0, 900, 300, 999), rid = "n:id/send")
         val steps = Notes.steps.take(1) + RouteStep("phone_tap", "{}", Selector("button", "提交订单", "n:id/send", listOf(0, 900, 300, 999), 0, true), Notes.homeA, Notes.editorA)
         val out = replayer(s).run(RouteChoice(Notes.route(steps), listOf("x")))
-        assertEquals(ReplayOutcome.StoppedForConfirmation(1), out)
+        assertTrue(out is ReplayOutcome.Diverged)
+        out as ReplayOutcome.Diverged
+        assertEquals(1, out.done)
+        assertEquals("approval_unavailable", out.error)
+        assertFalse(out.executed)
         assertTrue(s.taps.isEmpty())
     }
 

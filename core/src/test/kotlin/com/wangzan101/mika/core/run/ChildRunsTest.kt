@@ -29,13 +29,23 @@ class ChildRunsTest {
     @Test fun spawnReturnsBoundedObservationAndPersistsChildFirst() = runBlocking {
         val parent = RunSpec(RunId("parent"), "goal", "thread")
         val store = MemoryChildRunStore()
+        var ownerChecks = 0
         val runner = ChildAgentRunner({ spec ->
             AgentLoop(FakeModel(answerReply("子结论")),
                 toolDispatcher(FakeScreen(), web = FakeWebPort(), runSpec = spec), "BASE", confirmations = null)
-        }, store, ownerAlive = { store.all().single().phase == ChildPhase.Completed })
+        }, store, ownerAlive = {
+            ownerChecks++
+            when (ownerChecks) {
+                1 -> assertTrue(store.all().isEmpty())
+                2, 3 -> assertEquals(ChildPhase.Running, store.all().single().phase)
+                else -> error("unexpected re-run")
+            }
+            true
+        })
         val tools = toolDispatcher(FakeScreen(), runSpec = parent, childHost = runner)
         val result = tools.execute(Part.ToolCall("s", "spawn_agent", """{"goal":"只查一条事实"}"""), ActionPass())
         val record = store.all().single()
+        assertEquals(3, ownerChecks)
         assertEquals(ChildPhase.Completed, record.phase)
         assertEquals("parent", record.parentId)
         assertEquals("子结论", record.result)
@@ -58,23 +68,22 @@ class ChildRunsTest {
             .content["error"].toString().trim('"'))
     }
 
-    @Test fun absentOwnerLeavesUnknownResultWithoutRerun() = runBlocking {
+    @Test fun absentOwnerDoesNotStartOrPersistChild() = runBlocking {
         val store = MemoryChildRunStore()
         val spec = RunSpec(RunId("c"), "research", "thread",
             provenance = RunProvenance(RunOrigin.Child, Attendance.Unattended), parent = RunId("p"))
-        val runner = ChildAgentRunner({ s -> AgentLoop(FakeModel(answerReply("answer")),
-            toolDispatcher(FakeScreen(), web = FakeWebPort(), runSpec = s), "BASE", confirmations = null) }, store,
+        val runner = ChildAgentRunner({ _ -> error("a child must not start without a live owner") }, store,
             ownerAlive = { false })
-        assertEquals(ChildPhase.Unknown, runner.spawn(spec, null).phase)
-        assertEquals(ChildPhase.Unknown, store.get("c")?.phase)
+        assertEquals(ChildPhase.Interrupted, runner.spawn(spec, null).phase)
+        assertEquals(null, store.get("c"))
     }
 
-    private fun spawnWithRunner(text: String, args: String, ownerAlive: Boolean = true): Pair<MemoryChildRunStore, kotlinx.serialization.json.JsonObject> = runBlocking {
+    private fun spawnWithRunner(text: String, args: String, ownerAlive: () -> Boolean = { true }): Pair<MemoryChildRunStore, kotlinx.serialization.json.JsonObject> = runBlocking {
         val store = MemoryChildRunStore()
         val runner = ChildAgentRunner({ spec ->
             AgentLoop(FakeModel(answerReply(text)),
                 toolDispatcher(FakeScreen(), web = FakeWebPort(), runSpec = spec), "BASE", confirmations = null)
-        }, store, ownerAlive = { ownerAlive })
+        }, store, ownerAlive = { ownerAlive() })
         val tools = toolDispatcher(FakeScreen(), runSpec = RunSpec(RunId("parent"), "goal", "thread"), childHost = runner)
         store to tools.execute(Part.ToolCall("s", "spawn_agent", args), ActionPass()).content
     }
@@ -121,9 +130,11 @@ class ChildRunsTest {
         assertEquals(text.take(4000), store.all().single().result)
     }
 
-    @Test fun absentOwnerAlsoKeepsOnlyABoundedPreview() {
+    @Test fun ownerLostAfterStartingAlsoKeepsOnlyABoundedPreview() {
+        var ownerChecks = 0
         val (store, content) = spawnWithRunner("x".repeat(6000),
-            """{"goal":"research","maxResultChars":8000}""", ownerAlive = false)
+            """{"goal":"research","maxResultChars":8000}""", ownerAlive = { ++ownerChecks <= 2 })
+        assertEquals(3, ownerChecks)
         assertEquals("false", content["ok"].toString())
         assertEquals("unknown", (content["status"] as kotlinx.serialization.json.JsonPrimitive).content)
         assertEquals(6000, resultLength(content))

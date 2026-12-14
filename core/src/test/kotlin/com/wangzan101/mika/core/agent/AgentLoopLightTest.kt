@@ -103,7 +103,8 @@ class AgentLoopLightTest {
         loop(main, light, sink, SendScreen("提交订单")).run("t")
         assertEquals(listOf("main", "main", "main", "main", "light", "light_rejected", "main"),
             sink.list.filterIsInstance<RunEvent.ModelReply>().map { it.role })
-        assertTrue((sink.list.filterIsInstance<RunEvent.ToolResult>().first { it.tool == "phone_tap" }).resultJson.contains("confirmation_required"))
+        val refusal = sink.list.filterIsInstance<RunEvent.ToolResult>().first { it.tool == "phone_tap" }.resultJson
+        assertTrue(refusal, refusal.contains("approval_unavailable") && refusal.contains("\"executed\":false"))
     }
 
     @Test fun permanentLightErrorsTurnRoutingOffIncludingTheDailyBudget() = runTest {

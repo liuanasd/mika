@@ -10,6 +10,13 @@ enum class SensitiveReason(val humanOnly: Boolean = false) {
 }
 enum class PendingActionStatus { AWAITING_HUMAN, CLAIMED, REOBSERVE, CANCELLED }
 enum class HumanRelease { APPROVE_ORIGINAL, HANDLED_OR_REOBSERVE, DENIED, UNAVAILABLE }
+/** Stable, non-replayable boundaries understood by both single steps and composites. */
+internal fun isSensitiveNonReplayCode(code: String?): Boolean = when (code) {
+    "approval_unavailable", "sensitive_action_approval_unavailable",
+    "sensitive_action_reobserve", "sensitive_action_outcome_unresolved" -> true
+    else -> false
+}
+
 enum class GateResolution { EXECUTE_ONCE, REOBSERVE, CANCELLED, UNAVAILABLE }
 
 data class PendingAction(

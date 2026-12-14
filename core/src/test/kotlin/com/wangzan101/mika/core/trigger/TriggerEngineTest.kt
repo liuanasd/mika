@@ -75,7 +75,8 @@ class TriggerEngineTest {
         val engine = TriggerEngine(store, { armed = it }) { trigger, window ->
             assertEquals("a", trigger.id)
             assertEquals(5_000L, store.get("a")!!.nextAtMs)
-            assertEquals(TriggerWindowState.Claimed, store.windows().single().state)
+            assertEquals(TriggerWindowState.Claimed, window.state)
+            assertEquals(TriggerWindowState.Dispatched, store.windows().single().state)
             seen += window
         }
         engine.fire(4_100)

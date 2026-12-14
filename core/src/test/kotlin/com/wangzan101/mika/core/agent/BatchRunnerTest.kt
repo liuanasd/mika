@@ -5,6 +5,10 @@ import com.wangzan101.mika.core.safety.guard.OperationGuards
 import com.wangzan101.mika.core.action.ActionExecutor
 import com.wangzan101.mika.core.action.ActionRecorder
 import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.PendingAction
+import com.wangzan101.mika.core.safety.gate.PendingActionStatus
+import com.wangzan101.mika.core.safety.gate.PendingActionStore
+import com.wangzan101.mika.core.safety.gate.SensitiveActionGate
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.run.record.RunSink
 import com.wangzan101.mika.core.screen.uistate.ActionResult
@@ -162,24 +166,56 @@ class BatchRunnerTest {
         assertEquals("true", r.s("ok")); assertEquals(listOf("back"), s.calls)
     }
 
+    private fun assertRestrictedStop(r: JsonObject) {
+        assertEquals("batch_stopped", r.s("error"))
+        assertEquals("approval_unavailable", r.s("reason"))
+        assertEquals("false", r.s("retryable"))
+        assertEquals("false", r.s("recoverable"))
+        val stopped = r["steps"]!!.jsonArray.last().jsonObject
+        assertEquals("false", stopped.s("executed"))
+        assertTrue(r.s("message"), "not run" in r.s("message") && "do not retry" in r.s("message"))
+    }
+
     @Test fun stopsBeforeIrreversible() = runTest {
         val s = BatchScreen(home)
         val d = toolDispatcher(s).also { it.execute(com.wangzan101.mika.core.model.Part.ToolCall("o", "phone_observe", "{}")) }
         val r = runner(d).run(steps(st("phone_tap", """{"ref":"@e1","snapshotId":"p1"}"""), st("phone_type_text", """{"text":"你好"}"""),
             st("phone_tap", """{"ref":"@e3","snapshotId":"p1"}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
+        assertRestrictedStop(r)
         assertEquals(2, r["completed"]!!.jsonPrimitive.int)
         assertEquals("false", r["steps"]!!.jsonArray.last().jsonObject.s("executed"))
         assertEquals(listOf("tapRef @e1 p1", "type 你好"), s.calls)
         assertEquals(3, gates) // 先过关卡再按此刻的屏幕判,第 3 步判出不可逆就不执行
-        assertNotNull(events.filterIsInstance<RunEvent.Confirmation>().singleOrNull())
+        assertTrue(events.filterIsInstance<RunEvent.Confirmation>().isEmpty())
+    }
+
+    @Test fun realHardGateReceiptDoesNotClaimExecutionOrContinueBatch() = runTest {
+        val screen = BatchScreen(home)
+        val d = toolDispatcher(screen)
+        val pending = mutableMapOf<String, PendingAction>()
+        d.sensitiveGate = SensitiveActionGate("batch-test", object : PendingActionStore {
+            override fun putIf(id: String, expected: PendingActionStatus?, value: PendingAction): Boolean {
+                if (pending[id]?.status != expected) return false
+                pending[id] = value
+                return true
+            }
+        })
+        val r = runner(d).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}"""), st("phone_back")), "c1").content
+        assertEquals("batch_stopped", r.s("error"))
+        assertEquals("sensitive_action_approval_unavailable", r.s("reason"))
+        assertEquals("false", r.s("retryable"))
+        assertEquals("false", r.s("recoverable"))
+        assertEquals(1, r["completed"]!!.jsonPrimitive.int)
+        assertEquals("false", r["steps"]!!.jsonArray.last().jsonObject.s("executed"))
+        assertEquals(listOf("back"), screen.calls)
+        assertEquals(PendingActionStatus.CANCELLED, pending.values.single().status)
     }
 
     @Test fun coordinateTapOnSendStopsBefore() = runTest {
         val s = BatchScreen(home)
         val r = runner(toolDispatcher(s)).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
-        assertTrue("提交订单" in r.s("matched"))
+        assertRestrictedStop(r)
+        assertEquals("PAYMENT", r.s("matched"))
         assertEquals(listOf("back"), s.calls)
     }
 
@@ -248,7 +284,7 @@ class BatchRunnerTest {
         val s = BatchScreen(listOf("确定" to listOf(400, 450, 600, 550), "返回" to listOf(0, 900, 100, 999)))
         onGate = { if (gates == 2) s.replaced = listOf("提交订单" to listOf(400, 450, 600, 550)) }
         val r = runner(toolDispatcher(s)).run(steps(st("phone_back"), st("phone_tap", """{"x":500,"y":500}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
+        assertRestrictedStop(r)
         assertEquals(listOf("back"), s.calls)
     }
 
@@ -270,10 +306,11 @@ class BatchRunnerTest {
 
     @Test fun withoutConfirmationToolMessageDoesNotAskForIt() = runTest {
         val r = runner(toolDispatcher(BatchScreen(home)), confirmations = null).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
+        assertRestrictedStop(r)
         assertTrue("request_confirmation" !in r.s("message"))
         val with = runner(toolDispatcher(BatchScreen(home))).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c2").content
-        assertTrue("request_confirmation" in with.s("message"))
+        assertRestrictedStop(with)
+        assertTrue("request_confirmation" !in with.s("message"))
     }
 
     @Test fun steerWaitingBeforeFirstStepSkipsEntireBatchImmediately() = runTest {

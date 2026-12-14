@@ -24,9 +24,9 @@ Current screen (read result; its refs can be used directly):
 Step 2 was run, but the expected change did not show: expected phone_tap 「新建」 (the action failed: obscured), actually read com.notes: 备忘录, 新建, 全部笔记; error code: obscured. First check whether this step took effect; do not repeat it. Continue from the current screen or page.
 
 Current screen (read result; its refs can be used directly):
-### stopped for confirmation
+### restricted action, not executed
 1 of 2 steps were run automatically, following a way that worked before:
 1. phone_launch_app com.notes
-Step 2 is 「phone_tap 「提交订单」」, which needs the user's confirmation, so it was not run. Continue from the current screen or page, and handle the confirmation the normal way.
+Step 2 expected phone_tap 「提交订单」 (this run cannot get approval for a payment step), actually read com.notes: 备忘录, 新建, 全部笔记, 提交订单; error code: approval_unavailable (this step was not run). Continue from the current screen or page.
 
 Current screen (read result; its refs can be used directly):

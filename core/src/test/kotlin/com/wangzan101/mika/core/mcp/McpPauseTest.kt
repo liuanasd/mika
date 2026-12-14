@@ -66,11 +66,12 @@ class McpPauseTest {
             McpCallTools.DIAL to """{"number":"13800000000"}""",
             McpCallTools.ANSWER to """{"call_id":"c1"}""",
             McpDeviceTools.WAKE to "{}",
-            McpDeviceTools.UNLOCK to "{}",
         )) {
             val out = call(name, args)
             assertTrue("$name: $out", out.contains(PauseFlag.REMOTE_MESSAGE))
         }
+        assertTrue(writes.isEmpty())
+        assertTrue("Unknown tool" in call(McpDeviceTools.UNLOCK))
         assertTrue(writes.isEmpty())
         // 读状态、挂断、交还听筒不是新工作:照常
         assertFalse(call(McpCallTools.STATE).contains(PauseFlag.REMOTE_MESSAGE))
@@ -79,6 +80,8 @@ class McpPauseTest {
         assertEquals(listOf("hangup"), writes)
 
         paused = false
+        assertTrue("Unknown tool" in call(McpDeviceTools.UNLOCK))
+        assertEquals(listOf("hangup"), writes)
         assertFalse(call(McpCallTools.DIAL, """{"number":"13800000000"}""").contains(PauseFlag.REMOTE_MESSAGE))
         assertTrue("dial" in writes)
     }

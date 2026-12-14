@@ -153,9 +153,9 @@ class LoopScenarioTest {
         snapshot("d_ref_expired", end, "main" to main)
     }
 
-    // (e) 不可逆操作:被拦下 → 申请确认 → 用户不同意 → 如实放弃
+    // (e) 实质付款被阻止。即使模型错误地提出旧确认，也不得按原按钮。
     @Test fun irreversibleDeclined() = runTest {
-        // 询问时只有花钱的那一步先问:提交订单被拦下,申请同意,用户不同意
+        // 一次拒绝后模拟模型误发旧确认请求，用户拒绝，无付款动作。
         val screen = ScriptedScreen(listOf(
             Screen(APP, listOf(label("@e1", "耳机店", 40), label("@e2", "合计 ¥25", 800), button("@e3", "提交订单", 950))),
         ))
@@ -173,7 +173,7 @@ class LoopScenarioTest {
         val end = run.await()
         assertEquals(TaskState.Failed("用户没有同意下单", FailKind.GaveUp), end)
         assertFalse(screen.calls.any { it.startsWith("tap @e3") })
-        assertTrue("confirmation_required" in main.lastResult(2))
+        assertTrue("approval_unavailable" in main.lastResult(2))
         assertTrue("confirmation_declined" in main.lastResult(3))
         snapshot("e_irreversible_declined", end, "main" to main)
     }
@@ -222,7 +222,7 @@ class LoopScenarioTest {
         val end = loop(main, toolDispatcher(FakeScreen(), web = port)).run("搜一下再下单")
         assertTrue("$end", end is TaskState.Failed)
         assertEquals(1, web.calls.count { it.startsWith("tapRef") })
-        assertTrue("confirmation_required" in main.lastResult(2))
+        assertTrue("approval_unavailable" in main.lastResult(2))
         snapshot("g_browser_script_gated", end, "main" to main)
     }
 
