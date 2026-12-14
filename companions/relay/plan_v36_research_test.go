@@ -228,3 +228,155 @@ func TestV36ResearchMeterAndProgress(t *testing.T) {
 		t.Fatal("ignored cooldown")
 	}
 }
+
+// Exercise the actual research serializer, gateway fence and loopback HTTP wire.
+// Synthetic SQLite records, a synthetic phone context and local HTTP replies only.
+func TestV36ResearchReviewerWireOmitsPrivateTraining(t *testing.T) {
+	const card, strategy = "private_research_card_31", "private_research_strategy_64"
+	const screen, goal = "screen_private_67", "search private_wish_42"
+	f := newPortableFixture(t)
+	f.card(card, "knowledge", "third_party", "OriginOS", 36, "123", 1, "active")
+	f.card(strategy, "strategies", "third_party", "OriginOS", 36, "123", 1, "canary")
+	for _, p := range []string{"private_reuse", "distill"} {
+		f.grant("local", p, "123")
+	}
+	in, run, selected := f.recall("OriginOS", 36, "123", false)
+	if selected != trainerHints["search_entry"]+" "+trainerHints["verify_detail"] ||
+		len(run.Trace.TrainerHits) != 2 || run.Trace.TrainerHits[0].ID != card ||
+		run.Trace.TrainerHits[1].ID != strategy || run.Trace.TrainerHits[1].Route != "adaptive" {
+		t.Fatal("missing actual private card and strategy selection")
+	}
+	run.Hint = selected
+	run.Trace.BurstSample = &burstEdge{Page: strings.Repeat("a8", 32), Type: "tap", TargetMAC: strings.Repeat("6c", 32)}
+	in.Step, in.Goal, in.Package = 1, goal, "org.example.reader"
+	in.Controls = []planV2Node{{Ref: "e1", Role: "TextView", Text: screen}}
+	parent := modelRequest{planV2: true, planStep: 1, Model: "planner", routes: &planV2Routes{
+		primary: planV2Capabilities{name: "planner", window: 8192, output: 1024},
+		backup:  planV2Capabilities{name: "reviewer", window: 8192, output: 1024},
+	}}
+	if err := planV2BuildContext(&parent, &in, &run); err != nil || run.Hint != selected ||
+		len(parent.Messages) != 2 || !strings.Contains(string(parent.Messages[1].Content), screen) ||
+		!strings.Contains(string(parent.Messages[1].Content), goal) {
+		t.Fatal("expected a real parent context with current screen and local-only advice")
+	}
+	parent.visionFrame = "private_frame_73"
+	var calls, fences atomic.Int32
+	parent.knowledge = &stepKnowledgeFence{db: f.c.store.db, current: func(ctx context.Context, tx *sql.Tx) bool {
+		fences.Add(1)
+		return f.c.trainerLiveHint(ctx, tx, &run.Trace) == selected
+	}}
+
+	// Inspect keys and values, including nested JSON encoded as message strings.
+	restricted := []string{card, strategy, trainerHints["search_entry"], trainerHints["verify_detail"],
+		"search_entry", "verify_detail", "adaptive", "optional_advice", "trainerhits", "burstsample",
+		run.Trace.BurstSample.Page, run.Trace.BurstSample.TargetMAC, screen, "private_wish_42", string(parent.visionFrame), "image_url"}
+	var leaks func(string) bool
+	leaks = func(s string) bool {
+		lower := strings.ToLower(s)
+		for _, token := range restricted {
+			if token == "" || strings.Contains(lower, strings.ToLower(token)) {
+				return true
+			}
+		}
+		if json.Valid([]byte(s)) {
+			d := json.NewDecoder(strings.NewReader(s))
+			for {
+				token, err := d.Token()
+				if err != nil {
+					break
+				}
+				if value, ok := token.(string); ok && leaks(value) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	escaped, _ := json.Marshal("{\"debug\":\"\\u0070" + card[1:] + "\"}")
+	if !leaks(string(escaped)) {
+		t.Fatal("sentinel missed escaped, nested private ID")
+	}
+
+	web, _, gets := newSearchTest(t, vc89StackConfig, func(w http.ResponseWriter, r *http.Request) {
+		header, err := json.Marshal(r.Header)
+		uri, decodeErr := url.QueryUnescape(r.RequestURI)
+		if err != nil || decodeErr != nil || leaks(uri) || leaks(string(header)) || r.ContentLength != 0 {
+			t.Error("private or malformed public lookup")
+		}
+		switch r.Host + r.URL.Path {
+		case "api.stackexchange.com/2.3/search/advanced":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, vc89Question)
+		case "api.stackexchange.com/2.3/questions/17/answers":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, vc89Answer)
+		case "support.google.com/android/topic/7651524":
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, vc89Index)
+		case "support.google.com/android/answer/12345":
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, vc89Article)
+		default:
+			t.Error("unexpected search destination")
+		}
+	})
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if fences.Load() != 3 || gets.Load() != 2 {
+			t.Error("expected two fenced lookups and a fresh reviewer authority check")
+		}
+		raw, err := io.ReadAll(r.Body)
+		header, headerErr := json.Marshal(r.Header)
+		if err != nil || headerErr != nil || r.Method != http.MethodPost ||
+			"http://"+r.Host+r.RequestURI != localModelEndpoint || r.Header.Get("Authorization") != "Bearer test-only" ||
+			leaks(r.RequestURI) || leaks(string(header)) || leaks(string(raw)) {
+			t.Error("private data or invalid envelope at reviewer HTTP endpoint")
+		}
+		var wire struct {
+			Model    string
+			Messages []struct{ Role, Content string }
+		}
+		var review struct {
+			Topic   string
+			Labels  []string `json:"public_labels"`
+			Options []struct {
+				Terms     string `json:"public_terms"`
+				Publisher bool   `json:"publisher_help"`
+			}
+		}
+		if json.Unmarshal(raw, &wire) != nil || wire.Model != "reviewer" || len(wire.Messages) != 2 ||
+			wire.Messages[1].Role != "user" || json.Unmarshal([]byte(wire.Messages[1].Content), &review) != nil ||
+			review.Topic != "storage" || !strings.Contains(strings.Join(review.Labels, " "), "Storage") ||
+			len(review.Options) == 0 || !review.Options[0].Publisher || review.Options[0].Terms != "storage space" {
+			t.Error("missing typed public topic, source label or publisher choice at distinct reviewer")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"{\"checks\":[1]}"},"finish_reason":"stop"}]}`)
+	}))
+	defer provider.Close()
+	local, err := url.Parse(provider.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := newStepUpstream("test-only")
+	up.web = web
+	up.client.Transport = v33ReplyTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != localModelEndpoint {
+			t.Fatal("unexpected reviewer destination")
+		}
+		r := req.Clone(req.Context())
+		r.URL.Host = local.Host
+		return provider.Client().Transport.RoundTrip(r)
+	})
+	run.Trace.webConfig = web.config()
+	q, ok := planV2WebRequest(responseV36(t, `{"action_type":"web_search","topic":"storage","platform":"android"}`))
+	if !ok || !up.research(context.Background(), time.Now().Add(30*time.Second), parent.knowledge, &run.Trace, 1, q, parent, true, true) ||
+		calls.Load() != 1 || fences.Load() != 5 || gets.Load() != 4 || len(run.Trace.Web) != 2 {
+		t.Fatalf("incomplete review: calls=%d fences=%d public GETs=%d", calls.Load(), fences.Load(), gets.Load())
+	}
+	if report := run.Trace.Web[0].Research; report == nil || report.SingleModel ||
+		report.Admission != "research_selected" || report.Sources != 2 {
+		t.Fatal("reviewer did not drive the independent publisher check")
+	}
+	t.Logf("selected=%d, public GETs=%d, reviewer POSTs=%d, live SQL checks=%d, distinct sources=%d", len(run.Trace.TrainerHits), gets.Load(), calls.Load(), fences.Load(), run.Trace.Web[0].Research.Sources)
+}
