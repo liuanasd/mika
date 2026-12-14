@@ -26,16 +26,25 @@ class CloudStepTimeoutBudgetTest {
         val http = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).writeTimeout(60, TimeUnit.SECONDS).addInterceptor { chain ->
             budgets[chain.request().url.encodedPath] = Budget(chain.connectTimeoutMillis(), chain.writeTimeoutMillis(), chain.readTimeoutMillis(),
                 TimeUnit.NANOSECONDS.toMillis(chain.call().timeout().timeoutNanos()), chain.request().header("Connection"))
+            val (code, body) = when (chain.request().url.encodedPath) {
+                "/api/v1/tasks/state" -> 200 to """{"task_id":"task","status":"RUNNING"}"""
+                "/api/v1/tasks/dispatch" -> 201 to
+                    """{"task_id":"task","workflow_id":"workflow","workflow_version":1,"status":"QUEUED","remaining_tasks":4}"""
+                else -> 200 to "{}"
+            }
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
-                .code(200).message("OK").body("{}".toResponseBody()).build()
+                .code(code).message("OK").body(body.toResponseBody()).build()
         }.build()
         val api = CloudApi("test", 1, { "test" }, base = "https://relay.invalid/", http = http)
         api.step("task", "planner", JsonArray(emptyList()), JsonArray(emptyList()))
         api.setPaused("task", false)
+        assertEquals("task", api.dispatchReceipt("workflow", "fixture", "req_1")?.taskId)
         val step = budgets.getValue("/api/v1/agent/step")
         assertEquals(Budget(10_000, 15_000, 22_000, 24_000L, "close"), step)
         assertTrue(2 * step.call < MODEL_WAIT_IDLE_MS)
-        assertEquals(Budget(20_000, 60_000, 50_000, 55_000L, null), budgets.getValue("/api/v1/tasks/state"))
+        // Control decisions use a tighter deadline than ordinary dispatch requests.
+        assertEquals(Budget(20_000, 60_000, 50_000, 7_000L, null), budgets.getValue("/api/v1/tasks/state"))
+        assertEquals(Budget(20_000, 60_000, 50_000, 55_000L, null), budgets.getValue("/api/v1/tasks/dispatch"))
     }
 
     @Test fun transientFailureAndNextStepAttemptGetDifferentTcpConnectionsWithoutDrainingNormalPool() {

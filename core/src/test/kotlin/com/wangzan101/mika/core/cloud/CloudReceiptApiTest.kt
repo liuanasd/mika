@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.cloud
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import okhttp3.MediaType.Companion.toMediaType
@@ -32,7 +33,8 @@ class CloudReceiptApiTest {
         assertNull(api(201).dispatchReceipt("different", "", "req_2"))
     }
 
-    @Test fun readsOnlyExplicitIdPerDeviceAndRejectsMismatchedResponse() = runTest {
+    // taskStatus uses a real OkHttp callback and a 6s deadline; virtual time can expire before the callback.
+    @Test fun readsOnlyExplicitIdPerDeviceAndRejectsMismatchedResponse() = runBlocking {
         val seen = mutableListOf<Request>()
         val api = api(seen = { seen.add(it) })
         assertEquals("task_1", api.taskStatus("task_1").taskId)
@@ -46,7 +48,7 @@ class CloudReceiptApiTest {
         assertEquals(count, seen.size)
     }
 
-    @Test fun unavailableStatusIsNotTurnedIntoAResultAndMalformedAcceptedReceiptIsNotRetried() = runTest {
+    @Test fun unavailableStatusIsNotTurnedIntoAResultAndMalformedAcceptedReceiptIsNotRetried() = runBlocking {
         val error = runCatching { api(404, """{"code":"TASK_NOT_FOUND"}""").taskStatus("task_1") }.exceptionOrNull()
         assertEquals(404, (error as CloudHttpError).status)
         var attempts = 0
