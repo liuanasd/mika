@@ -3,6 +3,7 @@ package com.wangzan101.mika.core.eval
 import com.wangzan101.mika.core.agent.RunOutcome
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.testing.RECORDED_TOOLS
+import com.wangzan101.mika.core.testing.RescoreUnitFixture
 import com.wangzan101.mika.core.safety.verify.RecordedVerifications
 import com.wangzan101.mika.core.safety.verify.Verdict
 import com.wangzan101.mika.core.safety.verify.Grounding
@@ -12,15 +13,18 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import org.junit.Assume.assumeTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.ZoneId
 
 /**
- * 离线重新打分一次拉回来的评测运行:用现在的题目、核对规则和核查兜底重算,不调模型、不连手机。没设目录时跳过。
+ * 离线重新打分一次拉回来的评测运行:用现在的题目、核对规则和核查兜底重算,不调模型、不连手机。默认仅验证临时合成记录；显式指定目录才重算历史。
  *
- *   MIKA_EVAL_RUN=/path/to/<运行名> ./gradlew :core:test --tests '*RescoreEvalRun*' --rerun
+ *   MIKA_EVAL_RUN=/path/to/<运行名> ./gradlew :core:repoTest --tests '*RescoreEvalRun*' --rerun
  *
  * 目录里要有 scores.jsonl 和 <题 id>/run/events.jsonl(评测器写出的样子)。每题:
  * - 结局(主数,按现在的结束方式,见 [natural]):第一条最终回答(不带调用、有字的回复;旧记录里是 finish)就结束任务;
@@ -36,12 +40,41 @@ import java.time.ZoneId
  * 相对日期按那次核查的时刻换算(时区取 MIKA_RESCORE_ZONE,没设用本机的)。交给用户接管的单列,不算通过。结果写到 <目录>/rescore.md。
  */
 class RescoreEvalRun {
-    private val tasksDir = listOf("eval/tasks", "../eval/tasks").map(::File).first { it.isDirectory }
+    @get:Rule val tmp: TemporaryFolder = TemporaryFolder.builder().assureDeletion().build()
 
     @Test fun rescore() {
-        val dir = (System.getenv("MIKA_EVAL_RUN") ?: System.getProperty("mika.eval.run"))?.let(::File)
-        assumeTrue("MIKA_EVAL_RUN not set", dir != null && File(dir, "scores.jsonl").isFile)
-        val zone = System.getenv("MIKA_RESCORE_ZONE")?.let(ZoneId::of) ?: ZoneId.systemDefault()
+        val runs = tmp.newFolder("unit-runs")
+        val tasks = tmp.newFolder("unit-tasks")
+        for (id in listOf("unit-corrected", "unit-missing")) {
+            File(tasks, "$id.json").writeText("""
+                {"id":"$id","goal":"${RescoreUnitFixture.GOAL}","apps":[],"category":"read","expect":"succeeded",
+                 "checks":[{"type":"answer_contains","all":["星湖公园"]}]}
+            """.trimIndent())
+            RescoreUnitFixture.writeEvents(File(runs, "$id/run"), corrected = id == "unit-corrected")
+        }
+        File(runs, "scores.jsonl").writeText("""
+            {"id":"unit-corrected","outcome":"unverified","passed":false}
+            {"id":"unit-missing","outcome":"succeeded","passed":true}
+        """.trimIndent())
+        writeReport(runs, tasks, ZoneId.of("UTC"))
+        val report = File(runs, "rescore.md").readLines()
+        assertTrue("通过:当时 1/2 → 现在 1/2" in report)
+        assertTrue("退回过一次的:1" in report)
+        assertTrue(report.any { it.endsWith("未核实且没过:1") })
+        assertEquals(listOf(
+            listOf("unit-corrected **", "unverified → succeeded", "", "否 → 是", "", "", "", ""),
+            listOf("unit-missing **", "succeeded → unverified", "", "是 → 否", "", "outcome_is, 0:answer_contains", "春山公园", ""),
+        ), report.filter { it.startsWith("| unit-") }.map { it.trim('|').split('|').map(String::trim) })
+
+        val path = System.getenv("MIKA_EVAL_RUN") ?: System.getProperty("mika.eval.run")
+            ?: return println("RescoreEvalRun: unit fixture checked; owner history NOT_RUN")
+        val dir = File(path)
+        require(path.isNotBlank() && File(dir, "scores.jsonl").isFile) { "MIKA_EVAL_RUN requires scores.jsonl" }
+        val tasksDir = listOf("eval/tasks", "../eval/tasks").map(::File).first { it.isDirectory }
+        println(writeReport(dir, tasksDir, System.getenv("MIKA_RESCORE_ZONE")?.let(ZoneId::of) ?: ZoneId.systemDefault()))
+    }
+
+    private fun writeReport(dir: File, tasksDir: File, zone: ZoneId): String {
         val tasks = tasksDir.walkTopDown().filter { it.isFile && it.extension == "json" }.map { EvalTasks.parse(it.readText()) }.associateBy { it.id }
         val rows = mutableListOf("| id | 结局 当时→现在 | 判的结局 | 通过 当时→现在 | 交给用户 | 没过的核对项 | 未确认 | 旧规则(核查兜底)时 |", "|---|---|---|---|---|---|---|---|")
         var before = 0
@@ -97,7 +130,7 @@ class RescoreEvalRun {
             rows += "| $id$mark | $oldOutcome → $nowOutcome | ${judged.orEmpty()} | ${yes(wasPassed)} → ${yes(score.passed)} | ${score.handedOver.orEmpty()} | " +
                 "${score.failedChecks.joinToString(", ")} | ${n?.unconfirmed.orEmpty().joinToString("、")} | $legacyNote |"
         }
-        val report = "# 重新打分 ${dir!!.name}(自然结束:不带调用的回复就是回答)\n\n" +
+        val report = "# 重新打分 ${dir.name}(自然结束:不带调用的回复就是回答)\n\n" +
             "通过:当时 $before/$total → 现在 $live/$total\n\n" +
             "对比:旧规则(只看最后一次核查,现在的兜底重核)$legacyPassed/$total\n\n" +
             "退回过一次的:$nudged\n\n" +
@@ -105,7 +138,7 @@ class RescoreEvalRun {
             "交给用户(不算通过):" + (handed.entries.joinToString(",") { "${it.key} ${it.value}" }.ifEmpty { "无" }) + "\n\n" +
             rows.joinToString("\n") + "\n"
         File(dir, "rescore.md").writeText(report)
-        println(report)
+        return report
     }
 
     private fun yes(b: Boolean) = if (b) "是" else "否"

@@ -1,13 +1,16 @@
 package com.wangzan101.mika.core.safety.verify
 
 import com.wangzan101.mika.core.run.record.RunEvent
-import org.junit.Assume.assumeTrue
+import com.wangzan101.mika.core.testing.RescoreUnitFixture
+import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.ZoneId
 
 /**
- * 离线重算:用现在的 [Grounding] 重新核对录下来的运行(不调模型)。没设目录时跳过。
+ * 离线重算:用现在的 [Grounding] 重新核对录下来的运行(不调模型)。默认仅验证临时合成记录；显式指定目录才重算历史。
  *
  *   MIKA_RESCORE_DIR=/path/to/runs ./gradlew :core:test --tests '*RescoreRecordedRuns*' --rerun
  *
@@ -16,12 +19,30 @@ import java.time.ZoneId
  * MIKA_RESCORE_ZONE,没设用本机的)。结果写到 <目录>/rescore.tsv:运行、当时的结论与理由、现在的兜底结论、找不到的事实。
  */
 class RescoreRecordedRuns {
+    @get:Rule val tmp: TemporaryFolder = TemporaryFolder.builder().assureDeletion().build()
+
     @Test fun rescore() {
-        val dir = (System.getenv("MIKA_RESCORE_DIR") ?: System.getProperty("mika.rescore.dir"))?.let(::File)
-        assumeTrue("MIKA_RESCORE_DIR not set", dir != null && dir.isDirectory)
-        val zone = System.getenv("MIKA_RESCORE_ZONE")?.let(ZoneId::of) ?: ZoneId.systemDefault()
+        val runs = tmp.newFolder("unit-runs")
+        RescoreUnitFixture.writeEvents(File(runs, "nested/unit-corrected"), corrected = true)
+        RescoreUnitFixture.writeEvents(File(runs, "unit-missing"), corrected = false)
+        writeReport(runs, ZoneId.of("UTC"))
+        assertEquals(listOf(
+            "run\tthen\tthen_reason\tnow\tnot_found",
+            "unit-corrected\tpass\tfirst\tnot_found\tQuote:春山公园",
+            "unit-corrected\tpass\tretry\tfound\t",
+            "unit-missing\tpass\tfirst\tnot_found\tQuote:春山公园",
+        ), File(runs, "rescore.tsv").readLines())
+
+        val path = System.getenv("MIKA_RESCORE_DIR") ?: System.getProperty("mika.rescore.dir")
+            ?: return println("RescoreRecordedRuns: unit fixture checked; owner history NOT_RUN")
+        val dir = File(path)
+        require(path.isNotBlank() && dir.isDirectory) { "MIKA_RESCORE_DIR must be a directory" }
+        println(writeReport(dir, System.getenv("MIKA_RESCORE_ZONE")?.let(ZoneId::of) ?: ZoneId.systemDefault()))
+    }
+
+    private fun writeReport(dir: File, zone: ZoneId): String {
         val rows = mutableListOf("run\tthen\tthen_reason\tnow\tnot_found")
-        dir!!.walk().filter { it.name == "events.jsonl" }.sorted().forEach { f ->
+        dir.walk().filter { it.name == "events.jsonl" }.sorted().forEach { f ->
             val events = f.readLines().mapNotNull { runCatching { RunEvent.decode(it) }.getOrNull() }
             val goal = events.filterIsInstance<RunEvent.TaskStarted>().firstOrNull()?.goal.orEmpty()
             for ((i, fi) in RecordedVerifications.pairs(events)) {
@@ -36,6 +57,6 @@ class RescoreRecordedRuns {
             }
         }
         File(dir, "rescore.tsv").writeText(rows.joinToString("\n") + "\n")
-        println(rows.joinToString("\n"))
+        return rows.joinToString("\n")
     }
 }
