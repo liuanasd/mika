@@ -330,10 +330,10 @@ func (t *planV2Trace) planV2WebMemory() []string {
 	var found, unavailable []string
 	for i := len(t.Web) - 1; i >= max(0, len(t.Web)-planV2WebLimit); i-- {
 		e := t.Web[i]
-		if planV2TechTopics[e.Topic] == "" {
+		if planV2TechTopics[e.Topic] == "" || !e.current(t) {
 			continue
 		}
-		if report := e.Research; report != nil && report.Sources > 1 && (report.Admission == "research_selected" || report.Admission == "research_single_model") {
+		if report := e.Research; report != nil && (report.Sources > 1 || report.Progress != nil && report.Progress.ResumeSources > 1) && (report.Admission == "research_selected" || report.Admission == "research_single_model") {
 			corroborated := "shared public hints:"
 			for _, label := range report.Shared {
 				if k, ok := planV2HelpLabels[strings.ToLower(label)]; ok && len(corroborated)+len(k) < 64 {

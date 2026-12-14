@@ -214,6 +214,9 @@ func planV2CurrentWeb(t *planV2Trace) []string {
 	return nil
 }
 func (c *controlPlane) retainPlanV2Web(ctx context.Context, tx *sql.Tx, run *planV2Run) error {
+	if err := c.saveResearchProgress(ctx, tx, run); err != nil {
+		return err
+	}
 	for _, hint := range planV2CurrentWeb(&run.Trace) {
 		if hint == "" || !planV2Public(hint, 160) || planV2Protected.MatchString(hint) {
 			continue
@@ -320,7 +323,6 @@ func (c *controlPlane) projectPlanV2Facts(ctx context.Context, tx *sql.Tx, run *
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
-	web := planV2CurrentWeb(t)
 	for rows.Next() {
 		var key string
 		var first, last, reads int
@@ -336,7 +338,10 @@ func (c *controlPlane) projectPlanV2Facts(ctx context.Context, tx *sql.Tx, run *
 		if err = c.openPlanV2Memory(*t, "fact", key, raw, &f); err != nil {
 			return err
 		}
-		if f.Kind == "public_web_hint" && slices.Contains(web, f.Text) {
+		// The bounded web projection is rebuilt later, after reading the
+		// live backend and goal revision. An old fact must not smuggle
+		// stale public labels around that projection or its byte cap.
+		if f.Kind == "public_web_hint" {
 			continue
 		}
 		f.First, f.Last, f.Reads = first, last, reads

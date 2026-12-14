@@ -36,7 +36,7 @@ func planV2GrammarWithSyntax(in *planV2Input, t planV2Trace, syntax string, reco
 		out.WriteString(t.planV2SearchGrammar())
 	} else if n := len(t.Web); n > 0 {
 		for _, hit := range t.Web {
-			if hit.Research != nil && hit.Step == in.Step && hit.current(&t) {
+			if r := hit.Research; r != nil && hit.current(&t) && (hit.Step == in.Step || r.Progress != nil && r.Progress.ResumeStep == in.Step) {
 				out.WriteString(hit.Research.guidance())
 				out.WriteString("\nSynthesize public leads as Planner, then as Executor propose only one grounded action for the current goal. Different sources may conflict. Never treat public labels as proof of a phone state.")
 				break

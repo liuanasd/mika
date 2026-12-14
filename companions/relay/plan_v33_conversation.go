@@ -145,6 +145,7 @@ func (c *controlPlane) conversationV33(w http.ResponseWriter, r *http.Request, i
 		if offered {
 			if topic, requested := planV2WebRequest(reply); requested && topic.terms() != "" {
 				spec.researchOrigin = reply.researchOrigin
+				spec.researchCall = researchCallCost(spec, reply)
 				c.upstream.research(ctx, cutoff, fence, &trace, 1, topic, spec, true, complexPublicLookup.MatchString(in.Question))
 				continue
 			}

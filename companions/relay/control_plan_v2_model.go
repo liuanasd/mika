@@ -72,19 +72,26 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 	}
 	run.Trace.webConfig = c.upstream.web.config()
-	run.Trace.webOffered = len(run.Trace.Web) < planV2WebLimit && run.Trace.webConfig.backend != ""
+	taskBudget, phaseBudget := researchRemaining(&run.Trace)
+	run.Trace.webOffered = taskBudget > 0 && phaseBudget > 0 && len(run.Trace.Web) < planV2WebLimit && run.Trace.webConfig.backend != ""
 	spec := modelRequest{
 		planStep:      in.Step,
 		plannerPrompt: c.upstream.gateway.planningPrompt(),
 		routes:        routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
 		knowledge: guard, planV2: true,
 	}
-	if err := planV2BuildContext(&spec, in, run); err != nil {
-		return empty, err
-	}
 	cutoff, ok := ctx.Deadline()
 	if !ok || time.Until(cutoff) > planV2InferenceBudget {
 		cutoff = time.Now().Add(planV2InferenceBudget)
+	}
+	webFence := &stepKnowledgeFence{db: c.store.db, current: func(q context.Context, tx *sql.Tx) bool {
+		return c.currentPlanV2(q, tx, r, id, in, run)
+	}}
+	if c.resumePublicResearch(ctx, cutoff, webFence, in, run, spec) {
+		run.Trace.webOffered = false
+	}
+	if err := planV2BuildContext(&spec, in, run); err != nil {
+		return empty, err
 	}
 	if c.upstream.inCooldown() && !c.upstream.waitPlanV2Retry(ctx, cutoff, 0) {
 		if ctx.Err() != nil {
@@ -181,9 +188,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				run.Trace.webOffered = false
 				// Separate read-only fence: do not charge help requests as model
 				// calls, or hold the SQLite transaction during external I/O.
-				fence := &stepKnowledgeFence{db: c.store.db, current: func(q context.Context, tx *sql.Tx) bool {
-					return c.currentPlanV2(q, tx, r, id, in, run)
-				}}
+				start := len(run.Trace.Web)
 				// The independent researcher may spend the middle call only.
 				// Leave the final attempt to the executor on this live frame.
 				allow := round+2 < planV2MaxCalls && allowedAttempts+1 < planV2MaxCalls
@@ -193,11 +198,18 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				// withVision's one-route projection must not erase its peer.
 				planner := spec
 				planner.Model, planner.researchOrigin = physical.Model, response.researchOrigin
+				planner.researchCall = researchCallCost(physical, response)
+				if usingImage {
+					planner.researchCall.Route = "vision"
+				}
 				if _, ok := spec.routes.profile(physical.Model); ok {
 					spec.Model = physical.Model
 				}
-				if c.upstream.research(ctx, cutoff, fence, &run.Trace, in.Step, topic, planner, allow, deep) {
+				if c.upstream.research(ctx, cutoff, webFence, &run.Trace, in.Step, topic, planner, allow, deep) {
 					round++
+				}
+				if c.yieldPublicResearch(ctx, in, run, start) {
+					return planV2Action{Type: "observe"}, nil
 				}
 				if e := planV2BuildContext(&spec, in, run); e != nil {
 					return empty, e

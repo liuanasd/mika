@@ -33,11 +33,45 @@ The gateway's existing trusted-path checks apply: root/service owner, no world/g
 
 ## Planner → Researcher → Executor
 
-Only an admitted `web_search` can initiate this path. A simple hit requires no researcher. The planner can split a complex request into the main public topic and one or two additional topic IDs under `subgoals`. A miss, a less-specific fallback, a stuck page or a request for cross-checking can trigger the isolated research role even when no subgoals were supplied. It sees **only** canonical terms, public labels and bounded option numbers, never a screenshot, raw device context, URL, user text or previous model output. Its only result is a checked ranking of one or two verification options. No arbitrary tool or command from this role is parsed.
+Only an admitted `web_search` can initiate this path. A simple hit requires no researcher. The planner can split a complex request into the main public topic and one or two additional topic IDs under `subgoals`. A miss, a less-specific fallback, a stuck page or a request for cross-checking can trigger the isolated research role even when no subgoals were supplied. It sees **only** canonical terms, public labels and bounded option numbers, never a screenshot, raw device context, URL, user text or previous model output. It may rank one or two verification options. For [attested independent review](PLAN_V2_GATEWAY.md), the only additional output is a closed classification of these option IDs and a confidence enum. A ranking alone never proves model independence. No arbitrary tool or command from this role is parsed.
 
 The same typed adapters fetch the selected public references one by one. A host count is not a truth claim. Only vocabulary terms evidenced on two distinct hosts enter the shared-label summary. Planner synthesis and Executor choice share the final request on the original frame. No role can prove an effect or trigger a new device operation. All roles share the original three physical requests, 35 s deadline, per-call authority fence and provider backoff. Ranking gets at most ten seconds, leaving at least four seconds for cross-checks and the last ten seconds for the executor. Skip expansion when less than 1.5 seconds would remain for ranking. Recovery attempts still count against the same three-call bound. All planning, screen questions and conversation calls share a two-request concurrency cap. Research is sequential; an unavailable source, time pressure or a throttle may leave a single or missing reference. No background poller or document cache.
 
 Progress uses the existing device SSE `progress` envelope with `stage_label=深度探索` and numbered public status text, not raw model output. The separate JSON conversation route takes optional `chat_only:true`; it never returns `DEVICE_REQUIRED` when set. Current and prior user no-web constraints also remove the public tool there.
+
+## C09 bounded continuation (M04)
+
+The existing `control_research_state` table now holds only a temporary,
+MAC-bound continuation for an authenticated, durable V2 task offering
+`observe`. The original four-GET, three-call, 35-second and 64 KiB ceilings
+are unchanged. Additional **research-only** accounting limits are 65,536
+tokens across the task, 32,768 in a goal revision, 16,384 in a step and
+10 seconds per review call. They do not terminate the phone task or impose
+a daily or per-user quota. Charge the lookup planner and optional review,
+not ordinary device steps. When upstream usage is absent, the budget uses a
+conservative request-byte/output-cap reservation; only reported usage is
+stored in `tokens_used`. The two numbers are not interchangeable.
+
+A pending, unattempted public check or deferred review can yield
+`RESEARCH_STEP_BUDGET_YIELDED` and a normal `observe` proposal in the same
+transaction. The stored fields are closed technical slots, canonical public
+labels and source hashes, **not** URL strings, web content, task prompts,
+models' raw answers, screenshots or training data. The next fresh authenticated
+frame must acknowledge that observe action. Resume once, only with matching
+tenant, device, task, revision and public backend configuration, rechecking
+authority before each network request. Do not spend another step waiting on a
+provider cooldown or replay already issued checks. A fresh direction, offline
+constraint, tampered row, revoked binding, protected hold or cancellation cannot
+resume an old plan. The `c09_` continuation is retired on handoff or invalidation;
+unrelated existing M04 rows are not overwritten.
+
+Inspect `Web[].Research.progress` in the private trace after the handoff:
+`resume_step`, `resume_gets` and `resume_sources` are separate from the original
+step counters. `resumed_with_gap` and `resume_unavailable` are not a success.
+No cross-step claim is made for stateless conversations or legacy clients.
+The local test closes/reopens a synthetic SQLite WAL and gateway, checks
+`quick_check`, retains a legacy row, and exercises the authenticated endpoint
+against loopback TLS fixtures. These are not VPS or iQOO evidence.
 
 ## Evidence
 

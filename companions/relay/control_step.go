@@ -117,8 +117,9 @@ type stepInput struct {
 }
 
 type modelRequest struct {
-	researchOrigin      string // request-local digest of planner response identity
-	plannerPrompt       string // operator-only advisory pinned at the planning decision
+	researchOrigin      string      // request-local digest of planner response identity
+	researchCall        *planV2Call // bounded, request-local research accounting; no prompt or pixels
+	plannerPrompt       string      // operator-only advisory pinned at the planning decision
 	visionFrame         transientJPEG
 	planStep            int
 	compact, outputTier uint8 // server-only, not a client or provider override

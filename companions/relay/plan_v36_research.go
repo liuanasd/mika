@@ -16,6 +16,9 @@ import (
 var complexPublicLookup = regexp.MustCompile(`(?i)交叉(?:核对|验证|查证)|多[个方]?来源|多源|跨源|深度(?:探索|排障|调研)|\b(?:cross[- ]check|multiple sources|deep research)\b`)
 
 type planV36Research struct {
+	Progress *researchProgress `json:"progress,omitempty"`
+	pending  []publicCheck     // ephemeral; only signed, typed public slots may cross a step
+
 	Subgoals     int
 	Lookups      int
 	HTTPRequests int      `json:",omitempty"`
@@ -191,7 +194,7 @@ func (u *stepUpstream) research(ctx context.Context, cutoff time.Time, fence *st
 func researchDeadlines(now, cutoff time.Time) (rankUntil, checkUntil time.Time) {
 	checkUntil = cutoff.Add(-10 * time.Second)
 	rankUntil = checkUntil.Add(-4 * time.Second)
-	if latest := now.Add(10 * time.Second); latest.Before(rankUntil) {
+	if latest := now.Add(researchLimits().RequestTimeout); latest.Before(rankUntil) {
 		rankUntil = latest
 	}
 	return rankUntil, checkUntil
@@ -203,7 +206,8 @@ func researchDeadlines(now, cutoff time.Time) (rankUntil, checkUntil time.Time) 
 func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *planV2Trace, q planV2TechQuery, parent modelRequest, allow, deep bool, lookup func(publicCheck, time.Time) bool) bool {
 	start := len(t.Web)
 	_, firstUntil := researchDeadlines(time.Now(), cutoff)
-	if !lookup(publicCheck{q: q}, firstUntil) || len(t.Web) != start+1 || !allow || len(t.Web) >= planV2WebLimit || ctx.Err() != nil {
+	more := lookup(publicCheck{q: q}, firstUntil)
+	if len(t.Web) != start+1 || len(t.Web) >= planV2WebLimit || ctx.Err() != nil {
 		return false
 	}
 	first := t.Web[start]
@@ -212,12 +216,50 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 	}
 	checks := researchChecks(t.webConfig, q, first)
 	deadline, checkUntil := researchDeadlines(time.Now(), cutoff)
-	if len(checks) == 0 || time.Until(deadline) < 1500*time.Millisecond || u.inCooldown() {
+	deferReview := !allow || !more || time.Until(deadline) < 1500*time.Millisecond
+	if len(checks) == 0 || u.inCooldown() || deferReview && (!t.Durable || !more && !first.HTTPBudgetExhausted) {
 		return false
 	}
 	planV2Signal{"深度探索", "云端深度探索中（1/3），正在拆分查证目标。", "searching"}.emit(ctx)
 	report := &planV36Research{Subgoals: 1 + min(2, len(checks), planV2WebLimit-len(t.Web)), Admission: "research_unavailable"}
 	t.Web[start].Research = report
+	report.Progress = &researchProgress{}
+	if parent.researchCall != nil {
+		report.Progress.charge(*parent.researchCall)
+	}
+	if deferReview {
+		report.deferReview(parent, checks)
+		mergePublicChecks(t.Web[start:], report)
+		return false
+	}
+	selected, attempted := u.selectPublicChecks(ctx, deadline, t, parent, first, checks, report)
+	if !report.Progress.exhausted(t) {
+		for i, check := range selected {
+			if len(t.Web) >= planV2WebLimit || ctx.Err() != nil {
+				break
+			}
+			if shouldSaveAndYieldStep(report.Progress.stepCharge, researchLimits().StepMaxTokens) || time.Until(checkUntil) < time.Second {
+				report.pending = selected[i:]
+				break
+			}
+			if !lookup(check, checkUntil) {
+				// Save only wholly unattempted checks, not a partial response,
+				// a duplicate, a publisher throttle or a failed HTTP hop.
+				if len(t.Web) < planV2WebLimit && t.Web[len(t.Web)-1].HTTPBudgetExhausted {
+					report.pending = selected[i+1:]
+				}
+				break
+			}
+		}
+	}
+	mergePublicChecks(t.Web[start:], report)
+	if attempted {
+		planV2Signal{"深度探索", "云端深度探索中（3/3），正在汇总可用线索。", ""}.emit(ctx)
+	}
+	return attempted
+}
+
+func (u *stepUpstream) selectPublicChecks(ctx context.Context, deadline time.Time, t *planV2Trace, parent modelRequest, first planV2WebEvidence, checks []publicCheck, report *planV36Research) ([]publicCheck, bool) {
 	selection := researchRequest(parent, first, checks)
 	// v4.4 C09-2: the independent cross-check must run on a genuinely different
 	// model. Same/absent second model -> honest single-model degradation, never
@@ -239,23 +281,27 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 	// the executor slot and original evidence; never call the same model
 	// twice under different aliases and label that a second review.
 	if report.SingleModel && parent.routes != nil && parent.routes.backup.name != "" {
-		mergePublicChecks(t.Web[start:], report)
 		planV2Signal{"深度探索", "未配置独立复核模型，仅参考已获取的公开资料。", ""}.emit(ctx)
-		return false
+		return nil, false
 	}
 	if audit {
 		selection.Messages[0] = stringMessage("system", researchAssessmentRole)
 	}
+	if !report.reserveReview(t, parent, &selection, checks) {
+		return nil, false
+	}
 	response, err := u.chatPhoneStep(ctx, selection, deadline)
+	// Do not rely on a rolling metrics array for accounting; it can
+	// be clipped on a long task or absent on the chat-only route.
+	if err == nil {
+		report.Progress.charge(*researchCallCost(selection, response))
+	} else if meter != nil && len(meter.Calls) == before+1 {
+		report.Progress.charge(meter.Calls[before])
+	}
 	order := report.reviewResult(parent, selection, response, err, len(checks), audit)
 	if err == nil && len(order) > 0 && ctx.Err() == nil {
 		report.Admission = "research_selected"
 		planV2Signal{"深度探索", "云端深度探索中（2/3），正在交叉查证公开资料。", "fetching"}.emit(ctx)
-		for _, i := range order {
-			if len(t.Web) >= planV2WebLimit || time.Until(checkUntil) < time.Second || !lookup(checks[i-1], checkUntil) {
-				break
-			}
-		}
 	} else if err == nil {
 		report.Admission = "research_invalid"
 	}
@@ -270,9 +316,13 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 			meter.Calls[before].DecisionAdmission = "research_selected"
 		}
 	}
-	mergePublicChecks(t.Web[start:], report)
-	planV2Signal{"深度探索", "云端深度探索中（3/3），正在汇总可用线索。", ""}.emit(ctx)
-	return true
+	var selected []publicCheck
+	if err == nil && ctx.Err() == nil {
+		for _, index := range order {
+			selected = append(selected, checks[index-1])
+		}
+	}
+	return selected, true
 }
 
 // v4.4 C09-2: four independent budget tiers (user task / research phase / single
