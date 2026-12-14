@@ -281,7 +281,7 @@ func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelR
 		view.Trace.webOffered = false
 	}
 	retry.Messages = []modelMessage{
-		stringMessage("system", retry.planV2RetryGrammar(&view)),
+		retry.planV2System(retry.planV2RetryGrammar(&view)),
 		stringMessage("user", strings.TrimSuffix(compact.String(), "\n")),
 	}
 	// The old uncompressed prompt is not the fallback eligibility test.

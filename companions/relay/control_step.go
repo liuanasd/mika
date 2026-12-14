@@ -117,6 +117,7 @@ type stepInput struct {
 }
 
 type modelRequest struct {
+	plannerPrompt       string // operator-only advisory pinned at the planning decision
 	visionFrame         transientJPEG
 	planStep            int
 	compact, outputTier uint8 // server-only, not a client or provider override

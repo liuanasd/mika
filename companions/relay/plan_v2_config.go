@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // The protected document selects two *aliases* at the existing loopback
@@ -52,21 +53,24 @@ func (r *planV2Routes) budget(model string) (int, int) {
 // Keep the lock only across a small local read + parse. Snapshots are never
 // mutated, so simultaneous retries cannot observe half a route change.
 type planV2Gateway struct {
-	mu       sync.Mutex
-	path     string
-	live     *planV2Routes
-	hash     [sha256.Size]byte
-	external bool
-	state    string
+	activePrompt atomic.Pointer[PromptBundle]
+	promptState  string
+	mu           sync.Mutex
+	path         string
+	live         *planV2Routes
+	hash         [sha256.Size]byte
+	external     bool
+	state        string
 }
 
 func newPlanV2Gateway(path string) *planV2Gateway {
 	abs, err := filepath.Abs(path)
-	if err != nil {
+	if path == "" || err != nil {
 		abs = ""
 	}
 	g := &planV2Gateway{path: abs, live: defaultPlanV2Routes()}
 	g.snapshot()
+	g.planningPrompt()
 	return g
 }
 

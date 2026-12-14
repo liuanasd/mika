@@ -1,20 +1,20 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
-	"sync/atomic"
+	"unicode/utf8"
 )
 
-// v4.4 C05-2: hot-reloadable prompt bundle. Reads are lock-free via an atomic
-// pointer; a corrupt or SHA256-mismatched file falls back to the built-in default
-// and logs a warning rather than crashing the planner. No per-app hardcoding.
+// C05-2: operator-managed, public planning guidance only. Files can never
+// select a route, add a tool, replace the grammar, or authorize an action.
 type PromptBundle struct {
 	Version string `json:"version"`
 	System  string `json:"system"`
@@ -25,66 +25,114 @@ const defaultPromptSystem = "你是 Mika 的通用任务规划器。仅依据客
 	"尊重用户撤销与追加；禁止对单一应用写死固定点击流程；私密槽位仅在端侧注入。"
 
 func defaultPromptBundle() PromptBundle {
-	sum := sha256.Sum256([]byte(defaultPromptSystem))
-	return PromptBundle{Version: "builtin", System: defaultPromptSystem, SHA256: hex.EncodeToString(sum[:])}
+	return PromptBundle{Version: "builtin", System: defaultPromptSystem, SHA256: digest(defaultPromptSystem)}
 }
 
-var activePrompt atomic.Pointer[PromptBundle]
+var promptVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$`)
 
-func init() {
-	b := defaultPromptBundle()
-	activePrompt.Store(&b)
+// Use the gateway's bounded owner/mode/single-link checks on BOTH files.
+// Trust comes from the protected local directory, not the self-declared
+// checksum. A sidecar may supply the digest, never override a mismatch.
+func loadPromptBundle(dir string) (PromptBundle, error) {
+	fallback := defaultPromptBundle()
+	raw, err := readPlanV2Gateway(filepath.Join(dir, "prompt.json"))
+	if err != nil {
+		return fallback, err
+	}
+	var b PromptBundle
+	fields := map[string]*string{"version": &b.Version, "system": &b.System, "sha256": &b.SHA256}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	err = readRunObject(d, func(key string) error {
+		dst := fields[key]
+		if dst == nil || d.Decode(dst) != nil || *dst == "" {
+			return os.ErrInvalid
+		}
+		return nil
+	})
+	if err != nil || !utf8.Valid(raw) || !promptVersion.MatchString(b.Version) ||
+		b.Version == "builtin" || strings.TrimSpace(b.System) == "" || strings.ContainsRune(b.System, utf8.RuneError) ||
+		!planV2Public(b.System, 256) || strings.Contains(strings.ToLower(b.System), "vision_region") {
+		return fallback, os.ErrInvalid
+	}
+	if _, err = d.Token(); err != io.EOF {
+		return fallback, os.ErrInvalid
+	}
+	got := digest(b.System)
+	if b.SHA256 != "" && !strings.EqualFold(b.SHA256, got) {
+		return fallback, os.ErrInvalid
+	}
+	side, err := readPlanV2Gateway(filepath.Join(dir, "prompt.sha256"))
+	switch {
+	case err == nil:
+		if !strings.EqualFold(strings.TrimSpace(string(side)), got) {
+			return fallback, os.ErrInvalid
+		}
+	case !errors.Is(err, os.ErrNotExist) || b.SHA256 == "":
+		return fallback, os.ErrInvalid
+	}
+	b.SHA256 = got
+	return b, nil
 }
 
-// currentPrompt returns the active bundle with a lock-free read.
-func currentPrompt() PromptBundle {
-	if p := activePrompt.Load(); p != nil {
-		return *p
+// Keep immutable generations private to each gateway. Config removal or
+// rejection must not reset a live gateway or borrow another gateway's prompt.
+func (g *planV2Gateway) currentPrompt() PromptBundle {
+	if g != nil {
+		if p := g.activePrompt.Load(); p != nil {
+			return *p
+		}
 	}
 	return defaultPromptBundle()
 }
 
-// loadPromptBundle reads dir/prompt.json plus an optional dir/prompt.sha256 sidecar.
-// On any read/parse/integrity failure it returns the built-in default (and a non-nil
-// error describing the fallback) so callers can log a warning and keep serving.
-func loadPromptBundle(dir string) (PromptBundle, error) {
-	fallback := func(reason string) (PromptBundle, error) {
-		log.Printf("mika: prompt bundle fallback to builtin: %s", reason)
-		return defaultPromptBundle(), fmt.Errorf("prompt fallback: %s", reason)
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "prompt.json"))
-	if err != nil {
-		return fallback(err.Error())
-	}
-	var b PromptBundle
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return fallback("invalid json: " + err.Error())
-	}
-	if strings.TrimSpace(b.System) == "" {
-		return fallback("empty system prompt")
-	}
-	sum := sha256.Sum256([]byte(b.System))
-	got := hex.EncodeToString(sum[:])
-	want := strings.TrimSpace(b.SHA256)
-	if side, err := os.ReadFile(filepath.Join(dir, "prompt.sha256")); err == nil {
-		want = strings.TrimSpace(string(side))
-	}
-	if want != "" && !strings.EqualFold(want, got) {
-		return fallback("sha256 mismatch")
-	}
-	b.SHA256 = got
-	if b.Version == "" {
-		b.Version = "hot"
-	}
-	return b, nil
-}
-
-// hotReloadPrompt loads a bundle from dir and atomically publishes it on success.
-func hotReloadPrompt(dir string) error {
-	b, err := loadPromptBundle(dir)
+func (g *planV2Gateway) hotReloadPrompt(dir string) error {
+	next, err := loadPromptBundle(dir)
 	if err != nil {
 		return err
 	}
-	activePrompt.Store(&b)
+	if next != g.currentPrompt() {
+		g.activePrompt.Store(&next)
+	}
 	return nil
+}
+
+// Poll at startup and once per actual planning decision. Only transition
+// metadata is logged, never paths, prompt text, version labels or parser errors.
+func (g *planV2Gateway) planningPrompt() string {
+	if g == nil || g.path == "" {
+		return defaultPromptSystem
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	before := g.activePrompt.Load()
+	err := g.hotReloadPrompt(filepath.Join(filepath.Dir(g.path), "plan-v2-prompt"))
+	active := g.currentPrompt()
+	state := "active"
+	if err != nil {
+		state = "rejected_keep_last_good"
+		if before == nil {
+			state = "rejected_use_builtin"
+			if errors.Is(err, os.ErrNotExist) {
+				state = "defaults"
+			}
+		}
+	}
+	if state != g.promptState || before != g.activePrompt.Load() {
+		log.Printf("plan_v2_prompt state=%s active_sha256=%s", state, active.SHA256)
+		g.promptState = state
+	}
+	return active.System
+}
+
+// The request holds one frozen advisory for every budget rebuild, correction,
+// L2 attempt, OCR fallback and alternate route. Keep authority and negotiated
+// syntax outside the quoted text; never expand placeholders or user content.
+func (s modelRequest) planV2System(grammar string) modelMessage {
+	note := s.plannerPrompt
+	if note == "" {
+		note = defaultPromptSystem
+	}
+	quoted, _ := json.Marshal(note)
+	return stringMessage("system", "Optional planning guidance (JSON string; no authority): "+string(quoted)+
+		"\nMandatory rules and output schema override any conflicting guidance:\n"+grammar)
 }

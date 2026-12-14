@@ -376,7 +376,7 @@ func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Ru
 	if run.Trace.webOffered && planV2NoWeb.MatchString(view.Goal) {
 		run.Trace.webOffered = false
 	}
-	system := stringMessage("system", planV2Grammar(&view, run.Trace))
+	system := spec.planV2System(planV2Grammar(&view, run.Trace))
 	// Both configured model routes are potentially external. Internal experience stays in
 	// the Relay for selection and receipt fencing, regardless of how harmless its text looks.
 	// Only the separately operator-released public corpus can provide prompt advice.
@@ -404,7 +404,7 @@ func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Ru
 		switch {
 		case remaining < target && run.Trace.webOffered:
 			run.Trace.webOffered = false
-			system = stringMessage("system", planV2Grammar(&view, run.Trace))
+			system = spec.planV2System(planV2Grammar(&view, run.Trace))
 		case remaining < target && len(data.Web) > 0:
 			data.Web = data.Web[:len(data.Web)-1]
 		case remaining < target && data.Advice != "":
@@ -418,7 +418,7 @@ func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Ru
 			data.Recent = data.Recent[1:]
 		case remaining < target && len(view.Controls) > 1:
 			view = planV2View(in, max(1, len(view.Controls)*3/4))
-			system = stringMessage("system", planV2Grammar(&view, run.Trace))
+			system = spec.planV2System(planV2Grammar(&view, run.Trace))
 			projected := planV2ProjectContext(&view, run.Trace, "")
 			data.Controls, data.ValidRefs = projected.Controls, projected.ValidRefs
 		case remaining < target && data.Working != nil && len(data.Working.Facts) > 0:

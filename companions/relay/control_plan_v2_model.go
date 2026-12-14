@@ -74,8 +74,9 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	run.Trace.webConfig = c.upstream.web.config()
 	run.Trace.webOffered = len(run.Trace.Web) < planV2WebLimit && run.Trace.webConfig.backend != ""
 	spec := modelRequest{
-		planStep: in.Step,
-		routes:   routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
+		planStep:      in.Step,
+		plannerPrompt: c.upstream.gateway.planningPrompt(),
+		routes:        routes, Model: routes.primary.name, recoveryModel: routes.backup.name,
 		knowledge: guard, planV2: true,
 	}
 	if err := planV2BuildContext(&spec, in, run); err != nil {
@@ -133,7 +134,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			groundedFrame = run.Offered
 			physical = spec.withVision(vision[0], in.Image)
 			physical.Messages = slices.Clone(spec.Messages)
-			physical.Messages[0] = stringMessage("system", planV2GrammarWithSyntax(groundedFrame, run.Trace, planV36VisionSyntax, spec.compact > 0, true))
+			physical.Messages[0] = physical.planV2System(planV2GrammarWithSyntax(groundedFrame, run.Trace, planV36VisionSyntax, spec.compact > 0, true))
 			vision = vision[1:]
 		}
 		response, err := c.upstream.chatPhoneStep(ctx, physical, callUntil)
@@ -397,7 +398,7 @@ func planV2ReplyCorrection(spec modelRequest, run *planV2Run) modelRequest {
 	const fix = "\nCorrection: no action ran. Return exactly one nonempty JSON action object matching the schema above, without markdown, commentary or extra fields."
 	retry := spec
 	retry.Messages = slices.Clone(spec.Messages)
-	retry.Messages[0] = stringMessage("system", spec.planV2RetryGrammar(run)+fix)
+	retry.Messages[0] = spec.planV2System(spec.planV2RetryGrammar(run) + fix)
 	p, _ := retry.routes.profile(retry.Model)
 	retry.MaxTokens = retry.planV2OutputLimit(p)
 	if retry.MaxTokens < 128 {
@@ -414,7 +415,7 @@ func planV2RefCorrection(spec modelRequest, run *planV2Run) (modelRequest, bool)
 	}
 	const fix = "\nCorrection: no action ran. The prior target was unavailable for the proposed action. Re-evaluate this screen. For a targeted move, choose an entry listed under that exact action in valid_target_refs and copy it verbatim. If no such control advances the goal, choose another offered action instead of retrying the invalid click or scroll."
 	spec.Messages = slices.Clone(spec.Messages)
-	spec.Messages[0] = stringMessage("system", spec.planV2RetryGrammar(run)+fix)
+	spec.Messages[0] = spec.planV2System(spec.planV2RetryGrammar(run) + fix)
 	p, _ := spec.routes.profile(spec.Model)
 	spec.MaxTokens = spec.planV2OutputLimit(p)
 	return spec, spec.MaxTokens >= 128
