@@ -430,8 +430,9 @@ SELECT COALESCE(a.id,''), COALESCE(a.status,''),
  CASE WHEN a.id IS NULL THEN ''
       WHEN a.side_effect_state != 'NOT_ISSUED' THEN a.side_effect_state
       WHEN EXISTS(SELECT 1 FROM control_plan_v2 p WHERE p.task_id=a.id
-       AND json_extract(p.pending_json,'$.Checked')=1
-       AND json_extract(p.pending_json,'$.Action') IN ('open_app','tap','input_text','scroll','back','long_press','swipe'))
+       AND (json_array_length(p.trace_json,'$.FolderV1.Objects')>0
+         OR (json_extract(p.pending_json,'$.Checked')=1
+          AND json_extract(p.pending_json,'$.Action') IN ('open_app','tap','input_text','scroll','back','long_press','swipe','saf_mkdir_v1'))))
       THEN 'UNKNOWN' ELSE 'NOT_ISSUED' END
 FROM (SELECT 1) singleton LEFT JOIN active a ON 1=1`, id.id, id.tenant).
 		Scan(&task, &status, &epoch, &sideEffect)

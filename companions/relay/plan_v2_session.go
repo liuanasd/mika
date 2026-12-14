@@ -306,7 +306,7 @@ func (c *controlPlane) matchPlanV2Session(ctx context.Context, tx *sql.Tx, r *ht
 		return err
 	}
 	if c.openPlanV2Memory(*t, "tree", s.ID, tree, &s.Tree) != nil || s.Tree.Original != in.Goal || len(s.Tree.Revisions)+1 != t.Revision ||
-		s.Tree.Apps < 1 || s.Tree.Apps > len(in.Apps) || (s.Tree.Apps != len(in.Apps) && in.RevisionNote == "") {
+		(s.Tree.Apps < 1 && in.FolderV1 == nil) || s.Tree.Apps > len(in.Apps) || (s.Tree.Apps != len(in.Apps) && in.RevisionNote == "") {
 		return errPlanV2Stale
 	}
 	original := *in

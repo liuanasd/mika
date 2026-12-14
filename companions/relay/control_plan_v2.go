@@ -82,6 +82,7 @@ type planV2Receipt struct {
 }
 
 type planV2Input struct {
+	FolderV1 *folderWitnessV1 `json:"folder_v1,omitempty"`
 	perceptionV33
 	// Optional per-request extension, not an executable action or a task-wide grant.
 	AllowVisionRegion bool `json:"-"`
@@ -133,6 +134,7 @@ type planV2Action struct {
 }
 
 type planV2Output struct {
+	FolderRoot      string     `json:"folder_root,omitempty"`
 	VisionAvailable bool       `json:"vision_available,omitempty"`
 	Burst           *burstWire `json:"burst,omitempty"`
 	CheckpointID    string     `json:"checkpoint_id,omitempty"`
@@ -152,6 +154,7 @@ type planV2Output struct {
 // This is also the learning boundary. No prompts, free text, model prose,
 // widget labels, input values, account, frame contents or app inventory.
 type planV2Trace struct {
+	FolderV1         *folderProgressV1   `json:",omitempty"`
 	TrainerHits      []trainerHit        `json:",omitempty"`
 	TrainerContext   *trainerContext     `json:",omitempty"`
 	TrainerAdmission string              `json:",omitempty"` // closed technical reason; no prompt or UI values
@@ -198,6 +201,7 @@ type planV2Trace struct {
 	BurstBroken    bool        `json:",omitempty"`
 }
 type planV2TraceStep struct {
+	FolderObject                                                                         string `json:",omitempty"`
 	ReasonSource                                                                         string `json:",omitempty"`
 	Reason                                                                               string `json:",omitempty"`
 	Number                                                                               int
@@ -289,6 +293,12 @@ func (in *planV2Input) anchor() string {
 }
 
 func (in *planV2Input) validate() string {
+	if in.FolderV1 != nil {
+		if !in.validFolder() {
+			return "INVALID_FOLDER_WITNESS"
+		}
+		return ""
+	}
 	if !in.validCheckpoint() {
 		return "INVALID_PLAN_CHECKPOINT"
 	}
@@ -464,7 +474,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		return
 	}
 	// Settle an existing receipt even if the planner has gone offline.
-	if c.upstream == nil && in.Step == 1 && in.ResumeOf == "" {
+	if in.FolderV1 == nil && c.upstream == nil && in.Step == 1 && in.ResumeOf == "" {
 		controlError(w, http.StatusServiceUnavailable, "MODEL_UNAVAILABLE")
 		return
 	}
@@ -505,7 +515,11 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	}
 	inference, cancel := context.WithTimeout(ctx, planV2InferenceBudget)
 	defer cancel()
-	if c.upstream == nil {
+	if in.FolderV1 != nil {
+		// A typed user gesture is NOT a model tool. Do not send this
+		// capability or its signed evidence to any inference route.
+		out.Type, out.FolderRoot = folderAction, in.FolderV1.Root
+	} else if c.upstream == nil {
 		err = planV2Error{503, "MODEL_UNAVAILABLE"}
 	} else {
 		inference = context.WithValue(inference, planV2MeterKey{}, run.Trace.Metrics)

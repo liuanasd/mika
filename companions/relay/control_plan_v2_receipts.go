@@ -291,6 +291,12 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		state = planV2Unknown
 		code = "UNKNOWN"
 		t.Unresolved++
+	} else if in.FolderV1 != nil {
+		var err error
+		state, err = run.acceptFolder(ctx, tx, in)
+		if err != nil {
+			return err
+		}
 	} else if r.Result == "VERIFIED" {
 		if c.confirmPlanV2(in, p) && !t.Guarded && t.Unresolved == 0 {
 			// v4.4 C05-2: a "done" is only verified when objective evidence meets
@@ -338,7 +344,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	// An unconfirmed launch or navigation cannot be a successful result,
 	// but neither is it an unresolved native write. A missing receipt after
 	// one-shot preflight of a tap/edit is different: never blindly repeat it.
-	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text" && p.Action != "long_press") || (r.Result == "NO_CHANGE" && reason == "NOT_ISSUED")) {
+	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text" && p.Action != "long_press" && p.Action != folderAction) || (r.Result == "NO_CHANGE" && reason == "NOT_ISSUED")) {
 		state, code = stateFailed, "NATIVE_RECEIPT_MISSING"
 		t.Unresolved--
 	}
@@ -350,6 +356,9 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		Number:              run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
 		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
 	})
+	if in.FolderV1 != nil && state != planV2Unknown {
+		t.Steps[len(t.Steps)-1].FolderObject = in.FolderV1.Objects[run.Step-1]
+	}
 	if run.Session != nil {
 		if state == stateRunning {
 			t.recordPlanV2Navigation(p, r)
@@ -646,7 +655,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			}
 			cancelGen = in.ExpectedLockEpoch + 1
 		}
-		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" || run.Pending.Action == "long_press" {
+		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" || run.Pending.Action == "long_press" || (run.Pending.Action == folderAction && run.Pending.Checked) {
 			run.Trace.Unresolved++
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE control_steps SET finished=1 WHERE task_id=? AND finished=0`, in.TaskID); err == nil {

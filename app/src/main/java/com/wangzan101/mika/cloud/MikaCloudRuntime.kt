@@ -591,9 +591,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
     /** Only a live tap on the trusted dashboard creates this device grant. A background poll,
      * a plugin, history recovery, or Relay cannot manufacture a replacement submission. */
-    internal suspend fun submitDevicePlan(input: String, selected: InputSelection): String? = withContext(Dispatchers.IO) {
+    internal suspend fun submitDevicePlan(input: String, selected: InputSelection, folder: SafFolderTree? = null): String? = withContext(Dispatchers.IO) {
         if (!selected.canStart(plans.selection.value)) return@withContext "TASK_CHANGED"
         if (!devicePlanner) return@withContext "DEVICE_NOT_READY"
+        // No fallback to arbitrary GUI control on picker cancellation, stale replay or old Relay.
+        if ((folder != null) != (folderCount(input) != null)) return@withContext "TASK_CHANGED"
         val goal = input.trim()
         if (!CloudApi.validIntent(goal)) return@withContext "INVALID_GOAL"
         if (!PlanPrivacy.validGoal(goal)) return@withContext "PLAN_LOCAL_PRIVACY"
@@ -612,11 +614,12 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 if (state.value.stopStorageUnavailable) return@withLock "E_STORAGE_UNAVAILABLE"
                 if (app.teachReady && app.teach.blocksTasks()) return@withLock "TEACHING_IN_PROGRESS"
                 val link = executionLink(origin) ?: return@withLock "E_STOP_IDENTITY_UNAVAILABLE"
+                if (folder != null && folder.ownerSession !== origin.epoch) return@withLock "TASK_CHANGED"
                 val revision = app.appAccess.current().revision
                 val ticket = TaskService.reserveStart() ?: return@withLock "DEVICE_BUSY"
                 var transferred = false
                 try {
-                    val error = plans.start(goal, owner, link.service, identityApi(origin), ticket, selected) {
+                    val error = plans.start(goal, owner, link.service, identityApi(origin), ticket, selected, folder) {
                         synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) && linkCurrent(link) } &&
                             canClaim() && !app.phone.smsLogin.privateLoginActive &&
                             !(app.teachReady && app.teach.blocksTasks()) && !app.taskState.busy.value &&

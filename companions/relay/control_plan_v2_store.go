@@ -65,7 +65,7 @@ type planV2Pending struct {
 
 func (p planV2Pending) requiresPreflight() bool {
 	switch p.Action {
-	case "open_app", "tap", "input_text", "scroll", "back", "long_press", "swipe":
+	case "open_app", "tap", "input_text", "scroll", "back", "long_press", "swipe", folderAction:
 		return true
 	}
 	return false
@@ -101,6 +101,9 @@ func (c *controlPlane) planV2StepBinding(r *http.Request, id controlIdentity, st
 }
 
 func (c *controlPlane) planV2Scope(in *planV2Input) string {
+	if f := in.FolderV1; f != nil {
+		return c.planV2MAC("saf-scope-v1", in.TaskID, in.Goal, in.Package, in.Version, f.Root, f.Required)
+	}
 	return c.planV2MAC("scope", in.TaskID, in.Goal, in.Apps)
 }
 
@@ -134,7 +137,7 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	// Never reuse an active task as the next one, and never guess a successful
 	// result when a device went away between issue and native acknowledgment.
 	if _, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=CASE WHEN EXISTS(
-  SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id AND json_extract(p.pending_json,'$.Action') IN ('tap','input_text','long_press') AND json_extract(p.pending_json,'$.Checked')=1)
+  SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id AND json_extract(p.pending_json,'$.Action') IN ('tap','input_text','long_press','saf_mkdir_v1') AND json_extract(p.pending_json,'$.Checked')=1)
   THEN 'UNKNOWN' ELSE 'FAILED' END,terminal_source='relay_claim_expiry',terminal_at=?
   WHERE device_id=? AND tenant_id=? AND status='RUNNING'
   AND EXISTS(SELECT 1 FROM control_plan_v2 p LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id
@@ -179,6 +182,11 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	// Keep private consent and external aggregate evaluation disjoint even
 	// if enrollment fails or a device withdraws part way through the run.
 	t.ExternalSeedEligible = seedPublicDir != "" && !t.ExperienceV1 && !in.Learn && !in.Reuse
+	if f := in.FolderV1; f != nil {
+		t.disableAnonymousExperience()
+		t.ExternalSeedEligible = false
+		t.FolderV1 = &folderProgressV1{Root: f.Root, Required: f.Required}
+	}
 	t.TaskKey = "ge_" + c.planV2MAC("intent", id.tenant, normalizeAlias(in.Goal))[:24]
 	t.AppPackage = in.Package
 	t.AppVersion = in.Version
@@ -321,6 +329,11 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		return run, err
 	}
 	scope, err := c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)
+	if err == nil || errors.Is(err, sql.ErrNoRows) {
+		if e := c.checkFolder(ctx, tx, id, in, &run, errors.Is(err, sql.ErrNoRows)); e != nil {
+			return run, e
+		}
+	}
 	if err == nil && in.visual() {
 		t := &run.Trace
 		t.disableAnonymousExperience()

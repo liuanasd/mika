@@ -3,6 +3,7 @@ package com.wangzan101.mika.cloud
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
@@ -47,13 +48,13 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         if (coord.selection.value.mode == value) return@synchronized
         coord.selectMode(value)
         next.clear()
-        if (!value.permitsDevice) active.get()?.let { stop(it.id) }
+        active.get()?.let { if (!value.permitsDevice || it.folder != null) stop(it.id) }
         modePrefs.edit().putString("mode", value.name).apply()
     }
     private val archive = V2PlanHistory(app)
     val history = archive.entries
     fun restoreHistory(scope: String) = archive.bind(scope) { scope == app.cloud.consentScope }
-    private class Session(val scope: String, val goal: String) {
+    private class Session(val scope: String, val goal: String, val folder: SafFolderTree?) {
         val id = "task_" + newPlanId()
         val started = System.currentTimeMillis()
         val stopped = AtomicBoolean()
@@ -126,8 +127,9 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     /** One device lease, one task and one engine across all revisions. The user's
      * steering gesture fences the old call before the editor receives input. */
     suspend fun start(goal: String, scope: String, source: ScreenAccessibility, api: CloudApi,
-                      ticket: String, selected: InputSelection, bindingCurrent: () -> Boolean): String? {
-        val run = Session(scope, goal)
+                      ticket: String, selected: InputSelection, folder: SafFolderTree? = null,
+                      bindingCurrent: () -> Boolean): String? {
+        val run = Session(scope, goal, folder)
         synchronized(modeLock) {
             if (!selected.canStart(coord.selection.value)) return "TASK_CHANGED"
             if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
@@ -185,6 +187,38 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                 run.note = ""
                 return@async existing.execute(note, resuming = true)
             }
+            run.folder?.let { tree ->
+                val lock = app.getSystemService(android.app.KeyguardManager::class.java)
+                fun foreground(): Boolean {
+                    if (!valid() || lock == null || lock.isKeyguardLocked || app.appAccess.sensitiveUi ||
+                        app.phone.smsLogin.privateLoginActive || ScreenAccessibility.instance.value !== source) return false
+                    val window = source.rootInActiveWindow ?: return false
+                    @Suppress("DEPRECATION")
+                    return try { window.packageName?.toString() == app.packageName } finally { window.recycle() }
+                }
+                var verified = 0
+                fun status(state: String, message: String) = PlanStatus(run.id, run.scope, verified,
+                    state, message, stageLabel = "新建空文件夹", resumeAllowed = false)
+                val count = requireNotNull(folderCount(run.goal))
+                try {
+                    // Allow the system picker to finish closing. No re-opening or automatic retry.
+                    withTimeoutOrNull(1_500) { while (valid() && !foreground()) delay(60) }
+                    val runner = FolderOutcome(tree, journal, api, DeviceIdentity()::sign,
+                        ::foreground, android.os.SystemClock::elapsedRealtime)
+                    runner.execute(run.id, run.scope, run.goal, app.packageName, BuildConfig.VERSION_CODE.toString()) {
+                        run.attempted = true
+                        verified = it
+                        show(run, status("RUNNING", "已核对 $it/$count 个空文件夹，正在验证回执。"))
+                    }
+                    return@async status("VERIFIED_DONE", "已在所选目录新建并核实 $count 个空文件夹。")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    val pending = verified > 0 || runCatching { journal.unresolved(run.scope, run.id) }.getOrDefault(true)
+                    return@async if (pending) status("UNKNOWN", "上次核对 $verified/$count，最终结果待核实。请检查所选目录，未自动重试。")
+                    else status("FAILED", "未能核实本机目录授权、设备状态或云端支持，未自动重试。")
+                }
+            }
             val apps = PlanApplications.resolve(app, run.goal)
             planRequire(apps.isNotEmpty(), "APP_UNAVAILABLE", "没有找到可核验的应用入口。")
             planRequire(valid(), "TASK_CHANGED", "设备或任务已变化。")
@@ -212,7 +246,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             // Android handoff and all its single-use reservations are settled.
             work.join()
             run.engine?.secondary?.finish(run.paused || outcome?.held == true)
-            run.attempted = run.engine?.attempted == true
+            run.attempted = run.attempted || run.engine?.attempted == true
             settle(run, api, outcome, ::bound)
         }
     }
@@ -295,6 +329,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
 
     internal fun pause(id: String, securityHold: Boolean) {
         val run = active.get()?.takeIf { it.id == id } ?: return
+        if (run.folder != null) { stop(id); return }
         synchronized(run) {
             val state = mutable.value?.takeIf { it.taskId == id && it.running } ?: return
             if (run.stopped.get() || run.paused || run.retired || active.get() !== run) return
@@ -316,6 +351,8 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
 
     private fun request(id: String, addition: String?): Boolean {
         val run = active.get()?.takeIf { it.id == id } ?: return false
+        // A new wish must never inherit the transient authority of a previous picker.
+        if (run.folder != null) { stop(id); return false }
         synchronized(run) {
             val state = mutable.value?.takeIf { it.taskId == id } ?: return false
             if (!coord.selection.value.mode.permitsDevice || run.stopped.get() || run.retired || run.nextNote != null || active.get() !== run ||

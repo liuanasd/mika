@@ -8,6 +8,9 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import com.wangzan101.mika.capsule.CapsuleMode
+import com.wangzan101.mika.files.ui.FolderGrantPicker
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import com.wangzan101.mika.settings.FeatureFlags
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
@@ -47,6 +50,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private class FolderSelection(val text: String, val mode: InputSelection, val session: Any,
+                              val started: Long = android.os.SystemClock.elapsedRealtime())
 
 private val Ink @Composable get() = canvasColors.ink
 private val Muted @Composable get() = canvasColors.muted
@@ -314,9 +320,56 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             return@LaunchedEffect
         consentScope?.let { owner -> controller.takeIslandTaskOnDashboard(owner)?.let { dispatch(it) } }
     }
+    // No saved state: activity recreation or identity change invalidates the request.
+    var choosing by remember(consentScope) { mutableStateOf<FolderSelection?>(null) }
+    val picker = rememberLauncherForActivityResult(remember { FolderGrantPicker(write = true) }) { result ->
+        val request = choosing
+        choosing = null
+        if (request != null) scope.launch {
+            try {
+                if (result == null) {
+                    notice = "未选择目录，未执行。"
+                    return@launch
+                }
+                val resumed = withTimeoutOrNull(3_000) {
+                    lifecycle.currentStateFlow.first { it == androidx.lifecycle.Lifecycle.State.RESUMED }
+                }
+                if (resumed == null || request.session !== app.cloud.screenIdentity() ||
+                    android.os.SystemClock.elapsedRealtime() - request.started !in 0L..120_000L ||
+                    !request.mode.canStart(controller.selection.value) ||
+                    request.text != app.cloud.inputCoordinator.draft.value.trim() ||
+                    controller.busy || state.ota.requiresUpgrade()) {
+                    notice = "选择已失效，未执行。"
+                    return@launch
+                }
+                val tree = SafFolderTree(app, result.first, result.second, request.session)
+                val error = app.cloud.submitDevicePlan(request.text, request.mode, tree)
+                if (error != null) notice = cloudError(error)
+                else if (app.cloud.inputCoordinator.draft.value.trim() == request.text) app.cloud.inputCoordinator.clearDraft()
+            } finally { pending = false }
+        } else pending = false
+    }
     fun send() {
         val text = draft.trim()
         if (text.isEmpty()) return
+        if (!planBusy && devicePlanner && selected.mode.permitsDevice && folderCount(text) != null) {
+            val session = app.cloud.screenIdentity()
+            if (session == null || !readyFor(text) || !selected.canStart(controller.selection.value)) {
+                notice = "请检查云端连接、设备授权和当前任务。"
+                return
+            }
+            keyboard?.hide()
+            notice = null
+            replayId = null
+            pending = true
+            choosing = FolderSelection(text, selected, session)
+            try { picker.launch(Unit) } catch (_: Exception) {
+                choosing = null
+                pending = false
+                notice = "无法打开系统目录选择器，未执行。"
+            }
+            return
+        }
         if (!planBusy) { dispatch(text); return }
         keyboard?.hide()
         if (plan != null && (plan.running || plan.canResume) && plan.scope == app.cloud.consentScope &&
@@ -521,6 +574,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             state.stopIdentityUnavailable -> cloudError("E_STOP_IDENTITY_UNAVAILABLE")
             length > limit -> "要求超过 $limit 字，请精简后再提交。"
             notice != null -> notice
+            !planBusy && devicePlanner && selected.mode.permitsDevice && folderCount(draft) != null ->
+                "发送后请选择本机目录。新文件夹命名为 Mika-随机值-序号，不覆盖已有文件。"
             liveId != null && liveId == state.fencedTaskId -> cloudError("TASK_FENCED")
             !planBusy && state.error != null -> cloudError(state.error!!)
             else -> null
