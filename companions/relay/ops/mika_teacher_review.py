@@ -18,6 +18,15 @@ PROFILE = ("package_name", "rom_family", "android_api", "app_version", "scope")
 OUTPUT_LIMIT = 24
 
 
+def content_digest(row):
+    # Same versioned, closed field order as Relay's trainerDraft.scan. The
+    # server recomputes this independently before changing the stored row.
+    values = ["mika-trainer-review-v1", row["asset_id"], row["version"], row["kind"],
+              *(row[key] for key in PROFILE), row["intent"], row["hint"],
+              row.get("route", ""), row["status"], row["submitted_at"]]
+    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
 def check_card(row):
     # Daily drafts are closed technical enums, never operator-authored prose.
     kind = row.get("kind")
@@ -35,6 +44,9 @@ def check_card(row):
         return None
     for obstacle in (HINTS if kind == "knowledge" else ("model",)):
         expected = dict(proposal(profile, kind, obstacle), kind=kind, submitted_at=row["submitted_at"])
+        # Older queues are still inspectable/rejectable, never approvable.
+        if "content_digest" in row:
+            expected["content_digest"] = content_digest(expected)
         if row == expected:
             return obstacle
     return None
@@ -116,6 +128,10 @@ def decide(request, ticket, operation, apply=False):
         if not apply:
             return dict(result, outcome="would_review")
         body = dict(asset_id=row["asset_id"], version=row["version"], operation=operation)
+        if operation == "approve":
+            if "content_digest" not in row:
+                return dict(result, outcome="refresh_required")
+            body["content_digest"] = row["content_digest"]
         status, raw = request("evaluations", data=body)
         # Never automatically retry an uncertain decision or a busy lane.
         if status == 409:
@@ -133,8 +149,8 @@ def decide(request, ticket, operation, apply=False):
 
 
 def canary_review_gate(candidate_sha256, approved_sha256, score, sample_count):
-    """v4.4 C10-2: bind the review to the exact candidate content digest (anti-TOCTOU),
-    then decide canary promotion / <40 auto-rollback from real verification samples."""
+    """Offline policy diagnostic only. Relay owns the transactional digest
+    check and the independent device-receipt promotion/rollback decision."""
     if not verify_approval_digest(candidate_sha256, approved_sha256):
         return "DIGEST_MISMATCH"
     return evaluate_canary_health(score, sample_count)

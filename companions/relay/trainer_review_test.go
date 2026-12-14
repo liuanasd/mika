@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestV36CompetingReviewTransactions(t *testing.T) {
@@ -240,6 +241,9 @@ func TestV36PrivateReviewQueue(t *testing.T) {
 	if _, _, hint := f.recall("OriginOS", 36, "123", false); hint != "" {
 		t.Fatal("rejected strategy entered runtime recall")
 	}
+	// A legacy operator card permits an old version-only client, but a
+	// supplied digest must never silently degrade to that compatibility lane.
+	request("", review, "evaluations", strings.TrimSuffix(decision, "}")+`,"content_digest":"`+digest("wrong")+`"}`, 409)
 	if got := request("", review, "evaluations", decision, 200); !strings.Contains(got, `"status":"canary"`) {
 		t.Fatal(got)
 	}
@@ -315,6 +319,82 @@ func TestV36PrivateReviewQueue(t *testing.T) {
 			t.Fatalf("decision/state mismatch: %v total=%d matching=%d", err, total, matching)
 		}
 		t.Logf("winner=%s HTTP=%d loser=%s HTTP=%d retry=409 state=%s decisions=%d", first.op, first.code, second.op, second.code, want, total)
+	})
+	t.Run("daily_digest_transaction", func(t *testing.T) {
+		// Same independent golden vectors as the Python review tool.
+		const a = "daily_a9360f1076d3de95f41deffa"
+		const b = "daily_8f31e22bb3deb2fe49b8e230"
+		const hashA = "20d776f5c57340b2633fe0cd1e90b7c83cf38f7c0239c9c7e9f3e08f4982968d"
+		const hashB = "a961ebc5a036e5b18e36f0a40edf2f504628e2a3afa49ffca24eb1542363da54"
+		oldNow := f.c.now
+		defer func() { f.c.now = oldNow }()
+		f.c.now = func() time.Time { return time.Unix(100, 0) }
+		knowledge := strings.NewReplacer("qa_daily", a, "row_title", "backtrack", "search", "recovery").Replace(v1)
+		request("", operator, "knowledge", strings.Replace(knowledge, `,"status":"pending_review"`, "", 1), 400)
+		request("", draft, "knowledge", knowledge, 201)
+		f.c.now = func() time.Time { return time.Unix(101, 0) }
+		strategy := strings.NewReplacer(a, b, `"status"`, `"route":"adaptive","status"`, "backtrack", "verify_detail").Replace(knowledge)
+		request("", draft, "strategies", strategy, 201)
+		read := func(id string) string {
+			t.Helper()
+			var page struct {
+				Entries []trainerDraft `json:"pending_review"`
+			}
+			raw := request("", review, queue, "", 200)
+			if err := json.Unmarshal([]byte(raw), &page); err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range page.Entries {
+				if row.ID == id {
+					return row.ContentDigest
+				}
+			}
+			t.Fatal("expected pending daily draft")
+			return ""
+		}
+		if read(a) != hashA || read(b) != hashB || read(a) != hashA {
+			t.Fatal("wrong digest or unstable queue")
+		}
+		base := strings.Replace(decision, "qa_daily", a, 1)
+		approve := func(hash string) string { return strings.TrimSuffix(base, "}") + `,"content_digest":"` + hash + `"}` }
+		request("", draft, "evaluations", approve(hashA), 403)
+		request("", review, "evaluations", base, 400)
+		request("", operator, "evaluations", base, 400)
+		request("", review, "evaluations", approve(""), 400)
+		request("", review, "evaluations", strings.Replace(approve(hashA), "content_digest", "content_sha256", 1), 400)
+		request("", review, "evaluations", approve(strings.ToUpper(hashA)), 400)
+		request("", review, "evaluations", strings.Replace(approve(hashA), `"`+hashA+`"`, "null", 1), 400)
+		request("", review, "evaluations", strings.TrimSuffix(approve(hashA), "}")+`,"content_digest":"`+hashA+`"}`, 400)
+		request("", review, "evaluations", approve(hashB), 409)
+		// Display A, then change *the same stored ID and version* before
+		// posting A's decision. Neither changed content nor changed scope
+		// may be approved. No event or unrelated trial may be affected.
+		for _, change := range []string{"hint='public_help'", "scope='system'", "android_api=35", "app_version='124'", "rom_family='AOSP'"} {
+			f.exec("UPDATE control_trainer_assets SET "+change+" WHERE asset_id=?", a)
+			if read(a) == hashA {
+				t.Fatal("digest failed to bind", change)
+			}
+			request("", review, "evaluations", approve(hashA), 409)
+			f.exec("UPDATE control_trainer_assets SET hint='backtrack',scope='third_party',android_api=36,app_version='123',rom_family='OriginOS' WHERE asset_id=?", a)
+		}
+		f.exec("UPDATE control_trainer_assets SET route='backup' WHERE asset_id=?", b)
+		if read(b) == hashB {
+			t.Fatal("strategy route not bound")
+		}
+		request("", review, "evaluations", strings.Replace(approve(hashB), a, b, 1), 409)
+		var count int
+		if err := f.c.store.db.QueryRow("SELECT count(*) FROM control_trainer_events WHERE asset_id IN (?,?) AND operation='approve'", a, b).Scan(&count); err != nil || count != 0 {
+			t.Fatal("drift was committed", err, count)
+		}
+		if got := request("", review, "evaluations", approve(read(a)), 200); !strings.Contains(got, `"status":"canary"`) {
+			t.Fatal("approval must not activate")
+		}
+		request("", review, "evaluations", approve(hashA), 409)
+		request("", review, "evaluations", strings.NewReplacer(a, b, "approve", "reject").Replace(base), 200)
+		request("", operator, "evaluations", strings.Replace(base, "approve", "stale", 1), 200)
+		if err := f.c.store.db.QueryRow("SELECT count(*) FROM control_trainer_events WHERE asset_id=? AND operation='approve' AND new_status='canary'", a).Scan(&count); err != nil || count != 1 {
+			t.Fatal("not exactly one trial", err, count)
+		}
 	})
 	if err = os.Remove(path); err != nil {
 		t.Fatal(err)

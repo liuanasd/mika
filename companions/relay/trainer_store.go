@@ -9,6 +9,7 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -65,13 +66,17 @@ type trainerAsset struct {
 	MaxSteps   *int   `json:"max_steps,omitempty"`
 	ScopeTask  string `json:"scope_task_id,omitempty"`
 }
+
+func trainerDaily(id string) bool { return strings.HasPrefix(id, "daily_") }
+
 type trainerEval struct {
-	ID          string `json:"asset_id"`
-	Version     int    `json:"version"`
-	Operation   string `json:"operation"`
-	Delta       int    `json:"delta,omitempty"`
-	Into        string `json:"merge_into,omitempty"`
-	IntoVersion int    `json:"merge_version,omitempty"`
+	ContentDigest *string `json:"content_digest,omitempty"`
+	ID            string  `json:"asset_id"`
+	Version       int     `json:"version"`
+	Operation     string  `json:"operation"`
+	Delta         int     `json:"delta,omitempty"`
+	Into          string  `json:"merge_into,omitempty"`
+	IntoVersion   int     `json:"merge_version,omitempty"`
 }
 
 var trainerAssetKey = regexp.MustCompile("^[a-z][a-z0-9_]{2,47}$")
@@ -123,7 +128,9 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 	var v trainerEval
 	var requestedStatus *string
 	if kind == "evaluations" {
-		if !trainerRead(raw, map[string]any{"asset_id": &v.ID, "version": &v.Version, "operation": &v.Operation, "delta": &v.Delta, "merge_into": &v.Into, "merge_version": &v.IntoVersion}) ||
+		if !trainerRead(raw, map[string]any{"asset_id": &v.ID, "version": &v.Version, "operation": &v.Operation, "delta": &v.Delta, "merge_into": &v.Into, "merge_version": &v.IntoVersion, "content_digest": &v.ContentDigest}) ||
+			(v.ContentDigest != nil && (v.Operation != "approve" || !validDigest(*v.ContentDigest))) ||
+			(v.Operation == "approve" && trainerDaily(v.ID) && v.ContentDigest == nil) ||
 			!trainerAssetKey.MatchString(v.ID) || v.Version < 1 || !slices.Contains([]string{"adjust", "merge", "stale", "approve", "reject"}, v.Operation) ||
 			(v.Operation == "adjust" && (v.Delta == 0 || v.Delta < -20 || v.Delta > 20)) || (v.Operation != "adjust" && v.Delta != 0) ||
 			(v.Operation == "merge" && (!trainerAssetKey.MatchString(v.Into) || v.IntoVersion < 1 || v.Into == v.ID)) ||
@@ -136,6 +143,7 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 			fields["max_steps"], fields["scope_task_id"] = &a.MaxSteps, &a.ScopeTask
 		}
 		if !trainerRead(raw, fields) || !a.valid(kind) ||
+			(trainerDaily(a.ID) && requestedStatus == nil) ||
 			(requestedStatus != nil && (*requestedStatus != "pending_review" || a.MaxSteps != nil)) {
 			return bad, 400
 		}
@@ -162,7 +170,7 @@ func (c *controlPlane) trainerMutation(ctx context.Context, kind string, raw []b
 		if v.Operation == "approve" || v.Operation == "reject" {
 			// Review has its own closed grammar. It never edits a draft, raises
 			// its score, reuses another asset's history or grants active status.
-			if !trainerRead(raw, map[string]any{"asset_id": &v.ID, "version": &v.Version, "operation": &v.Operation}) {
+			if !trainerRead(raw, map[string]any{"asset_id": &v.ID, "version": &v.Version, "operation": &v.Operation, "content_digest": &v.ContentDigest}) {
 				return bad, 400
 			}
 			if prev != "pending_review" {

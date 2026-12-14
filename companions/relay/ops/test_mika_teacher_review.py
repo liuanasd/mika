@@ -14,6 +14,8 @@ class ReviewTest(TestCase):
             dict(producer.proposal(PROFILE, "knowledge", "page_cycle"), kind="knowledge", submitted_at=100),
             dict(producer.proposal(PROFILE, "strategies", "model"), kind="strategies", submitted_at=101),
         ]
+        for row in self.rows:
+            row["content_digest"] = reviewer.content_digest(row)
         self.cards = []
         self.decisions = []
         self.status = 200
@@ -37,7 +39,10 @@ class ReviewTest(TestCase):
             self.cards.append(data)
             return 201, json.dumps(dict(asset_id=data["asset_id"], version=1, duplicate=False, status="pending_review"))
         self.assertEqual(route, "evaluations")
-        self.assertEqual(set(data), {"asset_id", "version", "operation"})
+        expected = {"asset_id", "version", "operation"}
+        if data["operation"] == "approve":
+            expected.add("content_digest")
+        self.assertEqual(set(data), expected)
         self.decisions.append(data)
         state = "canary" if data["operation"] == "approve" else "rejected"
         return self.status, json.dumps(dict(asset_id=data["asset_id"], version=1, confidence=60,
@@ -55,7 +60,7 @@ class ReviewTest(TestCase):
     def test_digest_has_no_app_or_raw_identifiers(self):
         snapshot = reviewer.digest(self.request)
         self.assertEqual([r["kind"] for r in snapshot["pending"]], ["knowledge", "strategies"])
-        for field in ["package_name", "asset_id", "app_version", PROFILE["package_name"], "trajectory", "daily_"]:
+        for field in ["package_name", "asset_id", "app_version", PROFILE["package_name"], "trajectory", "daily_", "content_digest"]:
             self.assertNotIn(field, json.dumps(snapshot))
         self.assertFalse(self.decisions)
         self.assertIsNone(reviewer.REVIEWER.fullmatch(b"mkdr_" + b"0" * 64))
@@ -73,6 +78,23 @@ class ReviewTest(TestCase):
         for ticket in tickets:
             self.assertEqual(reviewer.decide(self.request, ticket, "approve", True)["outcome"], "not_pending")
         self.assertEqual(len(self.decisions), 2)
+
+    def test_stable_relay_digest_and_old_queue(self):
+        self.assertEqual([r["content_digest"] for r in self.rows], [
+            "20d776f5c57340b2633fe0cd1e90b7c83cf38f7c0239c9c7e9f3e08f4982968d",
+            "a961ebc5a036e5b18e36f0a40edf2f504628e2a3afa49ffca24eb1542363da54",
+        ])
+        key = reviewer.digest(self.request)["pending"][1]["ticket"]
+        reviewer.decide(self.request, key, "approve", True)
+        self.assertEqual(self.decisions[0]["content_digest"], self.rows[1]["content_digest"])
+        self.rows[1]["content_digest"] = "0" * 64
+        self.assertEqual(reviewer.decide(self.request, key, "approve", True)["outcome"], "not_pending")
+        self.rows[0].pop("content_digest")
+        old = reviewer.digest(self.request)["pending"][0]["ticket"]
+        self.assertEqual(reviewer.decide(self.request, old, "approve", True)["outcome"], "refresh_required")
+        self.assertEqual(len(self.decisions), 1)
+        self.assertEqual(reviewer.decide(self.request, old, "reject", True)["outcome"], "rejected")
+        self.assertNotIn("content_digest", self.decisions[1])
 
     def test_conflict_and_busy_are_not_retried(self):
         key = reviewer.digest(self.request)["pending"][0]["ticket"]
