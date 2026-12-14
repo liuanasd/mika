@@ -39,6 +39,7 @@ func main() {
 	trainerFile := flag.String("trainer-token-file", "", "protected Trainer bearer file; default: trainer.token beside -model-key-file; missing disables Trainer")
 	planGateway := flag.String("plan-v2-gateway", "", "protected V2 model profiles; default: plan-v2-gateway.json beside -model-key-file")
 	ota := flag.String("ota-dir", "", "directory containing signed APKs and latest.json")
+	banner := flag.String("status-banner-v2-file", "", "absolute, separate read-only public status-banner-v2.json; empty disables")
 	initKey := flag.Bool("init-owner-key", false, "create an owner key file and exit; never overwrite")
 	trustProxy := flag.Bool("trust-proxy", false, "take the caller's address from the last X-Forwarded-For entry set by a reverse proxy on a loopback or private address")
 	local := flag.Bool("local-http", false, "development only: allow HTTP with both public URL and listen address on 127.0.0.1")
@@ -77,6 +78,7 @@ func main() {
 	owner := strings.TrimSpace(string(key))
 	g := newGateway(base, owner, s)
 	g.trustProxy = *trustProxy
+	g.bannerFile = statusBannerConfig(*banner, *ota)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *legacyPublic != "" {

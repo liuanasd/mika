@@ -62,6 +62,8 @@ type gateway struct {
 	base, ownerHash string
 	legacyBase      string
 	control         *controlPlane
+	bannerFile      string
+	bannerRead      sync.Mutex
 	store           *store
 	mu              sync.Mutex
 	dispatch        sync.Mutex
@@ -183,6 +185,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origin := g.originForHost(r.Host)
 	if origin == "" && (g.base != "" || r.Host != "") {
 		failure(w, 400, "invalid_host")
+		return
+	}
+	// Reserve this namespace before either control-plane auth or the generic
+	// phone proxy. A missing or invalid public resource never falls through.
+	if r.URL.Path == "/api/v1/resources" || strings.HasPrefix(r.URL.Path, "/api/v1/resources/") {
+		g.serveStatusBanner(w, r, origin)
 		return
 	}
 	if r.URL.Path == "/api/v1/trainer" || strings.HasPrefix(r.URL.Path, "/api/v1/trainer/") {
