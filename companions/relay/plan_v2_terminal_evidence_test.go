@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -304,5 +305,132 @@ func TestUnquantifiedDeliveryRevisionAndLegacyScope(t *testing.T) {
 		if run.needsOutcomeProof(&planV2Input{Goal: "读标题"}) != tc.want {
 			t.Errorf("wrong scope for %q", tc.change)
 		}
+	}
+}
+
+// These are the C05-2 counting semantics AFTER evidence admission. An
+// overfulfilled item cannot subsidize another. Cancellation removes the
+// obligation, not just its denominator, and contributes no credit.
+func TestTerminalEvidencePerGoalCounting(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		items   []GoalSubItem
+		verdict string
+		missing string
+	}{
+		{"no_transfer", []GoalSubItem{{ID: "a", RequiredCount: 2, VerifiedCount: 4}, {ID: "b", RequiredCount: 3, VerifiedCount: 2}}, statePartial, "b"},
+		{"cancelled_only_credit", []GoalSubItem{{ID: "a", VerifiedCount: 1, Cancelled: true}, {ID: "b", RequiredCount: 2, VerifiedCount: 1}, {ID: "c"}}, stateFalse, "b,c"},
+		{"cancelled_no_debt", []GoalSubItem{{ID: "a", VerifiedCount: 1}, {ID: "b", RequiredCount: 2, VerifiedCount: 2}, {ID: "c", RequiredCount: 5, Cancelled: true}}, stateVerified, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, missing := verifyTerminalEvidence(tc.items)
+			if got != tc.verdict || strings.Join(missing, ",") != tc.missing {
+				t.Fatalf("state=%s missing=%v", got, missing)
+			}
+		})
+	}
+}
+
+// Strict field decoding matters: json.Unmarshal into a struct silently
+// accepts case aliases, duplicate keys (last wins), and null scalar fields.
+func TestTerminalEvidenceRejectsAmbiguousStoredGoals(t *testing.T) {
+	db := openTestControlDB(t)
+	for _, doc := range []string{
+		`{"subgoals":[{"id":"a","required_count":3,"verified_count":0}],"subgoals":[]}`,
+		`{"Subgoals":[{"id":"a","verified_count":1}]}`,
+		`{"subgoals":[{"id":"a","verified_count":0,"verified_\u0063ount":3}]}`,
+		`{"subgoals":[{"id":"a","required_count":3,"Required_Count":1,"verified_count":1}]}`,
+		`{"subgoals":[{"id":"a","required_count":null,"verified_count":1}]}`,
+		`{"subgoals":[{"id":"a","cancelled":null,"verified_count":1}]}`,
+		`{"subgoals":[{"id":" ","verified_count":1}]}`,
+	} {
+		if _, err := db.Exec(`INSERT OR REPLACE INTO control_user_tasks(user_task_id,device_id,tenant_id,active_session_id,goal_tree_json,created_at,updated_at) VALUES('ut-c05','d','t','s',?,1,1)`, doc); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := terminalEvidenceVerdict(context.Background(), db, "ut-c05"); err == nil || got != "" {
+			t.Errorf("ambiguous evidence admitted as %q", got)
+		}
+	}
+}
+
+// Actual reservation -> consumed launch -> rollover -> revised goal -> valid
+// independent title readback. No action or object proves the extra M03 items.
+// Compare the same healthy device flow without any quantitative obligations.
+func TestTerminalEvidenceUnsignedCountersCannotCompleteLiveRun(t *testing.T) {
+	for _, tc := range []struct{ name, document, want string }{
+		{"untracked_read", `{}`, stateVerified},
+		{"empty_read", `{"subgoals":[]}`, stateVerified},
+		{"bare_counts", `{"subgoals":[{"id":"a","verified_count":1},{"id":"b","required_count":3,"verified_count":3}]}`, stateFailed},
+		{"bare_partial", `{"subgoals":[{"id":"a","verified_count":1},{"id":"b","required_count":3,"verified_count":0}]}`, stateFailed},
+		{"bare_cancel", `{"subgoals":[{"id":"a","verified_count":1},{"id":"b","required_count":3,"cancelled":true}]}`, stateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSessionHarness(t, "2")
+			open := h.issue("open_app")
+			h.status(open.Pending.ID, 200)
+			h.issue("observe")
+			h.in.RevisionNote = "另核对第二项"
+			h.in.Capabilities = append(h.in.Capabilities, "finish")
+			end := h.issue("finish")
+			if end.Trace.SessionEpoch != 2 || end.Trace.Revision != 2 || end.Pending.Proof == "" {
+				t.Fatal("missing live checkpoint, revision or readback")
+			}
+			res, err := h.c.store.db.Exec(`UPDATE control_user_tasks SET goal_tree_json=? WHERE user_task_id=? AND user_goal_revision=2`, tc.document, h.in.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := res.RowsAffected(); err != nil || n != 1 {
+				t.Fatal("M03 row not found")
+			}
+			h.in.Receipt.Result = "VERIFIED"
+			for retry := 0; retry < 2; retry++ {
+				run, err := h.reserve()
+				if err != nil || run.Trace.State != tc.want || run.Trace.Confirmed != (tc.want == stateVerified) ||
+					(tc.want == stateFailed && run.Trace.FailureCode != "TERMINAL_EVIDENCE_INCOMPLETE") {
+					t.Fatalf("attempt=%d state=%q confirmed=%t code=%q err=%v", retry, run.Trace.State, run.Trace.Confirmed, run.Trace.FailureCode, err)
+				}
+			}
+			if h.scalar("SELECT status FROM control_user_tasks") != tc.want || h.scalar("SELECT count(*) FROM control_plan_v2_ledger") != "3" ||
+				h.scalar("SELECT count(*) FROM control_feedback") != "1" {
+				t.Fatal("terminal retry changed the ledger")
+			}
+		})
+	}
+}
+
+// A bad second entry must roll the entire terminal receipt back, not credit
+// the first item. Other tasks' damaged records must not block an honest read.
+func TestTerminalEvidenceMixedRecordsStayIsolated(t *testing.T) {
+	h := newSessionHarness(t, "2")
+	first := h.issue("open_app")
+	h.status(first.Pending.ID, 200)
+	h.issue("observe")
+	h.in.Capabilities = append(h.in.Capabilities, "finish")
+	end := h.issue("finish")
+	h.in.Receipt.Result = "VERIFIED"
+	if end.Trace.SessionEpoch != 2 || end.Pending.Proof == "" {
+		t.Fatal("no rollover or independent title proof")
+	}
+	db := h.c.store.db
+	mixed := `{"subgoals":[{"id":"a","verified_count":1},{"id":"b","required_count":5,"cancelled":false,"cancelled":true}]}`
+	if _, err := db.Exec(`UPDATE control_user_tasks SET goal_tree_json=? WHERE user_task_id=?`, mixed, h.in.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.reserve(); err == nil || h.scalar("SELECT status FROM control_tasks") != stateRunning ||
+		h.scalar("SELECT count(*) FROM control_plan_v2_ledger") != "2" || h.scalar("SELECT count(*) FROM control_feedback") != "0" {
+		t.Fatal("mixed record consumed the pending receipt")
+	}
+	if _, err := db.Exec(`INSERT INTO control_user_tasks(user_task_id,device_id,tenant_id,active_session_id,goal_tree_json,created_at,updated_at)
+   VALUES('unrelated','other-device','other-tenant','other-session',?,1,1)`, mixed); err != nil {
+		t.Fatal(err)
+	}
+	// Restore only the read task's original empty M03 projection.
+	if _, err := db.Exec(`UPDATE control_user_tasks SET goal_tree_json='{}' WHERE user_task_id=?`, h.in.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	run, err := h.reserve()
+	if err != nil || !run.Trace.Confirmed || run.Trace.State != stateVerified || h.scalar("SELECT count(*) FROM control_plan_v2_ledger") != "3" ||
+		h.scalar("SELECT count(*) FROM control_feedback") != "1" {
+		t.Fatalf("unrelated corrupt record interfered with real read: %v %q", err, run.Trace.State)
 	}
 }

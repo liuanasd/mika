@@ -270,37 +270,62 @@ func verifyTerminalEvidence(items []GoalSubItem) (string, []string) {
 	return stateFalse, missing
 }
 
-// terminalEvidenceVerdict can impose an extra gate for quantitative
-// subgoals that were stored with proof. A successful empty read preserves the
-// legacy single-effect path; it is not proof that a quantity was reached.
+// A bare M03 snapshot can describe progress but is not a device receipt.
+// Keep untracked single reads on their existing independent proof path.
 func terminalEvidenceVerdict(ctx context.Context, q rowQuerier, taskID string) (string, error) {
 	var tree string
-	err := q.QueryRowContext(ctx, `SELECT goal_tree_json FROM control_user_tasks WHERE user_task_id=?`, taskID).Scan(&tree)
+	var planV2 bool
+	err := q.QueryRowContext(ctx, `SELECT u.goal_tree_json,
+ EXISTS(SELECT 1 FROM control_plan_v2 p WHERE p.task_id=u.user_task_id)
+ FROM control_user_tasks u WHERE u.user_task_id=?`, taskID).Scan(&tree, &planV2)
 	if errors.Is(err, sql.ErrNoRows) {
 		return stateVerified, nil
 	}
 	if err != nil {
 		return "", err
 	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(tree), &doc); err != nil || doc == nil {
+	// Struct unmarshalling alone accepts duplicate fields, case aliases and
+	// null scalars. None can silently retract a goal or change its count.
+	d := json.NewDecoder(strings.NewReader(tree))
+	var raw []json.RawMessage
+	err = readRunObject(d, func(key string) error {
+		if key == "subgoals" {
+			if d.Decode(&raw) != nil || raw == nil {
+				return errInvalidRunJSON
+			}
+			return nil
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "subgoals") {
+			return errInvalidRunJSON
+		}
+		var metadata json.RawMessage
+		return d.Decode(&metadata)
+	})
+	if _, trailing := d.Token(); err != nil || trailing != io.EOF {
 		return "", errors.New("invalid terminal goal evidence")
 	}
-	raw, exists := doc["subgoals"]
-	if !exists {
+	if len(raw) == 0 {
 		return stateVerified, nil
 	}
-	var items []GoalSubItem
-	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
-		return "", errors.New("invalid terminal subgoal evidence")
-	}
-	seen := make(map[string]bool, len(items))
-	for _, v := range items {
-		if v.ID == "" || v.RequiredCount < 0 || v.VerifiedCount < 0 || seen[v.ID] {
+	items := make([]GoalSubItem, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for i, row := range raw {
+		v := &items[i]
+		if !trainerRead(row, map[string]any{"id": &v.ID, "required_count": &v.RequiredCount,
+			"verified_count": &v.VerifiedCount, "cancelled": &v.Cancelled}) ||
+			v.ID == "" || v.ID != strings.TrimSpace(v.ID) || v.RequiredCount < 0 || v.VerifiedCount < 0 || seen[v.ID] {
 			return "", errors.New("invalid terminal subgoal counters")
 		}
 		seen[v.ID] = true
 	}
+	if planV2 {
+		// No M03 counter or cancellation in this format binds a device,
+		// revision, action and distinct object. Do not credit any of them
+		// (even partially) to a V2 run. V2's signed directory receipts are
+		// verified separately; they do not populate this legacy array.
+		return stateFailed, nil
+	}
+	// Detached progress projection only, never an authorization for V2.
 	verdict, _ := verifyTerminalEvidence(items)
 	return verdict, nil
 }
