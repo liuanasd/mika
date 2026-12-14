@@ -24,8 +24,12 @@ READERS = ("caddy", "mika-relay")
 
 
 def digest(path):
+    # The production release host runs Python 3.9; file_digest requires 3.11.
+    result = hashlib.sha256()
     with path.open("rb") as fp:
-        return hashlib.file_digest(fp, "sha256").hexdigest()
+        for block in iter(lambda: fp.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
 
 
 def manifest(path):
