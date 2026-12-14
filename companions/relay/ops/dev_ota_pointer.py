@@ -55,6 +55,9 @@ def sync_file(path):
 
 def atomic_link(target, destination):
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".ota-link-") as tmp:
+        # The existing fixed OTA directory inherits a read-only owner entry.
+        # Only newly created private staging directories are adjusted.
+        os.chmod(tmp, 0o700)
         link = pathlib.Path(tmp) / "link"
         link.symlink_to(target)
         os.replace(link, destination)
@@ -130,6 +133,7 @@ def stage(ota_root, source, meta, apk_name, public_origin, acl=set_reader_acl):
         return generation
     # No file in this temporary directory is reachable via the active pointer.
     with tempfile.TemporaryDirectory(dir=releases, prefix=".stage-") as stage_parent:
+        os.chmod(stage_parent, 0o700)
         staging = pathlib.Path(stage_parent) / "release"
         staging.mkdir(mode=0o750)
         dest = staging / apk_name
@@ -174,6 +178,7 @@ def adopt_existing(ota_root, static_root, apk_name, public_origin, expected_sha,
     # content are preserved. The old Relay legacy layout remains untouched.
     saved = static_root / f".before-pointer-{generation}"
     saved.mkdir(mode=0o700)
+    saved.chmod(0o700)
     for p in (source_meta, source_apk):
         os.link(p, saved / p.name)
     sync_dir(saved)
