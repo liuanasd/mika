@@ -13,6 +13,10 @@ import (
 
 const apkPrefix = "/api/v1/app/apk/"
 
+// Both public routes read the same committed manifest. The mirror is an exact
+// HTTP route, not a static file handler for the Relay data directory.
+const otaMirrorPath = "/mika-relay/ota/latest.json"
+
 var apkNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,96}\.apk$`)
 
 type apkMetadata struct {

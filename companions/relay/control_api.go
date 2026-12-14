@@ -85,7 +85,7 @@ func decodeControl(w http.ResponseWriter, r *http.Request, size int64, dst any) 
 
 func controlRoute(path string) bool {
 	switch path {
-	case "/api/v1/workflows":
+	case "/api/v1/workflows", otaMirrorPath:
 		return true
 	}
 	for _, prefix := range []string{"/api/v1/auth/", "/api/v1/admin/", "/api/v1/agent/", "/api/v1/app/", "/api/v1/telemetry/", "/api/v1/memory/"} {
@@ -104,7 +104,7 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	path := r.URL.Path
 	method := http.MethodPost
 	switch path {
-	case "/api/v1/auth/device", "/api/v1/workflows", "/api/v1/tasks/status", "/api/v1/app/latest", "/api/v1/admin/candidates":
+	case "/api/v1/auth/device", "/api/v1/workflows", "/api/v1/tasks/status", "/api/v1/app/latest", otaMirrorPath, "/api/v1/admin/candidates":
 		method = http.MethodGet
 	case "/api/v1/auth/challenge", "/api/v1/auth/register", "/api/v1/telemetry/runs", "/api/v1/tasks/dispatch", "/api/v1/tasks/claim", "/api/v1/tasks/state", "/api/v1/agent/step",
 		"/api/v1/telemetry/feedback", "/api/v1/admin/devices", "/api/v1/admin/workflows", "/api/v1/admin/promote",
@@ -135,7 +135,7 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		return
 	}
 	switch path {
-	case "/api/v1/app/latest":
+	case "/api/v1/app/latest", otaMirrorPath:
 		c.latestAPK(w)
 		return
 	case "/api/v1/auth/challenge":
