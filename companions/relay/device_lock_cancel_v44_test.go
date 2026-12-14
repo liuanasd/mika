@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -115,5 +121,90 @@ func TestCancelIdempotencyStoreAndConflictBody(t *testing.T) {
 	}
 	if conflict["lock_epoch"] != int64(2) {
 		t.Fatalf("conflict epoch wrong: %v", conflict["lock_epoch"])
+	}
+}
+
+// Exercise the authenticated production dispatch, SQLite transaction and
+// public lock-v1 HTTP response, not only a helper against a seeded task.
+func TestPlanV2WrongEpochDoesNotProjectUncommittedCancellation(t *testing.T) {
+	g := installGateway(t)
+	device := newTestInstallation(t)
+	token, _ := device.register(t, g, device.fp, 200)
+	up := newStepUpstream("offline-lock-epoch-fixture")
+	up.client.Transport = v33ReplyTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
+			`{"choices":[{"message":{"content":"{\"action_type\":\"observe\"}"},"finish_reason":"stop"}]}`))}, nil
+	})
+	g.control.upstream = up
+	request := func(method, path string, body any) (int, map[string]any, string) {
+		t.Helper()
+		wire, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(method, g.base+path, bytes.NewReader(wire))
+		r.Header.Set("Content-Type", "application/json")
+		if method == http.MethodPost {
+			r.Header.Set("X-Mika-Plan", "v2")
+		}
+		r.Header.Set("X-Mika-Lock", "v1")
+		r.Header.Set("X-Mika-Version-Code", "89")
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Mika-Device-Fingerprint", device.fp)
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		var out map[string]any
+		if err = json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("status=%d: non-JSON response %v", w.Code, err)
+		}
+		return w.Code, out, strings.TrimSpace(w.Body.String())
+	}
+	in := fixtureV36Image(t)
+	in.Step = 1
+	in.FrameID = strings.Repeat("c", 32)
+	in.Apps = []planV2App{{Package: in.Package, Version: "1", Label: "Demo", Signer: digest("fixture")}}
+	in.TaskID = "task_" + strings.Repeat("b", 32)
+	in.Package = "com.wangzan101.mika.dev"
+	in.Version = "1"
+	in.Level, in.Image, in.Controls = "", "", nil
+	in.Capabilities = []string{"tap", "observe", "fail"}
+	code, initially, _ := request(http.MethodPost, "/api/v1/agent/step", &in)
+	if code != 200 || initially["action_type"] != "observe" {
+		t.Fatalf("create actual V2 task: status=%d output=%v", code, initially)
+	}
+	code, lock, _ := request(http.MethodGet, "/api/v1/auth/device", nil)
+	if code != 200 || lock["lock_state"] != "BUSY" {
+		t.Fatalf("expected active lock: %d %v", code, lock)
+	}
+	epoch, ok := lock["lock_epoch"].(float64)
+	if !ok || epoch <= 0 {
+		t.Fatalf("invalid lock generation: %v", lock)
+	}
+	cancel := func(gen int, key string) (int, map[string]any, string) {
+		return request(http.MethodPost, "/api/v1/tasks/state", map[string]any{
+			"task_id": in.TaskID, "state": "CANCELLED", "expected_lock_epoch": gen, "cancel_idempotency_key": key,
+		})
+	}
+	code, conflict, _ := cancel(int(epoch)+1, "cancel_stale_generation")
+	holder, holderOK := conflict["active_task"].(map[string]any)
+	if code != 409 || conflict["lock_state"] != "BUSY" || conflict["lock_epoch"] != epoch ||
+		!holderOK || holder["task_id"] != in.TaskID || holder["status"] != stateRunning {
+		t.Fatalf("stale cancel reply must name the unchanged live holder: %d %v", code, conflict)
+	}
+	code, lock, _ = request(http.MethodGet, "/api/v1/auth/device", nil)
+	if code != 200 || lock["lock_state"] != "BUSY" || lock["lock_epoch"] != epoch {
+		t.Fatalf("wrong epoch changed committed device state: %d %v", code, lock)
+	}
+	code, done, first := cancel(int(epoch), "cancel_current_generation")
+	if code != 200 || done["state"] != stateCancelled {
+		t.Fatalf("actual cancel: %d %v", code, done)
+	}
+	code, _, replay := cancel(int(epoch), "cancel_current_generation")
+	if code != 200 || replay != first {
+		t.Fatalf("idempotent replay did not return the same receipt")
+	}
+	code, lock, _ = request(http.MethodGet, "/api/v1/auth/device", nil)
+	if code != 200 || lock["lock_state"] != "FREE" || lock["lock_epoch"] != epoch+1 || lock["active_task"] != nil {
+		t.Fatalf("valid cancel must commit exactly one generation advance: %d %v", code, lock)
 	}
 }

@@ -576,6 +576,28 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			cancelGen, _ = deviceLockEpoch(ctx, tx, id)
 		}
 	} else if err == nil && in.State == stateCancelled && (run.Trace.State == stateRunning || run.Trace.State == stateHuman) {
+		// In this same transaction reserve the generation before creating any
+		// terminal state. The stale response must never see our own speculative
+		// CANCELLED row as an empty lock, even if defer would roll it back.
+		if lockV1 {
+			res, gerr := tx.ExecContext(ctx, `UPDATE control_tasks SET lock_epoch=lock_epoch+1
+ WHERE id=? AND device_id=? AND tenant_id=? AND lock_epoch=?
+ AND status IN ('RUNNING','PAUSED_FOR_HUMAN')`, in.TaskID, id.id, id.tenant, in.ExpectedLockEpoch)
+			if gerr != nil {
+				controlStorageError(w)
+				return
+			}
+			n, gerr := res.RowsAffected()
+			if gerr != nil {
+				controlStorageError(w)
+				return
+			}
+			if n != 1 {
+				writeJSON(w, http.StatusConflict, lockConflictBody(ctx, tx, id))
+				return
+			}
+			cancelGen = in.ExpectedLockEpoch + 1
+		}
 		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" || run.Pending.Action == "long_press" {
 			run.Trace.Unresolved++
 		}
@@ -585,20 +607,6 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 				src = "device_cancel"
 			}
 			err = c.finishPlanV2(ctx, tx, &run, stateCancelled, "CANCELLED", src, nil)
-		}
-		if err == nil && lockV1 {
-			res, gerr := tx.ExecContext(ctx, `UPDATE control_tasks SET lock_epoch=lock_epoch+1
- WHERE id=? AND device_id=? AND tenant_id=? AND lock_epoch=?`, in.TaskID, id.id, id.tenant, in.ExpectedLockEpoch)
-			if gerr != nil {
-				controlStorageError(w)
-				return
-			}
-			n, gerr := res.RowsAffected()
-			if gerr != nil || n != 1 {
-				writeJSON(w, http.StatusConflict, lockConflictBody(ctx, tx, id))
-				return
-			}
-			cancelGen = in.ExpectedLockEpoch + 1
 		}
 	}
 	if err != nil {
