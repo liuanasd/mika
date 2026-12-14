@@ -53,15 +53,28 @@ class RelayGatewayIntegrationTest {
             val gateway = RelayGateway(RelayGateway.parse(base, allowLoopbackHttp = true), http)
             val pairing = gateway.pair(code)
             val tasks = FakeRemoteTasks()
-            val endpoints = RemoteEndpoints(tasks, "integration")
+            // Production passes the task centre's running view through CompanionApi.
+            // Here the same mutable task source backs MCP, CLI and occupancy checks.
+            val taskView = object : RemoteCompanion {
+                override fun conversations(limit: Int) = emptyList<RemoteConversation>()
+                override fun conversation(id: String, from: Int, limit: Int): RemoteConversationPage? = null
+                override fun running() = tasks.tasks.values.filterNot { it.state is TaskState.Terminal }
+                    .take(RemoteCompanion.MAX_RUNNING).map {
+                        RemoteRunningView.of(it.conversation, it.goal, it.state ?: TaskState.Idle, it.runId)
+                    }
+            }
+            val endpoints = RemoteEndpoints(tasks, "integration", companion = taskView)
+            val active = AtomicReference(RemoteEndpoints(tasks, "legacy"))
             val phoneToken = AtomicReference("phone-common-access-token")
             val access = RemoteAccess(phoneToken::get, loopbackToken = { "usb-only-token" })
-            tunnel = RelayClient(scope, { req -> access.handle(req, endpoints::handle) }, allowLoopbackHttp = true)
+            tunnel = RelayClient(scope, { req -> access.handle(req, active.get()::handle) }, allowLoopbackHttp = true)
             tunnel.start(pairing)
             withTimeout(5_000) { tunnel.state.first { it == RelayState.Online } }
             // The test client stands in for the reverse proxy: the gateway reads the caller from X-Forwarded-For.
-            fun post(body: String, token: String = phoneToken.get(), caller: String = "198.51.100.7"): Pair<Int, String> =
+            fun post(body: String, token: String = phoneToken.get(), caller: String = "198.51.100.7",
+                     origin: String? = null): Pair<Int, String> =
                 http.newCall(Request.Builder().url("$base/mcp").header("Authorization", "Bearer $token").header("X-Forwarded-For", caller)
+                    .apply { if (origin != null) header("Origin", origin) }
                     .post(body.toRequestBody("application/json".toMediaType())).build()).execute().use { it.code to it.body!!.string() }
             repeat(5) { assertEquals(401, post("{}", "anonymous-client", caller = "203.0.113.9").first) }
             assertEquals(429, post("{}", "anonymous-client", caller = "203.0.113.9").first)
@@ -74,8 +87,22 @@ class RelayGatewayIntegrationTest {
             assertEquals(200, init.first); assertTrue(init.second.contains("2025-11-25"))
             val tools = post("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")
             assertEquals(200, tools.first); assertTrue(tools.second.contains("mika_run_task"))
-            val run = post("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mika_run_task","arguments":{"goal":"test remote dispatch"}}}""")
+            val dispatch = """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mika_run_task","arguments":{"goal":"test remote dispatch"}}}"""
+            // An old phone with no /running endpoint cannot prove the slot is free.
+            assertEquals(404, post(dispatch).first)
+            assertTrue(tasks.tasks.isEmpty())
+            active.set(endpoints)
+            for (origin in listOf("", "https://browser.invalid")) {
+                assertEquals(403, post(dispatch, origin = origin).first)
+                assertTrue(tasks.tasks.isEmpty())
+            }
+            val run = post(dispatch)
             assertEquals(200, run.first); assertTrue(run.second, run.second.contains("\"task_id\":\"t1\""))
+            // A newly accepted task holds the device even before its first state arrives.
+            val busy = post(dispatch)
+            assertEquals(409, busy.first)
+            assertTrue(busy.second.contains("DEVICE_BUSY"))
+            assertEquals(setOf("t1"), tasks.tasks.keys)
             tasks.set("t1", TaskState.Succeeded("remote result"))
             val result = post("""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mika_wait_task","arguments":{"task_id":"t1","timeout_s":1}}}""")
             assertTrue(result.second, result.second.contains("remote result"))

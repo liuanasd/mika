@@ -80,3 +80,66 @@ func TestDeviceOccupancyKeepsSameTaskContinuation(t *testing.T) {
 		t.Fatal("inconclusive response was treated as a free device")
 	}
 }
+
+// Exercise the actual HTTP -> WebSocket probe. RemoteAccess rejects a header
+// by presence, even when its value is the empty string.
+func TestDispatchProbePreservesOriginPresenceAndRequiresOccupancyProof(t *testing.T) {
+	const runTask = `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mika_run_task","arguments":{"goal":"test"}}}`
+	for _, tt := range []struct {
+		name, origin string
+		present      bool
+		reply        int
+		body         string
+		want         int
+	}{
+		{"absent", "", false, 200, `{"running":[]}`, 200},
+		{"explicit empty", "", true, 403, "denied", 403},
+		{"browser", "https://browser.invalid", true, 403, "denied", 403},
+		{"old phone without companion", "", false, 404, "missing", 404},
+		{"unreadable occupancy", "", false, 200, `{"running":null}`, 503},
+		{"running conversation", "", false, 200, `{"running":[{"conversation":"c1","status":"starting"}]}`, 409},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.pair(t)
+			c := f.connect(t)
+			req, err := http.NewRequest("POST", f.server.URL+"/mcp", strings.NewReader(runTask))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+f.token)
+			if tt.present {
+				req.Header.Set("Origin", tt.origin)
+			}
+			done := make(chan int, 1)
+			go func() {
+				resp, err := f.client.Do(req)
+				if err != nil {
+					done <- 0
+					return
+				}
+				resp.Body.Close()
+				done <- resp.StatusCode
+			}()
+			probe := readFrame(t, c)
+			origin, present := probe.Headers["origin"]
+			if probe.Method != "GET" || probe.Path != "/api/v1/running" ||
+				probe.Headers["authorization"] != "Bearer "+f.token || probe.Headers["accept"] != "application/json" ||
+				present != tt.present || origin != tt.origin {
+				t.Errorf("unexpected probe path=%s origin-present=%v origin=%q", probe.Path, present, origin)
+			}
+			sendFrame(t, c, frame{Type: "response", ID: probe.ID, Status: tt.reply, Body: []byte(tt.body)})
+			if tt.want == 200 {
+				launch := readFrame(t, c)
+				if _, hasOrigin := launch.Headers["origin"]; hasOrigin || launch.Method != "POST" || launch.Path != "/mcp" || string(launch.Body) != runTask {
+					t.Fatal("original dispatch was altered")
+				}
+				sendFrame(t, c, frame{Type: "response", ID: launch.ID, Status: 200, Body: []byte("{}")})
+			}
+			if got := <-done; got != tt.want {
+				t.Fatalf("dispatch status=%d want=%d", got, tt.want)
+			}
+		})
+	}
+}

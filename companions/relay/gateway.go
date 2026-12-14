@@ -497,9 +497,14 @@ func (g *gateway) proxy(w http.ResponseWriter, r *http.Request) {
 		probe := frame{
 			Type: "request", Method: http.MethodGet, Path: overview, Client: request.Client,
 			Headers: map[string]string{
-				"authorization": headers["authorization"], "origin": headers["origin"],
-				"accept": "application/json",
+				"authorization": headers["authorization"],
+				"accept":        "application/json",
 			},
+		}
+		// RemoteAccess rejects Origin by presence, including an explicitly empty
+		// value. Never fabricate one for a native client or strip one for a browser.
+		if origin, present := headers["origin"]; present {
+			probe.Headers["origin"] = origin
 		}
 		response, status, code := l.forward(ctx, probe)
 		switch {
