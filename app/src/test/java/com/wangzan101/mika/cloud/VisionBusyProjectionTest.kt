@@ -1,13 +1,10 @@
 package com.wangzan101.mika.cloud
 
-import java.awt.BasicStroke
-import java.awt.Color
-import java.awt.geom.Line2D
-import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
-import javax.imageio.ImageIO
-import javax.imageio.stream.MemoryCacheImageInputStream
-import javax.imageio.stream.MemoryCacheImageOutputStream
+import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -44,6 +41,7 @@ class VisionBusyProjectionTest {
 
     @Test fun busySlotAdmitsFreshClosedIconsWithoutAttachingOcr() {
         assertFalse(route.ocrAttached)
+        var normalized: ByteArray? = null
         for (background in listOf(white, black)) {
             val sample = symbols(background)
             val mark = sample.single()
@@ -51,37 +49,72 @@ class VisionBusyProjectionTest {
             assertEquals(mark, symbols(background).single())
             val bytes = requireNotNull(route.encodeIfPresent(36, true, false, 0, sample.size) { budget ->
                 assertEquals(81_920, budget)
-                renderOnHost(mark)
+                HostJpeg.encode(render(mark), width)
             })
             assertTrue(bytes.size in 1..81_920)
-            val decoded = ImageIO.read(MemoryCacheImageInputStream(bytes.inputStream()))
-            assertEquals(width, decoded.width)
-            assertEquals(width, decoded.height)
-            assertTrue(decoded.getRGB(100, 100) and 255 < 80)
-            assertTrue(decoded.getRGB(10, 10) and 255 > 230)
+            val decoded = HostJpeg.decode(bytes, width)
+            assertTrue(decoded[100 * width + 100] and 255 < 80)
+            assertTrue(decoded[10 * width + 10] and 255 > 230)
+            assertTrue(decoded.count { it and 255 < 80 } in 760..800)
+            normalized?.let { assertArrayEquals(it, bytes) }
+            normalized = bytes
         }
         // Same shape and coordinates do not authorize an old frame.
         assertNotEquals(symbols(white).single(), symbols(black).single())
     }
 
-    // JVM-only rasterizer/codec in place of Android Canvas and Bitmap.compress.
-    // It only receives production line art, never the original pixel buffer.
-    private fun renderOnHost(mark: V36Glyphs.Mark): ByteArray {
-        val image = BufferedImage(width, width, BufferedImage.TYPE_INT_RGB)
-        val canvas = image.createGraphics()
-        try {
-            canvas.color = Color.WHITE
-            canvas.fillRect(0, 0, width, width)
-            canvas.color = Color.BLACK
-            V36Glyphs.project(mark) { x, y, endX, endY, thickness ->
-                canvas.stroke = BasicStroke(thickness, BasicStroke.CAP_ROUND, BasicStroke.JOIN_MITER)
-                canvas.draw(Line2D.Float(x, y, endX, endY))
+    // Rasterize only the canonical strokes, never the source pixels.
+    private fun render(mark: V36Glyphs.Mark): IntArray {
+        val pixels = IntArray(width * width) { white }
+        V36Glyphs.project(mark) { x, y, endX, endY, thickness ->
+            val line = V36Glyphs.Stroke(x, y, endX, endY)
+            for (py in 0 until width) for (px in 0 until width) {
+                if (line.distance2(px + .5f, py + .5f) <= thickness * thickness / 4) {
+                    pixels[py * width + px] = black
+                }
             }
-        } finally { canvas.dispose() }
-        val stream = ByteArrayOutputStream()
-        MemoryCacheImageOutputStream(stream).use { check(ImageIO.write(image, "JPEG", it)) }
-        val data = stream.toByteArray()
-        return data.copyOf(requireNotNull(VisualJpeg.stripMetadata(data)))
+        }
+        assertEquals(781, pixels.count { it == black })
+        for (offset in -25..25) {
+            assertEquals(black, pixels[100 * width + 100 + offset])
+            assertEquals(black, pixels[(100 + offset) * width + 100])
+        }
+        assertEquals(white, pixels[80 * width + 80])
+        return pixels
+    }
+
+    // Android's compile bootclasspath lacks java.desktop. Resolve the real JPEG codec
+    // on the local Gradle test JVM only. Missing codecs fail the test, never skip it.
+    private object HostJpeg {
+        private val rgb = Class.forName("java.awt.image.BufferedImage")
+        private val codec = Class.forName("javax.imageio.ImageIO")
+        private val int = requireNotNull(Int::class.javaPrimitiveType)
+        private val region = arrayOf(int, int, int, int, IntArray::class.java, int, int)
+
+        fun encode(pixels: IntArray, size: Int): ByteArray {
+            val image = rgb.getConstructor(int, int, int).newInstance(size, size, rgb.getField("TYPE_INT_RGB").getInt(null))
+            rgb.getMethod("setRGB", *region).invoke(image, 0, 0, size, size, pixels, 0, size)
+            val stream = ByteArrayOutputStream()
+            val memory = Class.forName("javax.imageio.stream.MemoryCacheImageOutputStream")
+                .getConstructor(OutputStream::class.java).newInstance(stream) as Closeable
+            memory.use {
+                val write = codec.getMethod("write", Class.forName("java.awt.image.RenderedImage"),
+                    String::class.java, Class.forName("javax.imageio.stream.ImageOutputStream"))
+                check(write.invoke(null, image, "JPEG", it) == true)
+            }
+            val bytes = stream.toByteArray()
+            return bytes.copyOf(requireNotNull(VisualJpeg.stripMetadata(bytes)))
+        }
+
+        fun decode(bytes: ByteArray, size: Int): IntArray {
+            val memory = Class.forName("javax.imageio.stream.MemoryCacheImageInputStream")
+                .getConstructor(InputStream::class.java).newInstance(bytes.inputStream())
+            val read = codec.getMethod("read", Class.forName("javax.imageio.stream.ImageInputStream"))
+            val image = requireNotNull(read.invoke(null, memory))
+            assertEquals(size, rgb.getMethod("getWidth").invoke(image))
+            assertEquals(size, rgb.getMethod("getHeight").invoke(image))
+            return rgb.getMethod("getRGB", *region).invoke(image, 0, 0, size, size, null, 0, size) as IntArray
+        }
     }
 
     @Test fun blankUnknownMixedTransparentAndTruncatedCanvasesHaveNoIconAuthority() {
