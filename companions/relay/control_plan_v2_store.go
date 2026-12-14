@@ -50,6 +50,7 @@ CREATE TRIGGER IF NOT EXISTS control_plan_v2_task_fence
 // The prior screenshot/tree is not retained. A keyed digest of the app/UI
 // object and value is sufficient to check the next independent device read.
 type planV2Pending struct {
+	FolderGoal                                             string            `json:",omitempty"`
 	Checkpoint                                             *planV2Checkpoint `json:",omitempty"`
 	RetiredFrames                                          []string          `json:",omitempty"`
 	Checked                                                bool
@@ -102,6 +103,9 @@ func (c *controlPlane) planV2StepBinding(r *http.Request, id controlIdentity, st
 
 func (c *controlPlane) planV2Scope(in *planV2Input) string {
 	if f := in.FolderV1; f != nil {
+		if in.grouped() {
+			return c.planV2MAC("saf-scope-subgoals-v1", in.TaskID, in.Goal, in.Package, in.Version, f.Root, f.Required)
+		}
 		return c.planV2MAC("saf-scope-v1", in.TaskID, in.Goal, in.Package, in.Version, f.Root, f.Required)
 	}
 	return c.planV2MAC("scope", in.TaskID, in.Goal, in.Apps)
@@ -186,6 +190,9 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 		t.disableAnonymousExperience()
 		t.ExternalSeedEligible = false
 		t.FolderV1 = &folderProgressV1{Root: f.Root, Required: f.Required}
+		if in.grouped() {
+			t.FolderV1.Batch = &folderBatch{Goals: slices.Clone(f.Goals)}
+		}
 	}
 	t.TaskKey = "ge_" + c.planV2MAC("intent", id.tenant, normalizeAlias(in.Goal))[:24]
 	t.AppPackage = in.Package
@@ -334,6 +341,10 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 			return run, e
 		}
 	}
+	if err == nil && in.grouped() && run.Trace.State != stateRunning {
+		// Only an authenticated, identical terminal statement gets here.
+		return run, nil
+	}
 	if err == nil && in.visual() {
 		t := &run.Trace
 		t.disableAnonymousExperience()
@@ -411,6 +422,17 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	}
 	if (duplicate || slices.Contains(run.Pending.RetiredFrames, c.planV2MAC("frame", in.TaskID, in.FrameID))) && !in.negative() {
 		return run, planV2Error{409, "FRAME_REPLAYED"}
+	}
+	if in.grouped() && in.FolderV1.Operation != "next" {
+		if dispatchPaused(ctx, tx) {
+			return run, planV2Error{503, "DISPATCH_PAUSED"}
+		}
+		if err = c.editBatch(ctx, tx, in, &run); err != nil {
+			return run, err
+		}
+		if run.Trace.State != stateRunning {
+			return run, tx.Commit()
+		}
 	}
 	if !in.negative() {
 		trainerCheckProfile(in, &run.Trace)

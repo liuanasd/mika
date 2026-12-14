@@ -134,6 +134,8 @@ type planV2Action struct {
 }
 
 type planV2Output struct {
+	OutcomeMode     string     `json:"outcome_mode,omitempty"`
+	SubgoalID       string     `json:"subgoal_id,omitempty"`
 	FolderRoot      string     `json:"folder_root,omitempty"`
 	VisionAvailable bool       `json:"vision_available,omitempty"`
 	Burst           *burstWire `json:"burst,omitempty"`
@@ -201,6 +203,9 @@ type planV2Trace struct {
 	BurstBroken    bool        `json:",omitempty"`
 }
 type planV2TraceStep struct {
+	FolderGoal                                                                           string `json:",omitempty"`
+	FolderRevision                                                                       int    `json:",omitempty"`
+	FolderProof                                                                          string `json:",omitempty"`
 	FolderObject                                                                         string `json:",omitempty"`
 	ReasonSource                                                                         string `json:",omitempty"`
 	Reason                                                                               string `json:",omitempty"`
@@ -492,6 +497,9 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	if run.Trace.State != stateRunning {
 		status := planV2Status(in.TaskID, in.Step, run.Trace.State)
 		run.addPlanV2Checkpoint(status, c.now())
+		if in.grouped() {
+			status["outcome_mode"] = groupedFolders
+		}
 		reply.result(status, run.Trace.State, "")
 		return
 	}
@@ -519,6 +527,10 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		// A typed user gesture is NOT a model tool. Do not send this
 		// capability or its signed evidence to any inference route.
 		out.Type, out.FolderRoot = folderAction, in.FolderV1.Root
+		if in.grouped() {
+			out.OutcomeMode = groupedFolders
+			out.SubgoalID, _ = run.Trace.FolderV1.Batch.outcomes()
+		}
 	} else if c.upstream == nil {
 		err = planV2Error{503, "MODEL_UNAVAILABLE"}
 	} else {

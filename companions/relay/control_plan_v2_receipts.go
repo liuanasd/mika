@@ -356,8 +356,17 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		Number:              run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
 		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
 	})
+	if in.grouped() && state == planV2Unknown {
+		t.Steps[len(t.Steps)-1].Result = "UNKNOWN"
+	}
 	if in.FolderV1 != nil && state != planV2Unknown {
-		t.Steps[len(t.Steps)-1].FolderObject = in.FolderV1.Objects[run.Step-1]
+		step := &t.Steps[len(t.Steps)-1]
+		step.FolderObject = in.FolderV1.Objects[run.Step-1]
+		if in.grouped() {
+			step.FolderGoal = p.FolderGoal
+			step.FolderRevision = t.Revision
+			step.FolderProof = digest(string(in.folderChallenge()))
+		}
 	}
 	if run.Session != nil {
 		if state == stateRunning {
@@ -365,6 +374,11 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		}
 		if err := run.recordPlanV2Receipt(ctx, tx); err != nil {
 			return err
+		}
+		if in.grouped() && state == stateVerified {
+			if err := c.sealBatchResult(ctx, tx, run); err != nil {
+				return err
+			}
 		}
 	}
 	if state == stateRunning {
@@ -444,6 +458,9 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		run.Trace.Metrics.Replanned++
 	}
 	p.Action = out.Type
+	if in.grouped() {
+		p.FolderGoal = out.SubgoalID
+	}
 	p.IssuedAt = c.now().UnixMilli()
 	if n, ok := in.node(out.Ref); ok {
 		p.Resource = planV2Resource(in.Package, n.Resource)
@@ -456,6 +473,14 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		p.OpenPackage = out.Package
 	}
 	c.issueBurst(ctx, tx, in, run, out)
+	if in.grouped() {
+		// Reservation already rotated the checkpoint. Seal the actual issued
+		// ticket and consumption bit, not merely the requested proposal.
+		run.Session.priorRevision = run.Trace.Revision - run.Trace.RevisionBase
+		if err = c.sealBatchResult(ctx, tx, run); err != nil {
+			return err
+		}
+	}
 	if err = savePlanV2(ctx, tx, run); err != nil {
 		return err
 	}
@@ -488,16 +513,16 @@ func (c *controlPlane) readVC88Residual(ctx context.Context, tx *sql.Tx, r *http
 
 func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w http.ResponseWriter, r *http.Request, id controlIdentity, task controlTask) bool {
 	var binding string
-	var invalid, proven, durable bool
+	var invalid, proven, durable, grouped bool
 	var step int
-	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, `+planV2LogicalStep+`,d.task_id IS NOT NULL,
+	err := tx.QueryRowContext(ctx, `SELECT p.binding_hash, p.invalidated, `+planV2LogicalStep+`,d.task_id IS NOT NULL, json_type(p.trace_json,'$.FolderV1.Batch') IS NOT NULL,
 		EXISTS(SELECT 1 FROM control_feedback f WHERE f.task_id=p.task_id AND f.status=p.state
 		AND p.state='VERIFIED_DONE' AND f.worker_status='v2_recorded' AND json_extract(f.report,'$.confirmed')=1
 		AND json_extract(p.trace_json,'$.Confirmed')=1 AND json_extract(p.trace_json,'$.Guarded')=0
 		AND json_extract(p.trace_json,'$.Unresolved')=0 AND json_array_length(p.trace_json,'$.Steps')+COALESCE(json_extract(p.trace_json,'$.ArchivedSteps'),0)=`+planV2LogicalStep+`
 		AND (d.task_id IS NULL OR (SELECT count(*) FROM control_plan_v2_ledger l WHERE l.task_id=p.task_id)=`+planV2LogicalStep+`)
 		AND json_extract(p.trace_json,'$.Steps[#-1].Result')='VERIFIED')
-		FROM control_plan_v2 p LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id WHERE p.task_id=?`, task.ID).Scan(&binding, &invalid, &step, &durable, &proven)
+		FROM control_plan_v2 p LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id WHERE p.task_id=?`, task.ID).Scan(&binding, &invalid, &step, &durable, &grouped, &proven)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false
 	}
@@ -526,9 +551,12 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 		}
 		w.Header().Set("X-Mika-Lock", "v1")
 	}
-	if task.Status == stateVerified && !proven {
+	if task.Status == stateVerified && (!proven || grouped && !c.verifiedBatchProjection(ctx, tx, task.ID, step)) {
 		controlStorageError(w)
 		return true
+	}
+	if grouped {
+		task.Status = legacyGroupState(task.Status)
 	}
 	projection := map[string]any{"task_id": task.ID, "step": step, "status": task.Status, "control_only": true}
 	if task.Status == stateRunning || task.Status == stateHuman {
@@ -678,6 +706,16 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			planV2WriteError(w, errPlanV2Stale)
 			return
 		}
+		if p.FolderGoal != "" || run.Trace.FolderV1 != nil && run.Trace.FolderV1.Batch != nil {
+			if e := c.verifyBatchSnapshot(ctx, tx, &run); e != nil {
+				planV2WriteError(w, e)
+				return
+			}
+			if next, _ := run.Trace.FolderV1.Batch.outcomes(); p.FolderGoal != next || next == "" || p.Action != folderAction {
+				planV2WriteError(w, errPlanV2Stale)
+				return
+			}
+		}
 		if p.LocalOnly {
 			// A pre-upgrade, device-only proposal is not an executable ticket.
 			planV2WriteError(w, errPlanV2Stale)
@@ -694,12 +732,28 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		// The handset has to revalidate the window and journal locally after
 		// this one-shot check; a lost response must not re-arm a proposal.
 		run.Pending.Checked = true
+		if p.FolderGoal != "" {
+			if e := c.sealBatchResult(ctx, tx, &run); e != nil {
+				planV2WriteError(w, e)
+				return
+			}
+		}
 		if err = savePlanV2(ctx, tx, &run); err != nil {
 			planV2WriteError(w, err)
 			return
 		}
 	}
-	status := planV2Status(in.TaskID, run.Step, run.Trace.State)
+	state := run.Trace.State
+	if f := run.Trace.FolderV1; f != nil && f.Batch != nil {
+		if state == stateVerified {
+			if e := c.verifyBatchSnapshot(ctx, tx, &run); e != nil {
+				planV2WriteError(w, e)
+				return
+			}
+		}
+		state = legacyGroupState(state)
+	}
+	status := planV2Status(in.TaskID, run.Step, state)
 	if residual == nil {
 		run.addPlanV2Checkpoint(status, c.now())
 	}

@@ -85,12 +85,13 @@ type planV2Session struct {
 }
 
 type planV2GoalTree struct {
-	Active    int              `json:"active_branch,omitempty"`
-	Branches  []planV2Branch   `json:"branches,omitempty"`
-	Original  string           `json:"original"`
-	Revisions []planV2Revision `json:"revisions,omitempty"`
-	Scope     string           `json:"scope_mac"`
-	Apps      int              `json:"app_count"`
+	GroupCommitment string           `json:"group_commitment,omitempty"`
+	Active          int              `json:"active_branch,omitempty"`
+	Branches        []planV2Branch   `json:"branches,omitempty"`
+	Original        string           `json:"original"`
+	Revisions       []planV2Revision `json:"revisions,omitempty"`
+	Scope           string           `json:"scope_mac"`
+	Apps            int              `json:"app_count"`
 }
 type planV2Revision struct {
 	ID          int    `json:"goal_revision_id"`

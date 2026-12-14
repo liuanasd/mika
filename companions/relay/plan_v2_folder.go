@@ -6,8 +6,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,15 +20,21 @@ import (
 const folderAction = "saf_mkdir_v1"
 
 type folderWitnessV1 struct {
-	Root      string   `json:"root"`
-	Required  int      `json:"required"`
-	Objects   []string `json:"objects"`
-	Signature string   `json:"signature"`
+	Mode      string        `json:"mode,omitempty"`
+	Operation string        `json:"operation,omitempty"`
+	Pending   string        `json:"pending,omitempty"`
+	Goals     []folderGroup `json:"goals,omitempty"`
+	Owners    []string      `json:"owners,omitempty"`
+	Root      string        `json:"root"`
+	Required  int           `json:"required"`
+	Objects   []string      `json:"objects"`
+	Signature string        `json:"signature"`
 }
 
 // Opaque, task-randomized HMACs only. Serialized atomically with the step
 // ledger and pending action. Never store a document URI/name or display label.
 type folderProgressV1 struct {
+	Batch    *folderBatch `json:",omitempty"`
 	Root     string
 	Required int
 	Objects  []string
@@ -37,10 +43,10 @@ type folderProgressV1 struct {
 func (in *planV2Input) validFolder() bool {
 	f := in.FolderV1
 	if f.Required < 1 || f.Required > 8 || in.Goal != "在我选的目录中新建"+strconv.Itoa(f.Required)+"个空文件夹" ||
-		in.GoalRevision != 1 || !in.validCheckpoint() || in.RevisionNote != "" || in.ResumeHeld || in.ResumeOf != "" ||
+		!in.validCheckpoint() || in.RevisionNote != "" || in.ResumeHeld || in.ResumeOf != "" ||
 		!planV2TaskID.MatchString(in.TaskID) || !planV2Frame.MatchString(in.FrameID) ||
 		!planV2Dashboard(in.Package) || !safeVersion(in.Version) || len(in.Version) > 32 ||
-		in.Step < 1 || in.Step > f.Required+1 || f.Objects == nil || len(f.Objects) != in.Step-1 ||
+		in.Step < 1 || in.Step > 9 || f.Objects == nil || len(f.Objects) != in.Step-1 ||
 		!validDigest(f.Root) || len(f.Signature) > 128 || f.Signature == "" ||
 		len(in.Apps) != 0 || in.Foreground != nil || len(in.Controls) != 0 || len(in.Capabilities) != 0 ||
 		in.Level != "" || len(in.Image) != 0 || in.Burst != nil || in.Learn || in.Reuse || in.Epoch != 0 ||
@@ -51,6 +57,12 @@ func (in *planV2Input) validFolder() bool {
 		if !validDigest(tag) || tag == f.Root || slices.Contains(f.Objects[:i], tag) {
 			return false
 		}
+	}
+	if in.grouped() {
+		return in.validGroupRequest()
+	}
+	if in.GoalRevision != 1 || in.Step > f.Required+1 || f.Mode != "" || f.Operation != "" || f.Pending != "" || f.Goals != nil || f.Owners != nil {
+		return false
 	}
 	r := in.Receipt
 	if in.Step == 1 {
@@ -67,9 +79,14 @@ func (in *planV2Input) folderChallenge() []byte {
 	if in.Receipt != nil {
 		action = in.Receipt.ActionID
 	}
-	return []byte(strings.Join([]string{"mika/saf-mkdir/v1", in.TaskID, in.Package, in.Version, in.Goal,
+	lines := []string{"mika/saf-mkdir/v1", in.TaskID, in.Package, in.Version, in.Goal,
 		strconv.Itoa(in.GoalRevision), in.CheckpointID, strconv.Itoa(in.Step), in.FrameID, action,
-		f.Root, strconv.Itoa(f.Required), strings.Join(f.Objects, ",")}, "\n"))
+		f.Root, strconv.Itoa(f.Required), strings.Join(f.Objects, ",")}
+	if in.grouped() {
+		lines[0] = "mika/saf-mkdir/subgoals/v1"
+		lines = append(lines, f.Operation, f.Pending, f.groupBinding(), strings.Join(f.Owners, ","))
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 func (c *controlPlane) checkFolder(ctx context.Context, tx *sql.Tx, id controlIdentity, in *planV2Input, run *planV2Run, fresh bool) error {
@@ -84,13 +101,13 @@ func (c *controlPlane) checkFolder(ctx context.Context, tx *sql.Tx, id controlId
 	}
 	f := in.FolderV1
 	if fresh {
-		if in.Step != 1 {
+		if in.Step != 1 || in.CheckpointID != "" || in.grouped() && f.Operation != "next" {
 			return errPlanV2Stale
 		}
-	} else {
+	} else if !in.grouped() {
 		t := &run.Trace
 		prev := t.FolderV1
-		if prev == nil || run.Step < 1 || run.Session == nil || t.Revision != 1 || prev.Root != f.Root || prev.Required != f.Required ||
+		if prev == nil || prev.Batch != nil || run.Step < 1 || run.Session == nil || t.Revision != 1 || prev.Root != f.Root || prev.Required != f.Required ||
 			t.AppPackage != in.Package || t.AppVersion != in.Version || run.Step+1 != in.Step || t.Guarded || t.Unresolved != 0 {
 			return errPlanV2Stale
 		}
@@ -118,6 +135,9 @@ func (c *controlPlane) checkFolder(ctx context.Context, tx *sql.Tx, id controlId
 		return errPlanV2Auth
 	}
 	if !fresh {
+		if in.grouped() {
+			return c.checkBatch(ctx, tx, in, run)
+		}
 		return run.checkFolderLedger(ctx, tx)
 	}
 	return nil
@@ -126,42 +146,66 @@ func (c *controlPlane) checkFolder(ctx context.Context, tx *sql.Tx, id controlId
 func (run *planV2Run) checkFolderLedger(ctx context.Context, tx *sql.Tx) error {
 	t := &run.Trace
 	f := t.FolderV1
-	if len(t.Steps) != len(f.Objects) {
+	n := len(f.Objects)
+	if f.Batch != nil {
+		if len(f.Batch.Owners) != n {
+			return errPlanV2Stale
+		}
+		if f.Batch.Terminal != "" && len(t.Steps) == n+1 && t.Steps[n].ActionType == groupReadback {
+			n++
+		}
+	}
+	if len(t.Steps) != n {
 		return errPlanV2Stale
 	}
-	// Compare each durable row to the signed prefix AND the original spent
-	// ticket, not just count(*). A damaged partial state cannot unlock a new write.
-	rows, err := tx.QueryContext(ctx, `SELECT step_no,goal_revision_id,action_id,
-      json_extract(receipt_json,'$.EvidenceID'), json_extract(receipt_json,'$.FolderObject'),
-      json_extract(receipt_json,'$.ActionType'), json_extract(receipt_json,'$.Result')
-      FROM control_plan_v2_ledger WHERE task_id=? ORDER BY step_no LIMIT 9`, t.TaskID)
+	// An action must appear exactly once, in order, in both the durable
+	// transaction ledger and the immutable prefix signed by the device.
+	rows, err := tx.QueryContext(ctx, `SELECT step_no,goal_revision_id,action_id,receipt_json
+ FROM control_plan_v2_ledger WHERE task_id=? ORDER BY step_no LIMIT 10`, t.TaskID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	seen := map[string]bool{run.Pending.ID: true}
-	n := 0
+	i := 0
 	for rows.Next() {
 		var no, rev int
-		var id, evidence, obj, kind, result string
-		if err = rows.Scan(&no, &rev, &id, &evidence, &obj, &kind, &result); err != nil {
+		var id, raw string
+		if err = rows.Scan(&no, &rev, &id, &raw); err != nil {
 			return err
 		}
-		if n >= len(t.Steps) || no != n+1 || rev != 1 || id != evidence || seen[id] || !planV2ActionID.MatchString(id) ||
-			obj != f.Objects[n] || kind != folderAction || result != "VERIFIED" {
+		if i >= n || no != i+1 || seen[id] || !planV2ActionID.MatchString(id) {
 			return errPlanV2Stale
 		}
-		s := t.Steps[n]
-		if s.Number != no || s.ActionType != kind || s.Result != result || s.EvidenceID != id || s.FolderObject != obj {
+		step := t.Steps[i]
+		var row planV2TraceStep
+		if json.Unmarshal([]byte(raw), &row) != nil || step != row || step.Number != no || step.EvidenceID != id || step.Result != "VERIFIED" {
+			return errPlanV2Stale
+		}
+		if f.Batch == nil {
+			if rev != 1 {
+				return errPlanV2Stale
+			}
+		} else {
+			want, err := json.Marshal(step)
+			if err != nil || string(want) != raw || rev != step.FolderRevision || rev < 1 || rev > t.Revision || !validDigest(step.FolderProof) {
+				return errPlanV2Stale
+			}
+		}
+		if i < len(f.Objects) {
+			if step.ActionType != folderAction || step.FolderObject != f.Objects[i] || f.Batch != nil && step.FolderGoal != f.Batch.Owners[i] {
+				return errPlanV2Stale
+			}
+		} else if step.FolderObject != "" || step.FolderProof != f.Batch.Terminal {
 			return errPlanV2Stale
 		}
 		seen[id] = true
-		n++
+		i++
 	}
 	if err = rows.Err(); err != nil {
 		return err
 	}
-	if n != len(t.Steps) {
+	if i != n {
 		return errPlanV2Stale
 	}
 	return nil
@@ -178,18 +222,28 @@ func (run *planV2Run) acceptFolder(ctx context.Context, tx *sql.Tx, in *planV2In
 		return "", errPlanV2Stale
 	}
 	f.Objects = slices.Clone(in.FolderV1.Objects)
-	if len(f.Objects) < f.Required {
-		return stateRunning, nil
+	if b := f.Batch; b != nil {
+		b.Owners = slices.Clone(in.FolderV1.Owners)
+		next, state := b.outcomes()
+		if next != "" {
+			return stateRunning, nil
+		}
+		if state != stateVerified {
+			return "", errPlanV2Stale
+		}
+		b.Terminal = digest(string(in.folderChallenge()))
+	} else {
+		if len(f.Objects) < f.Required {
+			return stateRunning, nil
+		}
+		verdict, _ := verifyTerminalEvidence([]GoalSubItem{{ID: folderAction, RequiredCount: f.Required, VerifiedCount: len(f.Objects)}})
+		if verdict != stateVerified || len(f.Objects) != f.Required {
+			return "", errPlanV2Stale
+		}
 	}
-	// Existing durable gates remain mandatory.
-	v, err := terminalEvidenceVerdict(ctx, tx, t.TaskID)
-	if err != nil {
+	if err := checkBatchGate(ctx, tx, t.TaskID); err != nil {
 		return "", err
 	}
-	if v != stateVerified {
-		return "", planV2Error{http.StatusConflict, "TERMINAL_EVIDENCE_INCOMPLETE"}
-	}
-	v, _ = verifyTerminalEvidence([]GoalSubItem{{ID: folderAction, RequiredCount: f.Required, VerifiedCount: len(f.Objects)}})
-	t.Confirmed = v == stateVerified
-	return v, nil
+	t.Confirmed = true
+	return stateVerified, nil
 }
