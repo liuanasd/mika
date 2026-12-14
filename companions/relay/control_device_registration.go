@@ -16,12 +16,13 @@ package main
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/rand"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -96,31 +97,32 @@ func parseDeviceKey(encoded string) (*ecdsa.PublicKey, []byte, string, bool) {
 	return key, der, digest(base64.RawURLEncoding.EncodeToString(sum[:])), true
 }
 
-func (c *controlPlane) deviceRegistrationLimited(w http.ResponseWriter, r *http.Request, lane string, max int) bool {
-	if c.limit("reg:"+lane+":"+remoteLane(r), max, time.Hour) {
+// VC89+ derives this value from the install key, not the hardware. Wiping
+// AndroidKeyStore produces an independent device, never access to the old account.
+func installFingerprint(der []byte) string {
+	sum := sha256.Sum256(append([]byte("mika-install-spki-v1:"), der...))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *controlPlane) deviceRegistrationLimited(w http.ResponseWriter, client, lane string, max int) bool {
+	// gateway.client already verified the proxy hop and grouped IPv6 by /64.
+	// Never reparse client-controlled headers or create an unmetered lane.
+	if client == "" {
+		client = "unknown"
+	}
+	if c.limit("reg:"+lane+":"+client, max, time.Hour) {
 		controlError(w, http.StatusTooManyRequests, "RATE_LIMITED")
 		return true
 	}
 	return false
 }
 
-func remoteLane(r *http.Request) string {
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i >= 0 {
-		host = host[:i]
-	}
-	if host == "" {
-		host = "unknown"
-	}
-	return host
-}
-
-func (c *controlPlane) issueDeviceChallenge(w http.ResponseWriter, r *http.Request) {
+func (c *controlPlane) issueDeviceChallenge(w http.ResponseWriter, r *http.Request, client string) {
 	var body deviceRegistration
 	if !decodeDeviceBody(w, r, &body) {
 		return
 	}
-	if c.deviceRegistrationLimited(w, r, "challenge", 40) {
+	if c.deviceRegistrationLimited(w, client, "challenge", 40) {
 		return
 	}
 	_, _, keyHash, ok := parseDeviceKey(body.PublicKey)
@@ -146,12 +148,12 @@ func (c *controlPlane) issueDeviceChallenge(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (c *controlPlane) registerDevice(w http.ResponseWriter, r *http.Request) {
+func (c *controlPlane) registerDevice(w http.ResponseWriter, r *http.Request, client string) {
 	var body deviceRegistration
 	if !decodeDeviceBody(w, r, &body) {
 		return
 	}
-	if c.deviceRegistrationLimited(w, r, "register", 8) {
+	if c.deviceRegistrationLimited(w, client, "register", 8) {
 		return
 	}
 	key, der, keyHash, ok := parseDeviceKey(body.PublicKey)
@@ -175,7 +177,7 @@ func (c *controlPlane) registerDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		 controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
+		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 		return
 	}
 	hashed := sha256.Sum256(nonce)
@@ -207,23 +209,41 @@ func (c *controlPlane) registerDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
-	// An already-bound fingerprint may only re-register with the same key: this is a
-	// token rotation after a legitimate reinstall, never an account takeover.
-	var deviceID string
+	// Never grant a new key the previous user's account, including legacy
+	// devices with no signing key. A revoked identity remains revoked.
+	var deviceID, boundKey string
+	var revoked int
 	err = tx.QueryRowContext(r.Context(), `
-		SELECT d.id FROM control_devices d
-		JOIN control_device_identities i ON i.device_id=d.id
-		WHERE d.fingerprint_hash=? AND d.revoked=0`, fingerprintHash).Scan(&deviceID)
+		SELECT d.id, d.revoked, COALESCE(i.key_hash, '') FROM control_devices d
+		LEFT JOIN control_device_identities i ON i.device_id=d.id
+		WHERE d.fingerprint_hash=?`, fingerprintHash).Scan(&deviceID, &revoked, &boundKey)
+	if err == nil && (revoked != 0 || boundKey != keyHash) {
+		controlError(w, http.StatusConflict, "DEVICE_FINGERPRINT_BOUND")
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		// Token lost during an upgrade, but the original signing key survived:
+		// only the proven key's deterministic VC89 fingerprint can replace its
+		// legacy fingerprint. An arbitrary replacement is never accepted.
+		err = tx.QueryRowContext(r.Context(), `
+			SELECT i.device_id, COALESCE(d.revoked, 1) FROM control_device_identities i
+			LEFT JOIN control_devices d ON d.id=i.device_id
+			WHERE i.key_hash=?`, keyHash).Scan(&deviceID, &revoked)
+		if err == nil && (revoked != 0 || body.Fingerprint != installFingerprint(der)) {
+			controlError(w, http.StatusConflict, "DEVICE_KEY_BOUND")
+			return
+		}
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		userID := "usr_" + token[:24]
+		// Identifiers appear in receipts; never build either from bearer bytes.
+		userID := "usr_" + secret()[:24]
 		if _, err = tx.ExecContext(r.Context(), `
-			INSERT INTO control_users (id,tier,daily_quota,tenant_id) VALUES (?,?,?,?)
-			ON CONFLICT(id) DO NOTHING`, userID, "free", 10, "default"); err != nil {
+			INSERT INTO control_users (id,tier,daily_quota,tenant_id) VALUES (?,?,?,?)`, userID, "free", 10, "default"); err != nil {
 			controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 			return
 		}
-		deviceID = "dev_" + token[24:]
+		deviceID = "dev_" + secret()[:19]
 		if _, err = tx.ExecContext(r.Context(), `
 			INSERT INTO control_devices (id,user_id,fingerprint_hash,token_hash,revoked,tenant_id)
 			VALUES (?,?,?,?,0,?)`, deviceID, userID, fingerprintHash, digest(token), "default"); err != nil {
@@ -240,14 +260,9 @@ func (c *controlPlane) registerDevice(w http.ResponseWriter, r *http.Request) {
 		controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 		return
 	default:
-		var boundKey string
-		if err = tx.QueryRowContext(r.Context(),
-			`SELECT key_hash FROM control_device_identities WHERE device_id=?`, deviceID).Scan(&boundKey); err != nil || boundKey != keyHash {
-			controlError(w, http.StatusConflict, "DEVICE_FINGERPRINT_BOUND")
-			return
-		}
 		if _, err = tx.ExecContext(r.Context(),
-			`UPDATE control_devices SET token_hash=? WHERE id=?`, digest(token), deviceID); err != nil {
+			`UPDATE control_devices SET token_hash=?,fingerprint_hash=? WHERE id=? AND revoked=0`,
+			digest(token), fingerprintHash, deviceID); err != nil {
 			controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
 			return
 		}

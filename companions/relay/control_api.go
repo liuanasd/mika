@@ -139,11 +139,11 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		c.latestAPK(w)
 		return
 	case "/api/v1/auth/challenge":
-		c.issueDeviceChallenge(w, r)
+		c.issueDeviceChallenge(w, r, client)
 		return
 	case "/api/v1/auth/register":
 		// v4.4 C02-2: invite codes are gone; only a verified key challenge registers.
-		c.registerDevice(w, r)
+		c.registerDevice(w, r, client)
 		return
 	}
 	identity, status := c.authenticate(r)
