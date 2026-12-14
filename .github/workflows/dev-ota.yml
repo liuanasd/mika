@@ -315,9 +315,10 @@ jobs:
           ssh "${OPTS[@]}" "$HOST" "$RUN publish --apk '$REMOTE/artifact.apk' --manifest '$REMOTE/latest.json'" > dist/promotion.json
           read -r OLD NEW < <(python3 -c 'import json; d=json.load(open("dist/promotion.json")); print(d["previous"],d["current"])')
           [[ "$OLD" =~ ^[1-9][0-9]{0,9}-[0-9a-f]{64}$ && "$NEW" =~ ^[1-9][0-9]{0,9}-[0-9a-f]{64}$ ]]
-          if ! verify --version "$VC" --sha256 "$SUM" --size "$SIZE"; then
+          if ! verify --version "$VC" --sha256 "$SUM" --size "$SIZE" --download-apk; then
             ssh "${OPTS[@]}" "$HOST" "$RUN rollback --expected '$NEW' --previous '$OLD'"
-            verify
+            verify > dist/live-restored.json
+            cmp dist/live-before.json dist/live-restored.json
             exit 1
           fi
-          echo "DUAL_PUBLIC_MANIFEST_OK git=$GITHUB_SHA vc=$VC vn=$VN sha256=$SUM size=$SIZE relay_sha256=$RELAY_SHA"
+          echo "DUAL_PUBLIC_MANIFEST_OK public_apk_sha256_verified=true git=$GITHUB_SHA vc=$VC vn=$VN sha256=$SUM size=$SIZE relay_sha256=$RELAY_SHA"
