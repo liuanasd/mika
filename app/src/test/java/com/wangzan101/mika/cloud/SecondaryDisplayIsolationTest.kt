@@ -40,7 +40,10 @@ class SecondaryDisplayIsolationTest {
         // or independent focus proof can still fail. None implies main-screen consent.
         held("DISPLAY_UNAVAILABLE", SecondaryGuard.noDisplay)
         held("LAUNCH_DECLINED", SecondaryGuard.declined)
-        held("LAUNCH_UNCONFIRMED", SecondaryGuard.uncertain)
+        val uncertain = SecondaryGuard.uncertainLaunch()
+        assertEquals("SECONDARY_HANDOFF", uncertain.reason)
+        assertEquals("HELD", uncertain.verdict)
+        assertFalse(uncertain.userMessage.contains("点继续"))
         held("FOCUS_UNCONFIRMED", SecondaryGuard.noFocus)
     }
 }

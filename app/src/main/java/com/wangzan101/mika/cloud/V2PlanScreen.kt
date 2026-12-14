@@ -1344,7 +1344,7 @@ internal class V2PlanScreen(
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "这一操作已过期，未执行。")
             if (intent != null) {
                 val dest = targets.single { it.pkg == proposal.packageName }
-                if (secondary?.launch(dest) {
+                if (secondary?.launch(dest, live.frame, proposal, expires) {
                         currentCoroutineContext().ensureActive()
                         checkLease()
                         val rebound = inspect()

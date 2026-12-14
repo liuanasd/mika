@@ -87,8 +87,31 @@ internal class SecondarySession(
 
     /** Returning false is reserved for the ordinary, independently checked
      * primary path. No launch is retried after an ambiguous handoff. */
-    suspend fun launch(target: PlanApp, handoff: suspend () -> Unit): Boolean {
-        if (running) throw PlanHalt("SECONDARY_HANDOFF", "跨屏前已暂停，回主屏后继续。", "HELD")
+    suspend fun launch(target: PlanApp, source: PlanFrame, proposal: PlanProposal, expires: Long,
+                       handoff: suspend () -> Unit): Boolean {
+        val active = route.get()
+        if (active != null || source.boundDisplay != Display.DEFAULT_DISPLAY) {
+            // This is the NEW proposal, before either handoff callback or Android launch.
+            // The previous task must still be public, focused and owned on this display.
+            val observed = try {
+                if (active == null || source.pkg != active.target.pkg || source.version != active.target.version ||
+                    proposal.packageName != target.pkg || PlanApplications.sensitivePackage(app, target.pkg) ||
+                    DevPrivacyFence.privateApp(target.pkg) || PlanApplications.bind(app, target.pkg, target.label) != target)
+                    null
+                else proof(notifyLostTask = false)?.takeIf {
+                    it.task == active.task && it.display == active.displayId && sameTask(active) &&
+                        route.get() === active && it.epoch == generation.get() && !revoked.get() &&
+                        source.generation == ScreenAccessibility.windowGeneration() &&
+                        android.os.SystemClock.elapsedRealtime() < expires
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { null }
+            val halt = SecondaryGuard.nextAppHold(source, proposal, observed)
+            // Do not bring the old task over the user's foreground window. Resume
+            // consumes a new primary observation/proposal, never this launch.
+            if (halt.reason == "NATIVE_HOLD") finish(handoff = false) else revoke()
+            throw halt
+        }
         if (primaryOnResume || !IslandPreferences.secondary(app)) return false
         if (PlanApplications.sensitivePackage(app, target.pkg) || DevPrivacyFence.privateApp(target.pkg))
             throw PlanHalt("PROTECTED_TARGET", "目标应用涉及私密内容，未开启副屏，请亲自处理。", "HELD")
@@ -107,7 +130,7 @@ internal class SecondarySession(
         val scale = minOf(1f, 720f / minOf(dm.widthPixels, dm.heightPixels),
             1440f / maxOf(dm.widthPixels, dm.heightPixels))
         val sink = runCatching { SecondaryOutput((dm.widthPixels*scale).toInt(), (dm.heightPixels*scale).toInt(),
-            (dm.densityDpi*scale).toInt().coerceIn(120,640), ::proof) {
+            (dm.densityDpi*scale).toInt().coerceIn(120,640), { proof() }) {
                 power?.let { it.isPowerSaveMode || it.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE } != false
             } }.getOrNull() ?: unavailable(SecondaryGuard.noDisplay)
         var id = Display.INVALID_DISPLAY
@@ -175,13 +198,14 @@ internal class SecondarySession(
             }
             // No independent focus proof: neither claim success nor move an
             // unconfirmed launch over the owner's foreground app.
-            unavailable(if (observedTask == null) SecondaryGuard.uncertain else SecondaryGuard.noFocus)
+            throw SecondaryGuard.uncertainLaunch()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: PlanHalt) {
             throw e
         } catch (_: Exception) {
-            unavailable(if (handed) SecondaryGuard.uncertain else SecondaryGuard.noDisplay)
+            if (handed) throw SecondaryGuard.uncertainLaunch()
+            unavailable(SecondaryGuard.noDisplay)
         } finally {
             if (!admitted) {
                 try {
@@ -346,11 +370,11 @@ internal class SecondarySession(
         app.cloud.plans.pause(taskId, securityHold)
     }
 
-    private fun proof(): SecondaryPolicy.Proof? {
+    private fun proof(notifyLostTask: Boolean = true): SecondaryPolicy.Proof? {
         val r = route.get() ?: return null
         val before = generation.get()
         if (!sameTask(r)) {
-            if (route.get() === r && !revoked.get()) handBack()
+            if (notifyLostTask && route.get() === r && !revoked.get()) handBack()
             return null
         }
         val windows = service.windowsOn(r.displayId)
@@ -468,7 +492,20 @@ internal object SecondaryGuard {
     val noDisplay = unsupported("DISPLAY_UNAVAILABLE", "无法建立独立副屏，已暂停。")
     val declined = unsupported("LAUNCH_DECLINED", "当前应用无法在副屏启动。")
     val noFocus = unsupported("FOCUS_UNCONFIRMED", "无法确认主副屏独立聚焦，已暂停。")
-    val uncertain = unsupported("LAUNCH_UNCONFIRMED", "无法确认副屏启动结果，请先核对。")
+    fun uncertainLaunch() = PlanHalt("SECONDARY_HANDOFF", "副屏启动结果无法核实，未重复启动。请在主屏核对。", "HELD")
+
+    /** Never translate SECONDARY_HANDOFF globally: a spent action, an empty or
+     * protected page, a lost route or an unverified launch must remain blocked. */
+    fun nextAppHold(source: PlanFrame, proposal: PlanProposal, observed: SecondaryPolicy.Proof?): PlanHalt {
+        if (proposal.type != "open_app" || proposal.inBurst || proposal.packageName == source.pkg ||
+            source.region != null || source.nativeSource != null || source.foreground != null ||
+            source.obscured || source.items.isEmpty() || source.items.any { it.editable || it.protectedParent } ||
+            !(source.visualEligible || source.visualGate == VisualGate.CHECKABLE) ||
+            observed?.admissible() != true || observed.window != source.window ||
+            !verifyActionDisplay(observed.display, source.boundDisplay))
+            return PlanHalt("SECONDARY_HANDOFF", "无法核实副屏状态，已暂停。请在主屏核对。", "HELD")
+        return PlanHalt("NATIVE_HOLD", "尚未打开下一应用。点继续后会重新查看主屏，再决定下一步。", "HELD")
+    }
 
     /** Supported means it is safe to attempt creation, not that the ROM has
      * already provided an independent display, target task or dual focus. */
