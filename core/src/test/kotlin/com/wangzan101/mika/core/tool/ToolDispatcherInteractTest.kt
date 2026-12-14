@@ -3,6 +3,8 @@ package com.wangzan101.mika.core.tool
 import com.wangzan101.mika.core.agent.AgentLoop
 import com.wangzan101.mika.core.agent.FakeModel
 import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.SensitiveReason
+import com.wangzan101.mika.core.testing.assertHardRefusal
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
@@ -187,7 +189,7 @@ class ToolDispatcherInteractTest {
 
     // ---------- 不可逆确认 ----------
 
-    /** 购物车页,屏上有应付金额:这里命中不可逆判定的动作都要花钱,询问时要先同意(只有花钱才问)。 */
+    /** 普通编辑和悬停不激活控件；实际删除操作必须在端口之前被拒。 */
     private fun shop(vararg e: UiElement) = FakeWebPort().apply { elements = e.toList() + total }
     private val total = UiElement("@e9", "text", "合计 ¥25", 300, 1700, listOf(0, 800, 600, 860), null, false, false, false)
     private val field = UiElement("@e1", "edit", "留言", 500, 500, listOf(0, 400, 999, 600), null, true, true, false, focused = true)
@@ -214,10 +216,10 @@ class ToolDispatcherInteractTest {
         }
     }
 
-    @Test fun dragOntoDeleteNeedsConfirmation() = runTest {
+    @Test fun dragOntoDeleteIsRefused() = runTest {
         val web = shop(field, trash)
         val r = gated(web, """{"action":"drag","x":500,"y":500,"toRef":"@e2","snapshotId":"wt1-1"}""")
-        assertEquals("confirmation_required", r.s("error")); assertEquals("delete", r.s("action"))
+        r.assertHardRefusal(SensitiveReason.DESTRUCTIVE)
         assertTrue(web.calls.none { it.startsWith("drag") })
     }
 
@@ -251,32 +253,32 @@ class ToolDispatcherInteractTest {
         }
     }
 
-    @Test fun selectThatMaySubmitNeedsConfirmation() = runTest {
+    @Test fun selectThatCanDeleteIsRefused() = runTest {
         for (args in listOf("""{"action":"select","ref":"@e3","snapshotId":"wt1-1","option":"删除账户"}""",
             """{"action":"select","ref":"@e2","snapshotId":"wt1-1","option":"x"}""")) {
             val web = shop(field, trash, city)
             val r = gated(web, args)
-            assertEquals(args, "confirmation_required", r.s("error")); assertEquals("delete", r.s("action"))
+            r.assertHardRefusal(SensitiveReason.DESTRUCTIVE)
             assertTrue(web.calls.none { it.startsWith("select") })
         }
     }
 
     private val focusedTrash = UiElement("@e2", "button", "删除", 900, 2300, listOf(700, 940, 990, 990), null, true, false, false, focused = true)
 
-    @Test fun activationKeysOnAFocusedDeleteButtonNeedConfirmation() = runTest {
+    @Test fun activationKeysOnAFocusedDeleteButtonAreRefused() = runTest {
         for (key in listOf("Space", "Shift+Space", "Control+Enter")) {
             val web = shop(focusedTrash)
             val r = gated(web, """{"action":"key","key":"$key"}""")
-            assertEquals(key, "confirmation_required", r.s("error"))
+            r.assertHardRefusal(SensitiveReason.DESTRUCTIVE)
             assertTrue(web.calls.none { it.startsWith("combo") })
         }
     }
 
-    @Test fun commandKeysNeedConfirmation() = runTest {
+    @Test fun destructiveCommandKeysAreRefused() = runTest {
         // 焦点在「删除」上按删除键;页面本身(没有焦点元素)上按退格
         for ((elements, key) in listOf(listOf(focusedTrash) to "Delete", listOf(trash) to "Backspace", listOf(focusedTrash) to "d")) {
             val web = shop(*elements.toTypedArray())
-            assertEquals(key, "confirmation_required", gated(web, """{"action":"key","key":"$key"}""").s("error"))
+            gated(web, """{"action":"key","key":"$key"}""").assertHardRefusal(SensitiveReason.DESTRUCTIVE)
             assertTrue(web.calls.none { it.startsWith("combo") })
         }
         // 输入框里是编辑;页面本身上没声明的字母放行
@@ -291,12 +293,13 @@ class ToolDispatcherInteractTest {
         }
     }
 
-    @Test fun arrowOnAListThatCanSelectDeleteNeedsConfirmation() = runTest {
+    @Test fun arrowOnAListThatCanSelectDeleteIsRefused() = runTest {
         val list = UiElement("@e1", "listbox", "操作", 500, 500, listOf(0, 100, 999, 400), null, true, false, false, focused = true)
         val del = UiElement("@e2", "option", "删除", 500, 600, listOf(0, 200, 999, 300), null, true, false, false)
         val web = shop(list, del)
         val r = gated(web, """{"action":"key","key":"ArrowDown"}""")
-        assertEquals("confirmation_required", r.s("error")); assertEquals("delete", r.s("action"))
+        r.assertHardRefusal(SensitiveReason.DESTRUCTIVE)
+        assertTrue(web.calls.none { it.startsWith("combo") })
         assertEquals("true", gated(shop(list, del), """{"action":"key","key":"Escape"}""").s("ok"))
     }
 

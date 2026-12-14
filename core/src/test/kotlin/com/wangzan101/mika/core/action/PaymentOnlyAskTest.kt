@@ -5,6 +5,9 @@ import com.wangzan101.mika.core.agent.FakeModel
 import com.wangzan101.mika.core.agent.SpeedFlags
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.safety.gate.ConfirmationGate
+import com.wangzan101.mika.core.safety.gate.SensitiveReason
+import com.wangzan101.mika.core.testing.assertHardRefusal
+import kotlinx.serialization.json.jsonArray
 import com.wangzan101.mika.core.model.ChatModel
 import com.wangzan101.mika.core.model.Message
 import com.wangzan101.mika.core.model.ModelReply
@@ -115,7 +118,7 @@ private class Settable(var auto: Boolean = false) : ApprovalSettings {
     override fun autonomous() = auto
 }
 
-/** 询问时只有花钱的那一步先问用户;别的(发送、删除、卸载、密码框、一般改动)都直接做。 */
+/** 可以提交普通消息；密码、支付和破坏性操作不接受旧审批或自主开关放行。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PaymentOnlyAskTest {
     private fun loop(
@@ -135,24 +138,25 @@ class PaymentOnlyAskTest {
         assertTrue(sink.all.none { it is RunEvent.Confirmation })
     }
 
-    @Test fun deletingUninstallingTypingPasswordsAndPlainTapsAllRunWithoutAsking() = runTest {
+    @Test fun sensitiveStepsAreRefusedButPlainTapsStillRun() = runTest {
         val s = Chat()
         val m = FakeModel(OBSERVE, tap("@e7"), tap("@e4"), type("@e5", "x"), tap("@e6"), FINISH)
         loop(m, s).run("t")
-        assertEquals(listOf("@e7", "@e4", "@e6"), s.taps)
-        assertEquals(listOf("x"), s.typed)
+        m.result(2).assertHardRefusal(SensitiveReason.DESTRUCTIVE)
+        m.result(3).assertHardRefusal(SensitiveReason.DESTRUCTIVE)
+        m.result(4).assertHardRefusal(SensitiveReason.CREDENTIAL)
+        assertEquals("true", m.result(5).s("ok"))
+        assertEquals(listOf("@e6"), s.taps)
+        assertTrue(s.typed.isEmpty())
     }
 
-    @Test fun placingAnOrderAsksFirst() = runTest {
+    @Test fun placingAnOrderDoesNotOfferOrdinaryApproval() = runTest {
         val s = Chat(page = checkoutPage); val sink = Events()
         val m = FakeModel(OBSERVE, tap("@e3"), GIVE_UP)
         loop(m, s, sink = sink).run("t")
         assertTrue(s.taps.isEmpty())
-        val r = m.result(2)
-        assertEquals("confirmation_required", r.s("error"))
-        assertTrue(r.s("message"), "request_confirmation" in r.s("message"))
-        val audit = sink.all.filterIsInstance<RunEvent.Approval>().single()
-        assertEquals(listOf("true", "required"), listOf(audit.payment.toString(), audit.decision))
+        m.result(2).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertTrue(sink.all.none { it is RunEvent.Approval || it is RunEvent.Confirmation })
     }
 
     @Test fun salaryRangeDoesNotCauseAConfirmationLoop() = runTest {
@@ -218,8 +222,7 @@ class PaymentOnlyAskTest {
         val m = FakeModel(OBSERVE, tap("@e3"), GIVE_UP)
         loop(m, s).run("t")
         assertTrue(s.taps.isEmpty())
-        assertEquals("confirmation_required", m.result(2).s("error"))
-        assertTrue(m.result(2).s("message"), "hand_to_user" in m.result(2).s("message"))
+        m.result(2).assertHardRefusal(SensitiveReason.PAYMENT)
     }
 
     @Test fun payingIsHandedToTheUser() = runTest {
@@ -227,12 +230,10 @@ class PaymentOnlyAskTest {
         val m = FakeModel(OBSERVE, tap("@e4"), GIVE_UP)
         loop(m, s).run("t")
         assertTrue(s.taps.isEmpty())
-        val r = m.result(2)
-        assertEquals("confirmation_required", r.s("error"))
-        assertTrue(r.s("message"), "hand_to_user" in r.s("message"))
+        m.result(2).assertHardRefusal(SensitiveReason.PAYMENT)
     }
 
-    @Test fun anApprovedOrderRunsOnceOnlyAndTheCardHasOneChoice() = runTest {
+    @Test fun ordinaryCardApprovalCannotExecuteEvenOneOrder() = runTest {
         val s = Chat(page = checkoutPage)
         val m = FakeModel(OBSERVE, ASK_ORDER, tap("@e3"), tap("@e3"), GIVE_UP)
         val l = loop(m, s)
@@ -241,8 +242,10 @@ class PaymentOnlyAskTest {
         assertTrue(l.state.value is TaskState.WaitingConfirmation)
         l.answerConfirmation(ConfirmChoice.Once)
         run.await()
-        assertEquals(listOf("@e3"), s.taps)
-        assertEquals("confirmation_required", m.result(4).s("error"))
+        assertEquals("true", m.result(2).s("approved"))
+        m.result(3).assertHardRefusal(SensitiveReason.PAYMENT)
+        m.result(4).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertTrue(s.taps.isEmpty())
     }
 
     @Test fun confirmationIsOnlyForSpendingMoney() = runTest {
@@ -258,7 +261,7 @@ class PaymentOnlyAskTest {
         assertEquals(listOf("@e3"), s.taps)
     }
 
-    @Test fun switchingToAutonomousMidRunStopsAskingEvenForPaymentFromTheNextStep() = runTest {
+    @Test fun switchingToAutonomousMidRunDoesNotAuthorizePayment() = runTest {
         val s = Chat(page = checkoutPage)
         val approvals = Settable()
         val m = FakeModel(OBSERVE, tap("@e3"), tap("@e3"), FINISH)
@@ -270,8 +273,10 @@ class PaymentOnlyAskTest {
             }
         }
         AgentLoop(flipping, toolDispatcher(s), "BASE", confirmations = ConfirmationGate(), approvals = approvals).run("t")
-        assertEquals("confirmation_required", m.result(2).s("error"))
-        assertEquals(listOf("@e3"), s.taps)
+        assertTrue(approvals.auto)
+        m.result(2).assertHardRefusal(SensitiveReason.PAYMENT)
+        m.result(3).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertTrue(s.taps.isEmpty())
     }
 
     @Test fun batchStepsSendButStopAtPayment() = runTest {
@@ -284,7 +289,15 @@ class PaymentOnlyAskTest {
         val m = FakeModel(OBSERVE, order, GIVE_UP)
         loop(m, shop, flags = SpeedFlags(batchSteps = true)).run("t")
         assertTrue(shop.taps.isEmpty())
-        assertEquals("confirmation_required", m.result(2).s("error"))
+        val result = m.result(2)
+        assertEquals("batch_stopped", result.s("error"))
+        assertEquals("approval_unavailable", result.s("reason"))
+        assertEquals("PAYMENT", result.s("matched"))
+        assertEquals("false", result.s("retryable"))
+        assertEquals("false", result.s("counts_as_failure"))
+        assertEquals("0", result.s("completed"))
+        assertEquals("false", result.getValue("steps").jsonArray.single().jsonObject.s("executed"))
+        assertTrue("request_confirmation" !in result.s("message") && "new batch" !in result.s("message"))
     }
 
     @Test fun unansweredConfirmationIsDeclinedAfterTheTimeout() = runTest {

@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.safety.gate
 
 import com.wangzan101.mika.core.action.ApprovalSettings
+import com.wangzan101.mika.core.testing.assertHardRefusal
 import com.wangzan101.mika.core.action.ConfirmChoice
 import com.wangzan101.mika.core.action.ActionExecutor
 import com.wangzan101.mika.core.action.ActionOutcome
@@ -54,7 +55,7 @@ import org.junit.Test
 import com.wangzan101.mika.core.assembly.toolDispatcher
 
 /**
- * 和张三的聊天页:标题、输入框、右下角按钮,聊天里有一笔要付的「转账 ¥25」:屏上有应付金额,这里的「提交订单」就要花钱,询问时要先同意。
+ * 模拟聊天页的按钮在打字后变成敏感下单操作。硬门禁按此刻的按钮拒绝，旧审批不能重放。
  * 没打字时按钮是「+」,打了字变成「提交订单」(很多聊天 App 这样)。
  * [snapshot] 登记读屏(编号 s1、s2…),[peek] 不登记(编号 p1、p2…)。
  */
@@ -209,14 +210,12 @@ class AgentLoopGateTest {
         assertTrue(s.taps.isEmpty())
         // 模型手里的读屏(s1)上按钮还是「+」,此刻已变成「提交订单」:按此刻的判
         val r = m.result(3)
-        assertEquals("false", r.s("ok")); assertEquals("confirmation_required", r.s("error"))
-        assertEquals("order", r.s("action")); assertEquals("提交订单", r.s("matched"))
-        assertTrue(r.s("message").startsWith("This step spends money (order), so it was not run. First call request_confirmation"))
-        assertTrue(r.s("message"), "uses it up whether it succeeds or not" in r.s("message"))
+        r.assertHardRefusal(SensitiveReason.PAYMENT)
+        assertFalse("提交订单" in r.toString())
         // 打字后回车是发送:发消息不花钱,屏上有金额也照常做
         assertEquals(null, m.result(4)["error"])
         assertTrue("request_confirmation" in m.offeredTools[0])
-        assertEquals(listOf("required"), sink.events.filterIsInstance<RunEvent.Confirmation>().map { it.decision })
+        assertTrue(sink.events.none { it is RunEvent.Confirmation || it is RunEvent.Approval && it.payment })
     }
 
     // C1:读屏后界面变了(「+」变「提交订单」),不带 target 的坐标点击也要拦
@@ -225,11 +224,11 @@ class AgentLoopGateTest {
         val m = FakeModel(OBSERVE, tools(call("phone_tap", """{"x":900,"y":950}""")), TYPE, tools(call("phone_tap", """{"x":900,"y":950}""")), failure("没发"))
         loop(m, s).run("t")
         assertEquals("「+」照常点", 1, s.taps.size)
-        assertEquals("confirmation_required", m.result(4).s("error"))
+        m.result(4).assertHardRefusal(SensitiveReason.PAYMENT)
         assertEquals(1, s.taps.size)
     }
 
-    @Test fun allowedOnceAfterApproval() = runTest {
+    @Test fun ordinaryApprovalCannotExecuteOrReplayAnOrder() = runTest {
         val s = ChatScreen(); val sink = ListSink()
         val m = FakeModel(OBSERVE, TYPE, ask(), tapSend(), tapSend(), FINISH)
         val l = loop(m, s, sink)
@@ -240,9 +239,11 @@ class AgentLoopGateTest {
         com.wangzan101.mika.core.testing.assertAnswered(DONE, run.await())
         assertEquals("true", m.result(3).s("approved"))
         assertTrue("uses it up whether it succeeds or not" in m.result(3).s("message"))
-        assertEquals(listOf("@e3"), s.taps)
-        assertEquals("confirmation_required", m.result(5).s("error"))
-        assertEquals(listOf(null, "approved", "required"), sink.events.filterIsInstance<RunEvent.Confirmation>().map { it.decision })
+        assertTrue(s.taps.isEmpty())
+        m.result(4).assertHardRefusal(SensitiveReason.PAYMENT)
+        m.result(5).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertEquals(listOf(null, "approved"), sink.events.filterIsInstance<RunEvent.Confirmation>().map { it.decision })
+        assertEquals(6, m.requests.size) // no nudge to re-run the refused step
     }
 
     // C3:同意绑定申报内容,中间点了别处就作废
@@ -254,12 +255,12 @@ class AgentLoopGateTest {
         advanceUntilIdle(); l.answerConfirmation(true)
         advanceUntilIdle(); l.answerConfirmation(true)
         run.await()
-        val r = m.result(4)
-        assertEquals("confirmation_mismatch", r.s("error"))
-        assertTrue(r.s("message"), "call request_confirmation again" in r.s("message"))
-        // 第二次同意后先点了标题(放行执行),同意作废,再点发送又要确认
-        assertEquals("confirmation_required", m.result(7).s("error"))
-        assertEquals(1, s.taps.size)
+        // A mismatched ordinary grant must not reveal the sensitive target or be renewed.
+        m.result(4).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertEquals("true", m.result(5).s("approved"))
+        assertEquals("true", m.result(6).s("ok"))
+        m.result(7).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertEquals(listOf("540,96"), s.taps)
     }
 
     @Test fun declinedReturnsErrorAndModelStops() = runTest {
@@ -272,7 +273,7 @@ class AgentLoopGateTest {
         assertEquals(TaskState.Failed("用户没同意,没有发送", FailKind.GaveUp), run.await())
         assertEquals("confirmation_declined", m.result(3).s("error"))
         assertEquals("The user did not approve. Do not try this action again; report where things stand, then end.", m.result(3).s("message"))
-        assertEquals("confirmation_required", m.result(4).s("error"))
+        m.result(4).assertHardRefusal(SensitiveReason.PAYMENT)
         // M2:同一 App 同类操作不再问,直接拒
         assertEquals("confirmation_declined", m.result(5).s("error"))
         assertTrue(s.taps.isEmpty())
@@ -287,7 +288,7 @@ class AgentLoopGateTest {
         assertTrue(s.taps.isEmpty())
         for (i in 3..8) {
             val res = m.result(i)
-            assertEquals("confirmation_required", res.s("error"))
+            res.assertHardRefusal(SensitiveReason.PAYMENT)
             assertFalse(res.toString(), "too_many_failures" in res.toString())
         }
     }
@@ -318,12 +319,8 @@ class AgentLoopGateTest {
         loop(m, s).run("t")
         assertTrue(s.taps.isEmpty())
         val r = m.result(2)
-        assertEquals("confirmation_required", r.s("error")); assertEquals("pay", r.s("action"))
-        val msg = r.s("message")
-        // 付款单说一条路:不叫先申请确认再说付款不用它
-        assertTrue(msg, "First call request_confirmation" !in msg)
-        assertTrue(msg, "hand_to_user" in msg && "reason=payment" in msg)
-        assertTrue(msg, "item" in msg && "amount" in msg && "address" in msg)
+        r.assertHardRefusal(SensitiveReason.PAYMENT)
+        assertFalse("立即支付" in r.toString())
     }
 
     @Test fun cancelWhileWaitingConfirmation() = runTest {
@@ -339,12 +336,16 @@ class AgentLoopGateTest {
 
     @Test fun waitingDoesNotUseSteps() = runTest {
         val s = ChatScreen()
-        val l = loop(FakeModel(OBSERVE, TYPE, ask(), tapSend(), FINISH), s, maxSteps = 5)
+        val m = FakeModel(OBSERVE, TYPE, ask(), tapSend(), FINISH)
+        val l = loop(m, s, maxSteps = 5)
         val run = async { l.run("t") }
         advanceUntilIdle()
+        assertTrue(l.state.value is TaskState.WaitingConfirmation)
         l.answerConfirmation(true)
         com.wangzan101.mika.core.testing.assertAnswered(DONE, run.await())
-        assertEquals(listOf("@e3"), s.taps)
+        m.result(4).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertTrue(s.taps.isEmpty())
+        assertEquals(5, m.requests.size)
     }
 
     @Test fun approvalDoesNotCarryToNextTask() = runTest {
@@ -358,14 +359,15 @@ class AgentLoopGateTest {
         com.wangzan101.mika.core.testing.assertAnswered(DONE, first.await())
         com.wangzan101.mika.core.testing.assertAnswered(DONE, l.run("t2"))
         assertTrue(s.taps.isEmpty())
-        assertEquals("confirmation_required", m.result(7).s("error"))
+        m.result(7).assertHardRefusal(SensitiveReason.PAYMENT)
     }
 
-    @Test fun withoutGateNothingIsBlocked() = runTest {
+    @Test fun missingOrdinaryGateNeverAllowsSensitiveActions() = runTest {
         val s = ChatScreen()
         val m = FakeModel(OBSERVE, TYPE, tapSend(), ask(), FINISH)
         com.wangzan101.mika.core.testing.assertAnswered(DONE, loop(m, s, gate = null).run("t"))
-        assertEquals(listOf("@e3"), s.taps)
+        assertTrue(s.taps.isEmpty())
+        m.result(3).assertHardRefusal(SensitiveReason.PAYMENT)
         assertFalse("request_confirmation" in m.offeredTools[0])
         // M5
         assertEquals("unknown_tool", m.result(4).s("error"))
@@ -447,8 +449,7 @@ class AgentLoopGateTest {
         m = StepModel(step(OBSERVE), step(TYPE), locate("提交订单按钮", "提交订单"), { m.tapLocated()(it) }, step(failure("没发")))
         assertEquals(TaskState.Failed("没发", FailKind.GaveUp), visionLoop(m, s).run("给张三发明天见"))
         assertEquals("@v1", m.results[2].s("ref"))
-        assertEquals("confirmation_required", m.results[3].s("error"))
-        assertEquals("order", m.results[3].s("action"))
+        m.results[3].assertHardRefusal(SensitiveReason.PAYMENT)
         assertTrue(s.taps.isEmpty())
     }
 
@@ -491,6 +492,8 @@ class AgentLoopGateTest {
         com.wangzan101.mika.core.testing.assertAnswered(DONE, run.await())
         assertEquals("approved_step_first", m.result(4).s("error"))
         assertTrue(m.result(4).s("message").startsWith("Do the approved step on its own first"))
-        assertEquals(listOf("@e3"), s.taps)
+        m.result(5).assertHardRefusal(SensitiveReason.PAYMENT)
+        assertTrue(s.taps.isEmpty())
+        assertEquals(6, m.requests.size)
     }
 }
