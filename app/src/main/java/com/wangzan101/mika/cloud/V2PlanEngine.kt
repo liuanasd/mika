@@ -141,7 +141,7 @@ internal class V2PlanEngine(
     private var goal = original
     private val devPerception = V33DevPerception.start(app)
     internal val secondary = SecondarySession(app, source, taskId, valid)
-    private var screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary)
+    private var screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
     private val recovery = V2PlanRecovery(taskId, SystemClock.elapsedRealtime())
     private val expires get() = recovery.expires
     private var pendingStep = 0
@@ -537,7 +537,7 @@ internal class V2PlanEngine(
                 PlanPrivacy.prohibits(goal, next.pkg)
         }
         apps = (apps + more).take(8)
-        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary)
+        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
         expanded = true
     }
 

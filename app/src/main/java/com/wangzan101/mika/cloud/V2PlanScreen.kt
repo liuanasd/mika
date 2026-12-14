@@ -96,6 +96,7 @@ internal class PlanFrame(
     // Local-only; does not add a control or grant authority to sample a screen.
     val loadingIndicator: Boolean = false,
     val boundDisplay: Int = Display.DEFAULT_DISPLAY,
+    val nativeTaps: NativeTapWitness? = null,
 ) {
     val visualEligible: Boolean get() = visualGate == VisualGate.ELIGIBLE
     val nativeReady: Boolean get() = items.size > 2 && items.any { it.clickable || it.scrollable }
@@ -146,6 +147,8 @@ internal class V2PlanScreen(
     private val captureAudit: (String) -> Unit,
     private val devPerception: V33DevPerception? = null,
     private val secondary: SecondarySession? = null,
+    private val taskId: String,
+    private val goalRevision: () -> Int,
 ) {
     private val rid = Regex("""[A-Za-z][A-Za-z0-9_.]*:id/[a-zA-Z_][a-zA-Z_0-9.]{0,78}""")
     private val role = Regex("""[a-zA-Z0-9_.$-]{1,96}""")
@@ -171,6 +174,17 @@ internal class V2PlanScreen(
     private class Row(val node: AccessibilityNodeInfo, val path: String, val parent: Row?) {
         private companion object {
             val chromeRole = Regex("toolbar|action_bar|breadcrumb|app_bar|navigation_bar", RegexOption.IGNORE_CASE)
+        }
+        // Only a single collection boundary proves which index may move. An
+        // inner list nested in a moving outer list needs a new observation.
+        private val startsItem = parent != null && (node.collectionItemInfo != null ||
+            parent.node.isScrollable || parent.node.collectionInfo != null)
+        val nestedList: Boolean = parent?.nestedList == true || startsItem && parent?.itemRoot != null
+        val itemRoot: NativeTapWitness.Root? = when {
+            nestedList -> null
+            startsItem && parent != null -> NativeTapWitness.Root(path, parent.node.className.toString(),
+                parent.node.viewIdResourceName.orEmpty())
+            else -> parent?.itemRoot
         }
         var dangerous = false
         var directlyBlocked = false
@@ -271,7 +285,7 @@ internal class V2PlanScreen(
     }
 
     /** Native traversal never uses screenshots/OCR, embedded surfaces, SMS or IME text. */
-    private fun rows(root: AccessibilityNodeInfo, pkg: String, wid: Int): List<Row> {
+    private fun rows(root: AccessibilityNodeInfo, pkg: String, wid: Int, omitted: () -> Unit): List<Row> {
         val result = ArrayList<Row>()
         fun visit(node: AccessibilityNodeInfo, path: String, parent: Row?) {
             val cls = node.className?.toString().orEmpty()
@@ -285,12 +299,13 @@ internal class V2PlanScreen(
             // chrome (including a genuine skip/close control) can still be inspected.
             if (node.windowId != wid || node.packageName?.toString() != pkg ||
                 cls.contains("WebView", true) || cls.contains("SurfaceView", true) ||
-                path.length >= 128 || result.size >= 960) return
+                path.length >= 128 || result.size >= 960) { omitted(); return }
             val row = Row(node, path, parent)
             result.add(row)
             for (child in 0 until node.childCount.coerceAtMost(480)) {
                 if (result.size >= 960) break
-                val item = own(node.getChild(child)) ?: continue
+                val item = own(node.getChild(child))
+                if (item == null) { omitted(); continue }
                 visit(item, "$path/$child", row)
             }
         }
@@ -432,7 +447,8 @@ internal class V2PlanScreen(
         }
         if (direct != null) planRequire(PlanApplications.bind(app, pkg, direct.label) == direct,
             "APP_CHANGED", "目标应用的签名或版本已变化。")
-        val tree = rows(root, pkg, win.id)
+        var omitted = false
+        val tree = rows(root, pkg, win.id) { omitted = true }
         val complete = tree.size < 960 && tree.none { it.node.childCount > 480 }
         val entries = tree.filter { it.node.isVisibleToUser }
         // Count before projection limits, so a duplicate past the wire budget
@@ -657,12 +673,31 @@ internal class V2PlanScreen(
                     else -> ""
                 }, navigationOwner = navigationOwner, navigationProbe = navigationProbe)
             val cost = control.projected().toString().toByteArray().size + 1
-            if (budget + cost > 33_000) continue
+            if (budget + cost > 33_000) { omitted = true; continue }
             budget += cost
             items += control
             live[ref] = n
             if (clickable) taps[ref] = row
-            if (items.size >= 80) break
+            if (items.size >= 80) { omitted = true; break }
+        }
+        // Rebinding is optional. An incomplete traversal, unprojected label or
+        // opaque nested list cannot establish uniqueness. This does not alter
+        // the original same-frame path, privacy gate, projection or wire budget.
+        val nativeTaps = if (!complete || omitted || direct == null || items.none { it.clickable }) null else {
+            val roots = mutableMapOf<String, NativeTapWitness.Root>()
+            val projected = items.mapTo(hashSetOf()) { it.path }
+            for (row in entries) {
+                if (row.nestedList) { omitted = true; break }
+                val root = row.itemRoot ?: continue
+                if (row.directlyBlocked || row.node.isEditable || row.path !in projected &&
+                    (!row.node.text.isNullOrBlank() || !row.node.contentDescription.isNullOrBlank())) {
+                    omitted = true
+                    break
+                }
+                if (row.path in projected) roots[row.path] = root
+            }
+            NativeTapWitness.capture(NativeTapWitness.Scope(pkg, direct.signer, direct.version.toLong(),
+                displayId, win.id, taskId, goalRevision()), items, roots, !omitted)
         }
         val latest = window()
         val sameWindow = latest.id == win.id && own(latest.root)?.packageName?.toString() == pkg
@@ -690,6 +725,7 @@ internal class V2PlanScreen(
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         val observation = Live(PlanFrame(pkg, target.version, mark, win.id, reboundGeneration ?: generation, items,
             foreground = child, nodeCount = entries.size, visualGate = gate, loadingIndicator = loadingIndicator, boundDisplay = displayId,
+            nativeTaps = nativeTaps,
             localTitleDigest = if (gate == VisualGate.ELIGIBLE) {
                 val title = latest.title
                 when {
@@ -1207,43 +1243,15 @@ internal class V2PlanScreen(
         }
     }
 
-    /** Rebind before input; touch fallback is limited to the original native control. */
-    /** Bounded rebind for high-churn lists: when the whole frame drifted but the window is the
-     * same and the planned target is still uniquely present with an identical stable identity
-     * (resource/text/role/checked, encoded in its ref), allow the tap to proceed on the fresh
-     * frame instead of dropping the step. Any ambiguity falls back to STALE_FRAME. */
-    /** v4.4 C04-1: rebind by full stable identity (signing digest + rowKey + neighbour
-     * signature + parent hash), never by the frame-local ordinal ref. Returns the unique
-     * fresh control to dispatch on, or null on any rejection/ambiguity (never guess #0). */
+    /** Each witness was captured only after PlanApplications.bind checked the
+     * current package, version and signer. A fresh scope is never retrofitted
+     * onto the old frame; a missing or ambiguous proof means replan. */
     private fun reboundTarget(native: PlanFrame, live: PlanFrame, proposal: PlanProposal): PlanControl? {
-        val plannedControl = native.items.singleOrNull { it.ref == proposal.targetRef } ?: return null
-        val signer = targets.singleOrNull { it.pkg == native.pkg }?.signer ?: return null
-        val liveSigner = targets.singleOrNull { it.pkg == live.pkg }?.signer ?: return null
-        val revision = app.appAccess.current().revision.toInt()
-        val taskId = native.id
-        fun identityOf(frame: PlanFrame, control: PlanControl): StableTargetIdentity {
-            val idx = frame.items.indexOf(control)
-            val neighbor = listOf(idx - 1, idx + 1).filter { it in frame.items.indices }
-                .joinToString("|") { frame.items[it].role + ":" + frame.items[it].text }
-            return StableTargetIdentity(
-                packageName = frame.pkg, signingDigest = signer, versionCode = frame.version.toLongOrNull() ?: 0L,
-                displayId = frame.boundDisplay, windowId = frame.window, taskId = taskId, goalRevisionId = revision,
-                role = control.role, actionCapability = if (control.clickable) 16 else 0,
-                resourceId = control.resource, label = control.text,
-                rowKey = control.path, neighborSignature = neighbor,
-                parentContainerHash = control.path.substringBeforeLast('/', ""), checked = control.checked,
-            )
-        }
-        val planned = identityOf(native, plannedControl)
-        if (!plannedControl.clickable || plannedControl.editable || plannedControl.protectedParent ||
-            !PlanPrivacy.safeLabel(plannedControl.text, 160) || PlanPrivacy.protected(plannedControl.text)) return null
-        return when (val result = rebindUniqueTarget(
-            planned, liveSigner, live.boundDisplay, live.window, taskId, revision, live.items,
-            identityOf = { identityOf(live, it) },
-        )) {
-            is RebindResult.Matched -> result.control
-            is RebindResult.Rejected -> null
-        }
+        val current = live.nativeTaps ?: return null
+        val matched = native.nativeTaps?.rebind(proposal.targetRef, current) ?: return null
+        if (!PlanPrivacy.safeLabel(matched.text, 160) || PlanPrivacy.protected(matched.text)) return null
+        PlanPrivacy.guard(goal, matched, null)
+        return matched
     }
 
     suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
@@ -1374,11 +1382,14 @@ internal class V2PlanScreen(
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
             secondary?.action()
             if (proposal.type == "tap") {
-                val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
+                val source = live.frame.foreground ?: targets.singleOrNull { it.pkg == live.frame.pkg }
+                // A fresh ref can be absent in the old frame (or name a different row).
+                // Resolve the entry before marking the operation handed to Android.
+                val entry = reboundControl ?: live.frame.target(dispatchRef)
                 return@withNodes tap(live, proposal, expires, {
                     handoff()
-                    remember(source, frame.target(dispatchRef).text)
-                }, route, refOverride = dispatchRef)
+                    remember(source, entry.text)
+                }, route, refOverride = entry.ref)
             }
             remember(null)
             if (input != null) return@withNodes typeText(live, proposal, input, expires, handoff, route, refOverride = dispatchRef)
