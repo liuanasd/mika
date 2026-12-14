@@ -127,6 +127,7 @@ fun AboutScreen(
     }
     PageScaffold(AboutCopy.TITLE, onBack) {
         Hero(versionName, build, beta)
+        com.wangzan101.mika.hotupdate.AboutStatusBanner(com.wangzan101.mika.BuildConfig.VERSION_CODE)
 
         GroupCard {
             val v = AboutCopy.checkValue(update)
