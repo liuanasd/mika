@@ -236,34 +236,48 @@ class CloudApi private constructor(
 
     suspend fun latest(): CloudOta = read("app/latest", auth = false)
 
-    /**
-     * v4.4 C02-2: zero-invite first-install registration. The relay issues a
-     * single-use nonce; the handset proves possession of its P-256 key and only
-     * then receives a device token. No invite code, and no weaker path.
-     */
+    /** Validate only the closed, successful registration payload. Transport failures
+     * (including cancellation and actual 409/429 responses) propagate unchanged. */
+    private inline fun <T> registrationReply(body: String?, parse: (JsonObject) -> T): T = try {
+        parse(requireNotNull(wire.parseToJsonElement(requireNotNull(body)) as? JsonObject))
+    } catch (_: IllegalArgumentException) {
+        // Discard decoder messages: they can contain fragments of the bearer token.
+        throw IllegalArgumentException("INVALID_REGISTRATION_REPLY")
+    }
+
+    private fun JsonObject.requiredString(key: String) =
+        requireNotNull((this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull)
+
+    /** Never sign anything other than the Relay's 32-byte single-use nonce. */
     suspend fun deviceChallenge(publicKey: ByteArray): ByteArray {
-        val body = checkNotNull(exchange("auth/challenge", buildJsonObject {
+        val body = exchange("auth/challenge", buildJsonObject {
             put("public_key", java.util.Base64.getEncoder().encodeToString(publicKey))
             put("fingerprint", fingerprint)
-        }, auth = false))
-        val field = (wire.parseToJsonElement(body) as? JsonObject)?.get("challenge")?.jsonPrimitive?.content
-            ?: throw CloudHttpError(400, "INVALID_CHALLENGE")
-        return java.util.Base64.getUrlDecoder().decode(field)
+        }, auth = false)
+        return registrationReply(body) { root ->
+            val field = root.requiredString("challenge")
+            require(field.length == 43)
+            val nonce = java.util.Base64.getUrlDecoder().decode(field)
+            require(nonce.size == 32 && java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(nonce) == field)
+            nonce
+        }
     }
 
     /** Returns (deviceToken, deviceId); throws [CloudHttpError] with the relay's code. */
     suspend fun registerDevice(publicKey: ByteArray, challenge: ByteArray, signature: ByteArray): Pair<String, String> {
-        val body = checkNotNull(exchange("auth/register", buildJsonObject {
+        require(challenge.size == 32)
+        val body = exchange("auth/register", buildJsonObject {
             put("public_key", java.util.Base64.getEncoder().encodeToString(publicKey))
             put("fingerprint", fingerprint)
             put("challenge", java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(challenge))
             put("signature", java.util.Base64.getEncoder().encodeToString(signature))
-        }, auth = false))
-        val root = wire.parseToJsonElement(body) as? JsonObject ?: throw CloudHttpError(400, "INVALID_REGISTRATION")
-        val token = root["deviceToken"]?.jsonPrimitive?.content
-        val id = root["deviceId"]?.jsonPrimitive?.content
-        if (token.isNullOrBlank() || token.length != 43 || id.isNullOrBlank()) throw CloudHttpError(400, "INVALID_REGISTRATION")
-        return token to id
+        }, auth = false)
+        return registrationReply(body) { root ->
+            val token = root.requiredString("deviceToken")
+            val id = root.requiredString("deviceId")
+            require(Regex("[A-Za-z0-9_-]{43}").matches(token) && Regex("dev_[A-Za-z0-9_-]{1,76}").matches(id))
+            token to id
+        }
     }
 
     suspend fun dispatch(id: String, input: String, requestId: String = newRequestId()) {
@@ -729,7 +743,8 @@ class CloudApi private constructor(
             isStep && planV2 -> network.planTransport
             isStep -> network.stepTransport
             path == "tasks/status" -> network.statusTransport
-            knowledge || experiencePolicy || negotiate || path == "tasks/state" -> network.decisionTransport
+            knowledge || experiencePolicy || negotiate || path == "tasks/state" ||
+                path == "auth/challenge" || path == "auth/register" -> network.decisionTransport
             else -> network.transport
         }
         if (stillQueued != null && (path != "tasks/dispatch" || !stillQueued()))

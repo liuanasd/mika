@@ -100,11 +100,16 @@ internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
             if (!forced) {
                 val device = state.device
                 BetaCard("设备连接") {
-                    Text(when {
-                        device == null -> "尚未识别本机凭据，请检查设备绑定。"
-                        state.accountReachable == true -> "已连接云端"
-                        else -> "设备已绑定，等待连接。"
-                    })
+                    val connectionError = state.error?.takeIf { device == null }
+                    if (connectionError != null) {
+                        Text(cloudError(connectionError), color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Text(when {
+                            device == null -> "正在识别本机凭据。"
+                            state.accountReachable == true -> "已连接云端"
+                            else -> "设备已绑定，等待连接。"
+                        })
+                    }
                     TextButton(onClick = { submit { cloud.refresh() } }, enabled = !pending) {
                         Text("重新连接")
                     }
@@ -114,7 +119,11 @@ internal fun CloudAccessSettings(onBack: (() -> Unit)?) {
             }
             BetaUpdateCard(ota = state.ota, forced = forced, checking = pending,
                 onRefresh = { submit { cloud.refresh() } })
-            val error = if (state.stopStorageUnavailable) "E_STORAGE_UNAVAILABLE" else state.error
+            val error = when {
+                state.stopStorageUnavailable -> "E_STORAGE_UNAVAILABLE"
+                forced || state.device != null -> state.error
+                else -> null // Already shown beside the reconnect button.
+            }
             error?.let { Text(cloudError(it), color = MaterialTheme.colorScheme.error) }
         }
     }
@@ -319,7 +328,7 @@ internal fun cloudError(code: String): String = when (code) {
     "TASK_LIVE_LOCALLY" -> "该任务正在本机执行，请用停止按钮结束。"
     "DEVICE_NOT_READY" -> "请解锁设备并检查无障碍服务是否在线。"
     "DEVICE_NOT_ACTIVATED" -> "设备尚未连接云端，请稍后重试。"
-    else -> "请求未完成，请重试或检查连接状态。"
+    else -> registrationMessage(code) ?: "请求未完成，请重试或检查连接状态。"
 }
 
 private const val MAX_TASK_INPUT = 500

@@ -167,18 +167,22 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private var claimRequestEpoch: Any? = null
     private var identityEpoch = Any()
     private val fingerprints = Regex("[a-f0-9]{64}")
-    private val fingerprint by lazy {
-        val scopedId = Settings.Secure.getString(app.contentResolver, Settings.Secure.ANDROID_ID)
-        require(!scopedId.isNullOrBlank())
-        MessageDigest.getInstance("SHA-256").digest("mika-beta-device:$scopedId".toByteArray()).joinToString("") { "%02x".format(it) }
-            .also { check(fingerprints.matches(it)) }
+    private val registration = RegistrationLane()
+    private var restorePending = true
+    @Volatile private var session: DeviceSession? = null
+    private val deviceToken: String? get() = session?.credential?.token
+    private inner class DeviceSession(val credential: InstallCredential) {
+        // Never combine a prior API's fingerprint with a newly adopted token.
+        val api = cloudApi(credential.fingerprint) { if (session === this) credential.token else null }
     }
-    @Volatile private var deviceToken: String? = null
-    internal val api by lazy {
-        CloudApi(fingerprint, BuildConfig.VERSION_CODE, { deviceToken },
+    private fun cloudApi(fingerprint: String, token: () -> String? = { null }) =
+        CloudApi(fingerprint, BuildConfig.VERSION_CODE, token,
             http = V33DevPerception.withImageOutageProbe(app, NetProxy.shared.client()),
             experienceEnabled = { experienceSetting.value?.active == true })
-    }
+
+    // Public OTA remains reachable even when AndroidKeyStore is unavailable.
+    private val publicApi by lazy { cloudApi("") }
+    internal val api: CloudApi get() = session?.api ?: publicApi
 
     init {
         app.appScope.launch(Dispatchers.IO) {
@@ -193,15 +197,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             }
         }
         app.appScope.launch(Dispatchers.IO) {
-            val restored = restoreToken()
-            synchronized(this@MikaCloudRuntime) {
-                if (deviceToken == null && restored != null) setClaimCredential(restored)
-            }
-            if (deviceToken == null) attempt { registerFreshInstall() }
+            ensureCredential()
             if (deviceToken != null) history.restoreCached(prefs.getString("receipt_scope", null))
             // No admission until local stop state and any legacy receipt IDs have been reconciled.
             stopFence.restore(receipts.value)
-            refresh()
+            refreshStatus()
             RunUploader.shared(app).flush(api) { deviceToken != null }
             var accountRetryMs = 10_000L
             var nextAccountRead = android.os.SystemClock.elapsedRealtime() + accountRetryMs
@@ -228,7 +228,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     suspend fun refresh() {
         // v4.4 C02-2: a fresh install registers itself before any authenticated
         // read. "重新连接" therefore recovers a wiped or rotated credential too.
-        if (deviceToken == null) attempt { registerFreshInstall() }
+        ensureCredential()
+        refreshStatus()
+    }
+
+    private suspend fun refreshStatus() {
         val ota = attempt { api.latest() }
         if (ota != null) mutable.update { it.copy(ota = ota) }
         refreshAccount()
@@ -339,12 +343,12 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     // Verify one fixed registrar protocol; never expose an arbitrary signing oracle.
     internal fun acceptsEnrollmentTicket(ticket: String): Boolean {
-        val token = deviceToken ?: return false
+        val credential = session?.credential ?: return false
         val parts = ticket.split(':')
         if (parts.size != 5 || parts[0] != "MKE1" || parts[1] != consentScope ||
             !fingerprints.matches(parts[3]) || !fingerprints.matches(parts[4]) ||
             (parts[2].toLongOrNull() ?: return false) - System.currentTimeMillis() / 1000 !in 1L..300L) return false
-        val material = planHash(token.toByteArray()) + ":" + planHash(fingerprint.toByteArray())
+        val material = planHash(credential.token.toByteArray()) + ":" + planHash(credential.fingerprint.toByteArray())
         val mac = javax.crypto.Mac.getInstance("HmacSHA256")
         mac.init(javax.crypto.spec.SecretKeySpec(material.toByteArray(), "HmacSHA256"))
         val expected = mac.doFinal(ticket.substringBeforeLast(':').toByteArray())
@@ -904,9 +908,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
-    private fun setClaimCredential(credential: String?) {
-        if (deviceToken != credential) retireClaimIdentity()
-        deviceToken = credential
+    private fun setClaimCredential(credential: InstallCredential?) {
+        if (session?.credential !== credential) retireClaimIdentity()
+        session = credential?.let { DeviceSession(it) }
     }
 
     private fun setClaimOwner(owner: String?) {
@@ -1286,28 +1290,60 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private fun failed(item: CloudAssignment, code: String) =
         CloudFeedback(item.taskId, CloudOutcome.FAILED, item.workflow.preconditions.targetPackage, "unknown", code)
 
-    /**
-     * v4.4 C02-2: mint this install's device credential without an invite code.
-     * The relay issues a single-use nonce, the AndroidKeyStore key signs it, and
-     * only a verified reply is persisted (encrypted) and adopted as the claim.
-     */
-    private suspend fun registerFreshInstall() {
-        val identity = runCatching { DeviceIdentity() }.getOrNull() ?: return
-        val pub = runCatching { identity.publicKey() }.getOrNull() ?: return
-        val challenge = runCatching { api.deviceChallenge(pub) }.getOrNull() ?: return
-        val signature = runCatching { identity.sign(challenge) }.getOrNull() ?: return
-        val (token, _) = runCatching { api.registerDevice(pub, challenge, signature) }.getOrNull() ?: return
-        val sealed = runCatching { cipher.encrypt(token.toByteArray()) }.getOrNull() ?: return
-        prefs.edit().putString("device", Base64.encodeToString(sealed, Base64.NO_WRAP)).commit()
-        synchronized(this) {
-            setClaimCredential(token)
-            identityEpoch
+    private suspend fun ensureCredential() = registration.run {
+        if (deviceToken != null) return@run
+        withContext(Dispatchers.IO) {
+            try {
+                val restored = if (restorePending) restoreCredential() else null
+                // A failed SharedPreferences.commit can still update its in-process map.
+                // Never re-adopt that uncommitted token from memory on manual retry.
+                restorePending = false
+                val credential = restored ?: registerFreshInstall()
+                synchronized(this@MikaCloudRuntime) {
+                    setClaimCredential(credential)
+                    mutable.update { it.copy(error = null) }
+                }
+            } catch (e: Exception) {
+                val code = registrationError(e) // rethrows cancellation, never exposes raw messages
+                mutable.update { it.copy(error = code, accountReachable = false) }
+            }
         }
     }
 
-    private fun restoreToken(): String? = runCatching {
-        prefs.getString("device", null)?.let { cipher.decrypt(Base64.decode(it, Base64.NO_WRAP)).decodeToString() }
-    }.getOrNull()
+    private fun restoreCredential(): InstallCredential? = registrationStep("REGISTER_STORAGE_FAILED") {
+        prefs.getString("device", null)?.let {
+            val plaintext = try {
+                cipher.decrypt(Base64.decode(it, Base64.NO_WRAP))
+            } catch (_: javax.crypto.AEADBadTagException) {
+                // Restored preferences without the original AndroidKeyStore key.
+                // A new proof, not the unauthenticated backup, must establish identity.
+                return@registrationStep null
+            }
+            InstallCredential.decode(plaintext) {
+                val id = Settings.Secure.getString(app.contentResolver, Settings.Secure.ANDROID_ID)
+                require(!id.isNullOrBlank())
+                planHash("mika-beta-device:$id".toByteArray())
+            }
+        }
+    }
+
+    private suspend fun registerFreshInstall(): InstallCredential {
+        val identity = DeviceIdentity()
+        val pub = registrationStep("REGISTER_KEYSTORE_FAILED") { identity.publicKey() }
+        val fingerprint = installFingerprint(pub)
+        val client = cloudApi(fingerprint)
+        val challenge = client.deviceChallenge(pub)
+        require(challenge.size == 32)
+        val signature = registrationStep("REGISTER_KEYSTORE_FAILED") { identity.sign(challenge) }
+        val (token, deviceID) = client.registerDevice(pub, challenge, signature)
+        val credential = InstallCredential(token, fingerprint)
+        registrationStep("REGISTER_STORAGE_FAILED") {
+            val sealed = cipher.encrypt(credential.encode())
+            check(prefs.edit().putString("device", Base64.encodeToString(sealed, Base64.NO_WRAP))
+                .putString("receipt_scope", CloudReceiptHistory.scopeKey(deviceID)).commit())
+        }
+        return credential
+    }
 
     private suspend inline fun <T> attempt(crossinline block: suspend () -> T): T? = try {
         block()
