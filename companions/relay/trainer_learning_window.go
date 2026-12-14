@@ -135,7 +135,18 @@ func trainerRegression(t *planV2Trace, h trainerHit) bool {
 	if t.State != stateFailed || t.FailureCode != "FAILED" || t.TrainerLimitStop != "" ||
 		t.TrainerContext == nil || !t.TrainerContext.Advised || len(t.Steps) != 3 ||
 		h.Kind != "knowledge" || h.Status != "active" || !h.Burst || h.Streak < 5 ||
-		!t.BurstBroken || t.BurstExecuted || t.BurstAdmission != "receipt_not_eligible" {
+		!t.BurstBroken || t.BurstExecuted || t.BurstAdmission != "no_effect_observed" {
+		return false
+	}
+	// The handset's structural digest omits labels and dynamic values.
+	// Independently require matching keyed control sets on both sides of
+	// the tap, and exactly the launch and stop model calls (no failover).
+	m := t.Metrics
+	if !t.Unchanged || len(t.PageHistory) != 3 || !validDigest(t.PageMAC) ||
+		t.PageHistory[1] != t.PageMAC || t.PageHistory[2] != t.PageMAC ||
+		m == nil || m.Version != 1 || m.Incomplete || m.Outages != 0 || m.Resumes != 0 || m.Replanned != 0 ||
+		len(m.Calls) != 2 || m.Calls[0].Step != 1 || m.Calls[1].Step != 3 ||
+		m.Calls[0].Status != 200 || m.Calls[1].Status != 200 || m.Calls[0].Overflow || m.Calls[1].Overflow {
 		return false
 	}
 	launch, edge, stop := t.Steps[0], t.Steps[1], t.Steps[2]

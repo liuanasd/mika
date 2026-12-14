@@ -208,6 +208,13 @@ func (c *controlPlane) continueBurst(ctx context.Context, in *planV2Input, run *
 
 func (c *controlPlane) issueBurst(ctx context.Context, tx *sql.Tx, in *planV2Input, run *planV2Run, out *planV2Output) {
 	t := &run.Trace
+	// Android also maps missing capability/evidence to NO_PATH. Only seal
+	// the candidate on this same reservation, not after an outage or resume.
+	if in.Step == 3 && t.BurstAdmission == "no_effect_candidate" && t.Unchanged && in.Receipt != nil &&
+		in.ResumeOf == "" && !in.ResumeHeld && in.RevisionNote == "" &&
+		out.Type == "fail" && out.Reason == "NO_SAFE_PATH" && !run.Pending.CycleStop {
+		t.BurstAdmission = "no_effect_observed"
+	}
 	if in.Step > 2 || in.Burst == nil || !t.Durable || t.Revision != 1 || t.HadHold || t.Guarded || in.ResumeOf != "" || in.ResumeHeld || t.BurstBroken || run.Pending.CycleStop {
 		return
 	}
@@ -274,6 +281,21 @@ func (c *controlPlane) receiveBurst(in *planV2Input, run *planV2Run) {
 	if in.Receipt.Result != "APPLIED" || !run.Pending.Checked || in.RevisionNote != "" || in.ResumeHeld || in.GoalRevision != 1 || in.Burst == nil {
 		if t.BurstSample != nil && t.BurstSample.ExactText {
 			t.BurstAdmission = "receipt_not_eligible"
+			// The new authenticated frame has already passed replay and
+			// foreground checks. Compare its native structure before clearing
+			// the live route. A NO_EFFECT assertion alone proves nothing.
+			if b := t.BurstRoute; b != nil && run.Step == 2 && in.Step == 3 &&
+				run.Pending.Action == "tap" && run.Pending.Checked && in.Receipt.ActionID == run.Pending.ID &&
+				in.Receipt.Result == "NO_CHANGE" && in.Receipt.Reason == "NO_EFFECT" &&
+				in.GoalRevision == 1 && in.RevisionNote == "" && !in.ResumeHeld && in.ResumeOf == "" && !in.visual() &&
+				in.Package == t.EntryPackage && in.Version == t.EntryVersion && t.SigningDigest == b.Signer &&
+				len(in.Controls) > 0 && c.now().UnixMilli() < b.Deadline {
+				before := b.Edge
+				before.AfterMAC = ""
+				if *t.BurstSample == before && validDigest(before.BeforeMAC) && c.exactPage(in) == before.BeforeMAC {
+					t.BurstAdmission = "no_effect_candidate"
+				}
+			}
 		}
 		t.breakBurst()
 		return

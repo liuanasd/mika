@@ -99,6 +99,7 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 		issue := func(action string) {
 			t.Helper()
 			run.Step = in.Step
+			c.markPlanV2Progress(&in, &run.Trace)
 			run.Pending = planV2Pending{ID: fmt.Sprintf("act_%032x", n*10+in.Step), Action: action, IssuedAt: c.now().UnixMilli(), Checked: action != "finish" && action != "fail"}
 			p := &run.Pending
 			if action == "open_app" {
@@ -108,7 +109,18 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 				p.Proof = c.planV2Proof(&in, in.Controls[0])
 			}
 			p.AdviceMAC = c.planV2AdviceMAC(&run, run.Hint)
-			c.issueBurst(ctx, tx, &in, &run, &planV2Output{planV2Action: planV2Action{Type: action, Ref: "e1", Package: pkg}})
+			out := planV2Action{Type: action, Ref: "e1", Package: pkg}
+			if action == "fail" {
+				out.Reason = "NO_SAFE_PATH"
+			}
+			if strings.HasPrefix(mode, "burst") && in.Step != 2 {
+				if run.Trace.Metrics == nil {
+					run.Trace.Metrics = &planV2Metrics{Version: 1}
+				}
+				meter := context.WithValue(ctx, planV2MeterKey{}, run.Trace.Metrics)
+				recordPlanV2Call(meter, time.Millisecond, planV2Call{Step: in.Step, Status: 200})
+			}
+			c.issueBurst(ctx, tx, &in, &run, &planV2Output{planV2Action: out})
 		}
 		receive := func(result, reason string) {
 			t.Helper()
@@ -178,7 +190,7 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 			if run.Trace.BurstSample == nil || !run.Trace.BurstSample.ExactText {
 				t.Fatal("navigation sample was not admitted")
 			}
-			if mode != "unchanged" {
+			if mode != "unchanged" && (!strings.HasPrefix(mode, "burst") || mode == "burst_success") {
 				in.Burst.Page = digest("detail")
 			}
 			if strings.HasPrefix(mode, "burst") {
