@@ -1,5 +1,6 @@
 package com.wangzan101.mika.browser.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import android.graphics.BitmapFactory
@@ -314,6 +315,7 @@ fun BrowserMoreSheet(
 ) {
     val c = MikaTheme.colors
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = c.surface, shape = MikaShapes.SheetTop) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp).testTag("browser-more")) {
             if (face != null && host != null) {
                 Row(
@@ -383,6 +385,7 @@ fun BookmarksSheet(
         containerColor = c.surface,
         shape = MikaShapes.SheetTop,
     ) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp).testTag("browser-bookmarks")) {
             Row(
                 Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),

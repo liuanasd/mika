@@ -1,5 +1,6 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.compose.foundation.gestures.scrollBy
 import com.wangzan101.mika.core.agent.QuoteMessage
 import com.wangzan101.mika.ui.components.DirectionalIcon
@@ -904,6 +905,7 @@ fun ChatScreen(
         onDismissRequest = { showChecklists = false; checklistIncoming = null },
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        PaceMikaDialog()
         androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
             SavedChecklistsScreen(checklistStore, incoming = checklistIncoming,
                 onBack = { showChecklists = false; checklistIncoming = null },

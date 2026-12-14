@@ -1,5 +1,6 @@
 package com.wangzan101.mika.voicecall.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -42,6 +43,7 @@ internal fun CallRecordsSheet(calls: List<ConversationCall>, current: String, on
         containerColor = c.surface,
         shape = MikaShapes.SheetTop,
     ) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp).testTag("voicecall-records-sheet")) {
             Text(stringResource(R.string.voicecall_records), Modifier.padding(horizontal = 16.dp), style = MikaType.BodyStrong, color = c.ink)
             Text(

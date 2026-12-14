@@ -1,5 +1,6 @@
 package com.wangzan101.mika.settings.ui.models
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import androidx.compose.ui.res.stringResource
@@ -154,6 +155,7 @@ internal fun UseAsSheet(ui: ModelSetupUi, p: Provider, model: String, actions: P
     // 上次在别处保存、试调用的结果不带进来
     LaunchedEffect(p.id, model) { actions.clearPick() }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = c.surface, shape = MikaShapes.SheetTop) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(bottom = 8.dp).testTag("use-as")) {
             Text(model, Modifier.padding(horizontal = 16.dp), style = ModelIdStyle, color = c.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(ModelsCopy.useAsSubtitle(ModelsCopy.providerName(p)), Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 6.dp), style = MikaType.Caption, color = c.ink3)

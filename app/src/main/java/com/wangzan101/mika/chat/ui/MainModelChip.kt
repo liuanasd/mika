@@ -1,5 +1,6 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -78,6 +79,7 @@ fun MainModelSheet(
         containerColor = c.surface,
         shape = MikaShapes.SheetTop,
     ) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp).testTag("main-model-sheet")) {
             Text(stringResource(R.string.chat_model_sheet_title), Modifier.padding(horizontal = 16.dp), style = MikaType.BodyStrong, color = c.ink)
             Text(stringResource(R.string.chat_model_sheet_note), Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MikaType.Caption, color = c.ink3)

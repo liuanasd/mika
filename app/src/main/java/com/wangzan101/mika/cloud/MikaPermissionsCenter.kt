@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cloud
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -278,7 +279,7 @@ internal fun MikaPermissionsCenter(
             title = { Text("停止这条任务？") },
             text = { Text("仅停止尾号 ${stopInput.trim().takeLast(8)} 的等待接管任务。") },
             dismissButton = { TextButton(onClick = { stopConfirm = false }) { Text("取消") } },
-            confirmButton = { TextButton(onClick = {
+            confirmButton = { PaceMikaDialog(); TextButton(onClick = {
                 val task = stopInput.trim()
                 stopConfirm = false
                 stopping = true

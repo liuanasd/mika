@@ -1,5 +1,6 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -610,6 +611,7 @@ internal fun InlineVideoCard(
             onDismissRequest = { fullscreenOpen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
         ) {
+            PaceMikaDialog()
             BackHandler { fullscreenOpen = false }
             var fsControls by remember { mutableStateOf(true) }
             Box(

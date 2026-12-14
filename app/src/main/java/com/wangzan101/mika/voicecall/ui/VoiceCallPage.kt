@@ -1,5 +1,6 @@
 package com.wangzan101.mika.voicecall.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import com.wangzan101.mika.core.frontdesk.DeskTaskPhase
 import android.text.format.DateFormat
 import android.view.View
@@ -265,6 +266,7 @@ private fun CallDialog(content: @Composable () -> Unit) {
             decorFitsSystemWindows = false,
         ),
     ) {
+        PaceMikaDialog()
         val dark = MikaTheme.colors.isDark
         val bg = MikaTheme.colors.bg
         val view = LocalView.current

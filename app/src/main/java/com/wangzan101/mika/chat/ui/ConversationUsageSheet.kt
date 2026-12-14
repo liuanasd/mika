@@ -1,5 +1,6 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -72,6 +73,7 @@ internal fun ConversationUsageSheet(
     BackHandler(onBack = onDismiss)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = c.surface, shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
+            PaceMikaDialog()
         ConversationUsageContent(id, onDismiss, onOpenUsage, store, mainOverride)
     }
 }

@@ -1,5 +1,7 @@
 package com.wangzan101.mika.task.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
+import com.wangzan101.mika.ui.components.mikaMenuPacing
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -121,7 +123,7 @@ internal fun ReportExportMenu(runId: String, report: TaskReport?) {
     val txt = rememberLauncherForActivityResult(CreateDocument(TaskReportExport.Format.Text.mime)) { save(it, TaskReportExport.Format.Text) }
     Box {
         TextButton({ open = true }, enabled = report != null && !saving && !sharing) { Text(stringResource(R.string.report_export), style = MikaType.Caption) }
-        DropdownMenu(open, { open = false }) {
+        DropdownMenu(open, { open = false }, modifier = mikaMenuPacing()) {
             DropdownMenuItem(text = { Text(stringResource(R.string.report_copy_markdown)) }, onClick = {
                 open = false
                 report?.let { copy(TaskReportExport.markdown(it)) }
@@ -168,7 +170,7 @@ internal fun ReportExportMenu(runId: String, report: TaskReport?) {
                 }
             }
         },
-        confirmButton = { TextButton({ choosingShare = false }) { Text(stringResource(R.string.report_close)) } },
+        confirmButton = { PaceMikaDialog(); TextButton({ choosingShare = false }) { Text(stringResource(R.string.report_close)) } },
     )
 }
 

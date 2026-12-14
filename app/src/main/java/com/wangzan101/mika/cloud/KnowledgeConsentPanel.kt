@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cloud
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
@@ -139,6 +140,7 @@ private fun ProtectedConsentDialog(
         onDismissRequest = close,
         properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
     ) {
+        PaceMikaDialog()
         val view = LocalView.current
         var overlayProtected by remember(view) { mutableStateOf(false) }
         DisposableEffect(view) {

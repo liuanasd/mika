@@ -1,5 +1,6 @@
 package com.wangzan101.mika.personal.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
@@ -339,7 +340,7 @@ fun PersonalAgentScreen(
     }
     val actionErrorText = actionError?.let { personalStopErrorText(context, it) }
     (sendError ?: actionErrorText)?.let { error -> AlertDialog(onDismissRequest = { sendError = null; runtime.clearError() }, text = { Text(error) },
-        confirmButton = { TextButton(onClick = { sendError = null; runtime.clearError() }) { Text(stringResource(R.string.personal_ok)) } }) }
+        confirmButton = { PaceMikaDialog(); TextButton(onClick = { sendError = null; runtime.clearError() }) { Text(stringResource(R.string.personal_ok)) } }) }
 }
 
 @Composable
@@ -659,6 +660,7 @@ private fun PersonalTaskSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = c.surface,
     ) {
+        PaceMikaDialog()
         Column(
             Modifier.fillMaxWidth().heightIn(max = 580.dp).padding(horizontal = MikaSpace.S20)
                 .testTag("personal-task-detail"),

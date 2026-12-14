@@ -1,5 +1,6 @@
 package com.wangzan101.mika.browser.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -85,6 +86,7 @@ fun DownloadsSheet(downloads: BrowserDownloads, onDismiss: () -> Unit) {
         containerColor = c.surface,
         shape = MikaShapes.SheetTop,
     ) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp).testTag("browser-downloads")) {
             Text(
                 tr(R.string.browser_downloads), Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 10.dp),

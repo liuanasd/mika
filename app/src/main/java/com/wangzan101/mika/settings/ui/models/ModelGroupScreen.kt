@@ -1,5 +1,6 @@
 package com.wangzan101.mika.settings.ui.models
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -251,6 +252,7 @@ fun ModelGroupEditorScreen(
             title = { Text(ModelsCopy.groupDeleteTitle(existing.name)) },
             text = { Text(ModelsCopy.GROUP_DELETE_BODY) },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton(onClick = {
                     confirmDelete = false
                     scope.launch { onDelete(existing.id); onBack() }
@@ -294,6 +296,6 @@ private fun AddMemberDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(ModelsCopy.CANCEL) } },
+        confirmButton = { PaceMikaDialog(); TextButton(onClick = onDismiss) { Text(ModelsCopy.CANCEL) } },
     )
 }

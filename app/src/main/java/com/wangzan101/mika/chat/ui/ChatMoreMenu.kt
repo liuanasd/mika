@@ -1,5 +1,7 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
+import com.wangzan101.mika.ui.components.mikaMenuPacing
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,7 +73,7 @@ internal fun ChatMoreMenu(
                 Icon(MikaIcons.More, label, Modifier.size(MikaSize.Icon), tint = c.ink)
             }
         }
-        DropdownMenu(open, { open = false }) {
+        DropdownMenu(open, { open = false }, modifier = mikaMenuPacing()) {
             MenuRow(R.string.chat_new, MikaIcons.New, "chat-menu-new") { open = false; onNew() }
             if (onMcp != null) {
                 MenuTextRow("MCP 服务与市场", MikaIcons.Link, "chat-menu-mcp") { open = false; onMcp() }
@@ -167,6 +169,7 @@ internal fun DeskTasksSheet(items: List<DeskTaskItem>, titles: Map<String, Strin
         containerColor = c.surface,
         shape = MikaShapes.SheetTop,
     ) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp).testTag("desk-tasks-sheet")) {
             Text(stringResource(R.string.chat_menu_tasks), Modifier.padding(horizontal = 16.dp), style = MikaType.BodyStrong, color = c.ink)
             if (items.isEmpty()) {

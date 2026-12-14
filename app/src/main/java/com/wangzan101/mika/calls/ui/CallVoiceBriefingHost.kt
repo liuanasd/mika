@@ -1,5 +1,6 @@
 package com.wangzan101.mika.calls.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import com.wangzan101.mika.R
 import androidx.compose.ui.res.stringResource
 import android.Manifest
@@ -88,6 +89,7 @@ internal fun rememberCallVoiceBriefing(
                 }
             },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton(onClick = { cancel(); open = false }, modifier = Modifier.testTag("call-voice-cancel")) {
                     Text(stringResource(if (voice.active || starting) R.string.calls_cancel else R.string.back))
                 }

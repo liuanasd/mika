@@ -65,6 +65,7 @@ fun MikaDialog(
             }
         },
         confirmButton = {
+            PaceMikaDialog()
             if (actions != null) {
                 actions()
             } else {

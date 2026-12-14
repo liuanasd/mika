@@ -68,6 +68,7 @@ internal fun ActivitySizedDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        PaceMikaDialog()
         content(
             Modifier.onGloballyPositioned { coordinates ->
                 val position = coordinates.positionOnScreen()

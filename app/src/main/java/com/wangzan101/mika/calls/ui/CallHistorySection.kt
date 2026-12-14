@@ -231,6 +231,7 @@ internal fun CallHistorySection(
         title = { Text(stringResource(R.string.calls_history_clear)) },
         text = { Text(stringResource(R.string.calls_history_clear_confirm)) },
         confirmButton = {
+            PaceMikaDialog()
             TextButton(onClick = {
                 pendingClear = false
                 change(cleared, clearFailure) { onClear() }
@@ -258,6 +259,7 @@ internal fun CallHistorySection(
             }
         },
         confirmButton = {
+            PaceMikaDialog()
             TextButton(onClick = {
                 pendingDelete = null
                 change(deleted) { onDelete(toDelete.id) }

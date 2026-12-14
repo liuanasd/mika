@@ -1,5 +1,6 @@
 package com.wangzan101.mika.settings.ui
 
+import com.wangzan101.mika.ui.components.paceMikaDialog
 import android.app.TimePickerDialog
 import android.text.format.DateFormat
 import com.wangzan101.mika.R
@@ -100,6 +101,7 @@ fun NotificationsScreen(status: SystemStatus, onFix: (Fix) -> Unit, onBack: () -
 @Composable
 private fun QuietHoursTimeRow(label: Int, time: LocalTime, onChange: (LocalTime) -> Unit) {
     val context = LocalContext.current
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val title = stringResource(label)
     val use24HourClock = DateFormat.is24HourFormat(context)
     val locale = context.resources.configuration.locales[0]
@@ -109,6 +111,8 @@ private fun QuietHoursTimeRow(label: Int, time: LocalTime, onChange: (LocalTime)
             time.hour, time.minute, use24HourClock).apply {
             setTitle(title)
             show()
+            val binding = window?.paceMikaDialog(lifecycle)
+            setOnDismissListener { binding?.close() }
         }
     }) {
         RowValue(DateTimeFormatter.ofPattern(pattern, locale).format(time))

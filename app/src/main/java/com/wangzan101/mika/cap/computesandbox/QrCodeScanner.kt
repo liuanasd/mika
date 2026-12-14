@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cap.computesandbox
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
@@ -108,6 +109,7 @@ fun QrCodeScannerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        PaceMikaDialog()
         Column(
             Modifier
                 .fillMaxWidth(0.92f)

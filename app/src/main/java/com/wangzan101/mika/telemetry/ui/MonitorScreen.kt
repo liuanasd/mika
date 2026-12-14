@@ -1,5 +1,6 @@
 package com.wangzan101.mika.telemetry.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.Toast
@@ -404,6 +405,7 @@ fun MonitorScreen(
                     }
                 },
                 confirmButton = {
+                    PaceMikaDialog()
                     MikaButton(
                         "保存规则",
                         {

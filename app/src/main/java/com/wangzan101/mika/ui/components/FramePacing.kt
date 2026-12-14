@@ -122,3 +122,9 @@ internal object FramePacingPolicy {
         return minOf(cap, throttled)
     }
 }
+
+/** A menu modifier must never promote an Activity, IME, permission prompt,
+ * overlay or another package. Use LayoutParams identity, not a window title. */
+internal fun isMikaMenuWindow(type: Int, owner: String?, app: String) =
+    type == android.view.WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL &&
+        app.isNotBlank() && owner == app

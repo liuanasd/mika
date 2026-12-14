@@ -1,5 +1,6 @@
 package com.wangzan101.mika.task.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
@@ -193,6 +194,7 @@ fun PlanEditorDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        PaceMikaDialog()
         PageBackground {
             Column(Modifier.fillMaxSize().imePadding()) {
                 TopBar(

@@ -145,6 +145,7 @@ internal fun LibraryFilterPill(
             Icon(MikaIcons.Chevron, null, Modifier.size(13.dp).rotate(90f), tint = if (active) c.ink else c.ink3)
         }
         DropdownMenu(
+            modifier = mikaMenuPacing(),
             expanded = expanded,
             onDismissRequest = onDismiss,
             offset = DpOffset(0.dp, 6.dp),

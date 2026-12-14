@@ -102,7 +102,7 @@ internal fun CallInstructionsScreen(runtime: CallRuntime, onBack: () -> Unit) {
     if (deleting != null) AlertDialog(onDismissRequest = { deleting = null },
         title = { Text(stringResource(R.string.call_instructions_delete)) },
         text = { Text(stringResource(R.string.call_instructions_delete_confirm)) },
-        confirmButton = { TextButton(onClick = { val id = deleting!!.id; deleting = null; mutate { store.remove(id) } }) { Text(stringResource(R.string.call_instructions_delete)) } },
+        confirmButton = { PaceMikaDialog(); TextButton(onClick = { val id = deleting!!.id; deleting = null; mutate { store.remove(id) } }) { Text(stringResource(R.string.call_instructions_delete)) } },
         dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.call_instructions_cancel)) } })
 }
 
@@ -146,7 +146,7 @@ private fun InstructionEditor(row: CallInstruction, saveError: String?, onDismis
                 saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
-        confirmButton = { TextButton(onClick = { onSave(row.copy(title = title, situation = situation, response = response, expiresAtMs = expiry)) },
+        confirmButton = { PaceMikaDialog(); TextButton(onClick = { onSave(row.copy(title = title, situation = situation, response = response, expiresAtMs = expiry)) },
             enabled = title.isNotBlank() && situation.isNotBlank() && response.isNotBlank() && response.length <= 800) {
             Text(stringResource(R.string.call_instructions_save))
         } },

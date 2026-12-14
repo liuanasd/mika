@@ -1,5 +1,6 @@
 package com.wangzan101.mika.plugin.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -137,7 +138,7 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
             onDismissRequest = { failure = null },
             title = { Text(stringResource(R.string.plugins_title)) },
             text = { Text(installErrorText(e)) },
-            confirmButton = { TextButton({ failure = null }) { Text(stringResource(R.string.done)) } },
+            confirmButton = { PaceMikaDialog(); TextButton({ failure = null }) { Text(stringResource(R.string.done)) } },
         )
     }
 
@@ -146,7 +147,7 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
             onDismissRequest = { unavailableInstall = null },
             title = { Text(stringResource(R.string.plugins_disclosure_title)) },
             text = { Text(unavailableText(record) + "\n\n" + stringResource(R.string.plugins_disclosure_reads)) },
-            confirmButton = { TextButton({ unavailableInstall = null }) { Text(stringResource(R.string.done)) } },
+            confirmButton = { PaceMikaDialog(); TextButton({ unavailableInstall = null }) { Text(stringResource(R.string.done)) } },
         )
     }
 
@@ -163,7 +164,7 @@ fun PluginsScreen(registry: PluginRegistry, onBack: () -> Unit) {
                         readsLine,
                 )
             },
-            confirmButton = { TextButton({ pendingDisclosure = null }) { Text(stringResource(R.string.done)) } },
+            confirmButton = { PaceMikaDialog(); TextButton({ pendingDisclosure = null }) { Text(stringResource(R.string.done)) } },
         )
     }
 }
@@ -237,6 +238,7 @@ private fun PluginDetail(record: PluginRecord, registry: PluginRegistry, availab
             title = { Text(stringResource(R.string.plugins_uninstall)) },
             text = { Text(stringResource(R.string.plugins_uninstall_body)) },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton({
                     confirmUninstall = false
                     scope.launch {
@@ -257,7 +259,7 @@ private fun PluginDetail(record: PluginRecord, registry: PluginRegistry, availab
             onDismissRequest = { viewingRules = false },
             title = { Text(stringResource(R.string.plugins_rules)) },
             text = { Text(content) },
-            confirmButton = { TextButton({ viewingRules = false }) { Text(stringResource(R.string.done)) } },
+            confirmButton = { PaceMikaDialog(); TextButton({ viewingRules = false }) { Text(stringResource(R.string.done)) } },
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -57,6 +58,7 @@ fun DiagnosticsSheet(load: () -> String, onDismiss: () -> Unit) {
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.surface, shape = MikaShapes.SheetTop) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 16.dp).testTag("diagnostics-sheet")) {
             Text(AboutCopy.DIAGNOSTICS_TITLE, style = MikaType.Title, color = c.ink)
             Text(AboutCopy.DIAGNOSTICS_NOTE, Modifier.padding(top = 2.dp), style = MikaType.Caption, color = c.ink3)

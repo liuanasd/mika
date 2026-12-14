@@ -1,5 +1,6 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import com.wangzan101.mika.ui.theme.MikaMotion
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.snap
@@ -140,6 +141,7 @@ internal fun ChatPlusSheet(
         dragHandle = { PlusHandle() },
         scrimColor = Color.Black.copy(alpha = 0.28f),
     ) {
+        PaceMikaDialog()
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // 首页多高面板就多高,拉不出空白;照片、技能、常用这些子页内容多,长到整屏的 82%(把手加内容正好这么高)
             val body = (maxHeight * 0.82f - PlusHandleHeight).coerceAtLeast(0.dp)

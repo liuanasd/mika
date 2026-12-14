@@ -566,7 +566,7 @@ internal fun FileLibraryScreen(
                     add(item, vm.libraryTargetConversation())
                 }.padding(vertical = 12.dp))
             }
-        }, confirmButton = { TextButton(onClick = { choosing = null }) { Text(stringResource(R.string.cancel)) } })
+        }, confirmButton = { PaceMikaDialog(); TextButton(onClick = { choosing = null }) { Text(stringResource(R.string.cancel)) } })
     }
     if (choosingBatch) {
         AlertDialog(onDismissRequest = { choosingBatch = false }, title = { Text(stringResource(R.string.file_library_choose)) }, text = {
@@ -588,7 +588,7 @@ internal fun FileLibraryScreen(
                     addSelected(vm.libraryTargetConversation())
                 }.padding(vertical = 12.dp))
             }
-        }, confirmButton = { TextButton(onClick = { choosingBatch = false }) { Text(stringResource(R.string.cancel)) } })
+        }, confirmButton = { PaceMikaDialog(); TextButton(onClick = { choosingBatch = false }) { Text(stringResource(R.string.cancel)) } })
     }
     batchResult?.let { result ->
         val outcome = result.outcome
@@ -608,6 +608,7 @@ internal fun FileLibraryScreen(
                 }
             },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton(onClick = {
                     batchResult = null
                     exitSelection()
@@ -642,6 +643,7 @@ internal fun FileLibraryScreen(
                 }
             },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton(onClick = { shareResult = null }, modifier = Modifier.testTag("file-library-share-done")) {
                     Text(stringResource(R.string.done))
                 }
@@ -649,7 +651,7 @@ internal fun FileLibraryScreen(
         )
     }
     error?.let { message ->
-        AlertDialog(onDismissRequest = { error = null }, text = { Text(stringResource(message)) }, confirmButton = { TextButton(onClick = { error = null }) { Text(stringResource(R.string.done)) } })
+        AlertDialog(onDismissRequest = { error = null }, text = { Text(stringResource(message)) }, confirmButton = { PaceMikaDialog(); TextButton(onClick = { error = null }) { Text(stringResource(R.string.done)) } })
     }
-    if (savedElsewhere) AlertDialog(onDismissRequest = { savedElsewhere = false }, text = { Text(stringResource(R.string.file_library_draft_saved)) }, confirmButton = { TextButton(onClick = { savedElsewhere = false }) { Text(stringResource(R.string.done)) } })
+    if (savedElsewhere) AlertDialog(onDismissRequest = { savedElsewhere = false }, text = { Text(stringResource(R.string.file_library_draft_saved)) }, confirmButton = { PaceMikaDialog(); TextButton(onClick = { savedElsewhere = false }) { Text(stringResource(R.string.done)) } })
 }

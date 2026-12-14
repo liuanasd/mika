@@ -1,5 +1,6 @@
 package com.wangzan101.mika.task.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.foundation.background
@@ -74,6 +75,7 @@ internal fun PlanDatePickerDialog(initial: LocalDate, onDismiss: () -> Unit, onP
         },
         dismissButton = { TextButton(onDismiss) { Text(tr(R.string.cancel)) } },
     ) {
+        PaceMikaDialog()
         DatePicker(state, Modifier.testTag("plan-date-picker"), showModeToggle = false)
     }
 }

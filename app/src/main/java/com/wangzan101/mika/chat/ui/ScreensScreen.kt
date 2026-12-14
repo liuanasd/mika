@@ -1,5 +1,6 @@
 package com.wangzan101.mika.chat.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
@@ -192,6 +193,7 @@ private fun LiveFrame(source: StateFlow<Bitmap?>) {
 @Composable
 private fun FrameZoom(frame: Bitmap, onDismiss: () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        PaceMikaDialog()
         Box(
             Modifier.fillMaxSize().background(MikaTheme.colors.bg.copy(alpha = 0.96f)).clickable { onDismiss() }
                 .testTag("screens-zoom-dialog"),

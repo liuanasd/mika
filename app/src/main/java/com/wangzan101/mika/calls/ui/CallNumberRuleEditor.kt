@@ -63,6 +63,7 @@ internal fun CallNumberRuleEditor(config: CallConfig, personal: Boolean, onDismi
     val close = { if (!busy) onDismiss() }
 
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        PaceMikaDialog()
         val contacts = if (showNumbers && !manual) rememberCallContacts() else null
         val permission = if (strangers) rememberCallContacts(loadRows = false) else null
         val visible = remember(contacts?.rows, query) {

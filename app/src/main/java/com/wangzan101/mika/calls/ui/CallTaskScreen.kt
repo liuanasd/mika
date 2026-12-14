@@ -527,7 +527,7 @@ private fun CallTaskSimDialog(
                 if (options.isEmpty()) Text(stringResource(R.string.calls_task_pick_sim))
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.calls_cancel)) } },
+        confirmButton = { PaceMikaDialog(); TextButton(onClick = onDismiss) { Text(stringResource(R.string.calls_cancel)) } },
     )
 }
 
@@ -572,6 +572,7 @@ private fun CallTaskReviewDialog(submission: CallTaskSubmission, canDial: Boolea
             }
         },
         confirmButton = {
+            PaceMikaDialog()
             TextButton(onClick = { onDial(locked) }, enabled = canDial,
                 modifier = Modifier.testTag(if (locked) "call-dial-locked" else "call-dial")) {
                 Text(stringResource(if (locked) R.string.calls_task_dial_locked_confirm else R.string.calls_task_confirm_dial))

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.browser.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import android.Manifest
@@ -386,6 +387,7 @@ fun BrowserScreen(
                 onDismissRequest = { browser.exitFullscreen() },
                 properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
             ) {
+                PaceMikaDialog()
                 val view = LocalView.current
                 val controller = remember(view) { ViewCompat.getWindowInsetsController(view) }
                 DisposableEffect(view) {

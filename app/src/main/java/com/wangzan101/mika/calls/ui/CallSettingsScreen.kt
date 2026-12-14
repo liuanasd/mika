@@ -402,6 +402,7 @@ private fun CallSettingsWorkspace(
             title = { Text(stringResource(R.string.calls_task_replace_title)) },
             text = { Text(stringResource(R.string.calls_task_replace_note)) },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton(enabled = !busy && !controlBusy, onClick = { pendingReuse = null; reuse(number, brief) }) {
                     Text(stringResource(R.string.calls_task_replace_action))
                 }
@@ -488,7 +489,7 @@ internal fun CurrentCallCard(
                     if (task.constraints.isNotBlank()) Text(task.constraints)
                 }
             },
-            confirmButton = { TextButton(onClick = { showActiveTask = false }) { Text(stringResource(R.string.calls_collapse)) } },
+            confirmButton = { PaceMikaDialog(); TextButton(onClick = { showActiveTask = false }) { Text(stringResource(R.string.calls_collapse)) } },
             modifier = Modifier.testTag("call-active-task-dialog"),
         )
     }
@@ -912,6 +913,7 @@ private fun CallProfileDialog(config: CallConfig, onDismiss: () -> Unit, onSave:
             }
         },
         confirmButton = {
+            PaceMikaDialog()
             TextButton(enabled = duration != null && !busy, onClick = {
                 val maxSeconds = duration ?: return@TextButton
                 busy = true

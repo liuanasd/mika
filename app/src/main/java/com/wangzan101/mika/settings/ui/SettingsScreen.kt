@@ -1,5 +1,6 @@
 package com.wangzan101.mika.settings.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.app.ActivityManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ScrollState
@@ -550,6 +551,7 @@ fun SettingsScreen(
             title = { Text(stringResource(R.string.quit_title)) },
             text = { Text(stringResource(R.string.quit_confirm_body)) },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton({ confirmingQuit = false; com.wangzan101.mika.MikaQuit.quit(context) }) {
                     Text(stringResource(R.string.quit_confirm_action), color = MikaTheme.colors.bad)
                 }

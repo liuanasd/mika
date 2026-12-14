@@ -123,6 +123,7 @@ internal fun CallVoiceProfilesScreen(runtime: CallRuntime, onBack: () -> Unit) {
             title = { Text(stringResource(R.string.calls_voice_delete)) },
             text = { Text(stringResource(R.string.calls_voice_delete_confirm, profile.name)) },
             confirmButton = {
+                PaceMikaDialog()
                 TextButton(onClick = { perform { runtime.deleteVoiceProfile(profile.id).also { if (it.ok) deleting = null } } }, enabled = !busy) {
                     Text(stringResource(R.string.calls_voice_delete), color = MaterialTheme.colorScheme.error)
                 }
@@ -210,6 +211,7 @@ private fun CallVoiceProfileDialog(
             }
         },
         confirmButton = {
+            PaceMikaDialog()
             TextButton(
                 onClick = {
                     val credentials = when {

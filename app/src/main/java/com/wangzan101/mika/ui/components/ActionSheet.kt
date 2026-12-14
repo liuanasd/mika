@@ -79,6 +79,7 @@ fun ActionSheet(title: String?, actions: List<SheetAction>, searchHint: String? 
         containerColor = c.surface,
         shape = MikaShapes.SheetTop,
     ) {
+        PaceMikaDialog()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
             if (!title.isNullOrEmpty()) {
                 Text(

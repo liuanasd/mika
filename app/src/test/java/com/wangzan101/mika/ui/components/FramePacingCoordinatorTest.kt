@@ -57,4 +57,18 @@ class FramePacingCoordinatorTest {
         assertEquals(0, FramePacingPolicy.targetFps(stream, Float.NaN))
         assertEquals(0, FramePacingPolicy.targetFps(stream, 0f))
     }
+
+    @Test fun onlyOurApplicationSubPanelGetsTheMenuVote() {
+        val app = "com.wangzan101.mika.dev"
+        val panel = android.view.WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL
+        org.junit.Assert.assertTrue(isMikaMenuWindow(panel, app, app))
+        org.junit.Assert.assertFalse(isMikaMenuWindow(panel, "android", app))
+        org.junit.Assert.assertFalse(isMikaMenuWindow(panel, null, app))
+        org.junit.Assert.assertFalse(isMikaMenuWindow(panel, "", ""))
+        for (type in listOf(
+            android.view.WindowManager.LayoutParams.TYPE_APPLICATION,
+            android.view.WindowManager.LayoutParams.TYPE_INPUT_METHOD,
+            android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        )) org.junit.Assert.assertFalse(isMikaMenuWindow(type, app, app))
+    }
 }

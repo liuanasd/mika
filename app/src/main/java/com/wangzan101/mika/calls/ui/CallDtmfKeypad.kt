@@ -1,5 +1,6 @@
 package com.wangzan101.mika.calls.ui
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import com.wangzan101.mika.ui.components.MikaTextField
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -76,6 +77,7 @@ internal fun CallDtmfKeypadDialog(
     }
 
     Dialog(onDismissRequest = onDismiss) {
+        PaceMikaDialog()
         Surface(shape = MikaShapes.Card, color = colors.surface) {
             Column(
                 Modifier.fillMaxWidth()

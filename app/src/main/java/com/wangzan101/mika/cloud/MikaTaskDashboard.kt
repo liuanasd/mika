@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cloud
 
+import com.wangzan101.mika.ui.components.PaceMikaDialog
 import android.app.Activity
 import android.os.Build
 import android.content.Context
@@ -346,7 +347,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     }.groupBy { it.task }
     exportNotice?.let { message ->
         AlertDialog(onDismissRequest = { exportNotice = null }, text = { Text(message) },
-            confirmButton = { TextButton(onClick = { exportNotice = null }) { Text("知道了") } })
+            confirmButton = { PaceMikaDialog(); TextButton(onClick = { exportNotice = null }) { Text("知道了") } })
     }
     if (access) {
         CloudAccessSettings(onBack = { access = false; revision++ })
@@ -487,7 +488,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     } else Text("你的反馈：" + if (item.userFeedback == CloudUserRating.Completed.wireValue) "已完成" else "未达到预期")
                 }
                 info?.let { Text(it) }
-            } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } })
+            } }, confirmButton = { PaceMikaDialog(); TextButton(onClick = { detail = null }) { Text("关闭") } })
     }
 
     fun fromDrawer(action: () -> Unit) {
