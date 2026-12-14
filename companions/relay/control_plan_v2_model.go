@@ -634,7 +634,7 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 			return "INVALID_SCROLL"
 		}
 	case "tap":
-		if !n.Clickable {
+		if !n.Clickable && !n.Editable {
 			return "NOT_CLICKABLE"
 		}
 	case "scroll":

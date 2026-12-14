@@ -1,0 +1,81 @@
+package com.wangzan101.mika
+
+import com.wangzan101.mika.cloud.AntiBanController
+import com.wangzan101.mika.cloud.PlanPrivacy
+import com.wangzan101.mika.settings.SafetyPolicy
+import com.wangzan101.mika.settings.SafetyPreferences
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+class SafetyAndAntiBanTest {
+
+    @After
+    fun tearDown() {
+        SafetyPreferences.overrideForTest(SafetyPolicy())
+    }
+
+    @Test
+    fun defaultsKeepS1S2S3OffAndAntiBanOn() {
+        val policy = SafetyPolicy()
+        assertFalse(policy.allowS1)
+        assertFalse(policy.allowS2)
+        assertFalse(policy.allowS3)
+        assertTrue(policy.antiBanEnabled)
+        assertEquals("默认全部关闭（严格保护）", policy.allowedSummary())
+    }
+
+    @Test
+    fun bossJobCardsAreNotBlockedByOverBroadPrivacyRules() {
+        SafetyPreferences.overrideForTest(SafetyPolicy(allowS1 = false, allowS2 = false, allowS3 = false))
+        assertFalse(PlanPrivacy.hiddenId("com.hpbr.bosszhipin:id/iv_boss_avatar"))
+        assertFalse(PlanPrivacy.hiddenId("com.hpbr.bosszhipin:id/tv_contact_name"))
+        assertFalse(PlanPrivacy.protected("C++实习生 15000-20000 立即沟通 实名认证"))
+        assertTrue(PlanPrivacy.safeLabel("C++开发实习生 150-200元/天 15000-20000 2026-12-14"))
+        // Real S1/S2 still strictly blocked by default:
+        assertTrue(PlanPrivacy.protected("请输入密码"))
+        assertTrue(PlanPrivacy.protected("确认支付 199 元"))
+        assertTrue(PlanPrivacy.protected("短信验证码"))
+    }
+
+    @Test
+    fun s1AndS2TogglesControlProtectionWhileCaptchaStaysHardBlocked() {
+        SafetyPreferences.overrideForTest(SafetyPolicy(allowS1 = true, allowS2 = false))
+        assertFalse(PlanPrivacy.protected("请输入密码"))
+        assertTrue(PlanPrivacy.protected("确认支付"))
+        assertFalse(DevPrivacyFence.isUnsafeInputText("123456", "请输入验证码"))
+
+        SafetyPreferences.overrideForTest(SafetyPolicy(allowS1 = true, allowS2 = true, allowS3 = true))
+        assertFalse(PlanPrivacy.protected("确认支付"))
+        // Anti-bot / CAPTCHA risk control is ALWAYS detected and never bypassed:
+        assertTrue(AntiBanController.isRiskControlPrompt("请拖动滑块完成拼图验证"))
+        assertTrue(AntiBanController.isRiskControlPrompt("操作过于频繁，请稍后再试"))
+    }
+
+    @Test
+    fun antiBanPacingHandlesDeliveryCooldownBatchRestAndDedupLabel() {
+        var now = 1_000_000L
+        val ctl = AntiBanController(rng = Random(42), clockMs = { now })
+
+        assertTrue(AntiBanController.isDeliveryControl("立即沟通"))
+        assertFalse(AntiBanController.isDeliveryControl("继续沟通"))
+        assertFalse(AntiBanController.isDeliveryControl("已沟通"))
+
+        val readDelay = ctl.preActionDelayMs(true, "tap", "立即沟通")
+        assertTrue(readDelay in AntiBanController.DELIVERY_READ_MIN_MS..AntiBanController.DELIVERY_READ_MAX_MS)
+        assertEquals(0L, ctl.preActionDelayMs(false, "tap", "立即沟通"))
+
+        for (i in 1..7) {
+            val (cd, msg) = ctl.onDeliveryCompleted(true)
+            assertTrue(cd in AntiBanController.POST_DELIVERY_MIN_MS..AntiBanController.POST_DELIVERY_MAX_MS)
+            assertTrue(msg.contains("第 $i 次"))
+            now += cd
+        }
+        val (batchCd, batchMsg) = ctl.onDeliveryCompleted(true)
+        assertTrue(batchCd in AntiBanController.BATCH_REST_MIN_MS..AntiBanController.BATCH_REST_MAX_MS)
+        assertTrue(batchMsg.contains("已沟通 8 个岗位"))
+    }
+}

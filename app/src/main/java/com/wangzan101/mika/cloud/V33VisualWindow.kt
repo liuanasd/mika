@@ -516,9 +516,9 @@ internal object V33VisualWindow {
                         refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
                     }
                     val labels=listOfNotNull(n.text,n.contentDescription,n.hintText,n.paneTitle)
-                    val privateLabels = labels.filter { it.length>2048 || V33VisualPolicy.privateText(it.toString().trim()) }
+                    val privateLabels = labels.filter { V33VisualPolicy.privateText(it.toString().trim()) }
                     if(privateLabels.isNotEmpty()) {
-                        val soft = privateLabels.all { it.length<=2048 && PlanPrivacy.surfaceClass(it.toString().trim()) == "OTHER" }
+                        val soft = privateLabels.all { PlanPrivacy.surfaceClass(it.toString().trim()) == "OTHER" }
                         refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
                     }
                     if(labels.any { V33VisualPolicy.publicToken(it.toString().trim()) }) publicAnchor=true

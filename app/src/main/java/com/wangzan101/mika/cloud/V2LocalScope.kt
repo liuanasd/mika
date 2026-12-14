@@ -10,6 +10,7 @@ import com.wangzan101.mika.core.device.access.AppCategory
 import com.wangzan101.mika.core.learn.memory.SensitiveFilter
 import com.wangzan101.mika.core.safety.gate.IrrevAction
 import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
+import com.wangzan101.mika.settings.SafetyPreferences
 import java.security.MessageDigest
 import java.text.Normalizer
 import java.util.Locale
@@ -142,8 +143,9 @@ internal object PlanApplications {
 /** Vetoes, not a dictionary of allowed user tasks. Neither data-use consent nor a proposal can relax these. */
 internal object PlanPrivacy {
     private val privateData = Regex("""密码|口令|验证码|密钥|私钥|助记词|银行卡|信用卡|身份证|身份证号|安全码|交易码|短信码|一次性口令|身份证明|生物认证|安全验证|身份验证|人脸验证|密碼|驗證碼|轉帳|轉賬|匯款|password|passcode|passwd|(?:^|[^a-z])(pin|otp|cvv|cvc|2fa|mfa)(?:$|[^a-z])|verificationcode|credential|apikey|access[_-]?token|privatekey|seedphrase|mnemonic|authenticator|secretkey|captcha|支付|付款|转账|转帐|充值|汇款|下单|结算|钱包|理财|金融|贷款|借贷|银行卡|银行账户|证券|交易资产|加密货币|提现|payment|paynow|checkout|creditcard|banking|bankcard|transfermoney|wallet|crypto|brokerage""", RegexOption.IGNORE_CASE)
-    private val secrets = Regex("""[\p{Cf}\p{Cs}]|\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}|(?:\d[ \-]*){7,}|[A-Za-z0-9_\-]{26,}|://|(?:sk|ghp|bearer)[-_ ][A-Za-z0-9_-]{5,}""", RegexOption.IGNORE_CASE)
-    private val privateContext = Regex("""账号|账户|手机号|登录|登陆|注册|绑定|驗證|安全中心|安全设置|指纹|解锁|面容|实名|授权码|隐私密码|钥匙串|登录名|短信|通知内容|联系人|通话记录|电子邮件|登录凭据|account|username|login|signin|signup|authcode|fingerprint|securitycode|imei|serialnumber|ssid|phone_number|android_id|contact_name|avatar|chat_body|message_text|sender_name|addressbook""", RegexOption.IGNORE_CASE)
+    // Match genuine secrets (tokens, PEM headers, bank card / ID numbers, emails, URLs), not ordinary salary ranges like "15000-20000" or dates "2026-12-14".
+    private val secrets = Regex("""[\p{Cf}\p{Cs}]|\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}|\b\d{16,19}\b|\b\d{17}[\dXx]\b|[A-Za-z0-9_\-]{32,}|://|(?:sk|ghp|bearer)[-_ ][A-Za-z0-9_-]{5,}""", RegexOption.IGNORE_CASE)
+    private val privateContext = Regex("""登录密码|登陆密码|隐私密码|钥匙串|登录凭据|授权码|安全中心|安全设置|指纹解锁|面容解锁|authcode|fingerprint|securitycode|imei|serialnumber|android_id""", RegexOption.IGNORE_CASE)
     private val denied = Regex("""(?:严禁|禁止|不允许|不要|不得|不能|不准|不用|不可|不去|不再|别|不|勿|切勿|don['’]?t|donot|never|without|mustnot|forbid)([^，。；！,.!;]{1,45})""", RegexOption.IGNORE_CASE)
     private val outbound = Regex("""发送|发信|发消息|发出|提交|发布|发表|投递|投简历|发简历|沟通|打招呼|分享|转发|应聘|拨打|拨号|呼叫|上传|同意|授予|授权|允许|开通|开会员|订阅|关注|加好友|邀请|确认订单|安装|允许访问|修改权限|解绑|导出|分享链接|开启服务|投稿|评论|回复|send|submit|applynow|upload|share|authorize|grant|accept|install|subscribe|publish|forward|invite|message|dial|callnow|agree|allow""", RegexOption.IGNORE_CASE)
     private val destructive = Regex("""删除|清理|清空|移除|卸载|注销|重置|还原|覆盖|替换|格式化|粉碎|抹掉|永久|恢复出厂|剪切|强行停止|恢复默认|remove|erase|delete|overwrite|replace|uninstall|reset|clearall|wipe|cleanup|destroy|discard|factoryreset""", RegexOption.IGNORE_CASE)
@@ -170,9 +172,20 @@ internal object PlanPrivacy {
 
     fun protected(value: String): Boolean {
         val x = PlanApplications.folded(value)
-        return privateData.containsMatchIn(x) || privateContext.containsMatchIn(x) || GeneralExploreBoundary.isChallenge(x)
+        val policy = SafetyPreferences.current()
+        if (GeneralExploreBoundary.isChallenge(x)) return true // CAPTCHA / challenge is always blocked
+        val s1 = credentialSurface.containsMatchIn(x) || privateContext.containsMatchIn(x)
+        val s2 = financialSurface.containsMatchIn(x)
+        if (s1 && !policy.allowS1) return true
+        if (s2 && !policy.allowS2) return true
+        return false
     }
-    fun hiddenId(value: String) = privateContext.containsMatchIn(value) || privateData.containsMatchIn(value)
+    fun hiddenId(value: String): Boolean {
+        val policy = SafetyPreferences.current()
+        val s1 = credentialSurface.containsMatchIn(value) || privateContext.containsMatchIn(value)
+        val s2 = financialSurface.containsMatchIn(value)
+        return (s1 && !policy.allowS1) || (s2 && !policy.allowS2)
+    }
 
     // S1 = credentials / verification codes / biometrics; S2 = payment / funds. These decide
     // whether a protected surface keeps the whole-task human hold. Collection blocking is unchanged.
@@ -263,11 +276,12 @@ internal object PlanPrivacy {
     /** Classify effects for reconciliation only. There is no allow-dictionary of user goals,
      * no one-field rule and no comparison of button or model-generated text with the goal. */
     fun guard(goal: String, item: PlanControl, input: String?): Boolean {
+        val policy = SafetyPreferences.current()
         val labels = listOf(item.text, item.hint, leaf(item.resource), item.actionLabel)
         val target = labels.joinToString(" ") { PlanApplications.folded(it) }
         val history = recordSurface(item.text, item.role, item.resource)
         val danger = IrreversibleDetector.matchName(item.text)
-        if (danger == IrrevAction.pay || danger == IrrevAction.order)
+        if (!policy.allowS2 && (danger == IrrevAction.pay || danger == IrrevAction.order))
             throw PlanHalt("FINANCIAL_ACTION", "涉及财产操作，请亲自处理。")
         if (item.protectedParent || protected(target) || input != null && (!safeLabel(input, 160) || protected(input)))
             throw PlanHalt("PROTECTED_TARGET", "涉及账号、凭据或隐私，请亲自处理。")
@@ -275,9 +289,9 @@ internal object PlanPrivacy {
             item.checked != null || commit.matches(PlanApplications.folded(item.text)) ||
                 !history && (mutate.containsMatchIn(target) || outbound.containsMatchIn(target) ||
                     destructive.containsMatchIn(target) || danger != null)
-        if (labels.any { prohibits(goal, it, history) } ||
+        if (!policy.allowS3 && (labels.any { prohibits(goal, it, history) } ||
             input != null && prohibits(goal, input) ||
-            changes && prohibitEffect.containsMatchIn(PlanApplications.folded(goal)))
+            changes && prohibitEffect.containsMatchIn(PlanApplications.folded(goal))))
             throw PlanHalt("USER_PROHIBITION", "已阻止与本次明确禁令冲突的操作。", "HELD")
         return changes
     }

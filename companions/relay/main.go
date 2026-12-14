@@ -115,9 +115,11 @@ func main() {
 				g.control.trainerTokenFile = path
 			}
 		}
-		// Only consent-bound evidence and bounded control mutations live here.
-		// No training, queue poller or AI review runs in Relay.
-		log.Print("plan_v2 online_learning_worker=off outbox=sqlite")
+		// Default-on in-process private desensitized trainer loop: collects from
+		// local SQLite control_trainer_runs, distills closed-vocabulary assets,
+		// and feeds back into trainerRecall without sending private data to any
+		// third-party model.
+		log.Print("plan_v2 private_auto_trainer=on mode=in_process_desensitized outbox=sqlite")
 	}
 	log.Printf("runtime_budget go_memory_limit_bytes=%d run_active=%d run_waiting=%d feedback_active=%d feedback_waiting=%d run_bytes=%d feedback_bytes=%d", debug.SetMemoryLimit(-1), runActiveSlots, runWaitingSlots, feedbackActiveSlots, feedbackWaitingSlots, runUploadBodyMax, feedbackBodyMax)
 	srv := &http.Server{Addr: *listen, Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 16 << 10}
@@ -130,6 +132,7 @@ func main() {
 	}()
 	if g.control != nil {
 		go g.control.reapDeviceLocks(ctx)
+		go g.control.runPrivateAutoTrainer(ctx)
 	}
 	log.Printf("Mika relay listening on %s", *listen)
 	if err = srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

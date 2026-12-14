@@ -39,6 +39,6 @@ internal object V33VisualPolicy {
     }
     fun eligibleLabel(s: String): Boolean = s.isNotBlank() && s.length <= 160 &&
         PlanPrivacy.safeLabel(s,160) && !PlanPrivacy.protected(s)
-    fun privateText(s: String): Boolean = s.isNotBlank() && (s.length > 2_048 ||
-        !PlanPrivacy.safeLabel(s,2_048) || PlanPrivacy.protected(s))
+    fun privateText(s: String): Boolean = s.isNotBlank() &&
+        (!PlanPrivacy.safeLabel(s, Int.MAX_VALUE) || PlanPrivacy.protected(s))
 }

@@ -26,6 +26,9 @@ func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2T
 		}
 	}
 	_, e := tx.ExecContext(ctx, "RELEASE trainer_receipt")
+	if e == nil && t.State == stateVerified {
+		c.notifyAutoTrainer()
+	}
 	return e
 }
 

@@ -9,15 +9,17 @@ import (
 
 // Semantic tags are retrieval keys, not task types or workflow branches.
 var trainerVocabulary = map[string][]string{
-	"storage":    {"存储空间", "储存空间", "可用容量", "可用空间", "剩余空间", "存储", "storage", "free space", "disk space"},
-	"display":    {"显示", "屏幕", "亮度", "主题", "深色", "浅色", "旋转", "display", "theme", "brightness"},
-	"network":    {"网络", "无线", "联网", "wifi", "wlan", "network"},
-	"files":      {"文件", "目录", "文档", "file", "folder", "document"},
-	"search":     {"搜索", "查找", "查询", "search", "find"},
-	"compare":    {"对比", "比较", "汇总", "compare"},
-	"recovery":   {"报错", "故障", "异常", "修复", "troubleshoot", "error"},
-	"popup":      {"弹窗", "弹框", "提醒", "popup", "dialog"},
-	"navigation": {"打开", "进入", "查找", "open", "locate"},
+	"storage":     {"存储空间", "储存空间", "可用容量", "可用空间", "剩余空间", "存储", "storage", "free space", "disk space"},
+	"display":     {"显示", "屏幕", "亮度", "主题", "深色", "浅色", "旋转", "display", "theme", "brightness"},
+	"network":     {"网络", "无线", "联网", "wifi", "wlan", "network"},
+	"files":       {"文件", "目录", "文档", "file", "folder", "document"},
+	"search":      {"搜索", "查找", "查询", "search", "find"},
+	"compare":     {"对比", "比较", "汇总", "compare"},
+	"recovery":    {"报错", "故障", "异常", "修复", "troubleshoot", "error"},
+	"popup":       {"弹窗", "弹框", "提醒", "popup", "dialog"},
+	"navigation":  {"打开", "进入", "查找", "open", "locate"},
+	"recruitment": {"招聘", "投递", "岗位", "职位", "实习", "实习生", "简历", "立即沟通", "沟通", "打招呼", "boss", "直聘", "求职", "recruit", "apply", "job"},
+	"input":       {"输入", "填写", "打字", "搜索框", "输入框", "type", "input"},
 }
 var trainerHints = map[string]string{
 	"search_entry":     "可先查看当前应用内的搜索入口，核对返回项含义。",
@@ -27,6 +29,7 @@ var trainerHints = map[string]string{
 	"public_help":      "遇陌生入口可查公开技术帮助，再对照当前界面。",
 	"dismiss_optional": "区分可选提示与必要操作；非必要弹窗优先稍后处理。",
 	"compare_facts":    "切换应用前保留已核实事实，按相同单位和口径对照。",
+	"dedup_list":       "列表逐项处理时先核对已沟通或已完成标记，避免重复点击同一条目。",
 }
 
 func trainerIntent(goal string) string {
@@ -49,9 +52,10 @@ func trainerIntent(goal string) string {
 type trainerContext struct {
 	// Only a checked, advised proposal with a device receipt counts. A
 	// selection alone is not credit. Live burst qualification is separate.
-	Advised    bool `json:",omitempty"`
+	Advised    bool   `json:",omitempty"`
 	ROM, Scope string
 	AndroidAPI int
+	Intent     string `json:",omitempty"`
 }
 type trainerHit struct {
 	Trial                                     *strategyTrial `json:",omitempty"`
@@ -256,15 +260,15 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 		t.TrainerHits = nil
 		return ""
 	}
-	distill := rom != "" && c.trainerConsent(ctx, tx, t, "distill")
-	if distill {
-		t.TrainerContext = &trainerContext{ROM: rom, Scope: scope, AndroidAPI: api}
-	}
 	goal := in.Goal
 	if t.Revision > 1 && run.Session != nil {
 		goal = in.RevisionNote
 	}
 	intent := trainerIntent(goal)
+	distill := rom != "" && c.trainerConsent(ctx, tx, t, "distill")
+	if distill {
+		t.TrainerContext = &trainerContext{ROM: rom, Scope: scope, AndroidAPI: api, Intent: intent}
+	}
 	if !c.trainerConsent(ctx, tx, t, "private_reuse") {
 		record("policy_unavailable")
 		return ""

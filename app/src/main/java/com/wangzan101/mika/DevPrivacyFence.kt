@@ -3,6 +3,7 @@ package com.wangzan101.mika
 import android.text.InputType
 import android.view.accessibility.AccessibilityNodeInfo
 import com.wangzan101.mika.core.learn.memory.SensitiveFilter
+import com.wangzan101.mika.settings.SafetyPreferences
 import java.text.Normalizer
 
 /**
@@ -17,8 +18,12 @@ internal object DevPrivacyFence {
         """(?:^|[._])(?:mms|messaging|bank\w*|wallet|alipay\w*|authenticator\w*|pay|crypto\w*|password\w*|keychain|credentials?)(?:$|[._])""",
         RegexOption.IGNORE_CASE,
     )
-    private val privateSurface = Regex(
-        """密码|密碼|口令|验证码|驗證碼|校验码|动态码|安全码|密钥|私钥|助记词|身份核验|身份验证|人脸识别|短信登录|账号登录|账户安全|支付|付款|转账|转帐|汇款|银行卡|信用卡|交易密码|证券交易|借贷|贷款|数字钱包|提现|密码管理|password|passcode|passwd|credential|(?:^|[^a-z])(?:pin|otp|cvv|cvc|2fa|mfa)(?:$|[^a-z])|onetimecode|authorizationcode|securitycode|verificationcode|privatekey|seedphrase|payment|creditcard|bankcard|banktransfer|sendmoney|checkout""",
+    private val s1Surface = Regex(
+        """密码|密碼|口令|验证码|驗證碼|校验码|动态码|安全码|密钥|私钥|助记词|身份核验|身份验证|人脸识别|短信登录|账号登录|账户安全|密码管理|password|passcode|passwd|credential|(?:^|[^a-z])(?:pin|otp|cvv|cvc|2fa|mfa)(?:$|[^a-z])|onetimecode|authorizationcode|securitycode|verificationcode|privatekey|seedphrase""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val s2Surface = Regex(
+        """支付|付款|转账|转帐|汇款|银行卡|信用卡|交易密码|证券交易|借贷|贷款|数字钱包|提现|payment|creditcard|bankcard|banktransfer|sendmoney|checkout""",
         RegexOption.IGNORE_CASE,
     )
     private val otpContext = Regex(
@@ -27,7 +32,13 @@ internal object DevPrivacyFence {
     )
     private val opaqueCode = Regex("""^\d{4,8}$""")
 
-    fun privateApp(pkg: String?) = enabled && (pkg.isNullOrBlank() || privatePackage.containsMatchIn(pkg))
+    fun privateApp(pkg: String?): Boolean {
+        if (!enabled) return false
+        if (pkg.isNullOrBlank()) return true
+        val policy = SafetyPreferences.current()
+        if (policy.allowS1 && policy.allowS2) return false
+        return privatePackage.containsMatchIn(pkg)
+    }
 
     internal fun isOtpContext(value: CharSequence?): Boolean {
         if (value.isNullOrBlank()) return false
@@ -40,7 +51,10 @@ internal object DevPrivacyFence {
         if (value.isNullOrBlank()) return false
         val text = Normalizer.normalize(value, Normalizer.Form.NFKC)
             .filterNot { it.isWhitespace() || it.category == CharCategory.FORMAT }
-        return privateSurface.containsMatchIn(text) || SensitiveFilter.hit(text) != null
+        val policy = SafetyPreferences.current()
+        if (!policy.allowS1 && (s1Surface.containsMatchIn(text) || SensitiveFilter.hit(text) != null)) return true
+        if (!policy.allowS2 && s2Surface.containsMatchIn(text)) return true
+        return false
     }
 
     fun sensitive(value: CharSequence?): Boolean = enabled && isSensitiveText(value)
@@ -51,14 +65,18 @@ internal object DevPrivacyFence {
 
     fun protectedNode(node: AccessibilityNodeInfo): Boolean {
         if (!enabled) return false
-        if (node.isPassword || privateApp(node.packageName?.toString())) return true
-        val type = node.inputType
-        val variation = type and InputType.TYPE_MASK_VARIATION
-        when (type and InputType.TYPE_MASK_CLASS) {
-            InputType.TYPE_CLASS_TEXT -> if (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD) return true
-            InputType.TYPE_CLASS_NUMBER -> if (variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) return true
+        val policy = SafetyPreferences.current()
+        if (!policy.allowS1 && node.isPassword) return true
+        if (privateApp(node.packageName?.toString())) return true
+        if (!policy.allowS1) {
+            val type = node.inputType
+            val variation = type and InputType.TYPE_MASK_VARIATION
+            when (type and InputType.TYPE_MASK_CLASS) {
+                InputType.TYPE_CLASS_TEXT -> if (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD) return true
+                InputType.TYPE_CLASS_NUMBER -> if (variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) return true
+            }
         }
         return sensitive(node.viewIdResourceName) || sensitive(node.hintText) ||
             sensitive(node.contentDescription) || sensitive(node.paneTitle) || sensitive(node.text)
@@ -66,6 +84,7 @@ internal object DevPrivacyFence {
 
     internal fun isUnsafeInputText(text: String, targetContext: CharSequence? = null): Boolean {
         if (isSensitiveText(text)) return true
+        if (SafetyPreferences.current().allowS1) return false
         val digits = text.filterNot { it.isWhitespace() || it == '-' }
         return opaqueCode.matches(digits) && isOtpContext(targetContext)
     }
@@ -75,7 +94,7 @@ internal object DevPrivacyFence {
     fun unsafeInput(text: String, node: AccessibilityNodeInfo?): Boolean {
         if (!enabled) return false
         if (isSensitiveText(text)) return true
-        if (node == null) return false
+        if (SafetyPreferences.current().allowS1 || node == null) return false
         val digits = text.filterNot { it.isWhitespace() || it == '-' }
         return opaqueCode.matches(digits) && isOtpNode(node)
     }

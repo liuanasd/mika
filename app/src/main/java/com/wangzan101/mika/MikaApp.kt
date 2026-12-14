@@ -790,6 +790,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
 
     override fun onCreate() {
         super.onCreate()
+        com.wangzan101.mika.settings.SafetyPreferences.init(this)
         com.wangzan101.mika.ui.components.MotionBudget.install(this)
         // One-time legacy voice migration before any migrated consumer is initialized; a failure retains legacy behavior.
         runCatching { migrateLegacyVoice() }

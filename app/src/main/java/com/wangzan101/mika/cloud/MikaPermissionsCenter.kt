@@ -32,6 +32,7 @@ import com.wangzan101.mika.capsule.CapsuleMode
 import com.wangzan101.mika.capsule.IslandPreferences
 import com.wangzan101.mika.settings.AndroidPermissionGuide
 import com.wangzan101.mika.settings.FeatureFlags
+import com.wangzan101.mika.settings.SafetyPreferences
 import com.wangzan101.mika.ui.theme.MikaIcons
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -96,6 +97,7 @@ internal fun MikaPermissionsCenter(
 ) {
     val ready = rememberMikaPermissionReadiness(app)
     val experience by app.cloud.experienceSetting.collectAsState()
+    val safety by SafetyPreferences.state.collectAsState()
     val consentScope = app.cloud.consentScope
     val flags = remember(app) { FeatureFlags.get(app) }
     val mode by remember(flags) { flags.capsuleModeChanges() }.collectAsState(flags.capsuleMode())
@@ -221,12 +223,40 @@ internal fun MikaPermissionsCenter(
                         }
                     }
                 }
-                "safety" -> SettingsGroup {
-                    SettingsText("S1 · 账号与验证码", "遇到密码、验证码或身份验证时，Mika 停止采集，由你亲自处理。")
-                    DividerLine()
-                    SettingsText("S2 · 支付与资金", "Mika 不执行支付、转账或资产操作；请停止任务后自行处理。")
-                    DividerLine()
-                    SettingsText("S3 · 明确禁止的操作", "Mika 不会越过你明确设置的禁令。")
+                "safety" -> {
+                    Text(
+                        "以下三项敏感操作权限默认全部关闭（严格保护）。由你按需自行开启；开启后仅对本机当前任务生效，绝不向第三方模型外发明文密码或验证码，遇图形/滑块人机验证始终暂停交由你处理。",
+                        color = Muted,
+                        fontSize = 13.sp,
+                    )
+                    SettingsGroup {
+                        SettingSwitch(
+                            title = "S1 · 允许账号登录与验证类操作",
+                            detail = if (safety.allowS1)
+                                "已开启：本机任务遇登录/验证类界面不自动中断（仍不上传明文凭据）。"
+                            else
+                                "默认关闭：遇密码、验证码、生物识别或登录验证页立即暂停交由你处理。",
+                            checked = safety.allowS1,
+                        ) { SafetyPreferences.setAllowS1(app, it) }
+                        DividerLine()
+                        SettingSwitch(
+                            title = "S2 · 允许支付与资金类操作",
+                            detail = if (safety.allowS2)
+                                "已开启：本机任务遇支付、转账或下单界面不再自动拦截，请谨慎使用。"
+                            else
+                                "默认关闭：禁止自动执行支付、转账、充值或资产下单，遇此类界面立即暂停。",
+                            checked = safety.allowS2,
+                        ) { SafetyPreferences.setAllowS2(app, it) }
+                        DividerLine()
+                        SettingSwitch(
+                            title = "S3 · 允许放宽默认风险禁令",
+                            detail = if (safety.allowS3)
+                                "已开启：放宽默认保守风险拦截（你在本次指令里写明的“不要/禁止”仍优先遵守）。"
+                            else
+                                "默认关闭：严格拦截与禁令冲突或高风险外发/破坏性操作。",
+                            checked = safety.allowS3,
+                        ) { SafetyPreferences.setAllowS3(app, it) }
+                    }
                 }
                 "stop" -> {
                     Text("仅停止当前设备上仍处于等待接管的旧任务，不会重试已执行步骤。", color = Muted)
@@ -262,7 +292,16 @@ internal fun MikaPermissionsCenter(
                             choice?.let { state -> app.cloud.setExperience(state.scope, it) }
                         }
                         DividerLine()
-                        SettingsRow(MikaIcons.Shield, "安全底线说明（S1 / S2 / S3）", "账号、财产与明确禁令") { page = "safety" }
+                        SettingsRow(MikaIcons.Shield, "安全底线（S1 / S2 / S3）", safety.allowedSummary()) { page = "safety" }
+                        DividerLine()
+                        SettingSwitch(
+                            title = "防封保护（防风控拟人节奏）",
+                            detail = if (safety.antiBanEnabled)
+                                "已开启：拟人随机操作间隔与阅读停留、微小点击偏移、同岗位去重、每 8 次沟通自动冷却；遇滑块/人机验证立即暂停。"
+                            else
+                                "已关闭：按常规速度连续执行，高频投递平台可能触发风控限流。",
+                            checked = safety.antiBanEnabled,
+                        ) { SafetyPreferences.setAntiBanEnabled(app, it) }
                         if (onLegacy != null) {
                             DividerLine()
                             SettingsRow(MikaIcons.Doc, "历史授权与撤销", "管理旧版已存在的授权记录", onLegacy)

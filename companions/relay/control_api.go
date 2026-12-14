@@ -21,6 +21,7 @@ type controlPlane struct {
 
 	trainerTokenFile string
 	trainerLane      chan struct{}
+	trainerWake      chan struct{}
 	store            *controlStore
 	stopOrigin       time.Time
 	stopSecret       []byte // per-process STOP evidence, never an execution credential
@@ -54,7 +55,7 @@ func newControlPlane(store *controlStore, owner, publicURL, otaDir string, upstr
 		store:                 store, ownerHash: digest(owner), redeemKey: []byte(owner), otaDir: otaDir, publicURL: publicURL,
 		stopOrigin: time.Now(), stopSecret: []byte(secret()),
 		now: time.Now, upstream: upstream, limits: make(map[string]limitEntry),
-		stepIngress: make(chan struct{}, 1), trainerLane: make(chan struct{}, 1),
+		stepIngress: make(chan struct{}, 1), trainerLane: make(chan struct{}, 1), trainerWake: make(chan struct{}, 1),
 		runIngress: newTelemetryLane(runActiveSlots, runWaitingSlots), feedbackIngress: newTelemetryLane(feedbackActiveSlots, feedbackWaitingSlots),
 	}
 }

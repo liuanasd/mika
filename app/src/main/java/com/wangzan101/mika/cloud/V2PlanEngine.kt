@@ -10,6 +10,7 @@ import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudHttpError
 import com.wangzan101.mika.core.cloud.PlanProgress
+import com.wangzan101.mika.settings.SafetyPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -176,6 +177,16 @@ internal class V2PlanEngine(
     private var issued = false
     private var step = 0
     private val privacyBack = ProtectedBack()
+    private val antiBan = AntiBanController()
+
+    private fun pageContextDigest(frame: PlanFrame): String {
+        val labels = frame.items.asSequence()
+            .filter { !it.editable && it.text.isNotBlank() }
+            .map { it.text.trim().take(48) }
+            .take(8)
+            .joinToString("|")
+        return planHash("${frame.pkg}|${frame.localTitleDigest.orEmpty()}|$labels".toByteArray())
+    }
 
     private fun captureAudit(status: String) {
         if (!app.packageName.endsWith(".dev")) return
@@ -822,10 +833,14 @@ internal class V2PlanEngine(
             return screen.stable()
         }
         val target = a.targetRef.takeIf { it.isNotEmpty() }?.let(frame::target)
+        AntiBanController.detectRiskControl(frame.items)?.let { hit ->
+            throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
+        }
         val isEffect = when (a.type) {
             "open_app" -> {
                 val entry = apps.singleOrNull { it.pkg == a.packageName }
-                if (entry != null && (PlanPrivacy.prohibits(goal, entry.label) || PlanPrivacy.prohibits(goal, entry.pkg)))
+                if (entry != null && !SafetyPreferences.current().allowS3 &&
+                    (PlanPrivacy.prohibits(goal, entry.label) || PlanPrivacy.prohibits(goal, entry.pkg)))
                     throw PlanHalt("USER_PROHIBITION", "已阻止打开你明确禁止的应用。", "HELD")
                 planRequire(apps.any { it.pkg == a.packageName } && a.packageName != frame.pkg,
                     "APP_NOT_REQUESTED", "没有授权打开该应用，或已在该应用中。")
@@ -837,7 +852,7 @@ internal class V2PlanEngine(
                     PlanPrivacy.guardVisual(goal, item, a.type)
                 } else {
                     planRequire(a.type == "tap" || a.type == "input_text", "NO_ACTION_SUPPORT", "此动作需实时识别目标。")
-                    planRequire(if (a.type == "tap") item.clickable else item.editable, "NO_ACTION_SUPPORT",
+                    planRequire(if (a.type == "tap") (item.clickable || item.editable) else item.editable, "NO_ACTION_SUPPORT",
                         "目标控件不支持所需操作。")
                     val effect = PlanPrivacy.guard(goal, item, if (a.type == "input_text") a.text else null)
                     effect && !(a.type == "tap" && PlanPrivacy.navigationTap(item))
@@ -856,11 +871,23 @@ internal class V2PlanEngine(
         val reversibleToggle = a.type == "tap" && target?.reversibleControl == true
         val effectKey = if (isEffect && !reversibleToggle) {
             val item = requireNotNull(target)
-            // Store only a digest. Include the field locator for repeated values in different inputs.
-            val parts = listOf(PlanApplications.folded(goal), frame.pkg, a.type, item.resource,
+            // Scope per-page content digest so repeated actions (e.g. "立即沟通") on DIFFERENT jobs
+            // succeed while duplicate clicks on the SAME job page are still strictly blocked.
+            val pageCtx = pageContextDigest(frame)
+            val parts = listOf(PlanApplications.folded(goal), frame.pkg, pageCtx, a.type, item.resource,
                 item.role, if (item.editable) item.path else item.text, item.checked, a.text)
             planHash(parts.joinToString("") { it.toString().let { part -> "${part.length}:$part" } }.toByteArray())
         } else null
+        val antiBanOn = SafetyPreferences.current().antiBanEnabled
+        val preWait = antiBan.preActionDelayMs(antiBanOn, a.type, target?.text.orEmpty())
+            .coerceAtMost((deadline - SystemClock.elapsedRealtime() - 4_500L).coerceAtLeast(0L))
+        if (preWait > 0L) {
+            if (a.type == "tap" && target != null && AntiBanController.isDeliveryControl(target.text)) {
+                progress("防封保护：模拟真人浏览页面（${(preWait + 500) / 1000} 秒）…")
+            }
+            delay(preWait)
+            currentCoroutineContext().ensureActive()
+        }
         progress(when (a.type) {
             "open_app" -> "正在打开本次目标应用"
             "tap" -> "正在核对目标控件"
@@ -1055,6 +1082,18 @@ internal class V2PlanEngine(
                 issued = false
             }
             outcome = noChange.ifEmpty { "APPLIED" }
+            AntiBanController.detectRiskControl(observed.items)?.let { hit ->
+                throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
+            }
+            if (a.type == "tap" && target != null && AntiBanController.isDeliveryControl(target.text) &&
+                noChange.isEmpty()) {
+                val (cooldownMs, notice) = antiBan.onDeliveryCompleted(SafetyPreferences.current().antiBanEnabled)
+                if (cooldownMs > 0L) {
+                    progress(notice)
+                    delay(cooldownMs)
+                    currentCoroutineContext().ensureActive()
+                }
+            }
             return observed
         } catch (e: PlanHalt) {
             outcome = e.reason

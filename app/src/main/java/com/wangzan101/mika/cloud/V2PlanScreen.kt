@@ -24,6 +24,7 @@ import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.screen.uistate.UiElement
+import com.wangzan101.mika.settings.SafetyPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asContextElement
@@ -116,7 +117,7 @@ internal class PlanFrame(
     val caps = buildList {
         add("open_app")
         if (items.isNotEmpty()) {
-            if (items.any { it.clickable }) add("tap")
+            if (items.any { it.clickable || it.editable }) add("tap")
             if (items.any { it.editable }) add("input_text")
             if (region != null) {
                 add("long_press")
@@ -153,8 +154,9 @@ internal class V2PlanScreen(
     private val rid = Regex("""[A-Za-z][A-Za-z0-9_.]*:id/[a-zA-Z_][a-zA-Z_0-9.]{0,78}""")
     private val role = Regex("""[a-zA-Z0-9_.$-]{1,96}""")
     private val searchField = Regex("搜索|查找|筛选|search|filter|query", RegexOption.IGNORE_CASE)
-    private val noBody = Regex("content_body|body_text|conversation|chat|sender|contact|phone_number|account|address|nickname|profile|user_name|avatar|mailbox|id_number|url_bar|email|message_body|text_message", RegexOption.IGNORE_CASE)
+    private val noBody = Regex("id_number|bank_card|sms_code|otp_code|private_key|password_input|passcode", RegexOption.IGNORE_CASE)
     private val privileged = Regex("password|credential|pay_|billing|wallet|private_key|otp_|pin_input|captcha|auth_code|verification_code|login_form|cvv", RegexOption.IGNORE_CASE)
+    private val captchaId = Regex("captcha|verify_slider|geetest|recaptcha", RegexOption.IGNORE_CASE)
     private val privateLabel = Regex("登录以|请输入密码|请登录|用户登录|登录账号|人脸识别|银行卡号|支付确认|验证码|校验码|安全校验|private key|passphrase|verify identity|sign in to|security code|payment method|enter password", RegexOption.IGNORE_CASE)
     private val projectedScalar = Regex("""[\p{L}0-9 .：:/%+()（）、，_-]{1,64}""")
     private val stableId = Regex("title|label|name|summary|subtitle|value|item|toolbar|heading|action|button|menu|desc|folder|breadcrumb|path|storage|number", RegexOption.IGNORE_CASE)
@@ -293,7 +295,11 @@ internal class V2PlanScreen(
             val kind = node.inputType and InputType.TYPE_MASK_CLASS
             val credential = node.isPassword || kind == InputType.TYPE_CLASS_TEXT && variation in types ||
                 kind == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            planRequire(!credential && !privileged.containsMatchIn(node.viewIdResourceName.orEmpty()),
+            val resName = node.viewIdResourceName.orEmpty()
+            val safety = SafetyPreferences.current()
+            val blockedByPrivilege = captchaId.containsMatchIn(resName) ||
+                (!safety.allowS1 && (credential || privileged.containsMatchIn(resName)))
+            planRequire(!blockedByPrivilege,
                 "PROTECTED_SCREEN", "涉及凭据、资金或安全验证，已停止采集。")
             // Do not follow foreign windows or opaque embedded views. Their surrounding native
             // chrome (including a genuine skip/close control) can still be inspected.
@@ -486,7 +492,8 @@ internal class V2PlanScreen(
             val hint = n.hintText?.take(321)?.toString().orEmpty()
             val combined = "$raw $desc $hint"
             val sensitive = PlanPrivacy.protected(combined) || PlanPrivacy.hiddenId(resource)
-            val challenge = GeneralExploreBoundary.isChallenge(combined) || privateLabel.containsMatchIn(combined)
+            val isCaptcha = GeneralExploreBoundary.isChallenge(combined) || AntiBanController.isRiskControlPrompt(combined)
+            val challenge = isCaptcha || (!SafetyPreferences.current().allowS1 && privateLabel.containsMatchIn(combined))
             val sparse = sensitive && (n.isEditable || entries.size < 10 || n.isFocused)
             if (challenge || sparse) {
                 // S1/S2 (challenge/login/password/payment labels) keep the whole-task hold; a sparse
@@ -555,7 +562,8 @@ internal class V2PlanScreen(
         }
         val meaningful = scratch.any(UiElement::meaningful)
         // A missing signature on an empty page is not a positive privacy signal.
-        if (meaningful) planRequire(SensitiveActionRules.cloudCaptureAllowed(
+        val safetyPolicy = SafetyPreferences.current()
+        if (meaningful && !(safetyPolicy.allowS1 && safetyPolicy.allowS2)) planRequire(SensitiveActionRules.cloudCaptureAllowed(
             ScreenSnapshot("v2", pkg, scratch, display.widthPixels, display.heightPixels)),
             "STOP_PRIVATE_SURFACE", "页面暂不可安全采集，请亲自处理。")
         // An eligible native app alone never proves that its pixels are public.
@@ -677,7 +685,7 @@ internal class V2PlanScreen(
             budget += cost
             items += control
             live[ref] = n
-            if (clickable) taps[ref] = row
+            if (clickable || editable) taps[ref] = row
             if (items.size >= 80) { omitted = true; break }
         }
         // Rebinding is optional. An incomplete traversal, unprojected label or
@@ -1021,8 +1029,7 @@ internal class V2PlanScreen(
     /** Do not use a cloud-provided coordinate. A gesture belongs to the exact currently bound node. */
     private fun gestureFor(live: Live, row: Row): GestureDescription? {
         val bounds = Rect().also(row.node::getBoundsInScreen)
-        val x = bounds.centerX()
-        val y = bounds.centerY()
+        val (x, y) = AntiBanController.jitterPoint(bounds, SafetyPreferences.current().antiBanEnabled)
         val display = secondary?.metrics() ?: service.resources.displayMetrics
         if (bounds.width() < 4 || bounds.height() < 4 || x !in 0 until display.widthPixels ||
             y !in 0 until display.heightPixels || live.blockedBounds.any { it.contains(x, y) }) return null
