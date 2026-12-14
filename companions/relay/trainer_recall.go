@@ -54,6 +54,7 @@ type trainerContext struct {
 	AndroidAPI int
 }
 type trainerHit struct {
+	RoutedAction                              string `json:",omitempty"` // server-only action ID, not the model or payload
 	MaxSteps                                  int    `json:",omitempty"` // immutable actor-scoped strategy only
 	capBinding                                string // rederived from live trace, never persisted/wired
 	ID                                        string

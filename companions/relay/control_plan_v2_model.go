@@ -325,6 +325,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			return empty, planV2Error{422, code}
 		}
 		markDecision("validated_proposal")
+		run.noteTrainerRoute(physical, round, usingImage)
 		var admission string
 		a.summary, admission = classifyPlanV2Summary(a.summary, a.Text, spec.Messages)
 		for _, option := range a.alternates {

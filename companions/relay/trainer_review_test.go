@@ -69,14 +69,14 @@ func TestV36CompetingReviewTransactions(t *testing.T) {
 // This exercises the receipt gate with synthetic, isolated traces. It cannot
 // certify any deployed device or promote any live card.
 func TestV36ReviewedTrialNeedsDistinctDeviceReceipts(t *testing.T) {
-	f := newPortableFixture(t)
+	f := newLearningFixture(t)
 	ctx := context.Background()
 	f.card("review_trial", "knowledge", "third_party", "OriginOS", 36, "123", 1, "pending_review")
 	decision := []byte(`{"asset_id":"review_trial","version":1,"operation":"approve"}`)
 	if _, status := f.c.trainerMutation(ctx, "evaluations", decision); status != 200 {
 		t.Fatalf("approval failed: %d", status)
 	}
-	for _, id := range []string{"local", "server", "unconfirmed", "one", "two"} {
+	for _, id := range []string{"local", "server", "unconfirmed", "legacy"} {
 		f.grant(id, "distill", "123")
 		f.grant(id, "private_reuse", "123")
 	}
@@ -95,7 +95,7 @@ func TestV36ReviewedTrialNeedsDistinctDeviceReceipts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.exec("INSERT OR IGNORE INTO control_plan_v2 VALUES(?,?,0,?)", id, stateVerified, string(b))
+		f.exec("INSERT OR IGNORE INTO control_plan_v2(task_id,state,invalidated,trace_json) VALUES(?,?,0,?)", id, stateVerified, string(b))
 		f.tx(func(tx *sql.Tx) {
 			if err := f.c.trainerRecord(ctx, tx, &trace, source); err != nil {
 				t.Fatal(err)
@@ -120,10 +120,12 @@ func TestV36ReviewedTrialNeedsDistinctDeviceReceipts(t *testing.T) {
 	record("server", "model", true)
 	record("unconfirmed", device, false)
 	check("canary", 60, 0)
-	record("one", device, true)
-	record("one", device, true)
+	record("legacy", device, true) // selection and a finish alone cannot promote
+	check("canary", 60, 0)
+	one := f.learningRun(1, "verified")
+	f.replayLearning(one)
 	check("canary", 65, 1)
-	record("two", device, true)
+	f.learningRun(2, "verified")
 	check("active", 70, 2)
 }
 
