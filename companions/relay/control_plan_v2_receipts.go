@@ -517,7 +517,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 	if lockV1 {
 		w.Header().Set("X-Mika-Lock", "v1")
 	}
-	if lockV1 && in.State == stateCancelled && (in.ExpectedLockEpoch <= 0 || in.CancelIdempotencyKey == "") {
+	if in.State == stateCancelled && !validCancelLock(r, in.ExpectedLockEpoch, in.CancelIdempotencyKey) {
 		controlError(w, http.StatusBadRequest, "LOCK_FIELDS_REQUIRED")
 		return
 	}
@@ -547,18 +547,8 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		planV2WriteError(w, err)
 		return
 	}
-	if lockV1 && in.State == stateCancelled && in.CancelIdempotencyKey != "" {
-		body, ok, lerr := cancelIdempotencyLookup(ctx, tx, id, in.CancelIdempotencyKey)
-		if lerr != nil {
-			controlStorageError(w)
-			return
-		}
-		if ok {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(body))
-			return
-		}
+	if lockV1 && in.State == stateCancelled && replayCancel(w, ctx, tx, id, in.CancelIdempotencyKey, in.TaskID) {
+		return
 	}
 	var run planV2Run
 	_, err = c.readPlanV2(ctx, tx, r, id, in.TaskID, &run)

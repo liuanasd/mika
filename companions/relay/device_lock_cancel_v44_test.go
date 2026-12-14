@@ -104,11 +104,11 @@ func TestCancelIdempotencyStoreAndConflictBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx2.Rollback()
-	body, ok, err := cancelIdempotencyLookup(ctx, tx2, id, "key-1")
+	body, ok, err := cancelIdempotencyLookup(ctx, tx2, id, "key-1", "task-1")
 	if err != nil || !ok || body != `{"first":1}` {
 		t.Fatalf("replay must return the first stored answer: body=%s ok=%v err=%v", body, ok, err)
 	}
-	if _, ok, err := cancelIdempotencyLookup(ctx, tx2, id, "missing"); err != nil || ok {
+	if _, ok, err := cancelIdempotencyLookup(ctx, tx2, id, "missing", "task-1"); err != nil || ok {
 		t.Fatalf("unknown key must miss cleanly: ok=%v err=%v", ok, err)
 	}
 	conflict := lockConflictBody(ctx, tx2, id)

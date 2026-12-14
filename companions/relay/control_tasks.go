@@ -498,18 +498,8 @@ func (c *controlPlane) cancelLegacyTask(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	lockV1 := r.Header.Get("X-Mika-Lock") == "v1"
-	if lockV1 && idemKey != "" {
-		body, ok, err := cancelIdempotencyLookup(ctx, tx, identity, idemKey)
-		if err != nil {
-			controlStorageError(w)
-			return
-		}
-		if ok {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(body))
-			return
-		}
+	if lockV1 && replayCancel(w, ctx, tx, identity, idemKey, taskID) {
+		return
 	}
 	var current, workflowID string
 	if identity.cutoverOnly && !currentCutoverClaim(ctx, tx, r, identity, taskID) {
@@ -635,6 +625,10 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 	if input.Status == stateCancelled {
 		if input.Transition != nil {
 			controlError(w, http.StatusBadRequest, "INVALID_TASK_STATE")
+			return
+		}
+		if !validCancelLock(r, input.ExpectedLockEpoch, input.CancelIdempotencyKey) {
+			controlError(w, http.StatusBadRequest, "LOCK_FIELDS_REQUIRED")
 			return
 		}
 		if c.limitState(w, identity, stateCancelled) {
@@ -1001,19 +995,50 @@ func reapDeviceLocksWithAudit(ctx context.Context, db *sql.DB, now time.Time) (i
 	return int64(holds), errors.Join(holdErr, silentErr)
 }
 
-// cancelIdempotencyLookup replays a stored cancel answer for the same key.
-func cancelIdempotencyLookup(ctx context.Context, tx *sql.Tx, id controlIdentity, key string) (string, bool, error) {
+// Old clients omit the lock header. An explicit negotiation must not fall
+// back to a blind cancel. Use the existing 1..80 ASCII request-ID grammar
+// for both protocols, including Android UUIDs and the documented cnl_ keys.
+func validCancelLock(r *http.Request, epoch int64, key string) bool {
+	values := r.Header.Values("X-Mika-Lock")
+	return len(values) == 0 || (len(values) == 1 && values[0] == "v1" && epoch > 0 && workflowIDPattern.MatchString(key))
+}
+
+var errCancelKeyConflict = errors.New("cancel idempotency key belongs to another task")
+
+// The key is unique per tenant and device across both task protocols. A key
+// owned by another task is a conflict, not a cache miss or a cancel receipt.
+func replayCancel(w http.ResponseWriter, ctx context.Context, tx *sql.Tx, id controlIdentity, key, taskID string) bool {
+	body, ok, err := cancelIdempotencyLookup(ctx, tx, id, key, taskID)
+	switch {
+	case errors.Is(err, errCancelKeyConflict):
+		controlError(w, http.StatusConflict, "CANCEL_IDEMPOTENCY_CONFLICT")
+	case err != nil:
+		controlStorageError(w)
+	case ok:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+	default:
+		return false
+	}
+	return true
+}
+
+func cancelIdempotencyLookup(ctx context.Context, tx *sql.Tx, id controlIdentity, key, taskID string) (string, bool, error) {
 	if key == "" {
 		return "", false, nil
 	}
-	var body string
-	err := tx.QueryRowContext(ctx, `SELECT response_json FROM control_task_cancel_idempotency
- WHERE tenant_id=? AND device_id=? AND idempotency_key=?`, id.tenant, id.id, key).Scan(&body)
+	var storedTask, body string
+	err := tx.QueryRowContext(ctx, `SELECT task_id,response_json FROM control_task_cancel_idempotency
+ WHERE tenant_id=? AND device_id=? AND idempotency_key=?`, id.tenant, id.id, key).Scan(&storedTask, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
+	}
+	if storedTask != taskID {
+		return "", false, errCancelKeyConflict
 	}
 	return body, true, nil
 }
