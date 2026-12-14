@@ -349,6 +349,11 @@ func (c *controlPlane) trainerRead(ctx context.Context, kind string, q url.Value
 	if e = tx.Commit(); e != nil {
 		return nil, e
 	}
+	// Acknowledge the exact bounds bound to trainerPageSQL, including for
+	// empty and continuation pages. Legacy and queue reads omit both fields.
+	if from != 0 {
+		output["from_ts"], output["to_ts"] = from, to
+	}
 	if kind == "metrics" {
 		stats := make([]map[string]any, 0, len(keys))
 		for _, k := range keys {

@@ -5,7 +5,7 @@ from urllib.parse import parse_qs
 
 import mika_teacher_cron as producer
 import mika_teacher_review as reviewer
-from test_mika_teacher_cron import PROFILE, sample
+from test_mika_teacher_cron import BOUNDS, DAY, PROFILE, sample
 
 
 class ReviewTest(TestCase):
@@ -20,14 +20,19 @@ class ReviewTest(TestCase):
 
     def request(self, route, query="", data=None):
         args = parse_qs(query[1:])
+        echo = {}
+        if "from_ts" in args or "to_ts" in args:
+            for key, value in BOUNDS.items():
+                self.assertEqual(args[key], [str(value)])
+            echo = BOUNDS
         if route == "trajectories":
-            return 200, json.dumps({"trajectories": [sample(c, obstacle_type="model") for c in "aaab"]})
+            return 200, json.dumps(dict(echo, trajectories=[sample(c, obstacle_type="model") for c in "aaab"]))
         if route == "metrics" and args.get("status") == ["pending_review"]:
             return 200, json.dumps({"pending_review": self.rows})
         if route == "metrics":
             kind = args["kind"][0]
             self.assertEqual(args["package_name"], [PROFILE["package_name"]])
-            return 200, json.dumps({"metrics": [{"regressions": 1}], "eligible_by_kind": {kind: 3}})
+            return 200, json.dumps(dict(echo, metrics=[{"regressions": 1}], eligible_by_kind={kind: 3}))
         if route == "strategies":
             self.cards.append(data)
             return 201, json.dumps(dict(asset_id=data["asset_id"], version=1, duplicate=False, status="pending_review"))
@@ -39,7 +44,7 @@ class ReviewTest(TestCase):
                                            duplicate=False, status=state))
 
     def test_strategy_only_submits_bounded_hypothesis(self):
-        result = producer.daily(PROFILE, self.request, True, "strategies")
+        result = producer.daily(PROFILE, self.request, True, "strategies", date=DAY)
         self.assertEqual(result["model"], 2)
         self.assertEqual(result["outcome"], "pending_review")
         self.assertEqual(self.cards, [producer.proposal(PROFILE, "strategies", "model")])

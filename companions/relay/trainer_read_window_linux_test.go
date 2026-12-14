@@ -83,6 +83,17 @@ func (f windowFixture) get(route, token string, want int) windowPage {
 		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
 			f.t.Fatal(err)
 		}
+		// Numeric echoes must be present on both endpoints on every filtered
+		// page; the old response has neither key (not even null or zero).
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &fields); err != nil {
+			f.t.Fatal(err)
+		}
+		for _, key := range []string{"from_ts", "to_ts"} {
+			if string(fields[key]) != r.URL.Query().Get(key) {
+				f.t.Fatalf("%s: wrong or unexpected %s echo %s", route, key, fields[key])
+			}
+		}
 		for _, field := range []string{"task_", "sensitive-fixture", "org.example.reader", "tenant", "device", "signer", "terminal_at"} {
 			if strings.Contains(w.Body.String(), field) {
 				f.t.Fatalf("unexpected raw field %s", field)
