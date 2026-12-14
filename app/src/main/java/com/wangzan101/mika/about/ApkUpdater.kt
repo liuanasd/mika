@@ -11,7 +11,8 @@ import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
 import com.wangzan101.mika.core.net.NetProxy
-import com.wangzan101.mika.hotupdate.ABSlotManager
+import com.wangzan101.mika.core.hotupdate.ApkUpdateSlots
+import com.wangzan101.mika.core.hotupdate.SlotPhase
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.UUID
@@ -46,9 +47,9 @@ class ApkUpdater(
     /** 这一份由 Mika 自己下载。 */
     private val viaApp: Boolean get() = prefs.getBoolean("viaApp", false)
 
-    // v4.4 C12-1: the persisted A/B slot. A verified artifact commits the
-    // inactive slot atomically; any rejection rolls back to the served slot.
-    private val slots by lazy { ABSlotManager(prefs.getString("slot", "A") ?: "A") }
+    // Download preferences are transfer metadata only. Never use the legacy "slot" preference:
+    // old releases flipped it even on rejected APKs; it cannot identify a known-good artifact.
+    private val slots by lazy { ApkUpdateSlots(File(context.filesDir, "apk-updates")) }
 
     private fun matchesRelease(release: ReleaseInfo): Boolean =
         ApkIntegrity.releaseKey(release)?.let { it == prefs.getString("releaseKey", null) } == true
@@ -62,7 +63,7 @@ class ApkUpdater(
         val status = recorded()
         if (status.phase != DownloadPhase.Ready) return status
         return try {
-            verifyApk(requireNotNull(file), release)
+            stageVerified(release)
             status
         } catch (_: Exception) {
             runCatching { cancel() }
@@ -174,28 +175,52 @@ class ApkUpdater(
         check(matchesRelease(release) && recorded().phase == DownloadPhase.Ready)
         if (release.betaVersionCode != null) ApkIntegrity.requireBetaMetadata(release)
         else ApkIntegrity.requireOfficialUrl(requireNotNull(release.apkUrl))
-        val target = requireNotNull(file)
-        try {
-            verifyApk(target, release)
-            val expected = requireNotNull(release.apkDigest).removePrefix("sha256:").lowercase()
-            if (!slots.commitInactiveSlot(expected, ApkIntegrity.fileSha256(target))) {
-                throw ApkRejected(ApkRejected.Reason.Corrupt)
-            }
-            prefs.edit().putString("slot", slots.activeSlot).apply()
+        val target = try {
+            stageVerified(release)
         } catch (e: ApkRejected) {
-            slots.rollbackSlot()
-            prefs.edit().putString("slot", slots.activeSlot).apply()
             cancel()
             throw e
         }
-        val uri = if (viaApp) FileProvider.getUriForFile(context, "${context.packageName}.updatefiles", target)
-            else manager.getUriForDownloadedFile(prefs.getLong("id", -1)) ?: error("missing APK")
+        // Both system and in-app transfers grant read-only access to the same verified private copy.
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.updatefiles", target)
         return Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
+    private fun stageVerified(release: ReleaseInfo): File = try {
+        slots.stage(
+            requireNotNull(file),
+            requireNotNull(release.apkSize),
+            requireNotNull(release.apkDigest).removePrefix("sha256:"),
+        ) { copy -> verifyArchive(copy, release) }
+    } catch (_: IllegalArgumentException) {
+        throw ApkRejected(ApkRejected.Reason.Corrupt)
+    }
+
+    /** The OS is the source of truth: an install intent is NOT a successful installation. */
+    @Synchronized
+    internal fun checkStartupHealth(): Boolean =
+        slots.checkStartupHealth(installedInfo(0).longVersionCode, ::verifyInstalled).phase == SlotPhase.TRIAL
+
+    @Synchronized
+    internal fun finishStartup() {
+        slots.finishStartup(installedInfo(0).longVersionCode, ::verifyInstalled)
+    }
+
+    private fun verifyInstalled(apk: File, digest: String): Boolean {
+        val installed = installedInfo(SIGNING_FLAGS)
+        val archive = archiveInfo(apk, SIGNING_FLAGS) ?: return false
+        if (archive.packageName != context.packageName || archive.longVersionCode != installed.longVersionCode) return false
+        ApkIntegrity.requireSameSigner(installed.signers(), archive.signers(), archive.signerHistory())
+        return ApkIntegrity.fileSha256(File(context.applicationInfo.sourceDir)) == digest
+    }
+
     private fun verifyApk(target: File, release: ReleaseInfo) {
         ApkIntegrity.verifyStrict(target, release.apkSize, release.apkDigest)
+        verifyArchive(target, release)
+    }
+
+    private fun verifyArchive(target: File, release: ReleaseInfo): Long {
         val archive = archiveInfo(target, SIGNING_FLAGS) ?: throw ApkRejected(ApkRejected.Reason.Corrupt)
         val installed = installedInfo(SIGNING_FLAGS)
         if (archive.packageName != context.packageName || archive.longVersionCode <= installed.longVersionCode) {
@@ -204,6 +229,7 @@ class ApkUpdater(
         ApkIntegrity.requireReleaseVersion(archive.versionName, release.version)
         release.betaVersionCode?.let { ApkIntegrity.requireBetaVersion(archive.longVersionCode, it) }
         ApkIntegrity.requireSameSigner(installed.signers(), archive.signers(), archive.signerHistory())
+        return archive.longVersionCode
     }
 
     @Suppress("DEPRECATION")

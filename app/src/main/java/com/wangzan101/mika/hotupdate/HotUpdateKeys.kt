@@ -1,14 +1,15 @@
 package com.wangzan101.mika.hotupdate
 
 import android.content.Context
-import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.core.hotupdate.Ed25519Pure
 import com.wangzan101.mika.core.hotupdate.Ed25519Verifier
 import com.wangzan101.mika.core.hotupdate.HotUpdateSlotManager
 import java.io.File
 
 /**
  * APK-pinned Ed25519 public key for Layer-A (skills/plugins/config) hot-update manifest verification.
- * Only manifests signed with the matching offline release private key will ever be staged or activated.
+ * The historical example below is NOT a usable release pin. Leave resource updates off until
+ * an independently approved release public key is supplied in a reviewed build.
  * Private keys are NEVER stored in the repository or APK.
  */
 object HotUpdateKeys {
@@ -18,16 +19,18 @@ object HotUpdateKeys {
      */
     const val PINNED_ED25519_PUBLIC_KEY_B64 = "MCowBQYDK2VwAyEAuV3yR0dE2tQ9jG8n4k5vF1xH2pL7cW9zA3mB6qN8eKs="
 
-    fun pinnedPublicKey(): ByteArray = Ed25519Verifier.publicKeyFromBase64(PINNED_ED25519_PUBLIC_KEY_B64)
+    /** No generated key, runtime key injection or APK-certificate fallback. */
+    fun pinnedPublicKey(): ByteArray? = runCatching {
+        Ed25519Verifier.publicKeyFromBase64(PINNED_ED25519_PUBLIC_KEY_B64)
+            .takeIf(Ed25519Pure::isValidPublicKey)
+    }.getOrNull()
 
-    fun createManager(context: Context): HotUpdateSlotManager {
-        val app = context.applicationContext as? MikaApp
+    fun createManager(context: Context, onRollback: (String, String) -> Unit): HotUpdateSlotManager? {
+        val key = pinnedPublicKey() ?: return null
         return HotUpdateSlotManager(
             rootDir = File(context.applicationContext.filesDir, "hotupdate"),
-            pinnedPublicKey = pinnedPublicKey(),
-            onRollback = { releaseId, reason ->
-                app?.telemetry?.reportRollback(releaseId, reason)
-            },
+            pinnedPublicKey = key,
+            onRollback = onRollback,
         )
     }
 }
@@ -36,20 +39,3 @@ object HotUpdateKeys {
  *  (e.g. dev 0.6.4 VC85 over VC84); never block OTA on a versionName string match. */
 internal fun isNewerOtaVersion(localVersionCode: Int, remoteVersionCode: Int): Boolean =
     remoteVersionCode > localVersionCode
-
-/** v4.4 C12-1: A/B hot-update slot. Download writes the inactive slot; only a verified
- *  SHA256 atomically commits the switch; a failed boot self-check rolls back to the old slot. */
-internal class ABSlotManager(initialSlot: String = "A") {
-    var activeSlot: String = initialSlot; private set
-    val inactiveSlot: String get() = if (activeSlot == "A") "B" else "A"
-
-    fun commitInactiveSlot(expectedSha256: String, actualSha256: String): Boolean {
-        if (expectedSha256.length != 64 || expectedSha256 != actualSha256) return false
-        activeSlot = inactiveSlot
-        return true
-    }
-
-    fun rollbackSlot() {
-        activeSlot = inactiveSlot
-    }
-}

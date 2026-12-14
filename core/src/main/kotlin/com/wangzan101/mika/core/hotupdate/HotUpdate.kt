@@ -2,8 +2,9 @@ package com.wangzan101.mika.core.hotupdate
 
 import com.wangzan101.mika.core.workspace.AtomicFiles
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import java.nio.file.Files
 import java.io.File
 import java.security.MessageDigest
 import java.util.Base64
@@ -80,221 +81,134 @@ data class HotUpdateState(
     val activatedAtMs: Long = 0L,
     val consecutiveInitFailures: Int = 0,
     val disabledReleases: Set<String> = emptySet(),
+    // Null identifies a pre-migration slot or the APK-bundled fallback.
+    val activeGeneration: String? = null,
+    val previousGeneration: String? = null,
+    val pendingGeneration: String? = null,
 )
 
 class HotUpdateRejected(val code: String, message: String) : Exception("$code: $message")
 
-/**
- * Layer-A A/B dual-slot hot update manager for skills, plugins, and runtime configuration.
- *
- * Security & Reliability guarantees:
- * 1. Manifest Ed25519 signature must verify against the APK-pinned [pinnedPublicKey].
- * 2. Every item's SHA-256 must match its payload, and paths cannot escape the slot directory or contain `.dex`/`.so`/`.apk`.
- * 3. Staged updates enter [SlotPhase.PENDING_CONFIRM] in the inactive slot (never overwriting active stable slot).
- * 4. Activated updates run in [SlotPhase.TRIAL]; crash/unclean restart within 60s OR 2 consecutive core task
- *    init failures automatically rolls back to [previousSlot], disables the faulty release, archives it, and reports.
- */
+/** Layer A: only signed declarative assets. No APKs, executable plugins, or scripts. */
 class HotUpdateSlotManager(
-    private val rootDir: File,
-    private val pinnedPublicKey: ByteArray,
-    private val clock: () -> Long = System::currentTimeMillis,
-    private val onRollback: (releaseId: String, reason: String) -> Unit = { _, _ -> },
+    rootDir: File,
+    pinnedPublicKey: ByteArray,
+    clock: () -> Long = System::currentTimeMillis,
+    onRollback: (releaseId: String, reason: String) -> Unit = { _, _ -> },
 ) {
-    private val stateFile = File(rootDir, "state.json")
-    private val archiveDir = File(rootDir, "archive")
-    private val lock = Any()
+    private val slots = FileSlotStore(rootDir, clock, onRollback, archiveRejectedResources = true)
+    private val key = pinnedPublicKey.copyOf()
 
-    fun state(): HotUpdateState = synchronized(lock) { loadState() }
+    fun state() = slots.state()
 
-    fun slotDir(slot: Slot): File = File(rootDir, if (slot == Slot.A) "slot_a" else "slot_b")
+    fun slotDir(slot: Slot): File = slots.locked { s ->
+        when {
+            slot == s.activeSlot -> slots.active(s)
+            s.pendingReleaseId != null -> slots.pending(s)
+            else -> slots.directory(slot, s.previousGeneration)
+        }
+    }
 
-    fun activeDir(): File = slotDir(state().activeSlot)
+    fun activeDir(): File = slots.locked { s ->
+        val dir = slots.active(s)
+        if (s.activeReleaseId != "builtin" && !verifyDisk(dir, s.activeReleaseId)) {
+            throw HotUpdateRejected("invalid_active", "Refusing to serve an unverified slot")
+        }
+        dir
+    }
 
-    /**
-     * Verifies Ed25519 signature + item SHA-256 digests and stages payloads into the inactive slot.
-     * Moves state to [SlotPhase.PENDING_CONFIRM] awaiting confirmation before activation.
-     */
-    fun stage(manifestJson: String, payloads: Map<String, ByteArray>): HotUpdateState = synchronized(lock) {
-        val manifest = runCatching { JSON.decodeFromString<HotUpdateManifest>(manifestJson) }
+    fun stage(manifestJson: String, payloads: Map<String, ByteArray>): HotUpdateState {
+        val manifest = verifiedManifest(manifestJson)
+        return slots.stage(manifest.releaseId) { tmp ->
+            var total = 0L
+            for (item in manifest.items) {
+                val bytes = payloads[item.path] ?: throw HotUpdateRejected("missing_payload", "Missing item")
+                total += bytes.size
+                if (total > MAX_BYTES) throw HotUpdateRejected("oversize", "Resource budget exceeded")
+                val out = File(tmp, item.path)
+                out.parentFile?.mkdirs()
+                check(AtomicFiles.write(out, bytes, durable = true))
+                if (!Ed25519Verifier.sha256Hex(out.readBytes()).equals(item.sha256, ignoreCase = true)) {
+                    throw HotUpdateRejected("sha256_mismatch", "Resource digest mismatch")
+                }
+            }
+            check(AtomicFiles.write(File(tmp, INDEX), manifestJson, durable = true))
+        }
+    }
+
+    private fun verifiedManifest(source: String): HotUpdateManifest {
+        if (source.length > MAX_INDEX) throw HotUpdateRejected("invalid_manifest", "Oversize manifest")
+        val m = runCatching { Json.decodeFromString<HotUpdateManifest>(source) }
             .getOrElse { throw HotUpdateRejected("invalid_manifest", "Malformed index.json") }
-        if (manifest.version != 1 || manifest.releaseId.isBlank() || !SAFE_ID.matches(manifest.releaseId)) {
+        if (m.version != 1 || !SAFE_ID.matches(m.releaseId) || m.releaseId == "builtin") {
             throw HotUpdateRejected("invalid_manifest", "Unsupported version or releaseId")
         }
-        val cur = loadState()
-        if (manifest.releaseId in cur.disabledReleases) {
-            throw HotUpdateRejected("release_disabled", "Release ${manifest.releaseId} was previously disabled after failure")
+        if (m.items.size !in 1..MAX_ITEMS || m.items.distinctBy { it.path }.size != m.items.size ||
+            m.items.distinctBy { it.kind to it.name }.size != m.items.size
+        ) throw HotUpdateRejected("invalid_items", "Invalid or duplicate resources")
+        for (item in m.items) {
+            if (!SAFE_ID.matches(item.name) || !SAFE_ID.matches(item.version) ||
+                !SAFE_PATH.matches(item.path) || item.path.split('/').any { it in setOf("", ".", "..") } ||
+                !allowed(item)
+            ) throw HotUpdateRejected("unsafe_path", "Invalid or executable resource")
+            if (!SHA256_RE.matches(item.sha256)) throw HotUpdateRejected("invalid_sha256", "Malformed digest")
         }
-        if (!Ed25519Verifier.verify(manifest.canonicalPayload(), manifest.signature, pinnedPublicKey)) {
+        if (!Ed25519Verifier.verify(m.canonicalPayload(), m.signature, key)) {
             throw HotUpdateRejected("bad_signature", "Ed25519 signature verification failed")
         }
-        if (manifest.items.isEmpty() || manifest.items.size > MAX_ITEMS) {
-            throw HotUpdateRejected("invalid_items", "Item count out of bounds")
-        }
+        return m
+    }
 
-        val targetSlot = cur.activeSlot.other()
-        val targetDir = slotDir(targetSlot)
-        if (targetDir.exists()) targetDir.deleteRecursively()
-        targetDir.mkdirs()
+    private fun allowed(item: HotUpdateItem) = when (item.kind) {
+        "skill" -> item.path.startsWith("skills/") && item.path.endsWith(".md")
+        "plugin" -> item.path.startsWith("plugins/") && item.path.endsWith(".json")
+        "config" -> item.path.startsWith("config/") && item.path.endsWith(".json")
+        else -> false
+    }
 
+    /** Re-open the journaled generation; neither an old verification result nor a callback can waive this. */
+    private fun verifyDisk(dir: File, releaseId: String): Boolean {
+        val index = File(dir, INDEX)
+        if (!index.isFile || index.length() > MAX_INDEX || Files.isSymbolicLink(index.toPath())) return false
+        val manifest = verifiedManifest(index.readText())
+        if (manifest.releaseId != releaseId) return false
+        val allowed = manifest.items.mapTo(mutableSetOf(INDEX)) { it.path }
+        if (dir.walkTopDown().any { Files.isSymbolicLink(it.toPath()) ||
+                (!it.isDirectory && it.relativeTo(dir).invariantSeparatorsPath !in allowed) }) return false
+        var total = 0L
         for (item in manifest.items) {
-            if (item.kind !in ALLOWED_KINDS) {
-                throw HotUpdateRejected("disallowed_kind", "Kind ${item.kind} not allowed in Layer A")
-            }
-            if (!isSafeRelativePath(item.path)) {
-                throw HotUpdateRejected("unsafe_path", "Unsafe or executable path: ${item.path}")
-            }
-            if (!SHA256_RE.matches(item.sha256)) {
-                throw HotUpdateRejected("invalid_sha256", "Malformed sha256 for ${item.name}")
-            }
-            val bytes = payloads[item.path]
-                ?: throw HotUpdateRejected("missing_payload", "Missing payload for ${item.path}")
-            val actualHash = Ed25519Verifier.sha256Hex(bytes)
-            if (!actualHash.equals(item.sha256, ignoreCase = true)) {
-                targetDir.deleteRecursively()
-                throw HotUpdateRejected("sha256_mismatch", "SHA-256 mismatch for ${item.name}")
-            }
-            val out = File(targetDir, item.path)
-            out.parentFile?.mkdirs()
-            out.writeBytes(bytes)
+            val file = File(dir, item.path)
+            total += file.length()
+            if (!file.isFile || total > MAX_BYTES) return false
+            val data = file.readBytes()
+            if (!Ed25519Verifier.sha256Hex(data).equals(item.sha256, ignoreCase = true)) return false
+            if (item.path.endsWith(".json") && Json.parseToJsonElement(data.decodeToString(throwOnInvalidSequence = true)) !is JsonObject) return false
         }
-        AtomicFiles.write(File(targetDir, "index.json"), manifestJson, durable = false)
-
-        val next = cur.copy(
-            pendingReleaseId = manifest.releaseId,
-            phase = SlotPhase.PENDING_CONFIRM,
-        )
-        saveState(next)
-        next
+        return true
     }
 
-    /**
-     * Activates the staged inactive slot in [SlotPhase.TRIAL].
-     * Optionally runs [validateLoadedSlot] right away; if validation throws/returns false, rolls back immediately.
-     */
-    fun confirmAndActivate(validateLoadedSlot: (File) -> Boolean = { true }): HotUpdateState = synchronized(lock) {
-        val cur = loadState()
-        val pending = cur.pendingReleaseId
-            ?: throw HotUpdateRejected("no_pending_update", "No staged update awaiting confirmation")
-        val nextSlot = cur.activeSlot.other()
-        val trialState = cur.copy(
-            activeSlot = nextSlot,
-            previousSlot = cur.activeSlot,
-            activeReleaseId = pending,
-            previousReleaseId = cur.activeReleaseId,
-            pendingReleaseId = null,
-            phase = SlotPhase.TRIAL,
-            activatedAtMs = clock(),
-            consecutiveInitFailures = 0,
-        )
-        saveState(trialState)
-        val valid = runCatching { validateLoadedSlot(slotDir(nextSlot)) }.getOrDefault(false)
-        if (!valid) {
-            return@synchronized rollbackLocked(trialState, "invalid_config")
-        }
-        trialState
-    }
+    fun confirmAndActivate(validateLoadedSlot: (File) -> Boolean = ::readableSlot): HotUpdateState =
+        slots.activate { dir, id -> verifyDisk(dir, id) && validateLoadedSlot(dir) }
 
-    /**
-     * Called on app startup: if the app restarted while in [SlotPhase.TRIAL] within 60 seconds
-     * of activation, treats it as a crash induced by the hot update and automatically rolls back.
-     */
-    fun checkStartupHealth(): HotUpdateState = synchronized(lock) {
-        val cur = loadState()
-        if (cur.phase == SlotPhase.TRIAL && cur.previousSlot != null) {
-            val elapsed = clock() - cur.activatedAtMs
-            if (elapsed in 0..TRIAL_CRASH_WINDOW_MS) {
-                return@synchronized rollbackLocked(cur, "crash_within_60s")
-            }
-        }
-        cur
-    }
+    fun checkStartupHealth() = slots.startup(::verifyDisk)
 
-    /**
-     * Called after each core task initialization attempt.
-     * - 2 consecutive failures in [SlotPhase.TRIAL] -> automatic rollback + disable + report.
-     * - Success after >= 60s trial window -> promotes active slot to [SlotPhase.STABLE].
-     */
-    fun recordTaskInitOutcome(success: Boolean): HotUpdateState = synchronized(lock) {
-        val cur = loadState()
-        if (cur.phase != SlotPhase.TRIAL) return@synchronized cur
-        if (!success) {
-            val failures = cur.consecutiveInitFailures + 1
-            val updated = cur.copy(consecutiveInitFailures = failures)
-            if (failures >= MAX_CONSECUTIVE_INIT_FAILURES && cur.previousSlot != null) {
-                return@synchronized rollbackLocked(updated, "consecutive_init_failures")
-            }
-            saveState(updated)
-            return@synchronized updated
-        }
-        val elapsed = clock() - cur.activatedAtMs
-        val next = if (elapsed >= TRIAL_CRASH_WINDOW_MS) {
-            cur.copy(phase = SlotPhase.STABLE, consecutiveInitFailures = 0)
-        } else {
-            cur.copy(consecutiveInitFailures = 0)
-        }
-        saveState(next)
-        next
-    }
+    fun finishStartup() = slots.outcome(true, ::verifyDisk)
 
-    fun manualRollback(reason: String = "manual_rollback"): HotUpdateState = synchronized(lock) {
-        val cur = loadState()
-        if (cur.previousSlot == null) return@synchronized cur
-        rollbackLocked(cur, reason)
-    }
+    fun recordTaskInitOutcome(success: Boolean) = slots.outcome(success, ::verifyDisk)
 
-    private fun rollbackLocked(cur: HotUpdateState, reason: String): HotUpdateState {
-        val prevSlot = cur.previousSlot ?: return cur
-        val badRelease = cur.activeReleaseId
-        val badDir = slotDir(cur.activeSlot)
-        if (badDir.isDirectory) {
-            val dest = File(archiveDir, "${badRelease}_${clock()}")
-            dest.parentFile?.mkdirs()
-            runCatching { badDir.copyRecursively(dest, overwrite = true) }
-        }
-        val rolled = cur.copy(
-            activeSlot = prevSlot,
-            previousSlot = null,
-            activeReleaseId = cur.previousReleaseId ?: "builtin",
-            previousReleaseId = null,
-            pendingReleaseId = null,
-            phase = SlotPhase.STABLE,
-            activatedAtMs = 0L,
-            consecutiveInitFailures = 0,
-            disabledReleases = cur.disabledReleases + badRelease,
-        )
-        saveState(rolled)
-        runCatching { onRollback(badRelease, reason) }
-        return rolled
-    }
-
-    private fun isSafeRelativePath(path: String): Boolean {
-        if (path.isBlank() || path.startsWith("/") || path.startsWith("\\") || ".." in path || ":" in path) return false
-        val lower = path.lowercase()
-        // Never permit dynamic executable code (dex/so/apk/jar) in Layer-A hot updates.
-        if (FORBIDDEN_EXTENSIONS.any { lower.endsWith(it) }) return false
-        return SAFE_PATH.matches(path)
-    }
-
-    private fun loadState(): HotUpdateState {
-        if (!stateFile.isFile) return HotUpdateState()
-        return runCatching { JSON.decodeFromString<HotUpdateState>(stateFile.readText()) }
-            .getOrDefault(HotUpdateState())
-    }
-
-    private fun saveState(s: HotUpdateState) {
-        rootDir.mkdirs()
-        AtomicFiles.write(stateFile, JSON.encodeToString(s), durable = false)
-    }
+    fun manualRollback(reason: String = "manual_rollback") = slots.rollback(reason)
 
     companion object {
         const val TRIAL_CRASH_WINDOW_MS = 60_000L
         const val MAX_CONSECUTIVE_INIT_FAILURES = 2
         private const val MAX_ITEMS = 100
-        private val ALLOWED_KINDS = setOf("skill", "plugin", "config")
-        private val FORBIDDEN_EXTENSIONS = listOf(".dex", ".odex", ".vdex", ".so", ".apk", ".jar", ".class")
+        private const val MAX_BYTES = 16L * 1024 * 1024
+        private const val MAX_INDEX = 128 * 1024
+        private const val INDEX = "index.json"
         private val SHA256_RE = Regex("^[0-9a-fA-F]{64}$")
         private val SAFE_ID = Regex("^[A-Za-z0-9._-]{1,64}$")
         private val SAFE_PATH = Regex("^[A-Za-z0-9._/-]{1,180}$")
-        private val JSON = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        private fun readableSlot(dir: File) = dir.isDirectory && dir.canRead()
     }
 }

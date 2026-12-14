@@ -62,8 +62,15 @@ object Ed25519Pure {
         return rEnc + toLittleEndian32(s)
     }
 
+    /** A release pin must be canonical, non-identity and in the prime-order subgroup. */
+    fun isValidPublicKey(key: ByteArray): Boolean {
+        val point = decodePoint(key) ?: return false
+        val identity = ExtPoint(BigInteger.ZERO, BigInteger.ONE, BigInteger.ONE, BigInteger.ZERO)
+        return !pointsEqual(point, identity) && pointsEqual(scalarMult(point, L), identity)
+    }
+
     fun verify(message: ByteArray, signature: ByteArray, publicKey: ByteArray): Boolean {
-        if (signature.size != 64 || publicKey.size != 32) return false
+        if (signature.size != 64 || !isValidPublicKey(publicKey)) return false
         val aPoint = decodePoint(publicKey) ?: return false
         val rEnc = signature.copyOfRange(0, 32)
         val rPoint = decodePoint(rEnc) ?: return false
@@ -81,7 +88,11 @@ object Ed25519Pure {
         // Support both raw 32-byte keys and 44-byte X.509 SPKI-wrapped Ed25519 public keys.
         return when (raw.size) {
             32 -> raw
-            44 -> raw.copyOfRange(12, 44)
+            44 -> {
+                val header = byteArrayOf(0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00)
+                require(raw.copyOfRange(0, header.size).contentEquals(header)) { "Not Ed25519 SPKI" }
+                raw.copyOfRange(header.size, raw.size)
+            }
             else -> throw IllegalArgumentException("Invalid Ed25519 public key length: ${raw.size}")
         }
     }

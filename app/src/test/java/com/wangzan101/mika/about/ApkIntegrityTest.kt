@@ -1,5 +1,6 @@
 package com.wangzan101.mika.about
 
+import com.wangzan101.mika.core.cloud.CloudApi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -14,7 +15,7 @@ class ApkIntegrityTest {
     }
 
     @Test fun betaReleasesRequireThePinnedEndpointAndCompleteMetadata() {
-        val base = "https://mika-relay.tail049c43.ts.net"
+        val base = CloudApi.DEFAULT_BASE
         val url = "$base/api/v1/app/apk/mika-0.6.0.apk"
         val release = ReleaseInfo("0.6.0", "Mika", "", null, base, url,
             apkSize = 1024, apkDigest = "sha256:" + "a".repeat(64), betaVersionCode = 80)
@@ -28,6 +29,8 @@ class ApkIntegrityTest {
             "$url?redirect=true",
             "$base/api/v1/app/apk/../mika.apk",
             "$base/api/v1/app/apk/mika%2fupdate.apk",
+            "https://mika-relay.tail049c43.ts.net/api/v1/app/apk/mika.apk",
+            url.replaceFirst("https:", "http:"),
             "https://mika-relay.tail049c43.ts.net.example.com/api/v1/app/apk/mika.apk",
             "http://mika-relay.tail049c43.ts.net/api/v1/app/apk/mika.apk",
             "$base/updates/mika.apk",

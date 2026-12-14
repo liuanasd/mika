@@ -120,7 +120,9 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
 
     /** Layer-A A/B 双槽位签名热更新管理器（60 秒崩溃或连续 2 次核心任务初始化失败自动回滚并上报）。 */
     val hotUpdates by lazy {
-        com.wangzan101.mika.hotupdate.HotUpdateKeys.createManager(this).also { it.checkStartupHealth() }
+        com.wangzan101.mika.hotupdate.HotUpdateKeys.createManager(this) { id, reason ->
+            telemetry.reportRollback(id, reason)
+        }
     }
 
     val remoteTasks by lazy { RemoteTaskHub(this) }
@@ -878,8 +880,24 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         scope.launch(Dispatchers.IO) { runCatching { java.io.File(cacheDir, VIDEO_PLAY_DIR).deleteRecursively() } }
         // 上次进程下载到一半的生成视频
         scope.launch(Dispatchers.IO) { runCatching { java.io.File(cacheDir, com.wangzan101.mika.media.AndroidVideoGenerationPort.CACHE_DIR).deleteRecursively() } }
-        // 更新已经装上后,关于页下好的安装包
-        scope.launch(Dispatchers.IO) { runCatching { apkUpdater.dropInstalled() } }
+        // Resource and APK journals use the same state machine, never the same signing key or root.
+        scope.launch(Dispatchers.IO) {
+            val resourceTrial = runCatching {
+                hotUpdates?.checkStartupHealth()?.phase == com.wangzan101.mika.core.hotupdate.SlotPhase.TRIAL
+            }
+                .onFailure { Log.w("MikaUpdate", "Resource slot unavailable") }.getOrDefault(false)
+            val trial = runCatching { apkUpdater.checkStartupHealth() }
+                .onFailure { Log.w("MikaUpdate", "APK slot unavailable") }.getOrDefault(false)
+            // Only transfer files are disposable. A cancelled installer must never flip a slot.
+            runCatching { apkUpdater.dropInstalled() }
+            if (resourceTrial || trial) {
+                kotlinx.coroutines.delay(com.wangzan101.mika.core.hotupdate.HotUpdateSlotManager.TRIAL_CRASH_WINDOW_MS)
+                if (resourceTrial) runCatching { hotUpdates?.finishStartup() }
+                    .onFailure { Log.w("MikaUpdate", "Resource trial not confirmed") }
+                if (trial) runCatching { apkUpdater.finishStartup() }
+                    .onFailure { Log.w("MikaUpdate", "APK trial not confirmed") }
+            }
+        }
         // 运行环境没准备好(首次启动、Mika 升级后)就在后台准备,不联网、对用户不可见
         if (!quit) RuntimePreparer.ensure(this)
         // 沙箱就绪(启动时已就绪,或刚装好)就把技能目录核对一次:App 更新带来的脚本马上能用
