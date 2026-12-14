@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Entire authenticated /agent/step path, with synthetic JPEG and locally
@@ -65,7 +67,7 @@ func c09Reply(content, model string) *http.Response {
 }
 
 func TestC09PhysicalPlannerReviewerHTTP(t *testing.T) {
-	for _, mode := range []string{"vision-backup", "vision-primary", "offline", "bad-config", "same_backend", "same_model", "same_reported_model", "review_valid", "review_invalid", "reviewer_identity_unconfirmed"} {
+	for _, mode := range []string{"vision-backup", "vision-primary", "offline", "bad-config", "same_backend", "same_model", "same_reported_model", "review_valid", "review_invalid", "reviewer_identity_unconfirmed", "review_rate_limited", "review_unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			goal := "cross-check storage private_goal_11"
 			if mode == "offline" {
@@ -116,6 +118,7 @@ func TestC09PhysicalPlannerReviewerHTTP(t *testing.T) {
 			})
 			up.web = web
 			var models []string
+			var reviewLimit time.Time
 			disabled := mode == "offline" || mode == "bad-config"
 			up.client.Transport = v33ReplyTransport(func(r *http.Request) (*http.Response, error) {
 				body, e := io.ReadAll(r.Body)
@@ -148,6 +151,14 @@ func TestC09PhysicalPlannerReviewerHTTP(t *testing.T) {
 						if !bytes.Contains(body, []byte("counter_evidence")) {
 							t.Error("missing independent verification contract")
 						}
+						if mode == "review_rate_limited" || mode == "review_unavailable" {
+							code := http.StatusBadGateway
+							if mode == "review_rate_limited" {
+								code = http.StatusTooManyRequests
+								reviewLimit = time.Now().Add(2 * time.Second)
+							}
+							return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+						}
 						if mode == "same_reported_model" {
 							origin = "moDel-B"
 						}
@@ -162,6 +173,9 @@ func TestC09PhysicalPlannerReviewerHTTP(t *testing.T) {
 						t.Error("operator metadata left Relay")
 					}
 					if len(models) == 3 || collision && len(models) == 2 {
+						if time.Now().Before(reviewLimit) {
+							t.Fatal("planner bypassed shared provider cooldown")
+						}
 						if bytes.Contains(body, []byte("No verified independent review")) == (mode == "review_valid") {
 							t.Error("wrong review status at executor")
 						}
@@ -228,5 +242,20 @@ func TestC09AttestedProfileAndClosedReview(t *testing.T) {
 		if _, a := assessResearch(responseV36(t, strings.Replace(valid, change[0], change[1], 1)), 2); a != nil {
 			t.Error("invalid assessment accepted", change)
 		}
+	}
+}
+
+func TestC09ReviewThrottleRetainsExecutorTime(t *testing.T) {
+	up := newStepUpstream("test-only")
+	up.noteRetryAfter("40")
+	// A long account-wide throttle must preserve the original checkpoint
+	// path. No inference, sleeping out the step, or changing credentials.
+	if up.researchExecutorReady(context.Background(), time.Now().Add(35*time.Second)) || !up.inCooldown() {
+		t.Fatal("long cooldown bypassed")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if up.researchExecutorReady(ctx, time.Now().Add(2*time.Minute)) {
+		t.Fatal("cancel ignored")
 	}
 }

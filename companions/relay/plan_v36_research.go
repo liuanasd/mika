@@ -188,6 +188,17 @@ func (u *stepUpstream) research(ctx context.Context, cutoff time.Time, fence *st
 	return u.researchGroup(ctx, cutoff, t, q, parent, allow, deep, lookup)
 }
 
+// A 429 from the optional reviewer cools the whole account, including
+// the original planner. Only wait when the final ten seconds stay reserved.
+// Never retry the review or rotate through the throttle.
+func (u *stepUpstream) researchExecutorReady(ctx context.Context, cutoff time.Time) bool {
+	if !u.inCooldown() {
+		return true
+	}
+	_, end := researchDeadlines(time.Now(), cutoff)
+	return u.waitPlanV2Retry(ctx, end, 0)
+}
+
 // Budget against the original step end, never a fresh timeout per lookup.
 // Preserve the executor and a usable cross-check window even when the
 // upstream takes longer than seven seconds to rank the public options.

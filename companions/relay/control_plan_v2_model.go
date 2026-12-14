@@ -87,13 +87,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	webFence := &stepKnowledgeFence{db: c.store.db, current: func(q context.Context, tx *sql.Tx) bool {
 		return c.currentPlanV2(q, tx, r, id, in, run)
 	}}
+	retryUntil := cutoff
 	if c.resumePublicResearch(ctx, cutoff, webFence, in, run, spec) {
 		run.Trace.webOffered = false
+		_, retryUntil = researchDeadlines(time.Now(), cutoff)
 	}
 	if err := planV2BuildContext(&spec, in, run); err != nil {
 		return empty, err
 	}
-	if c.upstream.inCooldown() && !c.upstream.waitPlanV2Retry(ctx, cutoff, 0) {
+	if c.upstream.inCooldown() && !c.upstream.waitPlanV2Retry(ctx, retryUntil, 0) {
 		if ctx.Err() != nil {
 			return empty, interruptedPlanV2(ctx)
 		}
@@ -207,6 +209,12 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				}
 				if c.upstream.research(ctx, cutoff, webFence, &run.Trace, in.Step, topic, planner, allow, deep) {
 					round++
+					if !c.upstream.researchExecutorReady(ctx, cutoff) {
+						if ctx.Err() != nil {
+							return empty, interruptedPlanV2(ctx)
+						}
+						return empty, planV2Error{429, stepFailureCode(errUpstreamRateLimit)}
+					}
 				}
 				if c.yieldPublicResearch(ctx, in, run, start) {
 					return planV2Action{Type: "observe"}, nil
