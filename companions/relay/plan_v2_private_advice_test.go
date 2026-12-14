@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Inspect the actual messages used by the gateway, not just the storage model.
@@ -53,5 +59,67 @@ func TestPlanV2ExternalProjectionKeepsPrivateAdviceInsideRelay(t *testing.T) {
 				t.Fatal("private route or receipt fencing lost its local input")
 			}
 		})
+	}
+}
+
+// Active private knowledge and a canary strategy are both selected from real
+// isolated SQLite. Inspect the actual outgoing HTTP bytes on the gateway
+// transport; no production database, user task, credential or provider is used.
+func TestPlanV2GatewayWireOmitsRecalledPrivateTraining(t *testing.T) {
+	const privateCard = "private_fixture_card_31"
+	const privateTrial = "private_fixture_trial_64"
+	const liveLabel = "Public live observation 17"
+	f := newPortableFixture(t)
+	f.card(privateCard, "knowledge", "third_party", "OriginOS", 36, "123", 1, "active")
+	f.card(privateTrial, "strategies", "third_party", "OriginOS", 36, "123", 1, "canary")
+	for _, purpose := range []string{"private_reuse", "distill"} {
+		f.grant("local", purpose, "123")
+	}
+	in, run, selected := f.recall("OriginOS", 36, "123", false)
+	if selected == "" || len(run.Trace.TrainerHits) != 2 {
+		t.Fatal("expected positive selection from real SQLite before checking privacy")
+	}
+	run.Hint = selected
+	in.Step, in.Package = 1, "org.example.reader"
+	in.Controls = []planV2Node{{Ref: "e1", Role: "TextView", Text: liveLabel}}
+	spec := modelRequest{planV2: true, planStep: 1, Model: "main", routes: &planV2Routes{
+		primary: planV2Capabilities{name: "main", window: 8192, output: 1024},
+	}}
+	if err := planV2BuildContext(&spec, &in, &run); err != nil {
+		t.Fatal(err)
+	}
+	if run.Hint != selected {
+		t.Fatal("the private hint must stay available to Relay fencing")
+	}
+	spec.knowledge = &stepKnowledgeFence{db: f.c.store.db, current: func(ctx context.Context, tx *sql.Tx) bool {
+		return f.c.trainerLiveHint(ctx, tx, &run.Trace) == selected
+	}}
+	up := newStepUpstream("dummy-local-test-key")
+	calls := 0
+	up.client.Transport = v33ReplyTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		raw, err := io.ReadAll(req.Body)
+		if err != nil || req.URL.String() != localModelEndpoint || req.Method != http.MethodPost {
+			t.Fatalf("missing genuine outgoing model transport path: %v", err)
+		}
+		wire := string(raw)
+		if !strings.Contains(wire, liveLabel) {
+			t.Fatal("test must actually serialize a current observed device field")
+		}
+		for _, restricted := range []string{trainerHints["search_entry"], trainerHints["verify_detail"],
+			privateCard, privateTrial, "optional_advice", "TrainerHits", "BurstSample"} {
+			if restricted == "" || strings.Contains(wire, restricted) {
+				t.Fatalf("private field escaped to the model gateway (%q)", restricted)
+			}
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
+			`{"choices":[{"message":{"content":"{\"action_type\":\"observe\"}"},"finish_reason":"stop"}]}`))}, nil
+	})
+	if _, err := up.planV2Chat(context.Background(), spec, time.Now().Add(3*time.Second)); err != nil || calls != 1 {
+		t.Fatalf("gateway did not run exactly one actual serialization path: requests=%d err=%v", calls, err)
+	}
+	f.exec("DELETE FROM control_plan_learning_live WHERE task_id='local' AND purpose='private_reuse'")
+	if _, err := up.planV2Chat(context.Background(), spec, time.Now().Add(3*time.Second)); !errors.Is(err, errKnowledgeDecisionDenied) || calls != 1 {
+		t.Fatalf("withdrawn private evidence must stop this stale outbound retry: requests=%d err=%v", calls, err)
 	}
 }
