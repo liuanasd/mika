@@ -82,8 +82,9 @@ func TestPlanV2GatewayWireOmitsRecalledPrivateTraining(t *testing.T) {
 	run.Hint = selected
 	in.Step, in.Package = 1, "org.example.reader"
 	in.Controls = []planV2Node{{Ref: "e1", Role: "TextView", Text: liveLabel}}
-	spec := modelRequest{planV2: true, planStep: 1, Model: "main", routes: &planV2Routes{
+	spec := modelRequest{planV2: true, planStep: 1, Model: "main", recoveryModel: "backup", routes: &planV2Routes{
 		primary: planV2Capabilities{name: "main", window: 8192, output: 1024},
+		backup:  planV2Capabilities{name: "backup", window: 8192, output: 1024},
 	}}
 	if err := planV2BuildContext(&spec, &in, &run); err != nil {
 		t.Fatal(err)
@@ -102,13 +103,46 @@ func TestPlanV2GatewayWireOmitsRecalledPrivateTraining(t *testing.T) {
 		if err != nil || req.URL.String() != localModelEndpoint || req.Method != http.MethodPost {
 			t.Fatalf("missing genuine outgoing model transport path: %v", err)
 		}
-		wire := string(raw)
-		if !strings.Contains(wire, liveLabel) {
+		var wire struct {
+			Model    string         `json:"model"`
+			Messages []modelMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil || len(wire.Messages) != 2 || calls > 2 ||
+			wire.Model != []string{"main", "backup"}[calls-1] {
+			t.Fatalf("invalid wire or no compact alternate: calls=%d model=%s", calls, wire.Model)
+		}
+		header, err := json.Marshal(req.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded := req.URL.String() + "\n" + string(header)
+		var liveDecoded string
+		for _, message := range wire.Messages {
+			// Decode both the provider JSON and the nested message payload.
+			var value string
+			if err := json.Unmarshal(message.Content, &value); err != nil {
+				t.Fatal(err)
+			}
+			decoded += "\n" + value
+			if message.Role == "user" {
+				var inner any
+				if err := json.Unmarshal([]byte(value), &inner); err != nil {
+					t.Fatal(err)
+				}
+				data, err := json.Marshal(inner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				liveDecoded = string(data)
+			}
+		}
+		decoded += "\n" + liveDecoded
+		if !strings.Contains(liveDecoded, liveLabel) {
 			t.Fatal("test must actually serialize a current observed device field")
 		}
 		for _, restricted := range []string{trainerHints["search_entry"], trainerHints["verify_detail"],
 			privateCard, privateTrial, "optional_advice", "TrainerHits", "BurstSample"} {
-			if restricted == "" || strings.Contains(wire, restricted) {
+			if restricted == "" || strings.Contains(decoded, restricted) {
 				t.Fatalf("private field escaped to the model gateway (%q)", restricted)
 			}
 		}
@@ -118,8 +152,12 @@ func TestPlanV2GatewayWireOmitsRecalledPrivateTraining(t *testing.T) {
 	if _, err := up.planV2Chat(context.Background(), spec, time.Now().Add(3*time.Second)); err != nil || calls != 1 {
 		t.Fatalf("gateway did not run exactly one actual serialization path: requests=%d err=%v", calls, err)
 	}
+	compact := spec.planV2Compact(&run, false, true)
+	if _, err := up.planV2Chat(context.Background(), compact, time.Now().Add(3*time.Second)); err != nil || calls != 2 {
+		t.Fatalf("compact alternate did not traverse the genuine provider request path: requests=%d err=%v", calls, err)
+	}
 	f.exec("DELETE FROM control_plan_learning_live WHERE task_id='local' AND purpose='private_reuse'")
-	if _, err := up.planV2Chat(context.Background(), spec, time.Now().Add(3*time.Second)); !errors.Is(err, errKnowledgeDecisionDenied) || calls != 1 {
+	if _, err := up.planV2Chat(context.Background(), compact, time.Now().Add(3*time.Second)); !errors.Is(err, errKnowledgeDecisionDenied) || calls != 2 {
 		t.Fatalf("withdrawn private evidence must stop this stale outbound retry: requests=%d err=%v", calls, err)
 	}
 }
