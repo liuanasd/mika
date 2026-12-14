@@ -1,5 +1,7 @@
 package com.wangzan101.mika.core.assembly
 
+import com.wangzan101.mika.core.cap.phone.OpenLink
+import com.wangzan101.mika.core.cap.phone.PhoneGroup
 import com.wangzan101.mika.core.capability.Capability
 import com.wangzan101.mika.core.agent.CoreSections
 import com.wangzan101.mika.core.general.GeneralGroup
@@ -39,6 +41,10 @@ internal class RunAssembler(private val providers: List<CapabilityProvider>) {
         return ToolDispatcher(capabilities, general + capabilityTools,
             listOf(CoreSections) + capabilities, config, { ctx -> Interfaces.attach(ctx, capabilities.mapNotNull { it.surface }, stableRefs) },
             formerPrefix, renamed, retired, moved,
-            dynamicCapabilities = capabilities.filter { it.dynamicAvailability }.map { it.id }.toSet())
+            dynamicCapabilities = capabilities.filter { it.dynamicAvailability }.map { it.id }.toSet(),
+            // Bind to the compiled singletons, never a tool supplied by a provider or registry.
+            canonicalNative = { name ->
+                if (name == "phone_open_link") OpenLink else PhoneGroup.tools.singleOrNull { it.name == name }
+            })
     }
 }

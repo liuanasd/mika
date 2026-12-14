@@ -21,6 +21,7 @@ internal class ToolRegistry(
     private val all: List<AgentTool>,
     private val groupOf: (AgentTool) -> String? = { null },
     private val dynamicCapabilities: Set<String> = emptySet(),
+    private val canonicalNative: (String) -> AgentTool?,
 ) {
     private val declared: Map<String, AgentTool> = all.associateBy { it.name }
     private fun dynamic(tool: AgentTool) = tool is LiveGatedTool || tool.capability in dynamicCapabilities
@@ -41,9 +42,14 @@ internal class ToolRegistry(
      */
     fun nativeCandidate(name: String, rawArguments: String): NativeToolArguments.Kind? {
         val kind = NativeToolArguments.Kind.values().singleOrNull { it.wireName == name } ?: return null
-        val canonical = com.wangzan101.mika.core.cap.phone.PhoneGroup.tools.singleOrNull { it.name == kind.wireName }
+        val canonical = canonicalNative(kind.wireName)
         val actual = this[name] ?: return null
         return kind.takeIf { NativeToolArguments.bound(it, canonical, actual, rawArguments) }
+    }
+
+    fun pinnedSettingsLink(rawArguments: String): Boolean {
+        val actual = this["phone_open_link"] ?: return false
+        return actual === canonicalNative("phone_open_link") && NativeToolArguments.pinnedSettingsLink(rawArguments)
     }
 
     /** 按名字查工具的声明(风险、判定目标……),本任务没提供的也查得到;不认识的为 null。 */

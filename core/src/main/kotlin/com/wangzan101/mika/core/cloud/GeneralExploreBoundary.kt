@@ -1,10 +1,9 @@
 package com.wangzan101.mika.core.cloud
 
+import com.wangzan101.mika.core.action.ConfirmDecision
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.safety.gate.GateTarget
 import com.wangzan101.mika.core.safety.gate.IrrevAction
-import com.wangzan101.mika.core.safety.gate.IrreversibleDetector
-import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -165,17 +164,23 @@ object GeneralExploreBoundary {
                     "phone_swipe" -> GateTarget.Swipe
                     else -> return denied
                 }
-                val kind = IrreversibleDetector.classify(target, args, current, current)?.action
-                val forbidden = when (kind) {
-                    IrrevAction.send, IrrevAction.submit -> setOf("forbid_send_resume", "forbid_send_message", "forbid_submit")
-                    IrrevAction.pay, IrrevAction.order -> setOf("forbid_payment", "forbid_submit")
-                    IrrevAction.delete -> setOf("forbid_delete")
-                    else -> emptySet()
+                // Translate wire policy only. The action layer owns the screen decision.
+                val forbidden = buildSet {
+                    for (rule in policy.forbiddenActions) {
+                        if (rule == "forbid_send_resume" || rule == "forbid_send_message" || rule == "forbid_submit") {
+                            add(IrrevAction.send); add(IrrevAction.submit)
+                        }
+                        if (rule == "forbid_payment" || rule == "forbid_submit") {
+                            add(IrrevAction.pay); add(IrrevAction.order)
+                        }
+                        if (rule == "forbid_delete") add(IrrevAction.delete)
+                    }
                 }
-                if (forbidden.any(policy.forbiddenActions::contains)) return Verdict.Deny("GENERAL_EXPLICITLY_FORBIDDEN")
-                // Unknown or unverified context is a hard reject, not a releasable pending call.
-                return if (kind != null && current?.packageName == SETTINGS && SensitiveActionRules.signature(current) != null)
-                    Verdict.ManualOnly else denied
+                return when (ConfirmDecision.readOnlyHandoff(target, args, current, SETTINGS, forbidden)) {
+                    ConfirmDecision.Handoff.Reject -> denied
+                    ConfirmDecision.Handoff.ExplicitlyForbidden -> Verdict.Deny("GENERAL_EXPLICITLY_FORBIDDEN")
+                    ConfirmDecision.Handoff.ManualOnly -> Verdict.ManualOnly
+                }
             }
         }
         return if (valid) Verdict.Allow else denied

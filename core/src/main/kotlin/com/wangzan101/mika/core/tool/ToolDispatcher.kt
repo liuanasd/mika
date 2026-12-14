@@ -57,6 +57,7 @@ class ToolDispatcher internal constructor(
     moved: Map<String, List<String>> = emptyMap(),
     /** 外部选择可改变可用性的能力;只这些工具在目录和执行前重新检查。 */
     dynamicCapabilities: Set<String> = emptySet(),
+    canonicalNative: (String) -> AgentTool?,
 ) {
     /** Platform-owned hard gate; deliberately independent of autonomous approval settings. */
     var sensitiveGate: com.wangzan101.mika.core.safety.gate.SensitiveActionGate? = null
@@ -84,7 +85,7 @@ class ToolDispatcher internal constructor(
         else -> null
     }
 
-    private val registry = ToolRegistry(ctx, tools, ::groupOf, dynamicCapabilities)
+    private val registry = ToolRegistry(ctx, tools, ::groupOf, dynamicCapabilities, canonicalNative)
 
     // This is a restriction on the legacy Android runner, never a v2 permission or a
     // substitute for re-reading the focused, trusted window at the actual OS boundary.
@@ -111,8 +112,7 @@ class ToolDispatcher internal constructor(
         return when (call.name) {
             "end_not_done" -> registry[call.name] === com.wangzan101.mika.core.general.EndNotDone &&
                 call.argsJson.length in 2..4096
-            "phone_open_link" -> registry[call.name] === com.wangzan101.mika.core.cap.phone.OpenLink &&
-                NativeToolArguments.pinnedSettingsLink(call.argsJson)
+            "phone_open_link" -> registry.pinnedSettingsLink(call.argsJson)
             else -> when (registry.nativeCandidate(call.name, call.argsJson)) {
                 NativeToolArguments.Kind.OBSERVE, NativeToolArguments.Kind.LIST_ELEMENTS,
                 NativeToolArguments.Kind.LAUNCH_APP, NativeToolArguments.Kind.SCROLL, NativeToolArguments.Kind.TAP -> true

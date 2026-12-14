@@ -127,7 +127,18 @@ class OpenLinkTest {
 
         val cloud = toolDispatcher(screen, deepLinks = true, allowPinnedSettings = true)
         assertTrue(cloud.linkAllowed(action, null, pkg))
+        // A valid Settings route alone is never a grant. RunToolStage also binds a live claim.
+        assertEquals("CLOUD_ACTION_UNAVAILABLE", cloud.execute(request).content.s("error"))
+        assertTrue(screen.opened.isEmpty())
+        var open = true
+        cloud.bindLegacySettings { open }
+        val otherPackage = request.copy(id = "wrong", argsJson = request.argsJson.replace(pkg, "com.other.app"))
+        assertEquals("CLOUD_ACTION_UNAVAILABLE", cloud.execute(otherPackage).content.s("error"))
+        assertTrue(screen.opened.isEmpty())
         assertTrue(cloud.execute(request).content["ok"]!!.jsonPrimitive.boolean)
+        assertEquals("CLOUD_ACTION_UNAVAILABLE", cloud.execute(request).content.s("error")) // no replay
+        open = false
+        assertEquals("CLOUD_ACTION_UNAVAILABLE", cloud.execute(request.copy(id = "later")).content.s("error"))
         assertEquals(listOf(Triple(action, null, pkg)), screen.opened)
     }
 

@@ -1,5 +1,7 @@
 package com.wangzan101.mika.core.action
 
+import com.wangzan101.mika.core.safety.gate.GateTarget
+import com.wangzan101.mika.core.safety.gate.SensitiveActionRules
 import com.wangzan101.mika.core.safety.gate.ConfirmationGate
 import com.wangzan101.mika.core.safety.gate.ConfirmationRequest
 import com.wangzan101.mika.core.safety.gate.IrrevAction
@@ -168,7 +170,22 @@ class ConfirmDecision(
         } else "x=${arg("x")},y=${arg("y")} freshRead=$freshRead"
     }
 
+    /** Legacy read-only proposals can never receive an execution grant. */
+    internal enum class Handoff { Reject, ExplicitlyForbidden, ManualOnly }
+
     companion object {
+        /** Compare the actual screen against policy here, without consulting or spending
+         * any user grant. The caller may only stop or request a fresh read after handoff. */
+        internal fun readOnlyHandoff(
+            target: GateTarget, args: JsonObject, screen: ScreenSnapshot?,
+            requiredPackage: String, forbidden: Set<IrrevAction>,
+        ): Handoff {
+            val hit = IrreversibleDetector.classify(target, args, screen, screen) ?: return Handoff.Reject
+            if (hit.action in forbidden) return Handoff.ExplicitlyForbidden
+            return if (screen?.packageName == requiredPackage && SensitiveActionRules.signature(screen) != null)
+                Handoff.ManualOnly else Handoff.Reject
+        }
+
         /**
          * 不读屏的预判(大小模型分工用):按上一次读屏,这一步可能是不可逆的,或不知道点的是什么(看图得来、找不到元素);
          * 这样的一步交主模型做。
