@@ -64,11 +64,7 @@ class RunUploader private constructor(private val filesDir: File) {
         for (file in files) {
             val id = file.name.removeSuffix(".json")
             if (!LegacyRunMetadata.idPattern.matches(id)) continue
-            val metadata = runCatching {
-                if (file.length() > MAX_FILE_BYTES) return@runCatching null
-                val payload = json.parseToJsonElement(file.readText()) as JsonObject
-                LegacyRunMetadata.fromPending(id, payload)
-            }.getOrNull()
+            val metadata = readPending(file, id)
             if (metadata == null) {
                 quarantine(file, id)
                 continue
@@ -114,13 +110,24 @@ class RunUploader private constructor(private val filesDir: File) {
             instance ?: RunUploader(context.applicationContext.filesDir).also { instance = it }
         }
 
+        // Pruning must never accept a pending file that the uploader itself would quarantine.
+        private fun readPending(file: File, id: String) = runCatching {
+            if (!file.isFile || file.length() !in 1L..MAX_FILE_BYTES.toLong()) return@runCatching null
+            val payload = Json.parseToJsonElement(file.readText()) as JsonObject
+            LegacyRunMetadata.fromPending(id, payload)
+        }.getOrNull()
+
         /** 本机历史保留上限只对已入队或已上传诊断摘要的记录生效；摘要不包含正文。 */
         fun safeToPrune(filesDir: File, runId: String): Boolean {
+            if (!LegacyRunMetadata.idPattern.matches(runId)) return false
             val base = File(filesDir, "run-upload")
-            // 上传队列还没建立时，一律不删，避免旧记录在复制进队列之前被清掉。
-            if (!File(base, "pending").exists()) return false
-            // 被云端拒绝的记录没有上传成功，原记录也不删。
-            return File(base, "pending/$runId.json").exists() || File(base, "uploaded/$runId").exists()
+            val pending = File(base, "pending")
+            if (!pending.isDirectory || File(base, "rejected/$runId").exists()) return false
+            // A successful upload writes an empty, per-run receipt. A directory, partial marker,
+            // stale run_id or unreadable queue entry is not evidence that this record was saved.
+            val receipt = File(base, "uploaded/$runId")
+            if (receipt.exists()) return receipt.isFile && receipt.length() == 0L
+            return readPending(File(pending, "$runId.json"), runId) != null
         }
     }
 }

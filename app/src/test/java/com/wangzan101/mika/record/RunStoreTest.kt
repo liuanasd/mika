@@ -125,8 +125,14 @@ class RunStoreTest {
         s.append(h.runId, RunEvent.OutcomeJudged(clock + 4_000, "partial"))
         assertEquals("partial", s.metrics.all().single().judged)
 
-        clock += 1_000
+        // Retention is gated on an actual queued diagnostic projection, not on close alone.
+        assertFalse(RunUploader.safeToPrune(tmp.root.resolve("files"), h.runId))
+        val pending = queueProjection(h.runId)
+        assertFalse(pending.readText().contains("查天气"))
+        assertTrue(RunUploader.safeToPrune(tmp.root.resolve("files"), h.runId))
+        clock += 5_000
         s.open("别的").close()
+        assertTrue(pending.isFile)
         assertTrue(s.list().none { it.id == h.runId })
         assertEquals(listOf(h.runId), s.metrics.all().map { it.runId })
     }
@@ -137,11 +143,69 @@ class RunStoreTest {
         assertTrue(s.metrics.all().isEmpty())
     }
 
+    private fun queueProjection(id: String): File {
+        val files = tmp.root.resolve("files")
+        val dir = files.resolve("runs/$id")
+        val run = Json.parseToJsonElement(dir.resolve("run.json").readText()).jsonObject
+        val projection = dir.resolve("events.jsonl").useLines { events ->
+            checkNotNull(LegacyRunMetadata.project(id, run, events, null))
+        }
+        return files.resolve("run-upload/pending/$id.json").apply {
+            parentFile!!.mkdirs()
+            writeText(projection.pendingJson())
+        }
+    }
+
+    @Test fun incompleteRejectedAndWrongRunEvidenceCannotPruneLocalHistory() {
+        val s = store(keep = 1)
+        val files = tmp.root.resolve("files")
+        val run = s.open("retain")
+        run.event(RunEvent.TaskEnded(clock + 1, "succeeded", "answer"))
+        run.close()
+        clock += 1_000
+        s.open("next").close()
+        assertTrue(s.summary(run.runId) != null)
+        val pending = queueProjection(run.runId)
+        val authorized = pending.readText()
+        for (invalid in listOf("{", authorized.replace(run.runId, "20260101-010101-abc123"))) {
+            pending.writeText(invalid)
+            assertFalse(RunUploader.safeToPrune(files, run.runId))
+            clock += 1_000
+            s.open("later").close()
+            assertTrue(s.summary(run.runId) != null)
+        }
+        val receipt = files.resolve("run-upload/uploaded/${run.runId}")
+        assertTrue(receipt.mkdirs())
+        assertFalse(RunUploader.safeToPrune(files, run.runId))
+        assertTrue(receipt.delete())
+        receipt.writeText("partial")
+        assertFalse(RunUploader.safeToPrune(files, run.runId))
+        assertTrue(receipt.delete())
+        pending.writeText(authorized)
+        val rejected = files.resolve("run-upload/rejected/${run.runId}")
+        rejected.parentFile!!.mkdirs()
+        rejected.writeText(authorized)
+        assertFalse(RunUploader.safeToPrune(files, run.runId))
+        assertTrue(pending.delete())
+        assertFalse(RunUploader.safeToPrune(files, run.runId))
+        clock += 1_000
+        s.open("latest").close()
+        assertTrue(s.summary(run.runId) != null)
+    }
+
     @Test fun keepsOnlyLatest30() {
         val s = store()
+        val base = tmp.root.resolve("files/run-upload")
+        assertTrue(base.resolve("pending").mkdirs())
+        assertTrue(base.resolve("uploaded").mkdirs())
         val ids = (1..35).map {
             clock += 1_000
-            s.open("任务 $it").also { h -> h.close() }.runId
+            val run = s.open("任务 $it")
+            run.event(RunEvent.TaskEnded(clock + 1, "succeeded", "ok"))
+            run.close()
+            // Match the zero-byte local receipt format written only after upload succeeds.
+            if (it <= 5) base.resolve("uploaded/${run.runId}").writeText("")
+            run.runId
         }
         val left = s.list().map { it.id }
         assertEquals(30, left.size)

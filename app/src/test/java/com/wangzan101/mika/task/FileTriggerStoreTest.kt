@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -74,18 +75,47 @@ class FileTriggerStoreTest {
         assertEquals("08:00", Json.decodeFromString<TriggerSnapshot>(file.readText()).triggers.single().calendarTime)
     }
 
+    /** A readable legacy plan is evidence, not permission to bypass its missing restrictions. */
+    private fun assertBlockedWithoutRewriting(file: File, id: String) {
+        val sidecar = File(file.parentFile, file.name + ".conditions")
+        val primary = file.readText()
+        val extension = sidecar.takeIf { it.exists() }?.readText()
+        val reopened = FileTriggerStore(file)
+        assertNull(reopened.get(id))
+        assertTrue(reopened.all().isEmpty())
+        assertTrue(reopened.claimDue(60_000L).isEmpty())
+        assertNull(reopened.claimNow(id, 60_000L))
+        assertTrue(reopened.windows().isEmpty())
+        assertThrows(IllegalStateException::class.java) {
+            reopened.upsert(TriggerDefinition("new", "thread", "check", 1_000))
+        }
+        assertTrue(reopened.all().isEmpty())
+        assertEquals(primary, file.readText())
+        assertEquals(extension, sidecar.takeIf { it.exists() }?.readText())
+        assertTrue(file.corruptCopies().isEmpty())
+        assertTrue(sidecar.corruptCopies().isEmpty())
+    }
+
+    // Only the legacy decoder may fall back; the scheduler must not infer permission from it.
     @Test fun invalidOrStaleClockExtensionFallsBackToTheLegacyClock() {
         val file = Files.createTempDirectory("trigger-times").resolve("triggers.json").toFile()
         FileTriggerStore(file).upsert(TriggerDefinition("multi", "thread", "check", 1000,
             calendarTime = "08:00", calendarZone = "UTC", calendarTimes = listOf("08:00", "20:00")))
         val sidecar = File(file.parentFile, file.name + ".conditions")
-        sidecar.writeText("""{"states":{"multi":{"calendarTimes":["08:00","20:00"]}}}""")
-        assertEquals(listOf("08:00", "20:00"), FileTriggerStore(file).get("multi")!!.calendarClocks())
-        sidecar.writeText("""{"states":{"multi":{"calendarTimes":["08:00","bad"]}}}""")
-        assertEquals(listOf("08:00"), FileTriggerStore(file).get("multi")!!.calendarClocks())
-        assertEquals(emptyList<File>(), file.corruptCopies())
-        sidecar.writeText("""{"states":{"multi":{"calendarTimes":["09:00","20:00"]}}}""")
-        assertEquals(listOf("08:00"), FileTriggerStore(file).get("multi")!!.calendarClocks())
+        val valid = sidecar.readText()
+        val clocks = listOf("08:00", "20:00")
+        assertEquals(clocks, FileTriggerStore(file).get("multi")!!.calendarClocks())
+        // Preserve the real primaryHash when corrupting individual fields. Otherwise these cases
+        // would only exercise the missing-binding guard, not validation of the clock list.
+        for (damaged in listOf(valid.replace("20:00", "bad"), valid.replace("08:00", "09:00"),
+            """{"states":{"multi":{"calendarTimes":["08:00","20:00"]}}}""")) {
+            assertTrue(damaged != valid)
+            sidecar.writeText(damaged)
+            assertBlockedWithoutRewriting(file, "multi")
+            assertEquals(listOf("08:00"), Json.decodeFromString<TriggerSnapshot>(file.readText()).triggers.single().calendarClocks())
+        }
+        sidecar.writeText(valid)
+        assertEquals(clocks, FileTriggerStore(file).get("multi")!!.calendarClocks())
     }
 
     @Test fun claimAndLedgerSurviveStoreReopen() {
@@ -149,11 +179,13 @@ class FileTriggerStoreTest {
         Json.decodeFromString<TriggerSnapshot>(file.readText())
     }
 
-    // 升级前存下的计划文件没有新字段:照常读,按默认值算
+    // 旧版主档仍可严格解码；扩展限制无法核对时不能直接认领或写回。
     @Test fun planFileFromBeforeConditionStateStillLoads() {
         val file = Files.createTempDirectory("trigger-test").resolve("triggers.json").toFile()
         file.writeText("""{"triggers":[{"id":"old","threadId":"thread","goal":"告诉我","nextAtMs":1000,"conditionGoal":"下雨","lastConditionMet":true}],"windows":[]}""")
-        val restored = FileTriggerStore(file).get("old")!!
+        val restored = Json.decodeFromString<TriggerSnapshot>(file.readText()).triggers.single()
+        assertEquals("old", restored.id)
+        assertBlockedWithoutRewriting(file, restored.id)
         assertEquals(true, restored.lastConditionMet)
         assertEquals(ConditionNotify.BecomesMet, restored.notifyWhen)
         assertEquals(null, restored.baselineValue)
@@ -194,25 +226,31 @@ class FileTriggerStoreTest {
 
     @Test fun damagedExecutionWindowExtensionDoesNotDamageMainPlans() {
         val file = Files.createTempDirectory("trigger-window").resolve("triggers.json").toFile()
-        FileTriggerStore(file).upsert(TriggerDefinition("windowed", "thread", "check", 1_000))
+        val original = TriggerDefinition("windowed", "thread", "check", 1_000,
+            executionWindowZone = "Asia/Shanghai",
+            executionWindows = listOf(com.wangzan101.mika.core.trigger.ExecutionWindow(1320, 120)))
+        FileTriggerStore(file).upsert(original)
         val sidecar = File(file.parentFile, file.name + ".conditions")
-        sidecar.writeText("""{"states":{"windowed":{"executionWindowZone":"not/a zone","executionWindows":[{"startMinute":1320,"endMinute":120,"days":[]}]}}}""")
-
-        val restored = FileTriggerStore(file).get("windowed")!!
-        assertEquals("windowed", restored.id)
-        assertTrue(restored.executionWindows.isEmpty())
-        assertEquals(emptyList<File>(), file.corruptCopies())
+        val valid = sidecar.readText()
+        sidecar.writeText(valid.replace("Asia/Shanghai", "not/a zone"))
+        assertBlockedWithoutRewriting(file, original.id)
+        assertEquals(original.id, Json.decodeFromString<TriggerSnapshot>(file.readText()).triggers.single().id)
+        sidecar.writeText(valid)
+        assertEquals(original, FileTriggerStore(file).get(original.id))
     }
 
     @Test fun damagedConditionSidecarDoesNotDamageMainPlans() {
         val file = Files.createTempDirectory("trigger-test").resolve("triggers.json").toFile()
         FileTriggerStore(file).upsert(TriggerDefinition("fixed", "thread", "提醒", 1_000, reminderText = "喝水"))
         val sidecar = File(file.parentFile, file.name + ".conditions")
+        val valid = sidecar.readText()
         sidecar.writeText("not json")
-
+        assertBlockedWithoutRewriting(file, "fixed")
+        assertEquals("fixed", Json.decodeFromString<TriggerSnapshot>(file.readText()).triggers.single().id)
+        sidecar.writeText(valid)
         val restored = FileTriggerStore(file)
         assertEquals("fixed", restored.all().single().id)
-        assertEquals(1, sidecar.corruptCopies().size)
-        assertEquals(emptyList<File>(), file.corruptCopies())
+        assertEquals("fixed", restored.claimDue(1_000).single().triggerId)
+        assertTrue(FileTriggerStore(file).claimDue(1_000).isEmpty())
     }
 }
