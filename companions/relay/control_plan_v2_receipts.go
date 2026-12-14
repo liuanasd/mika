@@ -295,11 +295,16 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		if c.confirmPlanV2(in, p) && !t.Guarded && t.Unresolved == 0 {
 			// v4.4 C05-2: a "done" is only verified when objective evidence meets
 			// every non-cancelled quantitative subgoal; opening the app is not enough.
-			if verdict, missing := terminalEvidenceVerdict(ctx, tx, in.TaskID); verdict != stateVerified {
+			verdict, err := terminalEvidenceVerdict(ctx, tx, in.TaskID)
+			if err != nil {
+				// Roll the receipt back. A failed read cannot manufacture a
+				// terminal verdict or replace the same authenticated receipt.
+				return err
+			}
+			if verdict != stateVerified {
 				state = verdict
 				code = "TERMINAL_EVIDENCE_INCOMPLETE"
 				t.Unresolved++
-				_ = missing
 			} else {
 				state = stateVerified
 				t.Confirmed = true

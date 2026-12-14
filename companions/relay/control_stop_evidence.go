@@ -269,19 +269,37 @@ func verifyTerminalEvidence(items []GoalSubItem) (string, []string) {
 	return stateFalse, missing
 }
 
-// terminalEvidenceVerdict reads the user task's quantitative subgoals (M03
-// goal_tree_json) and verifies them independently of the model's "done" claim.
-// Goals without quantitative subgoals impose no extra gate (returns VERIFIED).
-func terminalEvidenceVerdict(ctx context.Context, q rowQuerier, taskID string) (string, []string) {
+// terminalEvidenceVerdict can impose an extra gate for quantitative
+// subgoals that were stored with proof. A successful empty read preserves the
+// legacy single-effect path; it is not proof that a quantity was reached.
+func terminalEvidenceVerdict(ctx context.Context, q rowQuerier, taskID string) (string, error) {
 	var tree string
-	if err := q.QueryRowContext(ctx, `SELECT goal_tree_json FROM control_user_tasks WHERE user_task_id=?`, taskID).Scan(&tree); err != nil {
+	err := q.QueryRowContext(ctx, `SELECT goal_tree_json FROM control_user_tasks WHERE user_task_id=?`, taskID).Scan(&tree)
+	if errors.Is(err, sql.ErrNoRows) {
 		return stateVerified, nil
 	}
-	var doc struct {
-		Subgoals []GoalSubItem `json:"subgoals"`
+	if err != nil {
+		return "", err
 	}
-	if err := json.Unmarshal([]byte(tree), &doc); err != nil || len(doc.Subgoals) == 0 {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(tree), &doc); err != nil || doc == nil {
+		return "", errors.New("invalid terminal goal evidence")
+	}
+	raw, exists := doc["subgoals"]
+	if !exists {
 		return stateVerified, nil
 	}
-	return verifyTerminalEvidence(doc.Subgoals)
+	var items []GoalSubItem
+	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
+		return "", errors.New("invalid terminal subgoal evidence")
+	}
+	seen := make(map[string]bool, len(items))
+	for _, v := range items {
+		if v.ID == "" || v.RequiredCount < 0 || v.VerifiedCount < 0 || seen[v.ID] {
+			return "", errors.New("invalid terminal subgoal counters")
+		}
+		seen[v.ID] = true
+	}
+	verdict, _ := verifyTerminalEvidence(items)
+	return verdict, nil
 }
