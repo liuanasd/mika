@@ -77,7 +77,7 @@ func TestCountedEffectRevisionSemantics(t *testing.T) {
 	} {
 		tree := planV2GoalTree{Original: "在 Demo 发送3条消息", Revisions: []planV2Revision{{Instruction: tc.change}}}
 		run := planV2Run{Session: &planV2Session{Tree: tree}}
-		if got := run.needsCountProof(&planV2Input{}); got != tc.need {
+		if got := run.needsOutcomeProof(&planV2Input{}); got != tc.need {
 			t.Errorf("%q requires count proof = %v", tc.change, got)
 		}
 	}
@@ -100,6 +100,11 @@ func TestPlanV2CountedEffectTerminalHTTP(t *testing.T) {
 		{"quote_and_forbid", "读标题，搜索“发送3条消息”，不要发送3条消息", "", ""},
 		{"switch_to_read", "发送3条消息", "改成只看首页标题", ""},
 		{"changed_proof", "读取当前页面标题", "", "UNVERIFIED"},
+		{"outward_direct", "打开 Demo 投递简历", "", missing},
+		{"outward_revised", "在 Demo 读取首页", "改为给对方发消息", missing},
+		{"outward_read", "打开 Demo 查看投递简历的记录", "", ""},
+		{"outward_forbid", "打开 Demo，只读标题，不要发送消息", "", ""},
+		{"outward_switch", "在 Demo 发送消息", "改成只读投递简历记录", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("MIKA_PLAN_V2_MAX_STEPS", "2048")
@@ -114,6 +119,9 @@ func TestPlanV2CountedEffectTerminalHTTP(t *testing.T) {
 					a = planV2Action{Type: "finish", Ref: "e1", Text: "这是公共主页"}
 					if tc.wantCode == missing {
 						a.Text = "已发送3条消息"
+						if strings.HasPrefix(tc.name, "outward_") {
+							a.Text = "已经完成"
+						}
 					}
 				}
 				act, _ := json.Marshal(a)
@@ -230,5 +238,71 @@ func TestCountedWriteDoesNotCreditTapReceipts(t *testing.T) {
 	if err != nil || run.Trace.Confirmed || run.Trace.State != stateFailed || run.Trace.FailureCode != "TERMINAL_EVIDENCE_INCOMPLETE" ||
 		h.scalar(`SELECT count(*) FROM control_plan_v2_ledger WHERE json_extract(receipt_json,'$.ActionType')='tap' AND json_extract(receipt_json,'$.Result')='APPLIED'`) != "3" {
 		t.Fatalf("credited native taps: %s %s %v", run.Trace.State, run.Trace.FailureCode, err)
+	}
+}
+
+// A fresh observation after a tap (including a navigation tap) is not an
+// independent delivery receipt, even if the new page claims success.
+func TestSingleOutwardNeedsDeliveryNotTap(t *testing.T) {
+	h := newSessionHarness(t, "2048")
+	h.in.Goal = "请提交申请"
+	open := h.issue("open_app")
+	h.status(open.Pending.ID, 200)
+	h.in.Controls[0].Clickable = true
+	h.in.Capabilities = append(h.in.Capabilities, "tap")
+	tap := h.issue("tap")
+	h.status(tap.Pending.ID, 200)
+	h.in.Controls[0].Text = "申请已提交"
+	h.in.Capabilities = append(h.in.Capabilities, "finish")
+	h.issue("finish")
+	h.in.Controls[0].Text = "申请已提交"
+	h.in.Receipt.Result = "VERIFIED"
+	run, err := h.reserve()
+	if err != nil || run.Trace.Confirmed || run.Trace.State != stateFailed || run.Trace.FailureCode != "TERMINAL_EVIDENCE_INCOMPLETE" ||
+		h.scalar(`SELECT count(*) FROM control_plan_v2_ledger WHERE json_extract(receipt_json,'$.ActionType')='tap' AND json_extract(receipt_json,'$.Result')='APPLIED'`) != "1" {
+		t.Fatalf("credited native tap: %s %s %v", run.Trace.State, run.Trace.FailureCode, err)
+	}
+}
+
+func TestExplicitDeliveryOnlyForDirectOutwardInstructions(t *testing.T) {
+	for _, goal := range []string{
+		"在 Demo 发送消息", "打开 Demo 投递简历", "帮我在 Demo 发简历", "打开应用并发送我的简历", "请提交表单",
+		"先读标题再发送简历", "请给 Demo 发消息", "给对方打个招呼", "打开 Demo，然后给对方发消息", "改为提交申请", "请发送消息“公开示例”",
+		"Please send a message.", "submit my application", "Open Demo and send my resume",
+	} {
+		if !explicitDelivery(goal) || explicitCountedWrite(goal) {
+			t.Errorf("missed distinct unquantified delivery case %q", goal)
+		}
+	}
+	for _, goal := range []string{
+		"打开 Demo", "只读标题", "打开 Demo 查看投递简历的记录", "查询我是否投递简历", "查看已发消息",
+		"不要给对方发消息", "请在 Demo 禁止投递简历", "只看首页，别提交申请", "打开 Demo 发送消息页面",
+		"在 Demo 搜索「给对方打招呼」", "解释发送消息", "帮我写草稿", "请帮我开发消息", "模拟提交表单",
+		"先不要发送消息", "已提交申请", "提交申请吗？", "发送3条消息", "Check how to submit a form",
+		"Do not send a message", "Open Drafts", "please draft a message", "read the message",
+	} {
+		if explicitDelivery(goal) {
+			t.Errorf("not an explicit delivery request %q", goal)
+		}
+	}
+}
+
+func TestUnquantifiedDeliveryRevisionAndLegacyScope(t *testing.T) {
+	in := &planV2Input{Goal: "打开 Demo 发送消息"}
+	if !(&planV2Run{}).needsOutcomeProof(in) {
+		t.Fatal("missing legacy scope gate")
+	}
+	for _, tc := range []struct {
+		change string
+		want   bool
+	}{
+		{"改成只读标题", false}, {"改成只看投递简历记录", false}, {"改为只查已发送消息", false},
+		{"另外读标题", true}, {"改成只读标题并提交申请", true}, {"改成只看首页，保留发送要求", true},
+	} {
+		tree := planV2GoalTree{Original: in.Goal, Revisions: []planV2Revision{{Instruction: tc.change}}}
+		run := planV2Run{Session: &planV2Session{Tree: tree}}
+		if run.needsOutcomeProof(&planV2Input{Goal: "读标题"}) != tc.want {
+			t.Errorf("wrong scope for %q", tc.change)
+		}
 	}
 }

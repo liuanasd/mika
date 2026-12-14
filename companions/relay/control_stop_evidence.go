@@ -348,18 +348,49 @@ func explicitCountedWrite(instruction string) bool {
 	return false
 }
 
+// An explicit delivery requires independent outcome evidence even without a
+// number. Only match a direct request ending in a concrete verb + object;
+// opening an outbox, reading delivery history or drafting is not delivery.
+// This is a completion veto only. It cannot select an app or permit an action.
+var (
+	terminalDelivery = regexp.MustCompile(`(?:发送|转发|发|发出|回复|答复) ?(?:这条|这封)?(?:消息|短信|邮件|留言)` +
+		`|(?:投递|投|发送|发|递交|提交) ?(?:我的|这份)?简历|(?:递交|提交) ?(?:我的|这份|这张)?(?:申请表|申请|表单)|打个?招呼` +
+		`|\b(?:send|forward) (?:a |an |the |my |this )?(?:message|e-?mail|resume|résumé)` +
+		`|\bsubmit (?:a |an |the |my |this )?(?:application|form|resume|résumé)`)
+	terminalDeliveryLead = regexp.MustCompile(`^(?:(?:请你?|麻烦你?|帮我|替我|改为|改成|换成|直接|继续|现在|再) ?)*` +
+		`(?:(?:打开|进入|在|用|去|通过) ?[\p{L}\p{N}._-]{1,32} ?)?(?:(?:并且|并|再|帮我|直接) ?)*(?:(?:给|向) ?[\p{L}\p{N}._-]{1,24} ?)?$` +
+		`|^(?:please )?(?:(?:open|in|on|via|using) [a-z0-9._-]{1,32}(?: and)? )?(?:please )?$`)
+)
+
+func explicitDelivery(instruction string) bool {
+	for _, part := range terminalClause.Split(terminalQuotedText.ReplaceAllString(strings.ToLower(instruction), " "), -1) {
+		clause := strings.TrimSuffix(normalizeAlias(part), ".")
+		m := terminalDelivery.FindStringIndex(clause)
+		if m == nil || m[1] != len(clause) {
+			continue
+		}
+		lead := clause[:m[0]]
+		if terminalAfterRead.MatchString(strings.TrimSpace(lead)) ||
+			(terminalDeliveryLead.MatchString(lead) && !terminalNotRequest.MatchString(lead) && !terminalQuestion.MatchString(lead)) {
+			return true
+		}
+	}
+	return false
+}
+
 // At receipt time the original goal is bound to the request scope. Durable
 // tasks additionally carry the authenticated, decrypted checkpoint tree,
 // including revisions from earlier sessions. An unrelated addendum must not
-// erase a count. Only an explicit switch to a read-only goal supersedes it.
-func (run *planV2Run) needsCountProof(in *planV2Input) bool {
+// erase an outcome requirement. A switch to a purely read-only goal can.
+func (run *planV2Run) needsOutcomeProof(in *planV2Input) bool {
+	requires := func(goal string) bool { return explicitCountedWrite(goal) || explicitDelivery(goal) }
 	if run.Session == nil {
-		return explicitCountedWrite(in.Goal)
+		return requires(in.Goal)
 	}
 	tree := &run.Session.Tree
-	needed := explicitCountedWrite(tree.Original)
+	needed := requires(tree.Original)
 	for _, revision := range tree.Revisions {
-		if explicitCountedWrite(revision.Instruction) {
+		if requires(revision.Instruction) {
 			needed = true
 		} else if terminalReadReplacement.MatchString(normalizeAlias(revision.Instruction)) &&
 			!terminalCountedWrite.MatchString(normalizeAlias(revision.Instruction)) &&

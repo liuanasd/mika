@@ -294,7 +294,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	} else if r.Result == "VERIFIED" {
 		if c.confirmPlanV2(in, p) && !t.Guarded && t.Unresolved == 0 {
 			// v4.4 C05-2: a "done" is only verified when objective evidence meets
-			// every non-cancelled quantitative subgoal; opening the app is not enough.
+			// each required outcome; opening the app is not enough.
 			verdict, err := terminalEvidenceVerdict(ctx, tx, in.TaskID)
 			if err != nil {
 				// Roll the receipt back. A failed read cannot manufacture a
@@ -302,10 +302,10 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 				return err
 			}
 			// No current producer binds distinct business outcomes to the
-			// requested count, task and revision. A page MAC, APPLIED tap,
+			// requested effect, task and revision. A page MAC, APPLIED tap,
 			// or unbound M03 counter cannot prove delivery. Keep the Android
 			// wire state compatible; audit the missing evidence below.
-			if verdict == stateVerified && run.needsCountProof(in) {
+			if verdict == stateVerified && run.needsOutcomeProof(in) {
 				verdict = stateFailed
 			}
 			if verdict != stateVerified {
