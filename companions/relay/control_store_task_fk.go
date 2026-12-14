@@ -158,7 +158,10 @@ func repairTaskChild(ctx context.Context, tx *sql.Tx, table string) error {
 	if _, err = tx.ExecContext(ctx, "CREATE TABLE main.mika_task_fk_stage(saved_rowid INTEGER PRIMARY KEY,"+fields+")"); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO main.mika_task_fk_stage SELECT rowid,* FROM "+table); err != nil {
+	// Both copies are all-or-nothing. With temp_store=MEMORY, default ABORT
+	// can journal a table's worth of pages just to undo one INSERT statement.
+	// ROLLBACK uses the enclosing migration transaction instead.
+	if _, err = tx.ExecContext(ctx, "INSERT OR ROLLBACK INTO main.mika_task_fk_stage SELECT rowid,* FROM "+table); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "DROP TABLE "+table); err != nil {
@@ -167,7 +170,7 @@ func repairTaskChild(ctx context.Context, tx *sql.Tx, table string) error {
 	if _, err = tx.ExecContext(ctx, strings.Replace(ddl, legacyTaskParent, "control_tasks", 1)); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO "+table+"(rowid,"+fields+") SELECT * FROM main.mika_task_fk_stage"); err != nil {
+	if _, err = tx.ExecContext(ctx, "INSERT OR ROLLBACK INTO "+table+"(rowid,"+fields+") SELECT * FROM main.mika_task_fk_stage"); err != nil {
 		return err
 	}
 	var same bool

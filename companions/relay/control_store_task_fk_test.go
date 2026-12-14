@@ -186,6 +186,10 @@ func TestLegacyTaskForeignKeysRollback(t *testing.T) {
 		{"orphan_in_last_child", `PRAGMA foreign_keys=OFF;
  INSERT INTO control_plan_v2(task_id,trace_json,state,step_no,pending_json,binding_hash)
  VALUES('orphan','{}','FAILED',0,'{}',hex(zeroblob(32))); PRAGMA foreign_keys=ON;`, "orphan task child"},
+		// Simulate historical invalid data, with checks back on before repair.
+		// Re-insertion into the last child must roll back all previous copies.
+		{"restore_check_failure", `PRAGMA ignore_check_constraints=ON;
+ UPDATE control_plan_v2 SET step_no=16; PRAGMA ignore_check_constraints=OFF;`, "CHECK constraint failed"},
 		{"unknown_empty_edge", `CREATE TABLE unrelated_child(task_id TEXT REFERENCES control_tasks_v43_pre_cancel(id))`, "failed integrity check"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
