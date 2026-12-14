@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Process-local verification only. Not a clock service, transport or production authority.
@@ -26,7 +27,15 @@ internal class BannerTimeWitness(
     private var lastTick: Long? = null
     private var pending: Challenge? = null
     private var sample: Sample? = null
-    private var usable = false
+    private enum class Use { NONE, CONFIRMED_ONLY, CURRENT }
+    private var use = Use.NONE
+    private var changed = CompletableDeferred<Unit>()
+
+    private fun notifyReaders() {
+        val previous = changed
+        changed = CompletableDeferred()
+        previous.complete(Unit)
+    }
 
     init {
         require(maxDriftPpm in 1..1000)
@@ -42,13 +51,17 @@ internal class BannerTimeWitness(
         }
     }
 
-    /** New challenge invalidates all outstanding challenges and suspends the old time estimate. */
+    /** No downloads or trials while refreshing. A previously acknowledged local banner
+     * may still use the exact prior signed sample until its original conservative deadline. */
     @Synchronized fun challenge(): ByteArray? {
-        usable = false
         pending = null
         val nonce = ByteArray(32).also { random.nextBytes(it) }
         val sent = tick() ?: return null
         pending = Challenge(nonce, sent)
+        if (use == Use.CURRENT) {
+            use = Use.CONFIRMED_ONLY
+            notifyReaders()
+        }
         return REQUEST + nonce
     }
 
@@ -58,6 +71,16 @@ internal class BannerTimeWitness(
     @Synchronized fun accept(response: ByteArray): Boolean {
         val challenge = pending ?: return false
         pending = null
+        use = Use.NONE
+        return try {
+            checkResponse(challenge, response).also { if (it) use = Use.CURRENT }
+        } finally {
+            // Even a bad reply is different from a still-pending network refresh.
+            notifyReaders()
+        }
+    }
+
+    private fun checkResponse(challenge: Challenge, response: ByteArray): Boolean {
         if (response.size != 108) return false
         val snapshot = response.copyOf()
         val body = snapshot.copyOfRange(0, 44)
@@ -74,31 +97,39 @@ internal class BannerTimeWitness(
         val prior = sample?.let { project(it, received) }
         if (prior != null && (interval.last < prior.first || interval.first > prior.last)) return false
         sample = candidate
-        usable = true
         return true
     }
 
-    @Synchronized override fun bounds(): LongRange? {
+    override fun bounds(): LongRange? = reading(confirmed = false)?.utc
+
+    @Synchronized override fun reading(confirmed: Boolean): BannerReading? {
         val now = tick() ?: return null
-        if (!usable) return null
+        if (use == Use.NONE || !confirmed && use != Use.CURRENT) return null
         val current = sample ?: return null
         val ms = project(current, now)
         if (ms == null) {
-            sample = null
-            usable = false
+            discard()
             return null
         }
-        // Round OUTWARDS. Range and addition bounds follow from project().
-        return (ms.first / 1000)..((ms.last + 999) / 1000)
+        // The age bound includes the worst drift over the full lifetime. Never start
+        // a fresh 120 s timer on refresh, app resume, re-entry or a failed request.
+        val remaining = MAX_AGE_MS - (now - current.received) - uncertainty(MAX_AGE_MS)
+        val seconds = (ms.first / 1000)..((ms.last + 999) / 1000)
+        return BannerReading(seconds, remaining.coerceAtLeast(0), changed)
+    }
+
+    private fun discard() {
+        sample = null
+        use = Use.NONE
+        notifyReaders()
     }
 
     private fun tick(): Long? {
         val t = try { elapsedRealtimeMs() } catch (_: Exception) { null }
         if (t == null || t < 0L || t < (lastTick ?: 0L)) {
             pending = null
-            sample = null
-            usable = false
             lastTick = null
+            discard()
             return null
         }
         lastTick = t

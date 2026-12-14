@@ -3,12 +3,23 @@ package com.wangzan101.mika.hotupdate
 import com.wangzan101.mika.core.hotupdate.Ed25519Pure
 import com.wangzan101.mika.core.hotupdate.Ed25519Verifier.sha256Hex
 import java.util.Base64
+import kotlinx.coroutines.Deferred
 
 /** No Date header, wall clock, build date or unauthenticated network clock fallback. */
 internal fun interface BannerTime {
     /** The independent authority must bound the current UTC second, or return null. */
     fun bounds(): LongRange?
+
+    // No alternate clock. Only the signed witness can retain a limited confirmed-slot lease.
+    // A trusted instant alone proves no future display lifetime.
+    fun reading(confirmed: Boolean): BannerReading? = bounds()?.let { BannerReading(it, 0) }
 }
+
+internal data class BannerReading(
+    val utc: LongRange,
+    val holdMs: Long,
+    val changed: Deferred<Unit>? = null,
+)
 
 internal data class BannerKey(val spkiBase64: String, val fingerprint: String, val sequences: LongRange)
 internal data class VerifiedBanner(
@@ -16,6 +27,7 @@ internal data class VerifiedBanner(
     val manifestHash: String,
     val releaseId: String,
     val text: String,
+    val issuedAt: Long,
     val expiresAt: Long,
 )
 
@@ -44,12 +56,27 @@ internal class StatusBannerV2(
         require(pins.zipWithNext().all { (a, b) -> a.id != b.id && a.sequences.last < b.sequences.first })
     }
 
-    fun trustedSeconds(): LongRange? = time.bounds()?.takeIf {
-        !it.isEmpty() && it.first >= 1 && it.last <= MAX_SECOND
+    private fun reading(confirmed: Boolean): BannerReading? = time.reading(confirmed)?.takeIf {
+        !it.utc.isEmpty() && it.utc.first >= 1 && it.utc.last <= MAX_SECOND
     }
 
+    fun hasLease(confirmed: Boolean): Boolean = (reading(confirmed)?.holdMs ?: 0L) > 0
+
+    fun displayLease(banner: VerifiedBanner, trial: Boolean): BannerReading? {
+        val proof = reading(!trial) ?: return null
+        if (proof.utc.first < banner.issuedAt) return null
+        val untilExpiry = (banner.expiresAt - proof.utc.last - 1) * 1000
+        val hold = minOf(untilExpiry, proof.holdMs)
+        return if (hold > 0) proof.copy(holdMs = hold) else null
+    }
+
+    fun verify(bytes: ByteArray): VerifiedBanner = verify(bytes, confirmed = false)
+
+    /** For the journal's previously confirmed refs only, never staging, trials or promotion. */
+    fun verifyConfirmed(bytes: ByteArray): VerifiedBanner = verify(bytes, confirmed = true)
+
     /** A single bounded snapshot; only parse the signed manifest after the signature is valid. */
-    fun verify(bytes: ByteArray): VerifiedBanner {
+    private fun verify(bytes: ByteArray, confirmed: Boolean): VerifiedBanner {
         require(bytes.size in 1..MAX_ENVELOPE)
         val env = Scalars(bytes.copyOf(), envelope = true).read()
         val manifest = canonical64(env.string("manifest_b64"), 16 * 1024)
@@ -85,9 +112,9 @@ internal class StatusBannerV2(
             require(Character.getType(cp) != Character.FORMAT.toInt())
             pos += Character.charCount(cp)
         }
-        val now = requireNotNull(trustedSeconds())
+        val now = requireNotNull(reading(confirmed)).utc
         require(now.first >= issued && now.last < expires)
-        return VerifiedBanner(sequence, sha256Hex(manifest), id, text, expires)
+        return VerifiedBanner(sequence, sha256Hex(manifest), id, text, issued, expires)
     }
 
     private fun MutableMap<String, Any>.string(key: String) = remove(key) as String

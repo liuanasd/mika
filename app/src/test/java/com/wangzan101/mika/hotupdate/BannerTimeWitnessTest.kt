@@ -3,6 +3,17 @@ package com.wangzan101.mika.hotupdate
 import com.wangzan101.mika.core.hotupdate.Ed25519Pure
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
@@ -186,5 +197,144 @@ class BannerTimeWitnessTest {
         workers.forEach { it.join() }
         assertEquals(1, accepted.get())
         assertNotNull(w.bounds())
+    }
+
+    @get:Rule val temp = TemporaryFolder()
+    private val root by lazy { temp.newFolder("offline-proof") }
+    private fun installed(w: BannerTimeWitness, expires: Long = 1797203600L): BannerJournal {
+        assertTrue(w.accept(signed(w.challenge()!!)))
+        val journal = BannerJournal(root, BannerFixture.verifier(time = w)) { t }
+        assertTrue(journal.stage(BannerFixture.envelope { it.replace("1797203600", expires.toString()) }))
+        val trial = requireNotNull(journal.begin())
+        journal.rendered(trial)
+        t += BannerJournal.TRIAL_MS
+        assertTrue(journal.finish(trial, true))
+        return journal
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun pendingRefreshOnlyLeasesTheConfirmedSlotWithinTheOriginalDriftBudget() = runTest {
+        val w = BannerTimeWitness(spki, fingerprint, listOf(BannerFixture.key), 1000) {
+            t + testScheduler.currentTime
+        }
+        val journal = installed(w)
+        assertTrue(journal.stage(BannerFixture.envelope(42)))
+        val state = root.resolve("state.json").readBytes()
+        val request = w.challenge()!!
+        assertNull(w.bounds())
+        val verifier = BannerFixture.verifier(time = w)
+        assertThrows(Exception::class.java) { verifier.verify(BannerFixture.envelope(41)) }
+        assertThrows(Exception::class.java) { journal.stage(BannerFixture.envelope(43)) }
+        val display = requireNotNull(journal.begin())
+        assertFalse(display.trial)
+        assertEquals(41L, display.banner.sequence)
+        var requests = 0
+        val page = BannerPage(root, verifier, { t }) { requests++; BannerFixture.envelope(43) }
+        val observed = mutableListOf<Long?>()
+        page.onAbout { observed += it?.display?.banner?.sequence }
+        assertEquals(listOf(41L, null), observed)
+        assertEquals(0, requests)
+        assertTrue(testScheduler.currentTime in 59_000L..59_878L)
+        assertArrayEquals(state, root.resolve("state.json").readBytes())
+        assertNull(BannerJournal(root, BannerFixture.verifier(time = witness())) { t }.stable())
+        assertNull(BannerJournal(root, BannerFixture.verifier(time = w, floor = 42)) { t }.stable())
+        assertNull(BannerJournal(root, BannerFixture.verifier(time = w,
+            keys = listOf(BannerFixture.key.copy(sequences = 42L..100L)))) { t }.stable())
+        assertFalse(w.accept(signed(request, utc + 60))) // offline longer than the response RTT bound
+        assertTrue(w.accept(signed(w.challenge()!!, utc + 119)))
+        assertThrows(Exception::class.java) { journal.stage(BannerFixture.envelope(41)) }
+        assertEquals(42L, journal.begin()?.banner?.sequence)
+    }
+
+    @Test fun missingOrInvalidProofNeverExtendsAConfirmedBanner() {
+        val w = witness()
+        val journal = installed(w)
+        val invalid = signed(w.challenge()!!, utc + 3600)
+        assertFalse(w.accept(invalid))
+        assertNull(journal.stable())
+        val request = w.challenge()!!
+        assertNull(journal.stable()) // another request does not revive a rejected proof
+        assertTrue(w.accept(signed(request, utc + 60)))
+        val bad = signed(w.challenge()!!, utc + 60).also { it[90] = (it[90].toInt() xor 1).toByte() }
+        assertFalse(w.accept(bad))
+        assertNull(journal.stable())
+        assertTrue(w.accept(signed(w.challenge()!!, utc + 60)))
+        w.challenge()
+        assertEquals(41L, journal.stable()?.banner?.sequence)
+        t--
+        assertNull(journal.stable())
+        t++
+        assertNull(journal.stable())
+        assertTrue(w.accept(signed(w.challenge()!!, utc + 60)))
+        w.challenge()
+        t += 120_000
+        assertNull(journal.stable())
+    }
+
+    @Test fun signedExpiryAndDamagedFilesStillWinWhileRefreshIsPending() {
+        val w = witness()
+        val journal = installed(w, utc + 65)
+        val stable = requireNotNull(journal.stable())
+        val active = root.listFiles()!!.single { it.name.contains(stable.banner.manifestHash) }
+        val good = active.readBytes()
+        w.challenge()
+        active.writeText("{}")
+        assertNull(journal.stable())
+        active.writeBytes(good)
+        assertEquals(41L, journal.stable()?.banner?.sequence)
+        t += 5_000
+        assertNull(journal.stable())
+    }
+
+    @Test fun invalidReplyRemovesAnAlreadyVisibleBannerEvenDuringBlockedFetch() = runBlocking {
+        val w = witness()
+        val journal = installed(w)
+        val started = CompletableDeferred<Unit>()
+        val hidden = CompletableDeferred<Unit>()
+        val block = CountDownLatch(1)
+        val page = BannerPage(root, BannerFixture.verifier(time = w), { t }) {
+            started.complete(Unit)
+            check(block.await(5, TimeUnit.SECONDS))
+            BannerFixture.envelope(42)
+        }
+        var painted: BannerPage.Frame? = null
+        val job = launch {
+            page.onAbout { frame -> if (frame != null) painted = frame else hidden.complete(Unit) }
+        }
+        try {
+            withTimeout(5_000) { started.await() }
+            val stable = requireNotNull(painted)
+            assertFalse(stable.display.trial)
+            w.challenge()
+            assertTrue(page.mayDraw(stable))
+            assertFalse(w.accept(byteArrayOf()))
+            assertFalse(page.mayDraw(stable))
+            withTimeout(5_000) { hidden.await() }
+            assertNull(journal.stable())
+        } finally {
+            block.countDown()
+            job.cancelAndJoin()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun refreshDuringDownloadRejectsCandidateWithoutBlinkingOrRaisingTheFloor() = runTest {
+        val w = BannerTimeWitness(spki, fingerprint, listOf(BannerFixture.key), 1000) {
+            t + testScheduler.currentTime
+        }
+        val journal = installed(w)
+        val state = root.resolve("state.json").readBytes()
+        val candidate = BannerFixture.envelope(42)
+        val events = mutableListOf<Long?>()
+        val page = BannerPage(root, BannerFixture.verifier(time = w), { t }, StandardTestDispatcher(testScheduler)) {
+            w.challenge()
+            candidate
+        }
+        page.onAbout { events += it?.display?.banner?.sequence }
+        assertEquals(listOf(41L, null), events)
+        assertTrue(testScheduler.currentTime in 59_000L..59_878L)
+        assertArrayEquals(state, root.resolve("state.json").readBytes())
+        assertTrue(w.accept(signed(w.challenge()!!, utc + 119)))
+        assertTrue(journal.stage(candidate))
     }
 }

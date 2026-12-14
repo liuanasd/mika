@@ -16,8 +16,13 @@ internal object BannerFixture {
     const val ID = "06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9"
     val key = BannerKey("MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=", ID, 1L..100L)
     const val NOW = 1797200010L
+    // Fixed virtual authority, including an explicit test-only display lifetime.
+    private val fixed = object : BannerTime {
+        override fun bounds() = NOW..NOW
+        override fun reading(confirmed: Boolean) = BannerReading(bounds(), 120_000)
+    }
     fun verifier(code: Int = 89, floor: Long = 40, keys: List<BannerKey> = listOf(key),
-                 time: BannerTime = BannerTime { NOW..NOW }) =
+                 time: BannerTime = fixed) =
         StatusBannerV2(StatusBannerV2.DEV_PACKAGE, code, floor, keys, time)
     fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
     fun envelope(

@@ -17,7 +17,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +57,7 @@ internal fun AboutStatusBanner(versionCode: Int) {
         // Plain text, no links, markdown, semantics commands or callbacks into the agent.
         Text(frame.display.banner.text, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.drawWithContent {
+                if (!runtime.mayDraw(frame)) return@drawWithContent
                 drawContent()
                 if (size.width > 0 && size.height > 0) frame.drawn.complete(Unit)
             })
@@ -62,6 +68,7 @@ internal class BannerPage(
     root: File,
     private val verifier: StatusBannerV2,
     elapsedMs: () -> Long,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
     private val fetch: () -> ByteArray = BannerTransport::fetch,
 ) {
     private val store = BannerJournal(root, verifier, elapsedMs)
@@ -69,20 +76,35 @@ internal class BannerPage(
         val drawn = CompletableDeferred<Unit>()
     }
 
-    private fun remaining(frame: Frame): Long {
-        val latest = verifier.trustedSeconds()?.last ?: return 0L
-        return (frame.display.banner.expiresAt - latest - 1).coerceAtLeast(0L) * 1000
+    // A suspended UI thread can wake after the coroutine deadline, before its timer fires.
+    fun mayDraw(frame: Frame): Boolean = runCatching {
+        verifier.displayLease(frame.display.banner, frame.display.trial) != null
+    }.getOrDefault(false)
+
+    // Re-check on an authority transition, without polling or extending the signed lifetime.
+    private suspend fun watch(display: BannerJournal.Display, initial: BannerReading) {
+        var lease = initial
+        while (true) {
+            val change = lease.changed ?: return delay(lease.holdMs)
+            withTimeoutOrNull(lease.holdMs) { change.await() } ?: return
+            lease = verifier.displayLease(display.banner, display.trial) ?: return
+        }
     }
 
-    // Composition can survive an activity pause. Never count time in the background or
-    // re-fetch the same resource on a quick pause/resume (including a new lifecycle owner).
+    // Resume revalidates the local slot, never a second network attempt or interrupted trial.
     private var attempted = false
+    private var presentation: Job? = null
     fun bind(lifecycle: Lifecycle, scope: CoroutineScope, show: (Frame?) -> Unit): () -> Unit {
         var job: Job? = null
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && !attempted) {
-                attempted = true
-                job = scope.launch { onAbout(show) }
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val previous = presentation
+                job = scope.launch {
+                    previous?.join()
+                    val allowFetch = !attempted
+                    attempted = true
+                    present(allowFetch, show)
+                }.also { presentation = it }
             } else if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP ||
                 event == Lifecycle.Event.ON_DESTROY) {
                 job?.cancel()
@@ -96,50 +118,89 @@ internal class BannerPage(
         }
     }
 
-    /** One presentation globally. Recomposition never polls; trials cannot outlive their page session. */
-    suspend fun onAbout(show: (Frame?) -> Unit) {
-        if (!busy.compareAndSet(false, true)) return
+    suspend fun onAbout(show: (Frame?) -> Unit) = present(true, show)
+
+    /** One presentation globally. The last verified display is independent of the network wait. */
+    private suspend fun present(allowFetch: Boolean, show: (Frame?) -> Unit): Unit = coroutineScope {
+        if (!busy.compareAndSet(false, true)) return@coroutineScope
         var owner: BannerJournal.Display? = null
-        try {
-            if (verifier.trustedSeconds() == null) return
-            withContext(Dispatchers.IO) {
-                currentCoroutineContext().ensureActive()
-                runCatching { store.stage(fetch()) }
-                currentCoroutineContext().ensureActive()
-                owner = store.begin()
-            }
-            val frame = Frame(owner ?: return)
-            val ttl = remaining(frame)
-            if (ttl <= 0) return
-            show(frame)
-            if (frame.display.trial) {
-                val drawn = withTimeoutOrNull(minOf(ttl, 10_000L)) { frame.drawn.await() } != null
-                if (drawn) {
-                    store.rendered(frame.display)
-                    delay(minOf(BannerJournal.TRIAL_MS, remaining(frame)))
-                }
-                val stable = withContext(Dispatchers.IO) {
-                    store.finish(frame.display, drawn)
-                    store.stable()
-                }
-                owner = null
+        var visible: Frame? = null
+        var watchdog: Job? = null
+
+        fun clear() {
+            if (visible != null) {
+                visible = null
                 show(null)
-                val verified = Frame(stable ?: return)
-                val left = remaining(verified)
-                if (left > 0) {
-                    show(verified)
-                    delay(left)
+            }
+        }
+
+        fun display(next: BannerJournal.Display?): Frame? {
+            val proof = next?.let { verifier.displayLease(it.banner, it.trial) }
+            if (next == null || proof == null) {
+                if (next?.trial != true) {
+                    watchdog?.cancel()
+                    clear()
                 }
-            } else delay(ttl)
+                return null
+            }
+            watchdog?.cancel()
+            val frame = Frame(next)
+            visible = frame
+            show(frame)
+            watchdog = launch(start = CoroutineStart.UNDISPATCHED) {
+                watch(next, proof)
+                if (visible === frame) clear()
+            }
+            return frame
+        }
+
+        try {
+            if (!verifier.hasLease(confirmed = true)) return@coroutineScope
+            val local = withContext(io) { store.stable() }
+            display(local)
+            if (allowFetch && verifier.hasLease(confirmed = false)) {
+                withContext(io) {
+                    currentCoroutineContext().ensureActive()
+                    if (verifier.hasLease(confirmed = false)) {
+                        val data = runCatching { runInterruptible { fetch() } }.getOrNull()
+                        currentCoroutineContext().ensureActive()
+                        if (data != null && verifier.hasLease(confirmed = false)) runCatching { store.stage(data) }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    owner = if (verifier.hasLease(confirmed = false)) store.begin() else store.stable()
+                }
+                val candidate = owner
+                if (candidate?.trial == true) {
+                    val frame = display(candidate)
+                    val guard = watchdog
+                    val drawn = frame != null && guard != null && withTimeoutOrNull(10_000L) {
+                        select { frame.drawn.onAwait { true }; guard.onJoin { false } }
+                    } == true
+                    if (drawn) {
+                        store.rendered(candidate)
+                        withTimeoutOrNull(BannerJournal.TRIAL_MS) { guard?.join() }
+                    }
+                    val stable = withContext(io) {
+                        store.finish(candidate, drawn && guard?.isActive == true)
+                        store.stable()
+                    }
+                    owner = null
+                    display(stable) // replace directly, never blink through a null frame
+                } else if (candidate?.banner != local?.banner) {
+                    display(candidate)
+                }
+            }
+            watchdog?.join()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
             // Isolated optional resource: ordinary APK content must stay available.
         } finally {
-            show(null)
+            watchdog?.cancel()
             try {
+                clear()
                 owner?.takeIf { it.trial }?.let { trial ->
-                    withContext(NonCancellable + Dispatchers.IO) { runCatching { store.finish(trial, false) } }
+                    withContext(NonCancellable + io) { runCatching { store.finish(trial, false) } }
                 }
             } finally {
                 busy.set(false)

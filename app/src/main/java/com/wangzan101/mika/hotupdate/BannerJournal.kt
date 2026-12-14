@@ -79,8 +79,9 @@ internal class BannerJournal(
         }
     }
 
-    private fun checked(ref: Ref): VerifiedBanner {
-        val banner = verifier.verify(read(ref.file(root), StatusBannerV2.MAX_ENVELOPE))
+    private fun checked(ref: Ref, confirmed: Boolean = false): VerifiedBanner {
+        val raw = read(ref.file(root), StatusBannerV2.MAX_ENVELOPE)
+        val banner = if (confirmed) verifier.verifyConfirmed(raw) else verifier.verify(raw)
         require(banner.manifestHash == ref.hash && banner.sequence == ref.sequence && banner.releaseId == ref.id)
         return banner
     }
@@ -117,7 +118,7 @@ internal class BannerJournal(
 
     private fun bestStable(s: State): Pair<Ref, VerifiedBanner>? {
         for (ref in listOfNotNull(s.stable, s.previous)) {
-            val b = try { checked(ref) } catch (_: Exception) { continue }
+            val b = try { checked(ref, confirmed = true) } catch (_: Exception) { continue }
             return ref to b
         }
         return null
