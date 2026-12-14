@@ -295,7 +295,11 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 	if err != nil {
 		return fail(err)
 	}
-	return &controlStore{db: db, aead: aead}, nil
+	store := &controlStore{db: db, aead: aead}
+	if err := (&controlPlane{store: store}).ensureDeviceIdentitySchema(ctx); err != nil {
+		return fail(err)
+	}
+	return store, nil
 }
 
 func (s *controlStore) protect(contract workflowContract) ([]byte, error) {

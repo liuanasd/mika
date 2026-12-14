@@ -47,10 +47,12 @@ func TestClosedRegistrationInviteTopupAndRunUpload(t *testing.T) {
 		return out
 	}
 	post := http.MethodPost
+	// v4.4 C02-2: registration is open only to a verified key challenge; a bare
+	// fingerprint body still writes nothing.
 	reg := map[string]any{"device_fingerprint": fp, "client_version_code": 80}
-	closed := call(post, "/api/v1/auth/register", "", "", reg, 403)
-	if closed["error"].(map[string]any)["code"] != "REGISTRATION_CLOSED" {
-		t.Fatalf("registration was not closed: %v", closed)
+	bare := call(post, "/api/v1/auth/register", "", "", reg, 400)
+	if bare["error"].(map[string]any)["code"] != "INVALID_DEVICE_KEY" {
+		t.Fatalf("unverified registration was not refused: %v", bare)
 	}
 	var devices int
 	if err := db.db.QueryRow("SELECT COUNT(*) FROM control_devices").Scan(&devices); err != nil || devices != 0 {

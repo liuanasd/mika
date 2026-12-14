@@ -113,11 +113,10 @@ func TestControlPlaneLifecycle(t *testing.T) {
 	if err := db.db.QueryRow("SELECT contract FROM control_workflows").Scan(&packed); err != nil || bytes.Contains(packed, []byte(marker)) {
 		t.Fatal("plaintext prompt was stored")
 	}
-	// v4.4 (C02-1): invite redemption is retired and registration is closed.
-	// Devices are provisioned out-of-band by the owner; assert both closures and
-	// seed the fixture device directly instead of redeeming an invite code.
+	// v4.4 (C02-1/C02-2): invite redemption is retired; a bare fingerprint body
+	// cannot register, only the key challenge can (covered by its own test).
 	call(post, "/api/v1/admin/invites", owner, "", map[string]int{"daily_quota": 1}, 404)
-	call(post, "/api/v1/auth/register", "", "", map[string]string{"device_fingerprint": fingerprint}, 403)
+	call(post, "/api/v1/auth/register", "", "", map[string]string{"device_fingerprint": fingerprint}, 400)
 	token := strings.Repeat("k", 43)
 	if _, err := db.db.Exec(`INSERT INTO control_users(id,tier,daily_quota,tenant_id) VALUES('u-life','free',1,'tntlife')`); err != nil {
 		t.Fatal(err)

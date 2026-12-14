@@ -197,6 +197,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             synchronized(this@MikaCloudRuntime) {
                 if (deviceToken == null && restored != null) setClaimCredential(restored)
             }
+            if (deviceToken == null) attempt { registerFreshInstall() }
             if (deviceToken != null) history.restoreCached(prefs.getString("receipt_scope", null))
             // No admission until local stop state and any legacy receipt IDs have been reconciled.
             stopFence.restore(receipts.value)
@@ -225,6 +226,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     suspend fun refresh() {
+        // v4.4 C02-2: a fresh install registers itself before any authenticated
+        // read. "重新连接" therefore recovers a wiped or rotated credential too.
+        if (deviceToken == null) attempt { registerFreshInstall() }
         val ota = attempt { api.latest() }
         if (ota != null) mutable.update { it.copy(ota = ota) }
         refreshAccount()
@@ -1281,6 +1285,25 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 
     private fun failed(item: CloudAssignment, code: String) =
         CloudFeedback(item.taskId, CloudOutcome.FAILED, item.workflow.preconditions.targetPackage, "unknown", code)
+
+    /**
+     * v4.4 C02-2: mint this install's device credential without an invite code.
+     * The relay issues a single-use nonce, the AndroidKeyStore key signs it, and
+     * only a verified reply is persisted (encrypted) and adopted as the claim.
+     */
+    private suspend fun registerFreshInstall() {
+        val identity = runCatching { DeviceIdentity() }.getOrNull() ?: return
+        val pub = runCatching { identity.publicKey() }.getOrNull() ?: return
+        val challenge = runCatching { api.deviceChallenge(pub) }.getOrNull() ?: return
+        val signature = runCatching { identity.sign(challenge) }.getOrNull() ?: return
+        val (token, _) = runCatching { api.registerDevice(pub, challenge, signature) }.getOrNull() ?: return
+        val sealed = runCatching { cipher.encrypt(token.toByteArray()) }.getOrNull() ?: return
+        prefs.edit().putString("device", Base64.encodeToString(sealed, Base64.NO_WRAP)).commit()
+        synchronized(this) {
+            setClaimCredential(token)
+            identityEpoch
+        }
+    }
 
     private fun restoreToken(): String? = runCatching {
         prefs.getString("device", null)?.let { cipher.decrypt(Base64.decode(it, Base64.NO_WRAP)).decodeToString() }

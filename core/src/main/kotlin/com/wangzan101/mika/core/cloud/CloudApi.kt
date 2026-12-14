@@ -236,6 +236,36 @@ class CloudApi private constructor(
 
     suspend fun latest(): CloudOta = read("app/latest", auth = false)
 
+    /**
+     * v4.4 C02-2: zero-invite first-install registration. The relay issues a
+     * single-use nonce; the handset proves possession of its P-256 key and only
+     * then receives a device token. No invite code, and no weaker path.
+     */
+    suspend fun deviceChallenge(publicKey: ByteArray): ByteArray {
+        val body = checkNotNull(exchange("auth/challenge", buildJsonObject {
+            put("public_key", java.util.Base64.getEncoder().encodeToString(publicKey))
+            put("fingerprint", fingerprint)
+        }, auth = false))
+        val field = (wire.parseToJsonElement(body) as? JsonObject)?.get("challenge")?.jsonPrimitive?.content
+            ?: throw CloudHttpError(400, "INVALID_CHALLENGE")
+        return java.util.Base64.getUrlDecoder().decode(field)
+    }
+
+    /** Returns (deviceToken, deviceId); throws [CloudHttpError] with the relay's code. */
+    suspend fun registerDevice(publicKey: ByteArray, challenge: ByteArray, signature: ByteArray): Pair<String, String> {
+        val body = checkNotNull(exchange("auth/register", buildJsonObject {
+            put("public_key", java.util.Base64.getEncoder().encodeToString(publicKey))
+            put("fingerprint", fingerprint)
+            put("challenge", java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(challenge))
+            put("signature", java.util.Base64.getEncoder().encodeToString(signature))
+        }, auth = false))
+        val root = wire.parseToJsonElement(body) as? JsonObject ?: throw CloudHttpError(400, "INVALID_REGISTRATION")
+        val token = root["deviceToken"]?.jsonPrimitive?.content
+        val id = root["deviceId"]?.jsonPrimitive?.content
+        if (token.isNullOrBlank() || token.length != 43 || id.isNullOrBlank()) throw CloudHttpError(400, "INVALID_REGISTRATION")
+        return token to id
+    }
+
     suspend fun dispatch(id: String, input: String, requestId: String = newRequestId()) {
         dispatchReceipt(id, input, requestId)
     }

@@ -106,7 +106,7 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	switch path {
 	case "/api/v1/auth/device", "/api/v1/workflows", "/api/v1/tasks/status", "/api/v1/app/latest", "/api/v1/admin/candidates":
 		method = http.MethodGet
-	case "/api/v1/auth/register", "/api/v1/telemetry/runs", "/api/v1/tasks/dispatch", "/api/v1/tasks/claim", "/api/v1/tasks/state", "/api/v1/agent/step",
+	case "/api/v1/auth/challenge", "/api/v1/auth/register", "/api/v1/telemetry/runs", "/api/v1/tasks/dispatch", "/api/v1/tasks/claim", "/api/v1/tasks/state", "/api/v1/agent/step",
 		"/api/v1/telemetry/feedback", "/api/v1/admin/devices", "/api/v1/admin/workflows", "/api/v1/admin/promote",
 		"/api/v1/admin/parents", "/api/v1/admin/dispatch-pause":
 	case "/api/v1/memory/l3":
@@ -138,8 +138,12 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	case "/api/v1/app/latest":
 		c.latestAPK(w)
 		return
+	case "/api/v1/auth/challenge":
+		c.issueDeviceChallenge(w, r)
+		return
 	case "/api/v1/auth/register":
-		controlError(w, http.StatusForbidden, "REGISTRATION_CLOSED")
+		// v4.4 C02-2: invite codes are gone; only a verified key challenge registers.
+		c.registerDevice(w, r)
 		return
 	}
 	identity, status := c.authenticate(r)
