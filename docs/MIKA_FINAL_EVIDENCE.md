@@ -49,7 +49,7 @@ OpenAI Dot 作为整改与取证助手，Gemini 作为独立质询方。不是�
 | --- | --- |
 | 本地候选 Relay | Go 1.27.5，Linux AMD64 静态链接，23,208,672 B，VCS 精确等于上述候选、未修改；SHA-256 `a39f1dd2051e1d00e7d68f442d175c0c4de118526dfeff19a8d04c98e88b5f12`。未部署。 |
 | 旧生产 Relay | 只读 SSH，active；运行代次 MemoryPeak 22,233,088 B、MemoryMax 67,108,864 B；旧可执行文件 SHA-256 `735f7a75e77bd39a6da4497f1db9e123811f641625fbd3231454b32d18817c16`。不是新版性能证据。 |
-| SQLite 预检 | VPS Python 3.9.25 的 SQLite 和系统 sqlite3 都是 **3.34.1**。旧库已存在 STRICT 表，只读 PRAGMA 被旧解析器拒绝，原始脱敏错误为 `near "STRICT": syntax error`。这是核验工具不兼容，不是数据损坏结论。测试了独立静态运维工具（与产品二进制分离），其中 STRICT/WAL 专项 7/7、go vet 通过、候选原生 schema 本地 7 次真实命令通过。现网只读复测成功：quick_check=ok、task_schema_compatible=true、active_tasks=0。它只解除了读取核验工具的障碍，未创建本轮线上快照，也不声称新版与旧版行数对比通过。 |
+| SQLite 预检 | VPS Python 3.9.25 的 SQLite 和系统 sqlite3 都是 **3.34.1**。旧库已存在 STRICT 表，只读 PRAGMA 被旧解析器拒绝，原始脱敏错误为 `near "STRICT": syntax error`。这是核验工具不兼容，不是数据损坏结论。测试了独立静态运维工具（与产品二进制分离），其中 STRICT/WAL 专项 7/7、go vet 通过、候选原生 schema 本地 7 次真实命令通过。现网只读复测成功：quick_check=ok、task_schema_compatible=true、active_tasks=0。冻结候选审核送达时仅有旧库只读结果。之后已完成旧版一致快照和独立恢复演练，见附录 10；仍不声称新版与旧版行数对比通过。 |
 | 公网 OTA 旧基线 | 主入口 HTTPS 200，VC88，APK 摘要 `75b411f16dd625b203f90a3e572a6a3b891ea98e28b0233e00ac9d116666528f`，197,537,711 B；另一个现有直达入口 HTTPS 404。两入口尚未形成 VC89 一致。 |
 | 新 Relay / challenge | `NOT_RUN`，未替换未启动新二进制，不填新版或 POST challenge 200。 |
 | 新 APK / 双 OTA / ADB | `NOT_RUN`，新版本名、签名产物、散列和安装回执无实物，不填占位。已知旧 Dev 证书是后续核验约束，不当成新证据。 |
@@ -132,5 +132,11 @@ dae97a05a79168c75e0c5d513a36b55d10d7fcda C10: exercise legacy limits and device-
 - 已在既有 Mika 项目对话送达附件 `MIKA_FINAL_EVIDENCE.md`，送达稿 SHA-256 `16c7e71176446f6dd09a19a4f6f872ba8dc26f1cf03c2c2f2c44c4e17e6c7e38`。Gemini 返回完整复审意见，结论继续 HOLD。它未独立访问该候选的私有源码、原始测试文件、VPS 或手机，不把同意当作现场签证。
 - Gemini 质疑 C05-2：用语变化可能绕过识别，多个点击也不能证明多个真实交付。现有正向业务数量仍缺真实生产者；不能把同一任务的旧 UI 接口回执或 M03 事实计数补作业务证据。它另要求对消费写票后丢回执、重启和恢复不重放做专项故障注入。现有“手工插入已消费态投影”和同进程旧票号回归不能代替该用例。
 - Gemini 质疑 C10：窄自动扣分条件不能证明所有灰度卡和策略的劣化回滚；本地日窗、审批摘要、去重与实时 VPS 日程分别计。C12 的资源 Ed25519 与 Android Dev 签名分别计。
-- 现场回执边界：线上 404 来自旧版本直达 origin 的 OTA mirror GET `/mika-relay/ota/latest.json`，不是新 Relay 的 `POST /api/v1/auth/challenge` 发版验证，两条路径不能互相推断。旧 Relay 的本次只读 `quick_check=ok` 不是已经完成源数据备份、恢复演练、用户数据对账或新版运行。
+- 现场回执边界：线上 404 来自旧版本直达 origin 的 OTA mirror GET `/mika-relay/ota/latest.json`，不是新 Relay 的 `POST /api/v1/auth/challenge` 发版验证，两条路径不能互相推断。旧 Relay 的只读 `quick_check=ok` 本身不证明备份或新版运行；另有后续独立的旧版备份演练回执，见附录 10。
 - Gemini 提议的 Dev 手测最小集合与机主的“全量先修”不是同一个授权。整改以机主顺序为准，未放行发布。此文档后的仅台账提交不是构件 Git SHA，`MIKA_V4.4/release_manifest.json` 不为未发布候选填写实物数据。
+
+
+## 10. 复审后的两项补证（不改变 HOLD）
+
+1. **旧 Relay 已完成真实在线一致快照和隔离恢复演练。** 旧二进制 SHA-256 `735f7a75e77bd39a6da4497f1db9e123811f641625fbd3231454b32d18817c16`，SQLite 一致快照 SHA-256 `5600fd3226bc092e66201f3d69b9cc7c9cebbc66388811c64ab03744f39bb563`。静态核验工具检查 source、独立新副本约束和已保存快照均为 `ok`。现库与快照、快照与另建恢复演练副本各对账：用户 4→4、设备 4→4、租户 2→2、任务 238→238；相关比较字段均零缺失、零变化（任务比较身份和归属，不要求合法业务状态永不变）。旧 Relay 的运行进程和可执行文件未替换、未重启。演练从未将副本覆盖到生产；真实换版前仍需新鲜快照。新进程、challenge、公网 APK 和手测状态不变。
+2. **补跑真实 Relay 进程级丢回执回归。** 产品代码仍为上文冻结候选；新增独立 Go 测试，本地集成提交 `5a214e5f2672d51d5bd27073bb551020b4b6dec9`。使用正常 P-256 注册和鉴权、真实 HTTP handler/SQLite WAL。两类写票（tap/input_text）均在独立 Linux 测试子进程中消费许可并模拟一次本地效果；进程以 86 异常退出，无回执、无正常关库。重开后设备锁 BUSY、效果 UNKNOWN；状态只接受补回执，五类旧票/重规划/跳步/修订请求均 409，只有已核对的 open_app 在账本，未重发、未假称完成，quick_check=ok。普通和 race 两类都通过。普通日志 SHA-256 `e3dc35a62a5b4aae6921f5b31a332dd61b4fb2b8eb5902a6135f534fdeff7640`，race `118b7ff5adcee726f7911ac7eff7cc8122ec47dd1ec3ec41779d9cf3ae6d8aab`。没有真实 Android 进程强杀、没有真实外发；也没有据此把用户要求的数量写入判通过。
