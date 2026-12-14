@@ -117,6 +117,17 @@ jobs:
           restore-keys: |
             cxx-${{ runner.os }}-ndk28c-
 
+      - name: Stamp the exact source revision into the signed Dev package
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          STAMP=app/src/debug/assets/mika-build/git_sha.txt
+          test ! -e "$STAMP"
+          install -d -m 755 "$(dirname "$STAMP")"
+          printf '%s\n' "$GITHUB_SHA" > "$STAMP"
+
       - name: Resolve explicit versionCode
         id: ver
         env:
@@ -201,6 +212,7 @@ jobs:
           mkdir -p dist
           NAME="Mika-Dev-${GITHUB_SHA::7}.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "dist/${NAME}"
+          test "$(unzip -p "dist/${NAME}" assets/mika-build/git_sha.txt)" = "$GITHUB_SHA"
           SIZE=$(stat -c%s "dist/${NAME}")
           SUM=$(sha256sum "dist/${NAME}" | cut -d' ' -f1)
           AAPT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0/aapt"
@@ -241,6 +253,7 @@ jobs:
         run: |
           {
             echo "## Mika Dev build"
+            echo "- git_sha: $GITHUB_SHA"
             echo "- versionCode: ${{ steps.ver.outputs.code }}"
             echo "- sha256: ${{ steps.pkg.outputs.sha256 }}"
             echo "- size: ${{ steps.pkg.outputs.size }}"

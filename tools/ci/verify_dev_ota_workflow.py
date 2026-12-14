@@ -57,6 +57,18 @@ class TestDevOtaWorkflowSplit(unittest.TestCase):
         setup = next(s for s in steps if s.get("uses") == "gradle/actions/setup-gradle@v6")
         self.assertEqual(setup["with"]["cache-provider"], "external")
 
+    def test_full_source_stamp_is_built_and_read_from_the_apk(self):
+        steps = self.doc["jobs"]["build_dev_apk"]["steps"]
+        stamp = next(s for s in steps if s.get("name", "").startswith("Stamp the exact source "))
+        self.assertIn('test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"', stamp["run"])
+        self.assertIn('test -z "$(git status --porcelain)"', stamp["run"])
+        self.assertIn('app/src/debug/assets/mika-build/git_sha.txt', stamp["run"])
+        assemble = next(s for s in steps if s.get("id") == "build")
+        verify = next(s for s in steps if s.get("id") == "pkg")
+        self.assertIn('unzip -p "dist/${NAME}" assets/mika-build/git_sha.txt', verify["run"])
+        self.assertIn('= "$GITHUB_SHA"', verify["run"])
+        self.assertTrue(steps.index(stamp) < steps.index(assemble) < steps.index(verify))
+
 
 if __name__ == "__main__":
     unittest.main()
