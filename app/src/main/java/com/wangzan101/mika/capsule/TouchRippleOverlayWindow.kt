@@ -1,5 +1,7 @@
 package com.wangzan101.mika.capsule
 
+import com.wangzan101.mika.ui.components.bindWindowPacing
+import com.wangzan101.mika.ui.components.PacingWorkload
 import android.content.Context
 import android.graphics.PixelFormat
 import android.os.Build
@@ -202,6 +204,7 @@ internal class TouchRippleOverlayController(private val app: Context) {
         }
         return runCatching {
             lifecycleOwner.moveTo(Lifecycle.State.RESUMED)
+            view.bindWindowPacing(wm, params, PacingWorkload.AMBIENT)
             wm.addView(view, params)
             overlayView = view
             overlayWm = wm

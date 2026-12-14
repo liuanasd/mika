@@ -15,6 +15,7 @@ import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.capsule.CapsuleMode
+import com.wangzan101.mika.capsule.ControlBorder
 import com.wangzan101.mika.capsule.IslandPreferences
 import com.wangzan101.mika.core.device.shell.BuiltinShellStatus
 import com.wangzan101.mika.settings.FeatureFlags
@@ -26,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -101,6 +103,7 @@ internal class SecondarySession(
         var id = Display.INVALID_DISPLAY
         var handed = false
         var admitted = false
+        var reserved = false
         var observedTask: Int? = null
         try {
             id = helper.createIslandDisplay(sink.surface, sink.width, sink.height, sink.dpi)
@@ -108,6 +111,12 @@ internal class SecondarySession(
                 manager?.getDisplay(id)?.isValid != true || !helper.hasDisplay(id)) return false
             if (PlanApplications.bind(app, target.pkg, target.label) != target)
                 throw PlanHalt("APP_CHANGED", "目标应用已变更，未启动。")
+            // Keep display 0 dark before the OS sees the launch. Set the
+            // flag inside withContext: cancellation may discard its return.
+            withContext(Dispatchers.Main.immediate) {
+                reserved = ControlBorder.reserveSecondary(id)
+            }
+            if (!reserved || !authorized(helper)) return false
             handoff()
             handed = true
             val result = helper.startIslandApp(id, target.pkg, target.component.className)
@@ -130,9 +139,12 @@ internal class SecondarySession(
                     }
                     if (primaryFocus() && candidateWindow(r, windows) != null) {
                         if (!owner.compareAndSet(null, this)) break
-                        route.set(r)
-                        admitted = true
-                        visible.value = true
+                        synchronized(route) {
+                            route.set(r)
+                            admitted = true
+                            ControlBorder.registerDisplayGlow(r.displayId, true)
+                            visible.value = true
+                        }
                         if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "route=SIDE dual_focus=true")
                         try {
                             helper.asBinder().linkToDeath(death, 0)
@@ -161,8 +173,12 @@ internal class SecondarySession(
             if (!admitted) {
                 if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay",
                     if (handed) "fallback=RECHECK_MAIN" else "fallback=NO_SECONDARY_ISSUE")
-                if (id > 0) destroy(helper, id, sink, target, handed, observedTask)
-                else sink.close()
+                try {
+                    if (id > 0) destroy(helper, id, sink, target, handed, observedTask)
+                    else sink.close()
+                } finally {
+                    if (reserved) ControlBorder.releaseSecondary(id)
+                }
             }
         }
     }
@@ -263,10 +279,14 @@ internal class SecondarySession(
 
     /** Handoff and stop revoke the preview before the independent task coroutine unwinds. */
     fun revoke() {
-        if (!running) return
-        revoked.set(true)
-        generation.incrementAndGet()
-        route.get()?.output?.stop()
+        val active = synchronized(route) {
+            val r = route.get() ?: return
+            revoked.set(true)
+            generation.incrementAndGet()
+            ControlBorder.registerDisplayGlow(r.displayId, false)
+            r
+        }
+        active.output.stop()
     }
 
     private fun handBack(securityHold: Boolean = false) {
@@ -347,7 +367,13 @@ internal class SecondarySession(
         disconnect = null
         runCatching { r.helper.asBinder().unlinkToDeath(death, 0) }
         if (owner.compareAndSet(this, null)) visible.value = false
-        destroy(r.helper, r.displayId, r.output, r.target, handoff, r.task)
+        try {
+            destroy(r.helper, r.displayId, r.output, r.target, handoff, r.task)
+        } finally {
+            ControlBorder.releaseSecondary(r.displayId, app.cloud.plans.progress.value?.takeIf {
+                it.taskId == taskId && it.running
+            })
+        }
         if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "route_closed handoff_requested=$handoff")
     }
 

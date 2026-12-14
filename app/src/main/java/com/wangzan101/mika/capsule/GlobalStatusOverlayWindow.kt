@@ -1,5 +1,7 @@
 package com.wangzan101.mika.capsule
 
+import com.wangzan101.mika.ui.components.bindWindowPacing
+import com.wangzan101.mika.ui.components.PacingWorkload
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
@@ -200,7 +202,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
         OverlayExclusion.temporaryHideOverlay = null
         OverlayExclusion.setBannerBounds(null)
         touchRipple.stop()
-        ControlBorder.hide()
+        ControlBorder.releaseAll()
         removeBanner()
         scope.cancel()
     }
@@ -229,6 +231,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
             }
         }
         val view = ComposeView(app).apply {
+            val pacing = bindWindowPacing(manager, params)
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -239,6 +242,9 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 var virtualPreviewExpanded by remember { mutableStateOf(false) }
                 val runningBanner = banner as? GlobalBannerState.Running
                 val runningConvId = runningBanner?.conversationId
+                androidx.compose.runtime.SideEffect {
+                    pacing.base(if (runningBanner != null) PacingWorkload.STREAMING else PacingWorkload.IDLE)
+                }
                 LaunchedEffect(banner) {
                     val current = banner
                     if (current !is GlobalBannerState.Running) {
@@ -258,6 +264,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 }
                 val pipOperate = remember(virtualPreviewExpanded) { FeatureFlags.get(app).pipOperate() }
                 val activePipInput = if (virtualPreviewExpanded) activeRun?.pipInput?.collectAsState()?.value else null
+                LaunchedEffect(quickSteerExpanded, virtualPreviewExpanded) { pacing.interaction(260L) }
                 LaunchedEffect(quickSteerExpanded, runningConvId) {
                     val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL

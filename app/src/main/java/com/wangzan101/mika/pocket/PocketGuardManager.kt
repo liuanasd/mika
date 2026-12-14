@@ -1,5 +1,6 @@
 package com.wangzan101.mika.pocket
 
+import com.wangzan101.mika.ui.components.bindWindowPacing
 import android.content.Context
 import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
@@ -214,6 +215,7 @@ class PocketGuardManager(private val context: Context) : SensorEventListener, Gu
             params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         return try {
+            view.bindWindowPacing(manager, params)
             manager.addView(view, params)
             windowManager = manager
             guard = view

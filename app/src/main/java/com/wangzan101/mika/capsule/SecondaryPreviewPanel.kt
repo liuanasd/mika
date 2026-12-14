@@ -76,7 +76,11 @@ private class PreviewBinding : SurfaceHolder.Callback {
 internal fun SecondaryPreviewPanel(motion: State<Float>?) {
     val active by SecondarySession.active.collectAsState()
     if (!active) return
-    var binding by remember { mutableStateOf<PreviewBinding?>(null) }
+    val displayId by ControlBorder.edgeGlowRegistry().activeDisplay.collectAsState()
+    // Render inside the secure preview only. A second window on the VD would
+    // contaminate its single-window proof; folding must not keep a renderer alive.
+    val rim = displayId?.takeIf { it > 0 } ?: return
+    var binding by remember(rim) { mutableStateOf<PreviewBinding?>(null) }
     val preview = binding
     val reduced = MikaTheme.reduceMotion
     val container = Modifier.fillMaxWidth()
@@ -86,6 +90,7 @@ internal fun SecondaryPreviewPanel(motion: State<Float>?) {
             val shape = RoundedCornerShape(14.dp)
             Box(Modifier.fillMaxWidth().height(180.dp).clip(shape).drawWithContent {
                 drawContent()
+                if (!ControlBorder.edgeGlowRegistry().isGlowActive(rim)) return@drawWithContent
                 val x = (if (reduced) .5f else motion?.value ?: .5f) * size.width
                 val line = Brush.linearGradient(listOf(IslandInk.cyan.copy(.38f), Color.White.copy(.76f),
                     IslandInk.cyan.copy(.38f)), Offset(x - size.width, 0f), Offset(x + size.width, size.height))

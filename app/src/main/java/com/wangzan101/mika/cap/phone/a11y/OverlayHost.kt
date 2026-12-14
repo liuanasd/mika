@@ -43,10 +43,10 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import kotlin.coroutines.resume
-import com.wangzan101.mika.ui.components.FramePacingPolicy
-import com.wangzan101.mika.ui.components.MotionBudget
-import com.wangzan101.mika.ui.components.PacingSignals
-import com.wangzan101.mika.ui.components.PacingWorkload
+import androidx.compose.runtime.CompositionLocalProvider
+import com.wangzan101.mika.ui.components.LocalOverlayVote
+import com.wangzan101.mika.ui.components.WindowVote
+import com.wangzan101.mika.ui.components.bindWindowPacing
 import kotlin.math.hypot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -152,11 +152,16 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
     ): OverlayWindow? {
         val owners = OverlayOwners()
         val frame = OverlayFrame(service).apply {
+            val parentFrame = this
             setViewTreeLifecycleOwner(owners)
             setViewTreeSavedStateRegistryOwner(owners)
             setViewTreeViewModelStoreOwner(owners)
             addView(
-                ComposeView(AppLanguage.wrap(service)).apply { setContent(content) },
+                ComposeView(AppLanguage.wrap(service)).apply {
+                    setContent {
+                        CompositionLocalProvider(LocalOverlayVote provides parentFrame.vote) { content() }
+                    }
+                },
                 FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
             )
             this.onOutside = onOutside
@@ -189,11 +194,10 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         val window = OverlayWindow(this, frame, params, owners, touchable)
         owners.start()
         return try {
-            wm().addView(frame, params)
+            val manager = wm()
+            frame.vote = frame.bindWindowPacing(manager, params)
+            manager.addView(frame, params)
             windows += window
-            // v4.4 C06-2: static decorative overlays are paced ambient; anything
-            // the owner can touch is interactive while present.
-            window.pacing(if (touchable) PacingWorkload.INTERACTING else PacingWorkload.AMBIENT)
             window
         } catch (e: RuntimeException) {
             // 服务刚断开时窗口令牌已失效,或系统不允许这类窗口:当作没有浮层
@@ -450,6 +454,7 @@ class OverlayWindow internal constructor(
         if (!isOpen) return
         if (!visible && frame.visibility == View.VISIBLE) hiddenAt = SystemClock.uptimeMillis()
         frame.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        frame.vote?.visible(visible && frame.isShown && frame.windowVisibility == View.VISIBLE)
     }
 
     /** 窗口此刻显示着:还没拆掉,也没被 [setVisible] 藏起来。 */
@@ -509,33 +514,12 @@ class OverlayWindow internal constructor(
 
     fun close() {
         if (!isOpen) return
-        // v4.4 C06-2: an overlay going away asks for LOW frame rate before detach.
-        pacing(PacingWorkload.IDLE)
         isOpen = false
+        frame.vote?.visible(false)
         frame.release()
         host.forget(this)
         runCatching { host.wm().removeViewImmediate(frame) }
         owners.destroy()
-    }
-
-    /**
-     * v4.4 C06-2: every Mika-owned overlay window requests its rate through the
-     * unified policy. Static overlays ask AMBIENT, interactive ones INTERACTING;
-     * a closed window asks IDLE so the compositor stops active redraw.
-     */
-    internal fun pacing(workload: PacingWorkload) {
-        if (!isAttachedToSystem()) return
-        val display = frame.display ?: return
-        val mode = display.mode
-        val panelHz = display.supportedModes.filter {
-            it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight
-        }.maxOfOrNull { it.refreshRate } ?: mode.refreshRate
-        val limited = MotionBudget.limited.value
-        val fps = FramePacingPolicy.targetFps(
-            PacingSignals(workload, powerSave = limited, thermalSevereOrAbove = limited), panelHz,
-        )
-        params.preferredRefreshRate = if (fps == 0) 0f else fps.toFloat()
-        update()
     }
 
     private fun update() {
@@ -570,6 +554,7 @@ suspend fun awaitOverlaysGone(windows: List<OverlayWindow?>) {
  * 能长按时([hold])按下就开始计时,不动满时限就截下这串触摸交给 [hold](点按和拖动都不再成立)。
  */
 internal class OverlayFrame(context: Context) : FrameLayout(context) {
+    var vote: WindowVote? = null
     var onOutside: (() -> Unit)? = null
     var onResize: (() -> Unit)? = null
     var onBack: (() -> Unit)? = null
@@ -636,6 +621,7 @@ internal class OverlayFrame(context: Context) : FrameLayout(context) {
             outside()
             return true
         }
+        vote?.interaction(260L)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) onTouch?.invoke(e)
         return super.dispatchTouchEvent(e)
     }

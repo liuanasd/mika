@@ -49,35 +49,64 @@ internal data class PacingSignals(
     val reduceMotion: Boolean = false,
 )
 
-/** v4.4 C06-2: one applier for every Mika-owned window. Requests a rate only
- * for this window; IDLE requests LOW so the compositor stops active redraw.
- * Never claims control over third-party apps or the whole system. */
+/** Activity and presentation windows own their LayoutParams. Change only the
+ * vote, never the mode id, bounds, input policy, or another app's window. */
 internal fun applyWindowPacing(window: android.view.Window, workload: PacingWorkload) {
-    val root = window.decorView
-    val display = root.display ?: @Suppress("DEPRECATION") window.windowManager.defaultDisplay
-    val current = display.mode
-    val panelHz = display.supportedModes.filter {
-        it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
-    }.maxOfOrNull { it.refreshRate } ?: current.refreshRate
-    val limited = MotionBudget.limited.value
-    val fps = FramePacingPolicy.targetFps(
-        PacingSignals(workload, powerSave = limited, thermalSevereOrAbove = limited), panelHz,
-    )
+    val fps = applyWindowPacing(window.decorView, workload)
     runCatching {
-        if (android.os.Build.VERSION.SDK_INT >= 35) {
-            root.requestedFrameRate = if (fps == 0) android.view.View.REQUESTED_FRAME_RATE_CATEGORY_LOW else fps.toFloat()
-        }
         val params = window.attributes
-        params.preferredDisplayModeId = 0
-        params.preferredRefreshRate = if (fps == 0) 0f else fps.toFloat()
-        window.attributes = params
+        if (params.preferredRefreshRate != fps) {
+            params.preferredRefreshRate = fps
+            window.attributes = params
+        }
+    }
+}
+
+/** WindowManager overlays have no android.view.Window. Their own root receives
+ * the same vote; API 29–34 use the returned value on the owning LayoutParams. */
+internal fun applyWindowPacing(root: android.view.View, workload: PacingWorkload): Float {
+    val rate = if (workload == PacingWorkload.IDLE) 0f else runCatching {
+        val display = root.display ?: @Suppress("DEPRECATION")
+            root.context.getSystemService(android.view.WindowManager::class.java)?.defaultDisplay
+        val mode = display?.mode ?: return@runCatching 0f
+        val hz = display.supportedModes.asSequence()
+            .filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
+            .maxOfOrNull { it.refreshRate } ?: mode.refreshRate
+        FramePacingPolicy.targetFps(MotionBudget.signals(workload), hz).toFloat()
+    }.getOrDefault(0f)
+    if (android.os.Build.VERSION.SDK_INT >= 35) runCatching {
+        val vote = if (rate == 0f) android.view.View.REQUESTED_FRAME_RATE_CATEGORY_LOW else rate
+        if (root.requestedFrameRate != vote) root.requestedFrameRate = vote
+    }
+    return rate
+}
+
+/** Only real input/animations open a bounded boost. A static expanded panel
+ * does not keep a high vote. Hiding drops even an unfinished fling. */
+internal class PacingPulse {
+    private var until = 0L
+    var visible = false
+        set(value) {
+            field = value
+            if (!value) until = 0L
+        }
+    var base = PacingWorkload.IDLE
+    fun interact(now: Long, duration: Long) {
+        if (visible) until = maxOf(until, now + duration)
+    }
+    fun remaining(now: Long) = (until - now).coerceAtLeast(0L)
+    fun workload(now: Long) = when {
+        !visible -> PacingWorkload.IDLE
+        remaining(now) > 0 -> PacingWorkload.INTERACTING
+        else -> base
     }
 }
 
 internal object FramePacingPolicy {
     /** 返回 0 表示静止态完全停止主动帧回调，仅按事件重绘。 */
     fun targetFps(signals: PacingSignals, panelHz: Float): Int {
-        val cap = panelHz.toInt().coerceIn(60, 120)
+        if (!panelHz.isFinite() || panelHz <= 0f) return 0
+        val cap = kotlin.math.round(panelHz).toInt().coerceIn(1, 144)
         if (signals.workload == PacingWorkload.IDLE) return 0
         val raw = when (signals.workload) {
             PacingWorkload.AMBIENT -> 24
@@ -90,6 +119,6 @@ internal object FramePacingPolicy {
             signals.powerSave || signals.reduceMotion -> raw.coerceAtMost(60)
             else -> raw
         }
-        return throttled
+        return minOf(cap, throttled)
     }
 }

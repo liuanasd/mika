@@ -1,5 +1,9 @@
 package com.wangzan101.mika.cloud
 
+import com.wangzan101.mika.ui.components.FramePacingPolicy
+import com.wangzan101.mika.ui.components.PacingSignals
+import com.wangzan101.mika.ui.components.PacingWorkload
+
 /** Pure, fail-closed gates, shared by planning and the local island renderer. */
 internal object SecondaryPolicy {
     fun available(enabled: Boolean, sdk: Int, hasIsland: Boolean, pairedOrShizuku: Boolean,
@@ -7,11 +11,17 @@ internal object SecondaryPolicy {
         enabled && sdk >= 34 && hasIsland && pairedOrShizuku && !paused && !rooted && uid == 2000 && unlocked
 
     // This is a budget for the local preview, not an assertion about panel speed.
-    fun previewHz(expanded: Boolean, recentAction: Boolean, constrained: Boolean): Int = when {
-        !expanded -> 0
-        constrained -> 5
-        recentAction -> 30
-        else -> 8
+    fun previewHz(expanded: Boolean, recentAction: Boolean, constrained: Boolean): Int {
+        val workload = when {
+            !expanded -> PacingWorkload.IDLE
+            recentAction -> PacingWorkload.STREAMING
+            else -> PacingWorkload.AMBIENT
+        }
+        // Keep the more conservative side-preview cap, never the producer rate.
+        val cap = if (constrained) 5 else if (recentAction) 30 else 8
+        return minOf(cap, FramePacingPolicy.targetFps(
+            PacingSignals(workload, powerSave = constrained), panelHz = 30f,
+        ))
     }
 
     /** Driven exclusively by actual producer callbacks. Keep the original phase rather than

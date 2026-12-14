@@ -1,5 +1,6 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.applyWindowPacing
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -193,7 +194,9 @@ class MainActivity : ComponentActivity() {
         super.attachBaseContext(AppLanguage.wrap(newBase))
     }
 
-    private val refreshVote by lazy { com.wangzan101.mika.ui.components.WindowMotion(window) }
+    private val refreshVote by lazy {
+        com.wangzan101.mika.ui.components.WindowMotion { workload -> applyWindowPacing(window, workload) }
+    }
 
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
         refreshVote.interaction()
@@ -209,11 +212,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         lifecycleScope.launch {
-            kotlinx.coroutines.flow.combine(
-                (application as MikaApp).cloud.plans.progress,
-                com.wangzan101.mika.ui.components.MotionBudget.limited
-            ) { plan, limited -> (plan?.running == true) to limited }
-                .collect { (running, _) -> refreshVote.streaming(running) }
+            (application as MikaApp).cloud.plans.progress.collect { plan ->
+                refreshVote.streaming(plan?.running == true)
+            }
         }
         jankStats = runCatching { (application as MikaApp).telemetry.audit.attachJankStats(window) }.getOrNull()
         recentsExclusion = RecentsExclusion(FeatureFlags.get(this), ActivityRecentsSystem(this))

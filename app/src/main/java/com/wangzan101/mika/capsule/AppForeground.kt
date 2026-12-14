@@ -4,6 +4,10 @@ import android.app.Activity
 import android.app.Application
 import android.os.Bundle
 import android.content.Intent
+import android.view.ViewTreeObserver
+import com.wangzan101.mika.ui.MainActivity
+import com.wangzan101.mika.ui.components.WindowVote
+import com.wangzan101.mika.ui.components.applyWindowPacing
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,8 +36,26 @@ class AppForeground : Application.ActivityLifecycleCallbacks {
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
     private var resumed: WeakReference<Activity>? = null
-    override fun onActivityResumed(activity: Activity) { resumed = WeakReference(activity) }
+    // MainActivity supplies finer-grained touch, nested-scroll and stream
+    // signals. The other Mika activities share launch/scroll/idle pacing.
+    private val otherWindows = mutableMapOf<Activity, () -> Unit>()
+    override fun onActivityResumed(activity: Activity) {
+        resumed = WeakReference(activity)
+        if (activity is MainActivity || activity in otherWindows) return
+        val window = activity.window ?: return
+        val vote = WindowVote { applyWindowPacing(window, it) }
+        val scroll = ViewTreeObserver.OnScrollChangedListener { vote.interaction() }
+        window.decorView.viewTreeObserver.addOnScrollChangedListener(scroll)
+        vote.visible(true)
+        vote.interaction()
+        otherWindows[activity] = {
+            vote.visible(false)
+            val observer = window.decorView.viewTreeObserver
+            if (observer.isAlive) observer.removeOnScrollChangedListener(scroll)
+        }
+    }
     override fun onActivityPaused(activity: Activity) {
+        otherWindows.remove(activity)?.invoke()
         if (resumed?.get() === activity) resumed = null
     }
 
@@ -45,5 +67,7 @@ class AppForeground : Application.ActivityLifecycleCallbacks {
         return true
     }
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-    override fun onActivityDestroyed(activity: Activity) = Unit
+    override fun onActivityDestroyed(activity: Activity) {
+        otherWindows.remove(activity)?.invoke()
+    }
 }

@@ -1,5 +1,8 @@
 package com.wangzan101.mika.cap.web
 
+import com.wangzan101.mika.ui.components.bindWindowPacing
+import com.wangzan101.mika.ui.components.PacingWorkload
+import com.wangzan101.mika.ui.components.applyWindowPacing
 import android.app.Presentation
 import android.content.Context
 import android.graphics.Bitmap
@@ -103,6 +106,7 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
                 val c = FrameLayout(p.context)
                 p.setContentView(c)
                 p.show()
+                p.window?.let { applyWindowPacing(it, PacingWorkload.IDLE) }
                 presentation = p
                 c
             } catch (e: Exception) {
@@ -127,6 +131,7 @@ class WebHost(private val context: Context, widthPx: Int, heightPx: Int, density
                     0,
                     PixelFormat.OPAQUE,
                 )
+                c.bindWindowPacing(wm, lp)
                 wm.addView(c, lp)
                 windowManager = wm
                 c

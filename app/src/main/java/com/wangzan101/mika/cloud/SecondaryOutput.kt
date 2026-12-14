@@ -115,7 +115,7 @@ internal class SecondaryOutput(
         previewLifecycle.onCollapsePreview()
         val current = view ?: return
         preview.detach()
-        vote(current, 0)
+        vote(current, SecondaryPolicy.previewHz(false, false, false))
         if (com.wangzan101.mika.DevPrivacyFence.enabled)
             android.util.Log.i("MikaSideDisplay", "preview_detached maps=$mapped posts=$posted duration_ms=" +
                 (SystemClock.elapsedRealtime() - sinceMs))
@@ -130,6 +130,7 @@ internal class SecondaryOutput(
         preview.invalidate()
         opened = System.nanoTime()
         val s = view
+        if (s != null) vote(s, SecondaryPolicy.previewHz(false, false, false))
         if (presented && s != null && s.isValid) runCatching {
             val canvas = s.lockHardwareCanvas()
             try { canvas.drawColor(Color.BLACK) } finally { s.unlockCanvasAndPost(canvas) }

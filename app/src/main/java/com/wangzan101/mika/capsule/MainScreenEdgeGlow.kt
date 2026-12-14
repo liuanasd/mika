@@ -31,6 +31,9 @@ import com.wangzan101.mika.cloud.PlanStatus
 import com.wangzan101.mika.cloud.DisplayEdgeGlowRegistry
 import com.wangzan101.mika.cloud.SecondarySession
 import com.wangzan101.mika.ui.components.MotionBudget
+import com.wangzan101.mika.ui.components.PacingWorkload
+import com.wangzan101.mika.ui.components.WindowVote
+import com.wangzan101.mika.ui.components.bindWindowPacing
 import com.wangzan101.mika.ui.components.RefreshPolicy
 import com.wangzan101.mika.ui.theme.animationsOff
 import kotlinx.coroutines.CoroutineScope
@@ -60,8 +63,34 @@ internal object ControlBorder {
     // v4.4 C06-1: per-display glow state; secondary tasks never light the main rim.
     private val glowRegistry = DisplayEdgeGlowRegistry()
     internal fun edgeGlowRegistry(): DisplayEdgeGlowRegistry = glowRegistry
-    /** v4.4 C06-1: a secondary display registers its own rim; the main rim stays dark. */
-    internal fun registerDisplayGlow(displayId: Int, active: Boolean) { glowRegistry.setGlow(displayId, active) }
+    @Volatile private var endedSide = java.lang.ref.WeakReference<PlanStatus>(null)
+
+    /** Synchronous on main, before the helper is allowed to start the side task. */
+    internal fun reserveSecondary(displayId: Int): Boolean {
+        check(Looper.myLooper() === Looper.getMainLooper())
+        val detached = detachedCheck()
+        if (!glowRegistry.reserve(displayId)) return false
+        hide()
+        // A side completion must not inherit the main window's old task id
+        // and flash its terminal green animation on display 0.
+        owner = null
+        if (detached()) return true
+        glowRegistry.release(displayId)
+        return false
+    }
+
+    internal fun registerDisplayGlow(displayId: Int, active: Boolean) {
+        glowRegistry.setBoundGlow(displayId, active)
+    }
+
+    internal fun releaseSecondary(displayId: Int, previous: PlanStatus? = null) {
+        // The engine settles its terminal receipt *after* finish(). Do not
+        // render the stale RUNNING snapshot in between, even for a single tick.
+        if (previous != null) endedSide = java.lang.ref.WeakReference(previous)
+        glowRegistry.release(displayId)
+    }
+
+    private fun primaryBlocked() = glowRegistry.secondary.value != null || SecondarySession.active.value
     internal fun releaseAll() { hide(); glowRegistry.clearAll() }
     val visible get() = view?.let { it.isAttachedToWindow && it.visibility == View.VISIBLE } == true
 
@@ -96,9 +125,9 @@ internal object ControlBorder {
     fun observe(app: MikaApp, scope: CoroutineScope, available: Flow<ScreenAccessibility?>) {
         val plans = app.cloud.plans
         scope.launch {
-            combine(available, plans.progress, plans.selection, MotionBudget.limited, SecondarySession.active) {
+            combine(available, plans.progress, plans.selection, MotionBudget.limited, glowRegistry.secondary) {
                     service, status, selection, limited, secondary ->
-                val current = status?.takeIf { selection.mode.permitsDevice && !secondary &&
+                val current = status?.takeIf { selection.mode.permitsDevice && secondary == null &&
                     it.scope == app.cloud.consentScope && !app.phone.smsLogin.privateLoginActive && !app.appAccess.sensitiveUi }
                 Triple(service, current, limited)
             }.collect { (service, status, limited) ->
@@ -115,7 +144,8 @@ internal object ControlBorder {
             status.state == "VERIFIED_DONE" && !status.unresolved && status.taskId == owner -> Rim.Done
             else -> null
         }
-        if (service == null || status == null || style == null || retired == status.taskId) {
+        if (service == null || status == null || style == null || retired == status.taskId ||
+            primaryBlocked() || endedSide.get() === status) {
             hide()
             return
         }
@@ -139,7 +169,7 @@ internal object ControlBorder {
      * non-touchable view instead of drawing a second application overlay. */
     fun legacy(show: Boolean, takeover: Boolean) {
         val service = ScreenAccessibility.instance.value
-        if (!show || service == null) {
+        if (!show || service == null || primaryBlocked()) {
             hide()
             if (retired == "legacy") retired = null
             return
@@ -171,6 +201,7 @@ internal object ControlBorder {
         if (captureHidden) root.visibility = View.INVISIBLE
         view = root
         generation++
+        root.vote = root.bindWindowPacing(manager, params)
         manager.addView(root, params)
         // View.getAccessibilityWindowId isn't a public SDK API. Take only the
         // ID from this exact app-created View's own local node after attach.
@@ -190,6 +221,7 @@ internal object ControlBorder {
         view = null
         generation++
         previous.stop()
+        previous.vote?.visible(false)
         runCatching { previous.context.getSystemService(WindowManager::class.java)?.removeViewImmediate(previous) }
     }
 
@@ -213,6 +245,7 @@ internal object ControlBorder {
 }
 
 private class RimView(context: Context) : View(context) {
+    var vote: WindowVote? = null
     @Volatile var verifiedId = -1
         private set
     private val density = resources.displayMetrics.density
@@ -376,14 +409,11 @@ private class RimView(context: Context) : View(context) {
             touchX = 0
             touchY = 0
         }
-        if (Build.VERSION.SDK_INT >= 35) runCatching {
-            val vote = when {
-                changing -> REQUESTED_FRAME_RATE_CATEGORY_HIGH
-                limited || style != Rim.Running -> REQUESTED_FRAME_RATE_CATEGORY_LOW
-                else -> RefreshPolicy.AMBIENT_HZ
-            }
-            if (requestedFrameRate != vote) requestedFrameRate = vote
-        }
+        vote?.base(when {
+            changing -> PacingWorkload.INTERACTING
+            limited || style != Rim.Running -> PacingWorkload.IDLE
+            else -> PacingWorkload.AMBIENT
+        })
         if (!scheduled && !limited && (changing || style == Rim.Running)) {
             scheduled = true
             if (changing) scheduler.postFrameCallback(draw)
