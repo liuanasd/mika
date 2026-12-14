@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -302,4 +303,69 @@ func terminalEvidenceVerdict(ctx context.Context, q rowQuerier, taskID string) (
 	}
 	verdict, _ := verifyTerminalEvidence(items)
 	return verdict, nil
+}
+
+// A count of external effects needs evidence distinct from the single
+// readback used by confirmPlanV2. This narrow recognizer can only veto a
+// success claim. It never grants a write, chooses an app or plans a step.
+const terminalPositiveCount = `(?:[0０]*[1-9１-９][0-9０-９]*|[一二两三四五六七八九十百千万][零一二两三四五六七八九十百千万]*)`
+
+var (
+	terminalQuotedText   = regexp.MustCompile(`(?s)“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|(?:^|[\s:：])'[^']*'|` + "`[^`]*`")
+	terminalClause       = regexp.MustCompile(`[,，。;；!！\n]|然后|接着|\bthen\b`)
+	terminalCountedWrite = regexp.MustCompile(
+		`(?:发送|转发|群发|补发|发出|投递|提交|递交|回复|答复|发布|上传|创建|新建|删除)\s*(?:至少|一共|共|总计|合计|连续)?\s*` +
+			terminalPositiveCount + `\s*(?:条|份|次|封|个|篇|张|件|则|家|人|位|$)` +
+			`|发\s*` + terminalPositiveCount + `\s*(?:条|封|份)` +
+			`|` + terminalPositiveCount + `\s*(?:条消息|条留言|条评论|封邮件|个人|人)(?:逐一|逐个|分别|依次)(?:回复|答复|发送)` +
+			`|\b(?:send|forward|submit|post|upload|create|delete|apply to|reply to) (?:at least )?` +
+			`(?:0*[1-9][0-9]*|one|two|three|four|five|six|seven|eight|nine|ten) ` +
+			`(?:messages?|texts?|e-?mails?|resumes?|applications?|posts?|jobs?|files?|folders?|photos?|times?)\b`)
+	// Limit matches to direct imperatives and common request/location
+	// prefixes. A number in a report, query or prohibition is not a target.
+	terminalDirectLead      = regexp.MustCompile(`^$|^(?:请|麻烦|帮|我要|我想|给|把|对|向|在|用|通过|到|打开|去|先|再|并|还要|改成|改为|换成|逐一|依次|分别|直接|继续|现在|至少|另外|只|这)|^(?:please|in|on|using|via|also|now|instead|i want you to)\b`)
+	terminalNotRequest      = regexp.MustCompile(`不|没|勿|别|禁止|避免|撤销|取消|停止|暂停|无需|无须|已|曾|查|看|读|搜|问|核实|核对|检查|确认|统计|显示|展示|解释|翻译|检索|输入|示例|引用|如果|假设|如何|怎么|是否|能否|告诉|教我|\b(?:not|never|without|avoid|cancel|stop|check|read|show|search|find|count|if|whether|how|why|did|already|explain|translate)\b|n['’]t`)
+	terminalQuestion        = regexp.MustCompile(`[?？]|吗|呢|是什么意思|的方法|的记录|的状态|的教程|的含义`)
+	terminalAfterRead       = regexp.MustCompile(`^(?:先|请先|改成只|改为只)?(?:看|读|查看|查询|读取|检查)[^不没勿别禁,，。;；?？]{0,48}(?:再|并|并且)$`)
+	terminalReadReplacement = regexp.MustCompile(
+		`^(?:(?:请)?(?:(?:取消|撤销)之前(?:全部|所有)(?:要求|任务)[,， ]*|(?:现在)?(?:改成|改为|换成))只(?:读|查|看)|(?:instead |change to )only (?:read|check|view)\b)[^,，;；。?？!！\n]*[。.!！]?$`)
+)
+
+func explicitCountedWrite(instruction string) bool {
+	// Strip quoted spans before splitting, including punctuation inside
+	// quoted examples. Never interpret model text or a widget as a goal.
+	for _, part := range terminalClause.Split(terminalQuotedText.ReplaceAllString(strings.ToLower(instruction), " "), -1) {
+		clause := normalizeAlias(part)
+		m := terminalCountedWrite.FindStringIndex(clause)
+		if m == nil || terminalQuestion.MatchString(clause) {
+			continue
+		}
+		lead := strings.TrimSpace(clause[:m[0]])
+		if terminalAfterRead.MatchString(lead) || (terminalDirectLead.MatchString(lead) && !terminalNotRequest.MatchString(lead)) {
+			return true
+		}
+	}
+	return false
+}
+
+// At receipt time the original goal is bound to the request scope. Durable
+// tasks additionally carry the authenticated, decrypted checkpoint tree,
+// including revisions from earlier sessions. An unrelated addendum must not
+// erase a count. Only an explicit switch to a read-only goal supersedes it.
+func (run *planV2Run) needsCountProof(in *planV2Input) bool {
+	if run.Session == nil {
+		return explicitCountedWrite(in.Goal)
+	}
+	tree := &run.Session.Tree
+	needed := explicitCountedWrite(tree.Original)
+	for _, revision := range tree.Revisions {
+		if explicitCountedWrite(revision.Instruction) {
+			needed = true
+		} else if terminalReadReplacement.MatchString(normalizeAlias(revision.Instruction)) &&
+			!terminalCountedWrite.MatchString(normalizeAlias(revision.Instruction)) &&
+			!containsAny(revision.Instruction, "不变", "照旧", "保留", "继续", "其余", "其他") {
+			needed = false
+		}
+	}
+	return needed
 }

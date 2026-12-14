@@ -301,6 +301,13 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 				// terminal verdict or replace the same authenticated receipt.
 				return err
 			}
+			// No current producer binds distinct business outcomes to the
+			// requested count, task and revision. A page MAC, APPLIED tap,
+			// or unbound M03 counter cannot prove delivery. Keep the Android
+			// wire state compatible; audit the missing evidence below.
+			if verdict == stateVerified && run.needsCountProof(in) {
+				verdict = stateFailed
+			}
 			if verdict != stateVerified {
 				state = verdict
 				code = "TERMINAL_EVIDENCE_INCOMPLETE"

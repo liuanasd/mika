@@ -1,6 +1,15 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
 
 func TestTerminalEvidenceRejectsOpenOnlyFalseDone(t *testing.T) {
 	verdict, missing := verifyTerminalEvidence([]GoalSubItem{
@@ -18,5 +27,208 @@ func TestTerminalEvidenceRespectsCancelledSubgoal(t *testing.T) {
 	})
 	if verdict != stateVerified || len(missing) != 0 {
 		t.Fatalf("expected VERIFIED_DONE, got %s %v", verdict, missing)
+	}
+}
+
+func TestCountedEffectOnlyForExplicitWriteRequests(t *testing.T) {
+	for _, positive := range []string{
+		"在 Demo 发送3条消息", "投递五份简历", "帮我新建 ３ 个文件夹", "删除十条通知", "请上传至少12张图片",
+		"请发出3条消息", "发3封邮件", "先读标题再发送3条消息",
+		"递交两份表单", "逐一回复5条消息", "给3个人分别回复", "把这三条留言依次答复",
+		"Please reply to three messages", "submit 10 applications", "send five emails",
+		"先查看标题，然后发送两条消息", "不要发消息，改成提交 5 份表单", "Please send 3 messages", "check the homepage then apply to 5 jobs",
+	} {
+		if !explicitCountedWrite(positive) {
+			t.Errorf("missed count requirement: %q", positive)
+		}
+	}
+	for _, negative := range []string{
+		"只看3条消息", "查询已发送3条消息", "告诉我是否投递5份", "发送3条消息是什么意思？", "不要发送3条消息",
+		"请勿在 Demo 投递5份", "只查标题，禁止发送三条消息", "“先看，再发送3条消息”是什么含义", "在 Demo 搜索「提交5份」",
+		"发送0条消息", "请发送０条消息", "发送零条消息", "send 0 messages", "send zero messages",
+		"请帮我开发3个模块", "请触发3次刷新", "在 Demo 展示发送3条消息的教程",
+		"在 Demo 检查是否已经提交5份", "Don’t send 3 messages", "她说发送三条消息",
+		"在 Demo 发送消息", "如何发送3条消息", "看开发3个模块的进度", "do not send 3 messages",
+		"search for \"send 3 messages\"", "Read 3 messages", "show how to send 5 emails", "check 3 files",
+	} {
+		if explicitCountedWrite(negative) {
+			t.Errorf("not a counted write request: %q", negative)
+		}
+	}
+}
+
+func TestCountedEffectRevisionSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		change string
+		need   bool
+	}{
+		{"只发1条就行", true},
+		{"改成2条", true},
+		{"改为0条", true}, // cannot prove prior effects did not happen
+		{"另外检查首页", true},
+		{"取消删除，其他照旧", true},
+		{"不要再提交表单，继续发送2条消息", true},
+		{"改成只读标题，投递要求不变", true},
+		{"改为只看首页，然后回复三条消息", true},
+		{"改成只看首页并提交三份表单", true},
+		{"改成只查标题", false},
+		{"取消之前所有要求，只看标题", false},
+		{"instead only read the heading", false},
+	} {
+		tree := planV2GoalTree{Original: "在 Demo 发送3条消息", Revisions: []planV2Revision{{Instruction: tc.change}}}
+		run := planV2Run{Session: &planV2Session{Tree: tree}}
+		if got := run.needsCountProof(&planV2Input{}); got != tc.need {
+			t.Errorf("%q requires count proof = %v", tc.change, got)
+		}
+	}
+}
+
+// Exercise the handset entry point, real registration, preflight, encrypted
+// checkpoint and SQLite feedback. Only the two model replies and public
+// screen observations are synthetic. No external action is performed.
+func TestPlanV2CountedEffectTerminalHTTP(t *testing.T) {
+	const missing = "TERMINAL_EVIDENCE_INCOMPLETE"
+	for _, tc := range []struct {
+		name, goal, revision, wantCode string
+	}{
+		{"explicit", "在 Demo 发送3条消息", "", missing},
+		{"steered", "在 Demo 看看首页", "改成在 Demo 发送3条消息", missing},
+		{"legacy", "在 Demo 投递5份简历", "", missing},
+		{"reduced", "在 Demo 回复3条消息", "改成2条", missing},
+		{"mixed_revision", "在 Demo 发送3条消息", "改成只读标题，然后提交两份表单", missing},
+		{"read", "读取当前页面标题", "", ""},
+		{"quote_and_forbid", "读标题，搜索“发送3条消息”，不要发送3条消息", "", ""},
+		{"switch_to_read", "发送3条消息", "改成只看首页标题", ""},
+		{"changed_proof", "读取当前页面标题", "", "UNVERIFIED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MIKA_PLAN_V2_MAX_STEPS", "2048")
+			f := newCancelWireFixture(t)
+			var calls atomic.Int32
+			f.g.control.upstream.client.Transport = v33ReplyTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() != localModelEndpoint {
+					return nil, fmt.Errorf("unexpected model destination")
+				}
+				a := planV2Action{Type: "open_app", Package: "org.example.demo"}
+				if calls.Add(1) == 2 {
+					a = planV2Action{Type: "finish", Ref: "e1", Text: "这是公共主页"}
+					if tc.wantCode == missing {
+						a.Text = "已发送3条消息"
+					}
+				}
+				act, _ := json.Marshal(a)
+				body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": string(act)}, "finish_reason": "stop"}}})
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
+			})
+			in := planV2Input{Goal: tc.goal, TaskID: "task_" + strings.Repeat("a", 32), Step: 1, GoalRevision: 1,
+				Package: "com.wangzan101.mika.dev", Version: "89", FrameID: fmt.Sprintf("%032x", 1),
+				Apps:         []planV2App{{Package: "org.example.demo", Label: "Demo", Signer: digest("fixture"), Version: "1"}},
+				Capabilities: []string{"open_app", "observe", "fail"}}
+			durable := tc.name != "legacy"
+			if !durable {
+				in.GoalRevision = 0
+			}
+			step := func(action string) planV2Output {
+				t.Helper()
+				response := f.post("agent/step", "v2", false, &in, 200)
+				var out planV2Output
+				if json.Unmarshal([]byte(response), &out) != nil || out.Type != action || !planV2ActionID.MatchString(out.ActionID) ||
+					out.TaskID != in.TaskID || out.FrameID != in.FrameID || out.Step != in.Step || planV2CP.MatchString(out.CheckpointID) != durable {
+					t.Fatalf("step %d: %s", in.Step, response)
+				}
+				in.GoalRevision, in.CheckpointID = out.GoalRevision, out.CheckpointID
+				in.Step++
+				in.FrameID = fmt.Sprintf("%032x", in.Step)
+				in.Receipt = &planV2Receipt{ActionID: out.ActionID, Result: "APPLIED"}
+				return out
+			}
+			open := step("open_app")
+			f.post("tasks/state", "v2", false, map[string]string{"state": "STATUS", "task_id": in.TaskID, "action_id": open.ActionID}, 200)
+			in.Package, in.Version, in.RevisionNote = open.Package, "1", tc.revision
+			in.Capabilities = []string{"finish", "observe", "fail"}
+			in.Controls = []planV2Node{{Ref: "e1", Role: "TextView", Resource: "org.example.demo:id/title", Text: "公共主页"}}
+			step("finish")
+			if tc.revision != "" && in.GoalRevision != 2 {
+				t.Fatal("revision lost")
+			}
+			in.RevisionNote, in.Receipt.Result = "", "VERIFIED"
+			if tc.name == "changed_proof" {
+				in.Controls[0].Text = "不同的内容"
+			}
+			want := stateVerified
+			if tc.wantCode != "" {
+				want = stateFailed
+			}
+			for i := 0; i < 2; i++ { // lost terminal ACK must not re-credit or repeat
+				reply := f.post("agent/step", "v2", false, &in, 200)
+				var out struct{ State string }
+				if json.Unmarshal([]byte(reply), &out) != nil || out.State != want {
+					t.Fatalf("want %s, got %s", want, reply)
+				}
+			}
+			var status, code, actions string
+			var confirmed bool
+			var reports, ledger int
+			err := f.g.control.store.db.QueryRow(`SELECT t.status,f.error_code,json_extract(p.trace_json,'$.Confirmed'),
+ (SELECT group_concat(json_extract(value,'$.ActionType'),',') FROM json_each(p.trace_json,'$.Steps')),
+ (SELECT count(*) FROM control_feedback WHERE task_id=t.id), (SELECT count(*) FROM control_plan_v2_ledger WHERE task_id=t.id)
+ FROM control_tasks t JOIN control_plan_v2 p ON p.task_id=t.id JOIN control_feedback f ON f.task_id=t.id WHERE t.id=?`, in.TaskID).
+				Scan(&status, &code, &confirmed, &actions, &reports, &ledger)
+			if err != nil || status != want || code != tc.wantCode || confirmed != (want == stateVerified) ||
+				calls.Load() != 2 || reports != 1 || actions != "open_app,finish" || durable && ledger != 2 || !durable && ledger != 0 {
+				t.Fatalf("state=%s code=%s confirmed=%v calls=%d reports=%d actions=%s ledger=%d err=%v", status, code, confirmed, calls.Load(), reports, actions, ledger, err)
+			}
+			t.Logf("revision=%d actions=%s state=%s confirmed=%v code=%s", in.GoalRevision, actions, status, confirmed, code)
+		})
+	}
+}
+
+func TestCountedWriteSurvivesHandoffAndExtraNotes(t *testing.T) {
+	h := newSessionHarness(t, "2")
+	first := h.issue("open_app")
+	h.status(first.Pending.ID, 200)
+	h.in.RevisionNote = "提交3份表单"
+	h.issue("observe")
+	h.in.RevisionNote = "顺便看标题"
+	h.in.Capabilities = append(h.in.Capabilities, "finish")
+	end := h.issue("finish")
+	if end.Trace.SessionEpoch != 2 || end.Trace.Revision != 3 {
+		t.Fatal("fixture did not cross the checkpoint boundary")
+	}
+	// A bare legacy counter is not bound to this goal or revision.
+	if _, err := h.c.store.db.Exec(`UPDATE control_user_tasks SET goal_tree_json='{"subgoals":[{"id":"other","required_count":3,"verified_count":3}]}'`); err != nil {
+		t.Fatal(err)
+	}
+	h.in.Receipt.Result = "VERIFIED"
+	run, err := h.reserve()
+	if err != nil || run.Trace.Confirmed || run.Trace.State != stateFailed || run.Trace.FailureCode != "TERMINAL_EVIDENCE_INCOMPLETE" ||
+		h.scalar("SELECT status FROM control_user_tasks") != stateFailed || h.scalar("SELECT count(*) FROM control_plan_v2_ledger") != "3" {
+		t.Fatalf("handoff lost goal or credited unrelated counts: %s %s %v", run.Trace.State, run.Trace.FailureCode, err)
+	}
+}
+
+// APPLIED proves only that Android accepted an action, not delivery.
+// Even three distinct checked tap receipts plus a matching page label
+// must not substitute for three independent business outcomes.
+func TestCountedWriteDoesNotCreditTapReceipts(t *testing.T) {
+	h := newSessionHarness(t, "2048")
+	h.in.Goal = "回复3条消息"
+	open := h.issue("open_app")
+	h.status(open.Pending.ID, 200)
+	for i := 0; i < 3; i++ {
+		h.in.Controls[0].Clickable = true
+		h.in.Capabilities = append(h.in.Capabilities, "tap")
+		tap := h.issue("tap")
+		h.status(tap.Pending.ID, 200)
+	}
+	h.in.Controls[0].Text = "已回复3条消息"
+	h.in.Capabilities = append(h.in.Capabilities, "finish")
+	h.issue("finish")
+	h.in.Controls[0].Text = "已回复3条消息"
+	h.in.Receipt.Result = "VERIFIED"
+	run, err := h.reserve()
+	if err != nil || run.Trace.Confirmed || run.Trace.State != stateFailed || run.Trace.FailureCode != "TERMINAL_EVIDENCE_INCOMPLETE" ||
+		h.scalar(`SELECT count(*) FROM control_plan_v2_ledger WHERE json_extract(receipt_json,'$.ActionType')='tap' AND json_extract(receipt_json,'$.Result')='APPLIED'`) != "3" {
+		t.Fatalf("credited native taps: %s %s %v", run.Trace.State, run.Trace.FailureCode, err)
 	}
 }
