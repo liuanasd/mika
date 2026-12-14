@@ -92,22 +92,69 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358"
 
-      # Gradle dependency + build cache and wrapper distribution.
+      # Separate cache ownership: immutable dependency/NDK data and rolling,
+      # pre-signing Gradle compile outputs must never share an actions/cache key.
       - uses: gradle/actions/setup-gradle@v6
         with:
-          cache-provider: basic
+          cache-provider: external
 
-      # NDK/CMake intermediates + Gradle build cache so Kotlin-only changes stay warm.
-      - name: Cache NDK .cxx and Gradle build cache
+      - name: Cache Gradle dependencies and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: dev-ota-gradle-deps-${{ runner.os }}-jdk17-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle-wrapper.properties', '**/*.versions.toml') }}
+          restore-keys: dev-ota-gradle-deps-${{ runner.os }}-jdk17-
+
+      - name: Cache NDK .cxx intermediates
         uses: actions/cache@v4
         with:
           path: |
             app/.cxx
             core/.cxx
-            ~/.gradle/caches/build-cache-1
           key: cxx-${{ runner.os }}-ndk28c-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake', 'app/src/main/cpp/**', 'core/src/main/cpp/**') }}
           restore-keys: |
             cxx-${{ runner.os }}-ndk28c-
+
+      - name: Resolve explicit versionCode
+        id: ver
+        env:
+          VC: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          [[ "$VC" =~ ^[1-9][0-9]{1,9}$ ]]
+          (( VC >= 89 && VC <= 2147483647 ))
+          sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1${VC}/" app/build.gradle.kts
+          grep -nE "versionCode = ${VC}" app/build.gradle.kts
+          echo "code=${VC}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore rolling Gradle compile outputs
+        id: gradle_compile_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: dev-ota-gradle-compile-${{ runner.os }}-jdk17-sdk36-ndk28c-${{ github.sha }}-vc${{ steps.ver.outputs.code }}
+          restore-keys: dev-ota-gradle-compile-${{ runner.os }}-jdk17-sdk36-ndk28c-
+
+      - name: Warm and measure Dev Kotlin compilation without signing
+        id: compile
+        env:
+          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
+        run: |
+          set -euo pipefail
+          START_TS=$(date +%s)
+          ./gradlew :app:compileDebugKotlin -PdevInstall --build-cache --parallel --stacktrace --console=plain \
+            -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
+          echo "seconds=$(($(date +%s) - START_TS))" >> "$GITHUB_OUTPUT"
+
+      - name: Save rolling Gradle compile outputs before signing
+        if: steps.gradle_compile_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ${{ steps.gradle_compile_cache.outputs.cache-primary-key }}
 
       # Fixed development signing key. The same key every run => seamless OTA overwrite
       # after the first one-time reinstall. Never commit the keystore; it lives in Secrets.
@@ -123,18 +170,6 @@ jobs:
           mkdir -p "${HOME}/.android"
           printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
           chmod 600 "${HOME}/.android/debug.keystore"
-
-      - name: Resolve explicit versionCode
-        id: ver
-        env:
-          VC: ${{ inputs.version_code }}
-        run: |
-          set -euo pipefail
-          [[ "$VC" =~ ^[1-9][0-9]{1,9}$ ]]
-          (( VC >= 89 && VC <= 2147483647 ))
-          sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1${VC}/" app/build.gradle.kts
-          grep -nE "versionCode = ${VC}" app/build.gradle.kts
-          echo "code=${VC}" >> "$GITHUB_OUTPUT"
 
       - name: Build dev APK with timing
         id: build
@@ -209,6 +244,7 @@ jobs:
             echo "- versionCode: ${{ steps.ver.outputs.code }}"
             echo "- sha256: ${{ steps.pkg.outputs.sha256 }}"
             echo "- size: ${{ steps.pkg.outputs.size }}"
+            echo "- compile_seconds: ${{ steps.compile.outputs.seconds }}"
             echo "- build_seconds: ${{ steps.build.outputs.seconds }}"
           } >> "$GITHUB_STEP_SUMMARY"
 

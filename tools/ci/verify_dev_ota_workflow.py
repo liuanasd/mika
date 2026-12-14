@@ -30,6 +30,33 @@ class TestDevOtaWorkflowSplit(unittest.TestCase):
         self.assertIn("--build-cache", self.raw)
         self.assertIn("build_seconds", self.raw)
 
+    def test_rolling_gradle_outputs_are_saved_before_signing(self):
+        steps = self.doc["jobs"]["build_dev_apk"]["steps"]
+        restore, save = (next(s for s in steps if s.get("uses") == f"actions/cache/{m}@v4")
+                         for m in ("restore", "save"))
+        self.assertEqual(restore["with"]["path"], "~/.gradle/caches/build-cache-1")
+        self.assertEqual(save["with"]["path"], restore["with"]["path"])
+        self.assertIn("github.sha", restore["with"]["key"])
+        self.assertIn("steps.ver.outputs.code", restore["with"]["key"])
+        self.assertNotIn("hashFiles", restore["with"]["key"])
+        self.assertNotIn("github.sha", restore["with"]["restore-keys"])
+        self.assertEqual(save["with"]["key"], "${{ steps.gradle_compile_cache.outputs.cache-primary-key }}")
+        self.assertIn("cache-hit != 'true'", save["if"])
+        compile_step = next(s for s in steps if s.get("id") == "compile")
+        signing = next(s for s in steps if "KEYSTORE_B64" in s.get("env", {}))
+        self.assertIn(":app:compileDebugKotlin", compile_step["run"])
+        self.assertNotIn("assemble", compile_step["run"])
+        self.assertNotIn("signing.", compile_step["run"])
+        self.assertTrue(steps.index(restore) < steps.index(compile_step) < steps.index(save) < steps.index(signing))
+        for step in steps:
+            if step.get("uses", "").startswith("actions/cache@"):
+                paths = step["with"]["path"].splitlines()
+                for p in paths:
+                    self.assertIn(p.strip(), ("/usr/local/lib/android/sdk", "~/.gradle/caches/modules-2",
+                                              "~/.gradle/wrapper", "app/.cxx", "core/.cxx"))
+        setup = next(s for s in steps if s.get("uses") == "gradle/actions/setup-gradle@v6")
+        self.assertEqual(setup["with"]["cache-provider"], "external")
+
 
 if __name__ == "__main__":
     unittest.main()
