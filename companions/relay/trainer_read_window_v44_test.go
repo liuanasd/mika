@@ -24,3 +24,22 @@ func TestClassifyFailureCauseDeterministic(t *testing.T) {
 		t.Fatalf("unexpected cause: %s", got)
 	}
 }
+
+func TestTrainerProjectionAttachesFailureCause(t *testing.T) {
+	c := &controlPlane{redeemKey: []byte("fixture")}
+	failed := &trainerSample{id: "r1", pkg: "com.android.settings", status: stateFailed}
+	failed.trace = planV2Trace{TenantID: "t", Steps: []planV2TraceStep{{Number: 1, ActionType: "tap", Result: "NO_CHANGE"}}}
+	out := c.trainerProjection(failed)
+	if out.Cause != "action_no_effect" {
+		t.Fatalf("projection must attribute the failure, got %q", out.Cause)
+	}
+	cause := c.planV2MAC("trainer-run", "t", "r1")[:32]
+	if out.ID != cause {
+		t.Fatalf("unexpected projection id %q", out.ID)
+	}
+	verified := &trainerSample{id: "r2", pkg: "com.android.settings", status: stateVerified}
+	verified.trace = planV2Trace{TenantID: "t", Confirmed: true}
+	if got := c.trainerProjection(verified); got.Cause != "" {
+		t.Fatalf("verified run must not carry a failure cause: %q", got.Cause)
+	}
+}

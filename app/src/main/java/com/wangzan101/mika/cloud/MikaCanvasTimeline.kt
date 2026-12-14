@@ -131,6 +131,9 @@ internal fun CanvasConversation(
     val list = rememberLazyListState()
     val terminal = !plan.running && !plan.held && plan.state != "STOPPING"
     var showAll by remember(plan.taskId, terminal) { mutableStateOf(false) }
+    // v4.4 C06-1: the shared projection owns folding state, so canvas and capsule
+    // converge and a terminal task folds both entries at once.
+    val liveProgress = plan.liveProgressUiState(showAll)
     val compact = terminal && !replay && !showAll
     // A reader who scrolled back to an earlier stage keeps their position.
     var follow by remember { mutableStateOf(!replay) }
@@ -179,8 +182,8 @@ internal fun CanvasConversation(
                 item(key = "steps:$index:$block") {
                     val last = block == blocks - 1
                     val live = activeTurn && last
-                    TimelineSection(settled.subList(from, until), expanded = !replay && (live || showAll),
-                        terminal, replay, current = if (live) plan else null)
+                    TimelineSection(settled.subList(from, until), liveProgress, replay,
+                        current = if (live) plan else null)
                 }
             }
         }
@@ -238,15 +241,18 @@ internal fun CanvasConversation(
 
 @Composable
 private fun TimelineSection(
-    steps: List<PlanTimelineStep>, expanded: Boolean, terminal: Boolean, replay: Boolean,
+    steps: List<PlanTimelineStep>, progress: LiveProgressUiState, replay: Boolean,
     current: PlanStatus?,
 ) {
-    var open by remember(terminal, expanded) { mutableStateOf(expanded) }
+    val terminal = progress.isTerminal
+    // A terminal task auto-collapses; a reader who expanded it can reopen while mounted.
+    var open by remember(terminal, progress.expanded) { mutableStateOf(progress.expanded && !terminal) }
+    LaunchedEffect(terminal) { if (terminal) open = false }
     val label = when {
         current != null -> CloudDisplay.text(current.stageLabel, "正在执行") + if (current.step > 0) " · 第 " + current.step + " 步" else ""
         steps.isEmpty() -> "准备执行"
         else -> "第 ${steps.first().step}–${steps.last().step} 步"
-    } + steps.webCaption()
+    } + steps.webCaption() + if (progress.isTerminal) " · 已结束" else ""
     val reduced = MikaTheme.reduceMotion
     Column(Modifier.then(if (open || replay) Modifier.fillMaxWidth() else Modifier)
         .clip(Card).background(Mist)
@@ -276,6 +282,8 @@ private fun TimelineSection(
             Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 4.dp)) {
                 steps.forEachIndexed { index, step -> TimelineNode(step, last = index == steps.lastIndex && current == null, replay = replay) }
                 if (current != null) ActiveThought(current)
+                else if (progress.lastResult.isNotBlank()) Text(progress.lastResult, color = Grey, fontSize = 12.sp,
+                    lineHeight = 17.sp, modifier = Modifier.padding(start = 2.dp, bottom = 8.dp))
             }
         }
     }

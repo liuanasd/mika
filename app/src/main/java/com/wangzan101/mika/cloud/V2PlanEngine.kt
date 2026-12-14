@@ -39,11 +39,33 @@ internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, s
     val direction = reply.string("direction")
     val packageName = reply.string("package_name")
     val reason = reply.string("reason")
+    // v4.4 C08-2: optional validated normalized box; the gesture layer inverse-maps
+    // it against the real crop rect. Raw model pixels never reach this class.
+    val visionRegion: VisionRegion? = (reply["vision_region"] as? JsonObject)?.let { obj ->
+        require(obj.keys.all { it in setOf("display_id", "x_min", "y_min", "x_max", "y_max", "confidence") })
+        fun num(k: String): Double {
+            val v = obj[k]
+            require(v is JsonPrimitive && v.isNumber)
+            return v.content.toDouble()
+        }
+        val r = VisionRegion(
+            displayId = num("display_id").toInt(),
+            xMin = num("x_min").toInt(), yMin = num("y_min").toInt(),
+            xMax = num("x_max").toInt(), yMax = num("y_max").toInt(),
+            confidence = num("confidence"),
+        )
+        require(r.displayId >= 0 && r.xMin in 0..999 && r.xMax in (r.xMin + 1)..1000 &&
+            r.yMin in 0..999 && r.yMax in (r.yMin + 1)..1000 &&
+            r.confidence in 0.35..1.0) { "INVALID_VISION_REGION" }
+        require(type == "tap" || type == "long_press") { "VISION_REGION_NOT_GESTURE" }
+        require(frame.region != null) { "VISION_REGION_NO_CROP" }
+        r
+    }
     init {
         require(reply.keys.all { it in setOf("task_id", "step", "frame_id", "action_id", "action_type",
             "target_ref", "package_name", "text", "direction", "ttl_ms", "learning_allowed",
             "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode", "burst",
-            "vision_available") })
+            "vision_available", "vision_region") })
         require(!inBurst || frame.region == null)
         require("vision_available" !in reply || reply["vision_available"] == JsonPrimitive(true) ||
             reply["vision_available"] == JsonPrimitive(false))
@@ -63,6 +85,10 @@ internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, s
         require(text.codePointCount(0, text.length) <= if (type == "finish") 320 else 160)
     }
 }
+
+internal data class VisionRegion(
+    val displayId: Int, val xMin: Int, val yMin: Int, val xMax: Int, val yMax: Int, val confidence: Double,
+)
 
 private data class PlanReceipt(val id: String, val result: String, val reason: String = "", val resource: String = "") {
     fun wire() = buildJsonObject {

@@ -22,7 +22,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.core.net.NetProxy
+import com.wangzan101.mika.hotupdate.isNewerOtaVersion
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -62,6 +64,9 @@ object UpdateSchedule {
 class UpdateChecker(
     private val file: File,
     private val currentVersion: String,
+    /** v4.4 C12-1: the shipped versionCode, so a dev build with the same
+     * versionName but a higher code is still offered an upgrade. */
+    private val currentVersionCode: Int = BuildConfig.VERSION_CODE,
     private val client: OkHttpClient = defaultClient(),
     private val releaseApi: String = MikaLinks.LATEST_RELEASE_API,
     private val releasesUrl: String = MikaLinks.RELEASES,
@@ -234,7 +239,10 @@ class UpdateChecker(
     }
 
     private fun UpdateState.withLatest(r: ReleaseInfo?): UpdateState =
-        copy(latest = r, update = r?.takeIf { AppVersion.isNewer(it.version, currentVersion) })
+        copy(latest = r, update = r?.takeIf {
+            AppVersion.isNewer(it.version, currentVersion) ||
+                it.betaVersionCode?.let { code -> code in 1..Int.MAX_VALUE && isNewerOtaVersion(currentVersionCode, code.toInt()) } == true
+        })
 
     private fun loadLocked() {
         if (loaded) return

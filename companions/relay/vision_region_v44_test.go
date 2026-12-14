@@ -16,3 +16,21 @@ func TestValidateVisionRegionV1RejectsOutOfBoundsAndLowConfidence(t *testing.T) 
 		t.Fatalf("expected error for low confidence")
 	}
 }
+
+func TestParseVisionRegionReplacesRawPointAndForwardsBox(t *testing.T) {
+	in := &planV2Input{perceptionV33: perceptionV33{Level: "L2"}, Package: "com.android.settings",
+		Controls: []planV2Node{{Ref: "r1", Role: "VisualRegion", Bounds: []int{200, 300, 400, 500}}}}
+	raw := `{"action_type":"tap","vision_region":{"display_id":0,"x_min":220,"y_min":320,"x_max":380,"y_max":480,"confidence":0.9},"thought_summary":"ok"}`
+	a, err := parsePlanV2ActionForFrame(raw, in)
+	if err != nil || a.Ref != "r1" || a.VisionRegion == nil || a.grounded != true {
+		t.Fatalf("region tap not grounded: %v ref=%q region=%v", err, a.Ref, a.VisionRegion)
+	}
+	bad := `{"action_type":"tap","vision_region":{"display_id":0,"x_min":900,"y_min":320,"x_max":1200,"y_max":480,"confidence":0.9},"thought_summary":"ok"}`
+	if _, err := parsePlanV2ActionForFrame(bad, in); err == nil {
+		t.Fatal("out-of-bounds region must be rejected")
+	}
+	low := `{"action_type":"tap","vision_region":{"display_id":0,"x_min":220,"y_min":320,"x_max":380,"y_max":480,"confidence":0.1},"thought_summary":"ok"}`
+	if _, err := parsePlanV2ActionForFrame(low, in); err == nil {
+		t.Fatal("low-confidence region must be rejected")
+	}
+}

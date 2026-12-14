@@ -130,7 +130,17 @@ internal class WindowMotion(private val window: Window) : NestedScrollConnection
         val max = display.supportedModes.filter {
             it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
         }.maxOfOrNull { it.refreshRate } ?: current.refreshRate
-        val rate = RefreshPolicy.requested(state, max, MotionBudget.limited.value)
+        val workload = when (state) {
+            RefreshPolicy.Activity.Touch -> PacingWorkload.INTERACTING
+            RefreshPolicy.Activity.Stream -> PacingWorkload.STREAMING
+            RefreshPolicy.Activity.Ambient -> PacingWorkload.AMBIENT
+            RefreshPolicy.Activity.Idle -> PacingWorkload.IDLE
+        }
+        val fps = FramePacingPolicy.targetFps(
+            PacingSignals(workload, powerSave = MotionBudget.limited.value, thermalSevereOrAbove = MotionBudget.limited.value),
+            max,
+        )
+        val rate = if (fps == 0) 0f else fps.toFloat()
         if (applied == rate) return
         applied = rate
         runCatching {

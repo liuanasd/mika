@@ -438,7 +438,20 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	x, y := -1, -1
+	var region *VisionRegionV1
 	err := readRunObject(dec, func(k string) error {
+		if k == "vision_region" {
+			// Normalized box only; raw pixels are never accepted.
+			var vr VisionRegionV1
+			if e := dec.Decode(&vr); e != nil || frame == nil || frame.Level != "L2" {
+				return errGeneralAction
+			}
+			if e := validateVisionRegionV1(vr); e != nil {
+				return errGeneralAction
+			}
+			region = &vr
+			return nil
+		}
 		if k == "thought_summary" {
 			// Bad optional presentation data must not turn a good Android
 			// action into a retry. Other keys still obey the strict grammar.
@@ -505,12 +518,18 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 		if a.Ref != "" || frame.Level != "L2" || planV2Dashboard(frame.Package) {
 			return a, errGeneralAction
 		}
+		if region != nil {
+			// The validated box centre replaces the raw model point.
+			x = (region.XMin + region.XMax) / 2
+			y = (region.YMin + region.YMax) / 2
+			a.VisionRegion = region
+		}
 		a.Ref = frame.groundVisiblePoint(x, y)
 		if a.Ref == "" {
 			return a, errGeneralAction
 		}
 		a.grounded = true
-	} else if x != -1 || y != -1 {
+	} else if x != -1 || y != -1 || region != nil {
 		return a, errGeneralAction
 	}
 	if !slices.Contains(planV2ActionTypes, a.Type) ||

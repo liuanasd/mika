@@ -124,6 +124,9 @@ type planV2Action struct {
 	Text       string `json:"text,omitempty"`
 	Direction  string `json:"direction,omitempty"`
 	Reason     string `json:"reason,omitempty"`
+	// v4.4 C08-2: validated normalized box, forwarded so the device can
+	// inverse-map it against its own cropRect instead of trusting pixels.
+	VisionRegion *VisionRegionV1 `json:"vision_region,omitempty"`
 }
 
 type planV2Output struct {

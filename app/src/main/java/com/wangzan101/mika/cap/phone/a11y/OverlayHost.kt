@@ -43,6 +43,10 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import kotlin.coroutines.resume
+import com.wangzan101.mika.ui.components.FramePacingPolicy
+import com.wangzan101.mika.ui.components.MotionBudget
+import com.wangzan101.mika.ui.components.PacingSignals
+import com.wangzan101.mika.ui.components.PacingWorkload
 import kotlin.math.hypot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -187,6 +191,9 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         return try {
             wm().addView(frame, params)
             windows += window
+            // v4.4 C06-2: static decorative overlays are paced ambient; anything
+            // the owner can touch is interactive while present.
+            window.pacing(if (touchable) PacingWorkload.INTERACTING else PacingWorkload.AMBIENT)
             window
         } catch (e: RuntimeException) {
             // 服务刚断开时窗口令牌已失效,或系统不允许这类窗口:当作没有浮层
@@ -502,11 +509,33 @@ class OverlayWindow internal constructor(
 
     fun close() {
         if (!isOpen) return
+        // v4.4 C06-2: an overlay going away asks for LOW frame rate before detach.
+        pacing(PacingWorkload.IDLE)
         isOpen = false
         frame.release()
         host.forget(this)
         runCatching { host.wm().removeViewImmediate(frame) }
         owners.destroy()
+    }
+
+    /**
+     * v4.4 C06-2: every Mika-owned overlay window requests its rate through the
+     * unified policy. Static overlays ask AMBIENT, interactive ones INTERACTING;
+     * a closed window asks IDLE so the compositor stops active redraw.
+     */
+    internal fun pacing(workload: PacingWorkload) {
+        if (!isAttachedToSystem()) return
+        val display = frame.display ?: return
+        val mode = display.mode
+        val panelHz = display.supportedModes.filter {
+            it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight
+        }.maxOfOrNull { it.refreshRate } ?: mode.refreshRate
+        val limited = MotionBudget.limited.value
+        val fps = FramePacingPolicy.targetFps(
+            PacingSignals(workload, powerSave = limited, thermalSevereOrAbove = limited), panelHz,
+        )
+        params.preferredRefreshRate = if (fps == 0) 0f else fps.toFloat()
+        update()
     }
 
     private fun update() {

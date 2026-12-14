@@ -21,6 +21,30 @@ type planV36Research struct {
 	Sources   int      // distinct hosts, not a claim of independence or correctness
 	Shared    []string `json:",omitempty"`
 	Admission string
+	// v4.4 C09-2: true when no second real model was available and the phase
+	// honestly ran on one model instead of impersonating a multi-AI review.
+	SingleModel bool `json:",omitempty"`
+}
+
+// researchReviewer resolves the other real model ID in this run's routes. The
+// reviewer must never be the planner itself, so a renamed role cannot pretend
+// to be an independent second opinion. An empty result degrades honestly.
+func researchReviewer(parent modelRequest) (string, error) {
+	r := parent.routes
+	if r == nil || parent.Model == "" {
+		return "", errors.New("MODEL_ID_MISSING")
+	}
+	candidate := r.primary.name
+	if parent.Model == r.primary.name {
+		candidate = r.backup.name
+	}
+	if candidate == "" {
+		return "", errors.New("MODEL_ID_MISSING")
+	}
+	if err := validateDistinctModels(parent.Model, candidate); err != nil {
+		return "", err
+	}
+	return candidate, nil
 }
 
 // Reuse only typed planner-selected terms. The user may ask for multiple
@@ -175,6 +199,15 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 	report := &planV36Research{Subgoals: 1 + min(2, len(checks), planV2WebLimit-len(t.Web)), Admission: "research_unavailable"}
 	t.Web[start].Research = report
 	selection := researchRequest(parent, first, checks)
+	// v4.4 C09-2: the independent cross-check must run on a genuinely different
+	// model. Same/absent second model -> honest single-model degradation, never
+	// a renamed role passed off as a multi-AI review.
+	if reviewer, err := researchReviewer(parent); err == nil {
+		selection.Model = reviewer
+	} else {
+		report.SingleModel = true
+		report.Admission = "research_single_model"
+	}
 	meter, _ := ctx.Value(planV2MeterKey{}).(*planV2Metrics)
 	before := 0
 	if meter != nil {

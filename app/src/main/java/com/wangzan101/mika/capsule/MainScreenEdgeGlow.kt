@@ -60,6 +60,8 @@ internal object ControlBorder {
     // v4.4 C06-1: per-display glow state; secondary tasks never light the main rim.
     private val glowRegistry = DisplayEdgeGlowRegistry()
     internal fun edgeGlowRegistry(): DisplayEdgeGlowRegistry = glowRegistry
+    /** v4.4 C06-1: a secondary display registers its own rim; the main rim stays dark. */
+    internal fun registerDisplayGlow(displayId: Int, active: Boolean) { glowRegistry.setGlow(displayId, active) }
     internal fun releaseAll() { hide(); glowRegistry.clearAll() }
     val visible get() = view?.let { it.isAttachedToWindow && it.visibility == View.VISIBLE } == true
 
@@ -124,7 +126,8 @@ internal object ControlBorder {
             attach(service)
         }
         val root = view ?: return
-        glowRegistry.setGlow(Display.DEFAULT_DISPLAY, true)
+        // Honor the registry: only the display that owns the task may light its rim.
+        if (!glowRegistry.isGlowActive(Display.DEFAULT_DISPLAY)) glowRegistry.setGlow(Display.DEFAULT_DISPLAY, true)
         root.update(style, limited || animationsOff(service))
         if (style == Rim.Done) {
             completed = status.taskId

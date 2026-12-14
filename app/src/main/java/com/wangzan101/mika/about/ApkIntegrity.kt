@@ -98,6 +98,9 @@ internal object ApkIntegrity {
 
     fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).hex()
 
+    /** v4.4 C12-1: exact artifact digest used to commit an A/B slot. */
+    fun fileSha256(file: File): String = sha256(file)
+
     private fun sha256(file: File): String {
         val sha = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered().use { input ->

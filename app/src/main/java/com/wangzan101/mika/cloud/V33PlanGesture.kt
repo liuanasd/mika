@@ -33,8 +33,19 @@ internal object V33PlanGesture {
         val item = frame.target(proposal.targetRef)
         PlanPrivacy.guardVisual(goal, item, proposal.type)
         val box = rect(item, region)
-        val x = box.centerX()
-        val y = box.centerY()
+        // v4.4 C08-2: when the relay forwarded a validated vision_region_v1 box,
+        // inverse-map it against this frame's real crop rect into display pixels.
+        // The tapped point must remain inside the freshly revalidated crop.
+        val mapped = proposal.visionRegion?.let { vr ->
+            val (px, py) = mapNormalizedRegionToDisplayPx(
+                vr.xMin, vr.yMin, vr.xMax, vr.yMax,
+                cropLeft = region.left, cropTop = region.top, cropWidth = region.width(), cropHeight = region.height(),
+            )
+            planRequire(region.contains(px.toInt(), py.toInt()), "STALE_FRAME", "视觉坐标超出当前屏幕范围。")
+            px.toInt() to py.toInt()
+        }
+        val x = mapped?.first ?: box.centerX()
+        val y = mapped?.second ?: box.centerY()
         planRequire(!proposal.inBurst && box.width() >= 4 && box.height() >= 4 && region.contains(box) &&
             frame.items.none { it.ref != item.ref && rect(it, region).contains(x, y) },
             "NO_ACTION_SUPPORT", "屏幕控件位置不够清晰，未执行。")

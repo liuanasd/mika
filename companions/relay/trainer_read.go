@@ -120,6 +120,9 @@ type trainerTrajectory struct {
 	AppVersion string          `json:"app_version"`
 	Status     string          `json:"status"`
 	Obstacle   string          `json:"obstacle_type"`
+	// v4.4 C10-1: deterministic cause for non-verified runs, attributed on read
+	// so daily learning can group failures without a second inference.
+	Cause      string          `json:"failure_cause,omitempty"`
 	Web        bool            `json:"web_search"`
 	Steered    bool            `json:"steered"`
 	Steps      int             `json:"steps"`
@@ -168,6 +171,13 @@ func (c *controlPlane) trainerProjection(s *trainerSample) trainerTrajectory {
 		Package: c.planV2MAC("trainer-package", t.TenantID, s.pkg)[:24],
 		ROM:     s.rom, API: s.api, AppVersion: s.appVersion, Status: s.status, Steps: s.steps, Archived: t.ArchivedSteps,
 		Web: len(t.Web) != 0, Steered: t.Revision > 1, Obstacle: trainerObstacle(t), Actions: []trainerAction{},
+	}
+	if s.status != stateVerified {
+		verified := 0
+		if t.Confirmed {
+			verified = 1
+		}
+		out.Cause = classifyFailureCause(out.Obstacle, t.FailureCode, verified)
 	}
 	anchor := func(a string) string {
 		if a == "" || t.ExperienceV1 {

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
 import com.wangzan101.mika.core.net.NetProxy
+import com.wangzan101.mika.hotupdate.ABSlotManager
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.UUID
@@ -44,6 +45,10 @@ class ApkUpdater(
     private val file: File? get() = prefs.getString("file", null)?.let { File(directory, it) }
     /** 这一份由 Mika 自己下载。 */
     private val viaApp: Boolean get() = prefs.getBoolean("viaApp", false)
+
+    // v4.4 C12-1: the persisted A/B slot. A verified artifact commits the
+    // inactive slot atomically; any rejection rolls back to the served slot.
+    private val slots by lazy { ABSlotManager(prefs.getString("slot", "A") ?: "A") }
 
     private fun matchesRelease(release: ReleaseInfo): Boolean =
         ApkIntegrity.releaseKey(release)?.let { it == prefs.getString("releaseKey", null) } == true
@@ -172,7 +177,14 @@ class ApkUpdater(
         val target = requireNotNull(file)
         try {
             verifyApk(target, release)
+            val expected = requireNotNull(release.apkDigest).removePrefix("sha256:").lowercase()
+            if (!slots.commitInactiveSlot(expected, ApkIntegrity.fileSha256(target))) {
+                throw ApkRejected(ApkRejected.Reason.Corrupt)
+            }
+            prefs.edit().putString("slot", slots.activeSlot).apply()
         } catch (e: ApkRejected) {
+            slots.rollbackSlot()
+            prefs.edit().putString("slot", slots.activeSlot).apply()
             cancel()
             throw e
         }

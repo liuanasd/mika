@@ -49,6 +49,31 @@ internal data class PacingSignals(
     val reduceMotion: Boolean = false,
 )
 
+/** v4.4 C06-2: one applier for every Mika-owned window. Requests a rate only
+ * for this window; IDLE requests LOW so the compositor stops active redraw.
+ * Never claims control over third-party apps or the whole system. */
+internal fun applyWindowPacing(window: android.view.Window, workload: PacingWorkload) {
+    val root = window.decorView
+    val display = root.display ?: @Suppress("DEPRECATION") window.windowManager.defaultDisplay
+    val current = display.mode
+    val panelHz = display.supportedModes.filter {
+        it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+    }.maxOfOrNull { it.refreshRate } ?: current.refreshRate
+    val limited = MotionBudget.limited.value
+    val fps = FramePacingPolicy.targetFps(
+        PacingSignals(workload, powerSave = limited, thermalSevereOrAbove = limited), panelHz,
+    )
+    runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            root.requestedFrameRate = if (fps == 0) android.view.View.REQUESTED_FRAME_RATE_CATEGORY_LOW else fps.toFloat()
+        }
+        val params = window.attributes
+        params.preferredDisplayModeId = 0
+        params.preferredRefreshRate = if (fps == 0) 0f else fps.toFloat()
+        window.attributes = params
+    }
+}
+
 internal object FramePacingPolicy {
     /** 返回 0 表示静止态完全停止主动帧回调，仅按事件重绘。 */
     fun targetFps(signals: PacingSignals, panelHz: Float): Int {
