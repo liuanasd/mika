@@ -606,12 +606,12 @@ func (c *controlPlane) changeTaskState(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	var input struct {
-		TaskID             string            `json:"task_id"`
-		Status             string            `json:"status"`
-		GuardEvent         *deviceGuardEvent `json:"guard_event,omitempty"`
-		Transition         *pauseTransition  `json:"transition,omitempty"`
-		ExpectedLockEpoch  int64             `json:"expected_lock_epoch,omitempty"`
-		CancelIdempotencyKey string          `json:"cancel_idempotency_key,omitempty"`
+		TaskID               string            `json:"task_id"`
+		Status               string            `json:"status"`
+		GuardEvent           *deviceGuardEvent `json:"guard_event,omitempty"`
+		Transition           *pauseTransition  `json:"transition,omitempty"`
+		ExpectedLockEpoch    int64             `json:"expected_lock_epoch,omitempty"`
+		CancelIdempotencyKey string            `json:"cancel_idempotency_key,omitempty"`
 	}
 	if !decodeControl(w, r, 2048, &input) {
 		return
@@ -1034,17 +1034,17 @@ func cancelIdempotencyStore(ctx context.Context, tx *sql.Tx, id controlIdentity,
 
 // lockConflictBody is the protocol-locked 409 payload naming the current holder.
 func lockConflictBody(ctx context.Context, tx *sql.Tx, id controlIdentity) map[string]any {
-	out := map[string]any{"error": "LOCK_EPOCH_MISMATCH", "lock_state": "FREE"}
-	epoch, err := deviceLockEpoch(ctx, tx, id)
+	out := map[string]any{"error": "LOCK_EPOCH_MISMATCH", "lock_state": "UNKNOWN"}
+	task, status, gen, side, err := deviceLockSnapshot(ctx, tx, id)
 	if err != nil {
-		out["lock_state"] = "UNKNOWN"
 		return out
 	}
-	out["lock_epoch"] = epoch
-	task, status, gen, side, err := deviceActiveTask(ctx, tx, id)
-	if err == nil {
+	out["lock_epoch"] = gen
+	if task == "" {
+		out["lock_state"] = "FREE"
+		out["active_task"] = nil
+	} else {
 		out["lock_state"] = "BUSY"
-		out["lock_epoch"] = gen
 		out["active_task"] = map[string]any{"task_id": task, "status": status, "side_effect_state": side}
 	}
 	return out

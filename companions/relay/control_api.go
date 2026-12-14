@@ -376,9 +376,9 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 	if lockV1 {
 		w.Header().Set("X-Mika-Lock", "v1")
 	}
-	task, status, lockGen, sideEffect, err := deviceActiveTask(r.Context(), c.store.db, identity)
+	task, status, lockGen, sideEffect, err := deviceLockSnapshot(r.Context(), c.store.db, identity)
 	switch {
-	case err == nil:
+	case err == nil && task != "":
 		if lockV1 {
 			projection["lock_state"] = "BUSY"
 			projection["lock_epoch"] = lockGen
@@ -388,15 +388,10 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 		} else {
 			projection["active_task"] = map[string]string{"task_id": task, "status": status}
 		}
-	case errors.Is(err, sql.ErrNoRows):
+	case err == nil:
 		if lockV1 {
-			epoch, epochErr := deviceLockEpoch(r.Context(), c.store.db, identity)
-			if epochErr != nil {
-				controlError(w, http.StatusServiceUnavailable, "CONTROL_STORAGE_UNAVAILABLE")
-				return
-			}
 			projection["lock_state"] = "FREE"
-			projection["lock_epoch"] = epoch
+			projection["lock_epoch"] = lockGen
 			projection["active_task"] = nil
 		}
 	default:
@@ -415,17 +410,31 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// The partial unique index allows one active task per device.
-func deviceActiveTask(ctx context.Context, db rowQuerier, id controlIdentity) (string, string, int64, string, error) {
+// Read holder and free generation in one statement. A second standalone read
+// would let a new holder appear between the absence check and the FREE reply.
+func deviceLockSnapshot(ctx context.Context, db rowQuerier, id controlIdentity) (task, status string, epoch int64, sideEffect string, err error) {
 	if db == nil || id.id == "" {
 		return "", "", 0, "", sql.ErrNoRows
 	}
-	var task, status, sideEffect string
-	var lockGen int64
-	err := db.QueryRowContext(ctx, `SELECT id, status, lock_epoch, side_effect_state FROM control_tasks
- WHERE device_id=? AND tenant_id=? AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')`, id.id, id.tenant).
-		Scan(&task, &status, &lockGen, &sideEffect)
-	return task, status, lockGen, sideEffect, err
+	err = db.QueryRowContext(ctx, `WITH active AS (
+ SELECT id, status, lock_epoch, side_effect_state FROM control_tasks
+ WHERE device_id=?1 AND tenant_id=?2 AND status IN ('QUEUED','RUNNING','PAUSED_FOR_HUMAN')
+)
+SELECT COALESCE(a.id,''), COALESCE(a.status,''),
+ CASE WHEN a.id IS NOT NULL THEN a.lock_epoch ELSE COALESCE((
+  SELECT MAX(t.lock_epoch) FROM control_tasks t WHERE t.device_id=?1 AND t.tenant_id=?2
+ ),1) END,
+ CASE WHEN a.id IS NULL THEN ''
+      WHEN a.side_effect_state != 'NOT_ISSUED' THEN a.side_effect_state
+      WHEN EXISTS(SELECT 1 FROM control_plan_v2 p WHERE p.task_id=a.id
+       AND json_extract(p.pending_json,'$.Checked')=1
+       AND json_extract(p.pending_json,'$.Action') IN ('open_app','tap','input_text','scroll','back','long_press','swipe'))
+      THEN 'UNKNOWN' ELSE 'NOT_ISSUED' END
+FROM (SELECT 1) singleton LEFT JOIN active a ON 1=1`, id.id, id.tenant).
+		Scan(&task, &status, &epoch, &sideEffect)
+	// A one-shot preflight means Android may already have acted; neither the
+	// projection nor revocation can prove that it did, or that it did not.
+	return
 }
 
 // deviceLockEpoch reports the device's latest lock generation even while free, so a
