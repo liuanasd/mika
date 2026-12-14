@@ -201,7 +201,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         value = if (settings && consentScope != null) app.cloud.consentBook.readFor(consentScope)
             else emptyList()
     }
-    LifecycleStartEffect(Unit) { revision++; onStopOrDispose { } }
+    LifecycleStartEffect(controller) {
+        revision++
+        onStopOrDispose {
+            // A brief app switch between two provider reads must still end the
+            // transient grouped grant. Starting the picker has no live run yet.
+            controller.progress.value?.takeIf { it.groupedFolder && (it.running || it.held) }
+                ?.let { controller.stop(it.taskId) }
+        }
+    }
     LaunchedEffect(revision, device?.id) {
         refreshing = true
         try {
@@ -267,7 +275,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         if (text.codePointCount(0, text.length) > 512) { notice = "请把这条消息精简到 512 字以内。"; return }
         val submission = selected
         val owner = consentScope
-        val prior = current?.takeIf { it.taskId != hiddenId && it.state == "VERIFIED_DONE" && !it.unresolved }
+        val prior = current?.takeIf { it.taskId != hiddenId && it.verifiedOutcome }
         val history = (dialogue + listOfNotNull(
             prior?.goal?.takeIf { it.isNotBlank() }?.let { CloudConversationTurn("user", it) },
             prior?.message?.takeIf { it.isNotBlank() }?.let { CloudConversationTurn("assistant", it) })
@@ -311,6 +319,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         }
     }
     fun dispatch(text: String) {
+        if (devicePlanner && selected.mode.permitsDevice && isGroupedFolderWish(text)) {
+            notice = "请在主画布选择目录，例如：在我选的目录中新建2组空文件夹，分别1个、2个。合计最多8个。"
+            return
+        }
         if (!devicePlanner || selected.mode.directDevice) start(text) else converse(text)
     }
     LaunchedEffect(islandRequested, planBusy, state.accountReachable, refreshing, accessible, consentScope,
@@ -352,7 +364,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     fun send() {
         val text = draft.trim()
         if (text.isEmpty()) return
-        if (!planBusy && devicePlanner && selected.mode.permitsDevice && folderCount(text) != null) {
+        if (!planBusy && devicePlanner && selected.mode.permitsDevice && picksFolder(text)) {
             val session = app.cloud.screenIdentity()
             if (session == null || !readyFor(text) || !selected.canStart(controller.selection.value)) {
                 notice = "请检查云端连接、设备授权和当前任务。"
@@ -372,6 +384,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         }
         if (!planBusy) { dispatch(text); return }
         keyboard?.hide()
+        val batchMarker = plan?.folderWindow
+        if (plan != null && batchMarker != null) {
+            if (controller.holdFolder(plan.taskId, batchMarker) &&
+                controller.answerFolder(plan.taskId, batchMarker, text)) {
+                app.cloud.inputCoordinator.clearDraft()
+                notice = null
+            } else notice = "未修改。只能减少未做数量、取消未开始组或追加一组；也可以按现状结单。"
+            return
+        }
         if (plan != null && (plan.running || plan.canResume) && plan.scope == app.cloud.consentScope &&
             controller.amend(plan.taskId, text)) {
             app.cloud.inputCoordinator.clearDraft()
@@ -574,6 +595,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             state.stopIdentityUnavailable -> cloudError("E_STOP_IDENTITY_UNAVAILABLE")
             length > limit -> "要求超过 $limit 字，请精简后再提交。"
             notice != null -> notice
+            planBusy && plan?.folderWindow != null ->
+                "可输入「第2组改为1个」「取消第2组」「再加1组3个」或「按现状结单」。"
+            !planBusy && devicePlanner && selected.mode.permitsDevice && folderGroups(draft) != null ->
+                "发送后选本机目录，按组依次创建 Mika-随机值-序号。每次操作前可暂停修改分组。"
             !planBusy && devicePlanner && selected.mode.permitsDevice && folderCount(draft) != null ->
                 "发送后请选择本机目录。新文件夹命名为 Mika-随机值-序号，不覆盖已有文件。"
             liveId != null && liveId == state.fencedTaskId -> cloudError("TASK_FENCED")
@@ -661,7 +686,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     stoppable = plan != null && (plan.running || plan.held),
                     sending = pending, canSubmit = editing && length in 1..limit &&
                         (planBusy || devicePlanner || device == null || accessible == null || readyFor(draft.trim())),
-                    onChange = { app.cloud.inputCoordinator.updateDraft(it); notice = null },
+                    onChange = { text ->
+                        val marker = plan?.folderWindow
+                        if (plan != null && plan.running && plan.groupedFolder && text.isNotBlank() &&
+                            (marker == null || !controller.holdFolder(plan.taskId, marker))) controller.stop(plan.taskId)
+                        app.cloud.inputCoordinator.updateDraft(text)
+                        notice = null
+                    },
                     onUnavailable = { notice = "设备端听写不可用，请检查麦克风权限或直接输入。" },
                     onStop = { keyboard?.hide(); plan?.let { controller.stop(it.taskId) } },
                     onSubmit = ::send,
@@ -743,8 +774,5 @@ internal fun planLabel(plan: PlanStatus) = when {
     plan.paused -> "已暂停"
     plan.held -> "请你接管"
     plan.running -> CloudDisplay.text(plan.stageLabel, "正在执行")
-    plan.state == "VERIFIED_DONE" -> "已完成"
-    plan.state == "CANCELLED" -> "已停止"
-    plan.unresolved -> "结果待核实"
-    else -> "未完成"
+    else -> plan.outcomeLabel
 }

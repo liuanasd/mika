@@ -38,7 +38,7 @@ class V2PlanService : Service() {
             .setSmallIcon(R.drawable.ic_notification).setOngoing(true).setOnlyAlertOnce(true)
             .setContentIntent(home).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentTitle(if (paused) "Mika 正在等待你" else "Mika 正在执行任务")
-            .setContentText(if (paused) "已暂停操作并释放亮屏。点此查看进度。" else "可用灵动岛补充要求，或随时停止。")
+            .setContentText(if (paused) "已暂停操作并释放亮屏。点此查看进度。" else "点此查看进度，或随时停止。")
             .addAction(Notification.Action.Builder(R.drawable.ic_notification, "停止", stop).build()).build()
     }
 

@@ -68,6 +68,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         @Volatile var retired = false
         @Volatile var job: Job? = null
         var attempted = false
+        var folderWindow: FolderEditWindow? = null
         fun project(state: PlanStatus) = state.copy(
             goal = CloudDisplay.text(transcript, ""), startedAt = started, turnBoundaries = displayTurns,
         )
@@ -82,7 +83,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     fun queueNext(id: String, text: String): Boolean {
         val goal = text.trim()
         val run = active.get()?.takeIf { it.id == id } ?: return false
-        if (!coord.selection.value.mode.permitsDevice || !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
+        if (run.folder != null || !coord.selection.value.mode.permitsDevice || !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
         synchronized(run) {
             val current = mutable.value?.takeIf { it.taskId == id } ?: return false
             if ((!current.running && current.state != "PAUSED") || current.unresolved || !current.resumeAllowed ||
@@ -155,7 +156,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                 active.compareAndSet(run, null)
                 TaskService.releaseStartReservation(ticket)
                 val ended = mutable.value?.takeIf { it.taskId == run.id }
-                val verified = ended?.state == "VERIFIED_DONE" && !ended.unresolved &&
+                val verified = ended?.verifiedOutcome == true &&
                     !run.stopped.get() && !run.retired && run.scope == app.cloud.consentScope &&
                     runCatching(bindingCurrent).getOrDefault(false)
                 next.settle(run.id, run.scope, verified)
@@ -197,25 +198,59 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                     return try { window.packageName?.toString() == app.packageName } finally { window.recycle() }
                 }
                 var verified = 0
-                fun status(state: String, message: String) = PlanStatus(run.id, run.scope, verified,
-                    state, message, stageLabel = "新建空文件夹", resumeAllowed = false)
-                val count = requireNotNull(folderCount(run.goal))
+                var confirmed: FolderBatch? = null
+                val count = folderCount(run.goal) ?: requireNotNull(folderGroups(run.goal)).sum()
+                fun status(state: String, message: String, window: FolderEditWindow? = null): PlanStatus {
+                    val batch = confirmed
+                    val steps = batch?.owners.orEmpty().mapIndexed { index, owner ->
+                        val group = requireNotNull(batch).goals.indexOfFirst { it.id == owner } + 1
+                        PlanTimelineStep(index + 1, "第${group}组", "已独立读回第${index + 1}个空文件夹。",
+                            result = "手机已复核")
+                    }
+                    return PlanStatus(run.id, run.scope, verified, state, message,
+                        stageLabel = if (window == null) "新建空文件夹" else "可暂停修改分组",
+                        thoughtSummary = message, timeline = steps, goalRevision = batch?.revision ?: 1,
+                        folderWindow = window?.id, resumeAllowed = window != null)
+                }
+                suspend fun proposal(batch: FolderBatch): String? {
+                    confirmed = batch
+                    val window = FolderEditWindow(batch)
+                    check(valid())
+                    synchronized(run) {
+                        check(active.get() === run && !run.stopped.get() && !run.retired)
+                        run.folderWindow = window
+                        show(run, status("RUNNING", "本机读回：${batch.summary}。可暂停修改尚未执行的分组。", window))
+                    }
+                    return try {
+                        window.await(::foreground)
+                    } finally {
+                        synchronized(run) {
+                            run.folderWindow = null
+                            show(run, status("RUNNING", "正在核对本次要求与操作回执。"))
+                        }
+                    }
+                }
                 try {
                     // Allow the system picker to finish closing. No re-opening or automatic retry.
                     withTimeoutOrNull(1_500) { while (valid() && !foreground()) delay(60) }
                     val runner = FolderOutcome(tree, journal, api, DeviceIdentity()::sign,
-                        ::foreground, android.os.SystemClock::elapsedRealtime)
-                    runner.execute(run.id, run.scope, run.goal, app.packageName, BuildConfig.VERSION_CODE.toString()) {
+                        ::foreground, android.os.SystemClock::elapsedRealtime, ::proposal)
+                    val result = runner.execute(run.id, run.scope, run.goal, app.packageName, BuildConfig.VERSION_CODE.toString()) {
                         run.attempted = true
                         verified = it
-                        show(run, status("RUNNING", "已核对 $it/$count 个空文件夹，正在验证回执。"))
+                        val label = if (confirmed == null) "$it/$count" else "$it"
+                        show(run, status("RUNNING", "本机已读回 ${label} 个空文件夹，正在验证回执。"))
+                    }
+                    if (result != null) {
+                        confirmed = result
+                        return@async status(result.verdict, result.finalMessage)
                     }
                     return@async status("VERIFIED_DONE", "已在所选目录新建并核实 $count 个空文件夹。")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     val pending = verified > 0 || runCatching { journal.unresolved(run.scope, run.id) }.getOrDefault(true)
-                    return@async if (pending) status("UNKNOWN", "上次核对 $verified/$count，最终结果待核实。请检查所选目录，未自动重试。")
+                    return@async if (pending) status("UNKNOWN", "上次本机读回 $verified 个，未取得完整终态。请核对所选目录，未自动重试。")
                     else status("FAILED", "未能核实本机目录授权、设备状态或云端支持，未自动重试。")
                 }
             }
@@ -302,7 +337,10 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             runCatching { planState(api.cancelPlanV2(run.id), run.id) }.getOrNull()
         } else null
         val result = if (outcome != null && terminal && !run.stopped.get()) {
-            run.project(outcome.copy(unresolved = uncertain))
+            if (uncertain && run.folder != null) {
+                val reason = "目录操作结果待核实，未自动重试。"
+                run.project(outcome.copy(state = "UNKNOWN", unresolved = true, message = reason, thoughtSummary = reason))
+            } else run.project(outcome.copy(unresolved = uncertain))
         } else {
             val released = !run.attempted || remote == "CANCELLED"
             val message = when {
@@ -314,7 +352,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             val base = mutable.value?.takeIf { it.taskId == run.id }
                 ?: PlanStatus(run.id, run.scope, 0, "CANCELLED", message)
             run.project(base.copy(state = if (uncertain || !released) "UNKNOWN" else "CANCELLED", message = message,
-                unresolved = uncertain, stageLabel = "任务停止", thoughtSummary = message))
+                unresolved = uncertain, folderWindow = null, stageLabel = "任务停止", thoughtSummary = message))
         }
         synchronized(run) {
             if (run.scope == app.cloud.consentScope && !run.retired) mutable.value = result
@@ -323,13 +361,54 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         return false
     }
 
+    /** A live, unspent ticket is the only point at which the user's existing
+     * tree choice can be amended. Generic history and model replies have no window. */
+    fun holdFolder(id: String, marker: String): Boolean {
+        val run = active.get()?.takeIf { it.id == id } ?: return false
+        synchronized(run) {
+            val state = mutable.value?.takeIf { it.taskId == id && it.folderWindow == marker } ?: return false
+            val window = run.folderWindow?.takeIf { it.id == marker } ?: return false
+            if (active.get() !== run || run.retired || run.stopped.get() || (!state.running && !state.paused) ||
+                !window.hold()) return false
+            mutable.value = state.copy(state = "PAUSED", stageLabel = "修改分组",
+                message = "已暂停 · ${window.batch.summary}。可减少未做数量、取消未开始组、另加一组，或按现状结单。超时会停止。")
+            V2PlanService.release(id)
+            return true
+        }
+    }
+
+    fun answerFolder(id: String, marker: String, text: String?): Boolean {
+        val run = active.get()?.takeIf { it.id == id } ?: return false
+        synchronized(run) {
+            val state = mutable.value?.takeIf { it.taskId == id && it.folderWindow == marker && it.paused } ?: return false
+            val window = run.folderWindow?.takeIf { it.id == marker } ?: return false
+            if (active.get() !== run || run.retired || run.stopped.get() || !state.canResume ||
+                run.scope != app.cloud.consentScope || !coord.selection.value.mode.permitsDevice ||
+                app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
+                text != null && (text.length !in 1..64 || !PlanPrivacy.validGoal(text))) return false
+            if (!window.submit(text)) return false
+            if (text != null) {
+                run.displayTurns += PlanTurnBoundary(run.transcript.length, state.step)
+                run.transcript += DISPLAY_AMENDMENT + text
+            }
+            mutable.value = run.project(state.copy(state = "RUNNING", folderWindow = null, resumeAllowed = false,
+                stageLabel = "核对分组", message = "已收到要求，正在核对回执。"))
+            return true
+        }
+    }
+
     /** Close the handoff fence before the UI opens its correction keyboard.
      * OS calls already issued cannot be recalled or assumed to have failed. */
     fun pause(id: String) = pause(id, securityHold = false)
 
     internal fun pause(id: String, securityHold: Boolean) {
         val run = active.get()?.takeIf { it.id == id } ?: return
-        if (run.folder != null) { stop(id); return }
+        if (run.folder != null) {
+            val marker = mutable.value?.folderWindow
+            if (!securityHold && marker != null && holdFolder(id, marker)) return
+            stop(id)
+            return
+        }
         synchronized(run) {
             val state = mutable.value?.takeIf { it.taskId == id && it.running } ?: return
             if (run.stopped.get() || run.paused || run.retired || active.get() !== run) return
@@ -352,7 +431,12 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     private fun request(id: String, addition: String?): Boolean {
         val run = active.get()?.takeIf { it.id == id } ?: return false
         // A new wish must never inherit the transient authority of a previous picker.
-        if (run.folder != null) { stop(id); return false }
+        if (run.folder != null) {
+            val marker = mutable.value?.folderWindow
+            if (addition == null && marker != null) return answerFolder(id, marker, null)
+            stop(id)
+            return false
+        }
         synchronized(run) {
             val state = mutable.value?.takeIf { it.taskId == id } ?: return false
             if (!coord.selection.value.mode.permitsDevice || run.stopped.get() || run.retired || run.nextNote != null || active.get() !== run ||
@@ -379,7 +463,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             V2PlanService.release(id)
             val state = mutable.value?.takeIf { it.taskId == id && (it.running || it.held) }
             if (state != null && !run.retired) mutable.value = state.copy(state = "STOPPING",
-                stageLabel = "正在停止", message = "已停止后续操作，正在核对回执。", thoughtSummary = "")
+                stageLabel = "正在停止", folderWindow = null, message = "已停止后续操作，正在核对回执。", thoughtSummary = "")
             run.job?.cancel()
         }
     }

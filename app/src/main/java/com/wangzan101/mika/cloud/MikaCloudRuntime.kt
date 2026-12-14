@@ -595,7 +595,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         if (!selected.canStart(plans.selection.value)) return@withContext "TASK_CHANGED"
         if (!devicePlanner) return@withContext "DEVICE_NOT_READY"
         // No fallback to arbitrary GUI control on picker cancellation, stale replay or old Relay.
-        if ((folder != null) != (folderCount(input) != null)) return@withContext "TASK_CHANGED"
+        if ((folder != null) != picksFolder(input) || folder == null && isGroupedFolderWish(input))
+            return@withContext "TASK_CHANGED"
         val goal = input.trim()
         if (!CloudApi.validIntent(goal)) return@withContext "INVALID_GOAL"
         if (!PlanPrivacy.validGoal(goal)) return@withContext "PLAN_LOCAL_PRIVACY"

@@ -49,11 +49,11 @@ internal fun TaskIsland(
     onContinue: () -> Unit, onEdit: () -> Unit, onSend: (String) -> Boolean,
     onMain: () -> Unit, onDetails: () -> Unit, onQueue: (String) -> Boolean,
 ) {
-    val editor = editing && plan.paused && plan.canResume
+    val editor = editing && plan.paused && plan.canResume && !plan.groupedFolder
     val controls = expanded && plan.running && !editing
     val active = plan.held || plan.running
     val stopping = plan.state == "STOPPING"
-    val success = plan.state == "VERIFIED_DONE" && !plan.unresolved
+    val success = plan.verifiedOutcome
     val next by tools.ready.collectAsState()
     val lookup = plan.timeline.lastOrNull()?.takeIf {
         plan.running && it.step == plan.step && it.action.isEmpty() && it.thoughtSummary == plan.thoughtSummary
@@ -69,10 +69,7 @@ internal fun TaskIsland(
         research -> "深度探索"
         web -> if (lookup == "fetching") "查阅资料" else "联网查证"
         plan.running -> CloudDisplay.text(plan.stageLabel, "正在执行")
-        success -> "已完成"
-        plan.unresolved || plan.state == "UNKNOWN" -> "结果待核对"
-        plan.state == "CANCELLED" -> "已停止"
-        else -> "未完成"
+        else -> plan.outcomeLabel
     }
     val tone = when {
         editor || web -> IslandInk.cyan
@@ -159,7 +156,7 @@ internal fun TaskIsland(
                             if (controls) {
                                 IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
                                 SecondaryPreviewPanel(motion)
-                                RunningActions(onPause, onEdit, onMain, onStop)
+                                RunningActions(onPause, onEdit.takeUnless { plan.groupedFolder }, onMain, onStop)
                             }
                         }
                         plan.held -> {
@@ -205,7 +202,7 @@ private fun IslandHeader(
         Modifier.fillMaxWidth().heightIn(min = 46.dp)
             .then(if (stopping) Modifier else Modifier.islandPress(tools,
                 if (compact) "打开控制面板" else if (plan.held || plan.running) option else "看回放",
-                onToggle, allowVoice = !editor && (plan.running || plan.paused && plan.canResume)))
+                onToggle, allowVoice = !editor && !plan.groupedFolder && (plan.running || plan.paused && plan.canResume)))
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -301,10 +298,10 @@ private fun CurrentLine(
 }
 
 @Composable
-private fun RunningActions(onPause: () -> Unit, onEdit: () -> Unit, onMain: () -> Unit, onStop: () -> Unit) {
+private fun RunningActions(onPause: () -> Unit, onEdit: (() -> Unit)?, onMain: () -> Unit, onStop: () -> Unit) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         IslandButton("暂停接管", Modifier.weight(1f), icon = MikaIcons.Hand, onClick = onPause)
-        IslandButton("追加一句", Modifier.weight(1f), icon = MikaIcons.Message, onClick = onEdit)
+        if (onEdit != null) IslandButton("追加一句", Modifier.weight(1f), icon = MikaIcons.Message, onClick = onEdit)
         IslandButton("切回主屏", Modifier.weight(1f), icon = MikaIcons.Home, onClick = onMain)
         IslandButton("停止", Modifier.weight(.8f), tint = IslandInk.coral, icon = MikaIcons.Stop,
             fill = Color(0xff461e29), onClick = onStop)
@@ -318,6 +315,7 @@ private fun Handoff(
     // Prefer the controller's public reason. Do not infer S1/S2 from a task name or a screen.
     val text = when {
         plan.unresolved -> "之前的操作结果待核实，未重复执行。"
+        plan.paused && plan.groupedFolder -> "请在主画布修改分组。离开 Mika 会停止本次目录操作。"
         plan.paused -> "你可自由操作手机"
         !plan.resumeAllowed -> "已遵守你的禁令，不能继续执行该操作。"
         else -> CloudDisplay.text(plan.message, "请你亲自处理后再继续。")
@@ -329,7 +327,7 @@ private fun Handoff(
                 Modifier.weight(if (plan.paused) 1.1f else 1.46f), tint = Color(0xff10151e),
                 fill = if (plan.paused) IslandInk.white else IslandInk.gold, onClick = onContinue)
         }
-        if (plan.paused && plan.canResume) {
+        if (plan.paused && plan.canResume && !plan.groupedFolder) {
             IslandButton("追加一句", Modifier.weight(1f), onClick = onEdit)
         } else {
             IslandButton("切回主屏", Modifier.weight(1f), onClick = onMain)

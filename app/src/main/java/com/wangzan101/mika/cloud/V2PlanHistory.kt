@@ -41,11 +41,25 @@ internal data class PlanStatus(
     val endedAt: Long = 0L,
     // Live presentation only, never restored from a replay or used as proof.
     @kotlinx.serialization.Transient val modelSummaryStep: Int = 0,
+    // Ephemeral dashboard edit capability, not the network action ID or a grant to replay.
+    @kotlinx.serialization.Transient val folderWindow: String? = null,
 ) {
     val running get() = state == "RUNNING"
     val paused get() = state == "PAUSED"
     val held get() = state == "PAUSED_FOR_HUMAN" || paused
-    val canResume get() = held && resumeAllowed && !unresolved && goal.isNotBlank()
+    val groupedFolder get() = isGroupedFolderWish(goal)
+    val canResume get() = held && resumeAllowed && !unresolved && goal.isNotBlank() &&
+        (!groupedFolder || folderWindow != null)
+    val verifiedOutcome get() = state == "VERIFIED_DONE" && !unresolved
+    // One title for the canvas, drawer and island. Local uncertainty outranks remote labels.
+    val outcomeLabel get() = when {
+        unresolved || state == "UNKNOWN" -> "结果待核实"
+        verifiedOutcome -> "已完成"
+        state == "PARTIAL_DONE" -> "部分完成"
+        state == "FALSE_DONE" -> "未达标"
+        state == "CANCELLED" -> "已停止"
+        else -> "未完成"
+    }
     override fun toString() = "PlanStatus(taskId=$taskId, step=$step, state=$state)"
 }
 

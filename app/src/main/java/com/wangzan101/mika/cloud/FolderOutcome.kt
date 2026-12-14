@@ -38,9 +38,12 @@ internal class FolderOutcome(
     private val sign: (ByteArray) -> ByteArray,
     private val current: () -> Boolean,
     private val now: () -> Long,
+    private val edit: (suspend (FolderBatch) -> String?)? = null,
 ) {
-    suspend fun execute(task: String, scope: String, goal: String, pkg: String, version: String, observed: (Int) -> Unit) {
-        val count = requireNotNull(folderCount(goal))
+    suspend fun execute(task: String, scope: String, goal: String, pkg: String, version: String, observed: (Int) -> Unit): FolderBatch? {
+        var batch = FolderBatch.from(goal)
+        if (batch != null) requireNotNull(edit)
+        val count = batch?.required ?: requireNotNull(folderCount(goal))
         val canonical = "在我选的目录中新建${count}个空文件夹"
         fun fence() {
             check(current())
@@ -48,6 +51,9 @@ internal class FolderOutcome(
             check(current())
         }
         fence()
+        // Re-entry has no authenticated replay of a previous local dispatch. A
+        // fresh partial/cancel response cannot settle an older uncertain write.
+        check(!journal.unresolved(scope, task))
         val parent = tree.identity.also { require(it.isNotBlank()) }
         val salt = SecretKeySpec(ByteArray(32).also { SecureRandom().nextBytes(it) }, "HmacSHA256")
         fun tag(raw: String) = planHash(Mac.getInstance("HmacSHA256").run {
@@ -55,7 +61,7 @@ internal class FolderOutcome(
         })
         val root = tag("root:$parent")
         val prefix = "Mika-" + newPlanId().take(16)
-        val names = (1..count).map { "$prefix-$it" }
+        val names = (1..8).map { "$prefix-$it" }
         val created = mutableListOf<String>()
         val actions = mutableSetOf<String>()
         val link = api.restrictedTo(current)
@@ -67,8 +73,9 @@ internal class FolderOutcome(
             check(tree.identity == parent)
             val entries = tree.listChildren()
             val ids = entries.map { it.id }.toSet()
-            check(entries.size <= 512 - count + created.size && entries.size == ids.size && ids.none { it.isBlank() || it == parent })
-            names.forEachIndexed { i, name ->
+            val target = batch?.required ?: count
+            check(entries.size <= 512 - target + created.size && entries.size == ids.size && ids.none { it.isBlank() || it == parent })
+            names.take(target).forEachIndexed { i, name ->
                 val matches = entries.filter { it.name.equals(name, ignoreCase = true) }
                 if (i < created.size) {
                     val entry = matches.single()
@@ -79,25 +86,38 @@ internal class FolderOutcome(
             return ids
         }
 
-        for (step in 1..count + 1) {
-            if (step > 1) delay(300) // Respect the existing four requests/second/device lane.
+        var operation = "next"
+        val checkpoints = mutableSetOf<String>()
+        // At most 8 creations + 7 acknowledged revisions + one final verification.
+        for (round in 1..16) {
+            if (round > 1) delay(300)
             inspect()
             observed(created.size)
+            val plan = batch
+            val step = created.size + 1
+            val revision = plan?.revision ?: 1
+            val sentRevision = if (operation == "revise") revision - 1 else revision
+            val received = if (operation == "next") action else ""
+            val pending = if (operation == "next") "" else action
             val objects = created.map { tag("child:$it") }
+            check(plan == null || plan.owners.size == objects.size)
             val frame = newPlanId()
-            val message = listOf("mika/saf-mkdir/v1", task, pkg, version, canonical, "1", cp, step.toString(),
-                frame, action, root, count.toString(), objects.joinToString(",")).joinToString("\n")
+            val domain = if (plan == null) "mika/saf-mkdir/v1" else "mika/saf-mkdir/subgoals/v1"
+            val message = (listOf(domain, task, pkg, version, canonical, sentRevision.toString(), cp,
+                step.toString(), frame, received, root, count.toString(), objects.joinToString(",")) +
+                plan?.signingSuffix(operation, pending).orEmpty()).joinToString("\n")
             val request = buildJsonObject {
                 put("task_id", task); put("step", step); put("frame_id", frame)
                 put("app_package", pkg); put("app_version", version)
-                put("goal", canonical); put("goal_revision_id", 1)
-                if (step > 1) {
-                    put("checkpoint_id", cp)
-                    put("receipt", buildJsonObject { put("action_id", action); put("result", "VERIFIED") })
+                put("goal", canonical); put("goal_revision_id", sentRevision)
+                if (cp.isNotEmpty()) put("checkpoint_id", cp)
+                if (received.isNotEmpty()) {
+                    put("receipt", buildJsonObject { put("action_id", received); put("result", "VERIFIED") })
                 }
                 put("folder_v1", buildJsonObject {
                     put("required", count); put("root", root)
                     put("objects", JsonArray(objects.map { JsonPrimitive(it) }))
+                    if (plan != null) plan.fields(this, operation, pending)
                     put("signature", Base64.getEncoder().encodeToString(sign(message.toByteArray())))
                 })
             }
@@ -105,27 +125,48 @@ internal class FolderOutcome(
             val out = link.planV2(request)
             fence()
             require(out["task_id"] == JsonPrimitive(task) && out["step"] == JsonPrimitive(step) &&
-                out["goal_revision_id"] == JsonPrimitive(1))
-            if (step > count) {
-                check(planState(out, task, step) == "VERIFIED_DONE" && out["checkpoint_id"] == JsonPrimitive(cp) &&
+                out["goal_revision_id"] == JsonPrimitive(revision))
+            if (plan != null) require(out["outcome_mode"] == JsonPrimitive(GROUP_MODE))
+            val terminal = if (plan == null) step > count else plan.next == null || operation == "settle"
+            if (terminal) {
+                if (plan != null) {
+                    require(out.keys == setOf("task_id", "step", "state", "checkpoint_id",
+                        "goal_revision_id", "checkpoint_mode", "outcome_mode"))
+                    require(out["state"] == JsonPrimitive(plan.verdict))
+                } else check(planState(out, task, step) == "VERIFIED_DONE")
+                check(out["checkpoint_id"] == JsonPrimitive(cp) &&
                     out["checkpoint_mode"] == JsonPrimitive("TERMINAL") && "action_type" !in out)
-                inspect()
+                inspect() // even a matching signed prefix can have changed during the final POST
                 journal.settle(scope, task)
-                return
+                return plan
             }
+            val extra = if (plan == null) emptySet() else setOf("outcome_mode", "subgoal_id")
             require(out.keys == setOf("task_id", "step", "frame_id", "action_id", "ttl_ms", "checkpoint_id",
-                "goal_revision_id", "action_type", "folder_root", "learning_allowed", "reuse_allowed"))
+                "goal_revision_id", "action_type", "folder_root", "learning_allowed", "reuse_allowed") + extra)
             require(out["frame_id"] == JsonPrimitive(frame) && out["ttl_ms"] == JsonPrimitive(60_000) &&
                 out["action_type"] == JsonPrimitive("saf_mkdir_v1") && out["folder_root"] == JsonPrimitive(root) &&
                 out["learning_allowed"] == JsonPrimitive(false) && out["reuse_allowed"] == JsonPrimitive(false))
             action = out.getValue("action_id").jsonPrimitive.content
             cp = out.getValue("checkpoint_id").jsonPrimitive.content
             require(action.matches(Regex("act_[0-9a-f]{32}")) && actions.add(action) && cp.matches(Regex("cp_[0-9a-f]{32}")))
+            if (plan != null) {
+                require(checkpoints.add(cp) && out["subgoal_id"] == JsonPrimitive(requireNotNull(plan.next).id))
+                inspect()
+                check(now() - started in 0L until 60_000L)
+                val note = requireNotNull(edit)(plan)
+                fence()
+                check(now() - started in 0L until 60_000L)
+                if (note != null) {
+                    operation = if (note == SETTLE_GROUPS) "settle" else "revise"
+                    if (operation == "revise") batch = requireNotNull(plan.revise(note))
+                    continue // the old action is signed for retirement, never preflighted or dispatched
+                }
+            }
             val before = inspect()
             check(now() - started in 0L until 60_000L)
             val permit = link.planStatusV2(task, action)
             require(planState(permit, task, step) == "RUNNING" && permit["checkpoint_id"] == JsonPrimitive(cp) &&
-                permit["goal_revision_id"] == JsonPrimitive(1) && permit["checkpoint_mode"] == JsonPrimitive("RECEIPT"))
+                permit["goal_revision_id"] == JsonPrimitive(revision) && permit["checkpoint_mode"] == JsonPrimitive("RECEIPT"))
             // A delayed preflight must not mask revocation, collision or any change
             // in the direct-child set observed immediately before the check.
             check(inspect() == before)
@@ -145,6 +186,9 @@ internal class FolderOutcome(
             check(id.isNotBlank() && id != parent && id !in before && id !in created)
             created += id
             inspect()
+            batch = plan?.observed()
+            operation = "next"
         }
+        error("exhausted folder revision bound")
     }
 }

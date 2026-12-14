@@ -34,11 +34,12 @@ internal fun PlanStatus.canvasTitle(): String {
 }
 
 internal fun PlanStatus.mayRunAgain() = !held && !running && state != "STOPPING" &&
-    !unresolved && goal.isNotBlank()
+    !unresolved && goal.isNotBlank() && !groupedFolder
 
 /** No archived record, even one with the same task title, can grant resume. */
 internal fun PlanStatus.currentCheckpoint(current: PlanStatus?): Boolean =
-    current != null && taskId == current.taskId && scope == current.scope && canResume && current.canResume
+    current != null && taskId == current.taskId && scope == current.scope && canResume && current.canResume &&
+        folderWindow == current.folderWindow
 
 internal fun PlanStatus.elapsedLabel(now: Long): String? {
     val end = if (running || held || state == "STOPPING") now else endedAt
@@ -67,7 +68,7 @@ internal fun List<PlanTimelineStep>.webCaption(): String {
 
 /** Project the shared transcript into the collapsible progress card; terminal auto-folds. */
 internal fun PlanStatus.liveProgressUiState(expanded: Boolean): LiveProgressUiState {
-    val terminal = !running && !held && state != "STOPPING" && (endedAt > 0 || state in setOf("VERIFIED_DONE", "PARTIAL_DONE", "FALSE_DONE", "FAILED", "CANCELLED"))
+    val terminal = !running && !held && state != "STOPPING" && (endedAt > 0 || state in setOf("VERIFIED_DONE", "PARTIAL_DONE", "FALSE_DONE", "FAILED", "CANCELLED", "UNKNOWN"))
     val last = timeline.lastOrNull()
     val state0 = LiveProgressUiState(
         taskId = taskId,

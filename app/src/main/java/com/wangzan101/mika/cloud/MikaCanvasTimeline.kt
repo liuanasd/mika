@@ -188,7 +188,7 @@ internal fun CanvasConversation(
             }
         }
         if (!replay && terminal && plan.timeline.isNotEmpty()) item(key = "disclosure") {
-            val done = plan.state == "VERIFIED_DONE" && !plan.unresolved
+            val done = plan.verifiedOutcome
             Row(Modifier.fillMaxWidth().clip(Card).background(Mist)
                 .semantics { stateDescription = if (showAll) "已展开" else "已收起" }
                 .clickable(role = Role.Button) { showAll = !showAll }
@@ -208,7 +208,7 @@ internal fun CanvasConversation(
         item(key = "outcome") {
             if (!plan.running) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (plan.state != "VERIFIED_DONE" || plan.unresolved) {
+                    if (!plan.verifiedOutcome) {
                         Text(if (plan.unresolved) "结果待核实" else planLabel(plan),
                             fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                             color = if (plan.held || plan.unresolved) canvasColors.amber else Grey)
