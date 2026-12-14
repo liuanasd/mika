@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """One bounded daily review. No network except the private Trainer loopback."""
 import argparse
+import datetime as dt
 import hashlib
 import http.client
 import json
 import re
 import sys
+import time
 from urllib.parse import urlencode
 
-from mika_teacher_cron import HINTS, PACKAGE, PAGE_LIMIT, ROMS, pages, proposal
+from mika_teacher_cron import HINTS, PACKAGE, PAGE_LIMIT, ROMS, day_window, pages, proposal, unique_fields
 from open_seed_importer import verify_approval_digest, evaluate_canary_health
 from trainer_probe import HOST, exchange, load_key
 
@@ -61,7 +63,9 @@ def queue(request):
         status, raw = request("metrics", query="?" + urlencode(filters))
         if status != 200:
             raise ValueError("queue unavailable")
-        page = json.loads(raw)
+        page = json.loads(raw, object_pairs_hook=unique_fields)
+        if page.get("truncated", False) is not False:
+            raise ValueError("truncated queue")
         rows = page["pending_review"]
         if not isinstance(rows, list) or len(rows) > OUTPUT_LIMIT:
             raise ValueError("invalid queue")
@@ -84,9 +88,10 @@ def digest(request):
     # Count-only output, scoped to package, ROM and kind. The aggregate is
     # not version-specific, and is not itself a device success receipt.
     cards = []
+    summary = {"pending": cards, "basis": "all_history_package_rom_kind", "truncated": False}
     for ticket, row, obstacle in queue(request):
         if len(cards) == OUTPUT_LIMIT:
-            return {"pending": cards, "truncated": True}
+            return dict(summary, truncated=True)
         filters = {k: row[k] for k in ("package_name", "rom_family", "kind")}
         eligible = regressions = 0
         for page in pages(request, "metrics", filters):
@@ -99,7 +104,78 @@ def digest(request):
         cards.append({"ticket": ticket, "kind": row["kind"], "scope": row["scope"],
                       "obstacle": obstacle, "hint": row["hint"], "route": row.get("route"),
                       "eligible": eligible, "regressions": regressions})
-    return {"pending": cards, "truncated": False}
+    return summary
+
+
+def _window_counts(request, draft, day, bounds):
+    # These are terminal rows in a package/ROM/kind cohort, not an evaluation
+    # of the selected draft. Misses are version zero and count in the cohort.
+    filters = {key: draft[key] for key in ("package_name", "rom_family", "kind")}
+    counters = ("hits", "verified", "regressions", "metered_tasks", "model_calls")
+    totals = dict.fromkeys(counters, 0)
+    totals.update(date=day, eligible=0, candidate_version_rows=0, **bounds)
+    for page in pages(request, "metrics", dict(filters, **bounds)):
+        eligible = page["eligible_by_kind"].get(draft["kind"], 0)
+        if type(eligible) is not int or not 0 <= eligible <= 64:
+            raise ValueError("invalid eligibility")
+        tasks = 0
+        for row in page["metrics"]:
+            if (row["kind"] != draft["kind"] or not isinstance(row["asset_id"], str)
+                    or type(row["version"]) is not int or row["version"] < 0
+                    or type(row["tasks"]) is not int or not 1 <= row["tasks"] <= eligible
+                    or any(type(row[k]) is not int or row[k] < 0 for k in counters)
+                    or max(row["hits"], row["verified"], row["metered_tasks"]) > row["tasks"]
+                    or row["regressions"] > row["hits"]
+                    or (row["metered_tasks"] == 0 and row["model_calls"] != 0)):
+                raise ValueError("invalid review counters")
+            tasks += row["tasks"]
+            if (row["asset_id"], row["version"]) == (draft["asset_id"], draft["version"]):
+                totals["candidate_version_rows"] += row["tasks"]
+            for key in counters:
+                totals[key] += row[key]
+        if tasks != eligible:
+            raise ValueError("incomplete review counters")
+        totals["eligible"] += eligible  # once per page, not once per asset
+    if not totals["metered_tasks"]:
+        totals["model_calls"] = None  # missing telemetry is not a measured zero
+    return totals
+
+
+def compare(request, ticket, date):
+    """Read-only context for one ticket. A submission timestamp is not a source date."""
+    selected = day_window(date)
+    if not TICKET.fullmatch(ticket) or selected["to_ts"] > time.time():
+        raise ValueError("a pending ticket and a completed Shanghai day are required")
+    prior_date = (dt.date.fromisoformat(date) - dt.timedelta(days=1)).isoformat()
+    prior = day_window(prior_date)
+    remaining = 64
+    deadline = time.monotonic() + 30
+
+    def read(route, *, query):
+        nonlocal remaining
+        if route != "metrics" or not remaining or time.monotonic() >= deadline:
+            raise ValueError("comparison unavailable")
+        remaining -= 1
+        return request(route, query=query)
+
+    def current():
+        for ref, draft, _ in queue(read):
+            if ref == ticket and "content_digest" in draft:
+                return draft
+        raise ValueError("refresh review queue")
+
+    draft = current()
+    result = {"kind": draft["kind"], "timezone": "Asia/Shanghai",
+              "cohort": "package_rom_kind_all_versions", "date_binding": "operator_selected_unbound",
+              "comparison": "adjacent_days_not_control_group", "holdout": "not_attested",
+              "confidence": None, "candidate_effect": None,
+              "selected_day": _window_counts(read, draft, date, selected),
+              "previous_day": _window_counts(read, draft, prior_date, prior)}
+    # No cross-request snapshot. Refuse if the pending candidate changed
+    # while its two windows were being read.
+    if current() != draft:
+        raise ValueError("refresh review queue")
+    return result
 
 
 def exact_fields(pairs):
@@ -162,11 +238,15 @@ def main():
     cli.add_argument("--port", type=int, default=18787)
     cli.add_argument("--reviewer-token-file", required=True)
     group = cli.add_mutually_exclusive_group()
+    group.add_argument("--compare", nargs=2, metavar=("TICKET", "YYYY-MM-DD"),
+                       help="compare a completed Shanghai day to its previous day (read-only)")
     group.add_argument("--approve", metavar="TICKET")
     group.add_argument("--reject", metavar="TICKET")
     group.add_argument("--decision-stdin", action="store_true", help="one independent reviewer JSON decision")
     cli.add_argument("--apply", action="store_true", help="commit one exact decision; otherwise preview")
     args = cli.parse_args()
+    if args.compare and args.apply:
+        cli.error("comparison is read-only")
     if not HOST.fullmatch(args.host) or not 1 <= args.port <= 65535:
         cli.error("invalid relay")
     key = load_key(args.reviewer_token_file, REVIEWER)
@@ -174,7 +254,9 @@ def main():
     def request(route, **kwargs):
         return exchange(args.host, args.port, route, key, **kwargs)
 
-    if args.decision_stdin:
+    if args.compare:
+        result = compare(request, *args.compare)
+    elif args.decision_stdin:
         result = decide(request, apply=args.apply, **parse_decision(sys.stdin.buffer.read(257)))
     elif args.approve is not None or args.reject is not None:
         op = "approve" if args.approve is not None else "reject"

@@ -79,3 +79,27 @@ A full page with `truncated:true` needs another read once entries are decided.
 The authenticated device negotiates `X-Mika-Experience: v1-on` or `v1-off` on V2 steps and state calls. Omitted header preserves the older protocol. An eligible current client starts on by default. `GET /api/v1/auth/device` returns `experience_enabled`; authenticated `POST /api/v1/telemetry/feedback` with `X-Mika-Experience-Policy: v1` accepts only `{"enabled":boolean}`. No per-task or revision signature is required for this lane. The preference is device/tenant bound, not shared between devices.
 
 Turning off blocks new Trainer evidence and reuse, including prior generations. A fresh opt-in starts a new policy epoch; it cannot re-open inactive evidence. The existing independent witness and emergency learning pause remain mandatory. In-flight ordinary actions can continue without learning; previously issued learned navigation is still checked against the live policy. The older signed private sample/worker path is not granted by this switch. The authenticated Trainer output is pseudonymous and closed-enum only; anonymous-lane trajectories omit all page and control references, and metrics use counts, status and durations only. The switch does not weaken protections for passwords, verification codes, payments or explicitly forbidden actions.
+
+#### Read-only comparison for one pending ticket
+
+The queue summary labels its existing counters `basis=all_history_package_rom_kind`.
+For a bounded comparison, select an opaque ticket from this private queue and
+a **completed** Shanghai day explicitly. Run the same reviewer command with
+`--compare TICKET YYYY-MM-DD`. This mode accepts no `--apply` or decision flag.
+It requires a digest-bearing ticket, checks it again at the end and reads
+only `metrics`. It starts at most 64 requests and starts none after 30 seconds.
+Busy, incomplete, stale or malformed reads fail without producing a partial report.
+
+- `selected_day` and `previous_day` are adjacent Asia/Shanghai terminal-time
+  windows with UTC bounds `[from_ts,to_ts)`. They summarize the same package,
+  ROM and kind across app versions and API levels, not a control group.
+  Never combine the two kinds. `eligible` counts once per kind per task;
+  `verified` counts confirmed completions, including those without an asset hit.
+  `model_calls` counts only the `metered_tasks`; null means none were metered.
+- `candidate_version_rows` is a count of matching asset ID and version rows
+  within each cohort, normally zero for a pending draft. It is not a score.
+  The operator-selected day is **not** bound by the candidate digest.
+  The current interface has no independent holdout attestation or current
+  confidence field, so `holdout=not_attested`, `confidence=null` and
+  `candidate_effect=null`. No claim of causal improvement follows from these
+  counts. Live eligibility can change between reads; this is not one snapshot.

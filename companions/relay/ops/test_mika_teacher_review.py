@@ -1,6 +1,6 @@
 """Closed draft contract, no external network or real credentials."""
 import json
-from unittest import TestCase, main
+from unittest import TestCase, main, mock
 from urllib.parse import parse_qs
 
 import mika_teacher_cron as producer
@@ -65,6 +65,119 @@ class ReviewTest(TestCase):
         self.assertFalse(self.decisions)
         self.assertIsNone(reviewer.REVIEWER.fullmatch(b"mkdr_" + b"0" * 64))
         self.assertIsNone(reviewer.REVIEWER.fullmatch(b"mktr_" + b"0" * 64))
+
+    def comparison(self, change=None):
+        """Real producer grammar; no trajectory access or token in this fixture."""
+        ticket = reviewer.digest(self.request)["pending"][0]["ticket"]
+        day, previous = "2024-03-01", "2024-02-29"
+        bounds = [producer.day_window(d) for d in (day, previous)]
+        seen = []
+
+        def read(route, *, query):
+            args = parse_qs(query[1:])
+            self.assertEqual(route, "metrics")  # no data/POST argument accepted
+            if "status" in args:
+                seen.append("queue")
+                page = {"pending_review": self.rows}
+            else:
+                self.assertEqual(args["kind"], ["knowledge"])
+                self.assertEqual(args["package_name"], [PROFILE["package_name"]])
+                self.assertEqual(args["rom_family"], [PROFILE["rom_family"]])
+                window = {k: int(args[k][0]) for k in ("from_ts", "to_ts")}
+                index = bounds.index(window)
+                seen.append(index)
+                page = dict(window, metrics=[], eligible_by_kind={})
+                if index == 0 and "cursor" not in args:
+                    page["next_cursor"] = "12"
+                elif index == 0:
+                    self.assertEqual(args["cursor"], ["12"])
+                    row = dict(kind="knowledge", asset_id="other_asset", version=3, tasks=2,
+                               hits=1, regressions=1, verified=1, metered_tasks=2,
+                               model_calls=6, note="do not export")
+                    page.update(eligible_by_kind={"knowledge": 3}, metrics=[row, dict(
+                        row, asset_id="", version=0, tasks=1, metered_tasks=0,
+                        hits=0, regressions=0, model_calls=0)])
+            if change:
+                change(page, seen)
+            return 200, json.dumps(page)
+
+        return reviewer.compare(read, ticket, day), seen
+
+    def test_compare_paged_cohort_does_not_score_candidate(self):
+        result, seen = self.comparison()
+        self.assertEqual(seen, ["queue", 0, 0, 1, "queue"])
+        selected, previous = result["selected_day"], result["previous_day"]
+        self.assertEqual((previous["date"], selected["date"]), ("2024-02-29", "2024-03-01"))
+        self.assertEqual(previous["to_ts"], selected["from_ts"])
+        self.assertEqual([selected[k] for k in ("eligible", "hits", "verified", "regressions",
+                                                "metered_tasks", "model_calls", "candidate_version_rows")],
+                         [3, 1, 2, 1, 2, 6, 0])
+        self.assertEqual(previous["eligible"], 0)
+        self.assertIsNone(previous["model_calls"])
+        self.assertIsNone(result["confidence"])
+        self.assertIsNone(result["candidate_effect"])
+        self.assertEqual(result["holdout"], "not_attested")
+        self.assertEqual(result["date_binding"], "operator_selected_unbound")
+        self.assertEqual(result["comparison"], "adjacent_days_not_control_group")
+        self.assertEqual(reviewer.digest(self.request)["basis"], "all_history_package_rom_kind")
+        for field in ("other_asset", "do not export", "ticket", "daily_", "content_digest",
+                      "asset_id", PROFILE["package_name"], PROFILE["rom_family"], "trajectory_id"):
+            self.assertNotIn(field, json.dumps(result))
+
+    def test_compare_refuses_incomplete_or_inconsistent_metrics(self):
+        for problem in ("echo", "truncated", "eligible", "regressions", "boolean", "kind", "calls"):
+            def corrupt(page, seen):
+                if len(seen) != 3:
+                    return
+                row = page["metrics"][0]
+                if problem == "echo":
+                    del page["to_ts"]
+                elif problem == "truncated":
+                    page["truncated"] = True
+                elif problem == "eligible":
+                    page["eligible_by_kind"]["knowledge"] = 4
+                elif problem == "calls":
+                    row["metered_tasks"] = 0
+                elif problem == "boolean":
+                    row["verified"] = True
+                elif problem == "kind":
+                    row["kind"] = "strategies"
+                else:
+                    row["regressions"] = 2
+            with self.subTest(problem=problem), self.assertRaises(ValueError):
+                self.comparison(corrupt)
+
+    def test_compare_requires_current_bound_queue_and_finite_scan(self):
+        def withdrawn(page, seen):
+            if seen.count("queue") == 2:
+                page["pending_review"] = []
+        with self.assertRaisesRegex(ValueError, "refresh"):
+            self.comparison(withdrawn)
+        def partial(page, seen):
+            if seen[-1] == "queue":
+                page["truncated"] = True
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            self.comparison(partial)
+        def exhaust(page, seen):
+            if seen[-1] == "queue" and len(seen) < 64:
+                page.update(pending_review=[], next_cursor=str(1000 - len(seen)))
+        with self.assertRaisesRegex(ValueError, "comparison unavailable"):
+            self.comparison(exhaust)
+        del self.rows[0]["content_digest"]
+        with self.assertRaisesRegex(ValueError, "refresh"):
+            self.comparison()
+        self.assertFalse(self.decisions)
+
+    def test_compare_no_io_for_invalid_half_open_days_or_apply(self):
+        for date in ("2024-02-30", "2024-2-3", "2099-01-01"):
+            with self.subTest(date=date), self.assertRaises(ValueError):
+                reviewer.compare(lambda *a, **kw: self.fail("read before validation"), "a" * 64, date)
+        args = ["review", "--host", "relay.example", "--reviewer-token-file", "/unused",
+                "--compare", "a" * 64, "2024-03-01", "--apply"]
+        with mock.patch("sys.argv", args), mock.patch.object(reviewer, "load_key") as key, \
+                mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            reviewer.main()
+        key.assert_not_called()
 
     def test_apply_binds_one_pending_version(self):
         tickets = [card["ticket"] for card in reviewer.digest(self.request)["pending"]]
