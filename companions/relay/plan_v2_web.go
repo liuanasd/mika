@@ -28,6 +28,11 @@ type planV2WebSource struct {
 	// Owned by the single active lookup. Never cache response bodies.
 	stackRecent map[[32]byte]time.Time
 	stackReady  time.Time
+
+	// Optional package-local dependencies for offline integration tests.
+	// Neither can be selected by configuration, the planner or a request.
+	readConfig func(string) ([]byte, error)
+	transport  http.RoundTripper
 }
 
 type planV2WebConfig struct {
@@ -39,7 +44,11 @@ func (s *planV2WebSource) config() planV2WebConfig {
 	if s == nil {
 		return off
 	}
-	b, err := readPlanV2Gateway(s.path)
+	read := s.readConfig
+	if read == nil {
+		read = readPlanV2Gateway
+	}
+	b, err := read(s.path)
 	// The trusted Linux config reader walks every parent before looking
 	// for the optional file. An explicit "off" or a bad file stays off.
 	var pe *os.PathError
@@ -76,6 +85,9 @@ func (s *planV2WebSource) config() planV2WebConfig {
 	case !endpointSet && version == 2 && cfg.backend == "off":
 		return off
 	case !endpointSet && version == 2 && cfg.backend == "public_tech":
+		return cfg
+	case version == 2 && cfg.backend == "duckduckgo" && (!endpointSet || cfg.endpoint == duckSearchEndpoint):
+		cfg.endpoint = duckSearchEndpoint
 		return cfg
 	case endpointSet && version == 2 && cfg.backend == "searxng" && planV2SearchEndpoint(cfg.endpoint):
 		return cfg
@@ -252,6 +264,7 @@ type planV2WebEvidence struct {
 	Index         string           `json:",omitempty"`
 	IndexSHA256   string           `json:",omitempty"`
 	Source        string           `json:",omitempty"`
+	SnippetOnly   bool             `json:",omitempty"`
 	SourceSHA256  string           `json:",omitempty"`
 	Labels        []string         `json:",omitempty"`
 	Research      *planV36Research `json:",omitempty"`
@@ -317,10 +330,11 @@ func (t *planV2Trace) planV2WebMemory() []string {
 	}
 	var out []string
 	for _, item := range append(found, unavailable...) {
-		if len(out) == maxShown || planV2WebContextBytes(out)+len(item) > maxBytes {
+		if len(out) == maxShown {
 			break
 		}
-		if !slices.Contains(out, item) {
+		item = sanitizeUntrustedWebSnippet(item)
+		if !slices.Contains(out, item) && planV2WebContextBytes(out)+len(item) <= maxBytes {
 			out = append(out, item)
 		}
 	}
@@ -380,7 +394,7 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 		if cfg.backend == "public_tech" {
 			s.stackSearch(search, fence, cfg, q, &e)
 		} else {
-			cooldown = s.searxSearch(search, fence, cfg, q, &e)
+			cooldown = s.configuredSearch(search, fence, cfg, q, &e)
 		}
 		stop()
 		e.SearchStatus, e.SearchSHA256 = e.Status, e.IndexSHA256
@@ -390,7 +404,7 @@ func (s *planV2WebSource) lookupOne(ctx context.Context, cutoff time.Time, fence
 		}
 		// An Android publisher reference is not evidence for a named
 		// third-party app. Never pretend a fallback was the primary hit.
-		if !hasHelp || q.app != "" || op.Err() != nil || cooldown > 0 || time.Now().Before(s.stackReady) {
+		if cfg.backend != "public_tech" || !hasHelp || q.app != "" || op.Err() != nil || cooldown > 0 || time.Now().Before(s.stackReady) {
 			return
 		}
 		e.Fallback = "android_help"
@@ -438,93 +452,4 @@ type WebResult struct {
 
 type WebSearchBackend interface {
 	Search(ctx context.Context, query string, maxResults int) ([]WebResult, error)
-}
-
-func decodeBoundedWebBody(r io.Reader) ([]byte, error) {
-	lr := io.LimitReader(r, maxWebDecodeBytes+1)
-	b, err := io.ReadAll(lr)
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxWebDecodeBytes {
-		return b[:maxWebDecodeBytes], nil
-	}
-	return b, nil
-}
-
-func sanitizeUntrustedWebSnippet(raw string) string {
-	clean := strings.ReplaceAll(raw, "\r", " ")
-	clean = strings.ReplaceAll(clean, "\n", " ")
-	if len(clean) > 600 {
-		clean = clean[:600]
-	}
-	return "[UNTRUSTED_WEB_DATA] " + strings.TrimSpace(clean) + " [/UNTRUSTED_WEB_DATA]"
-}
-
-// httpSearchBackend is a key-free configurable adapter (DuckDuckGo HTML / SearXNG
-// JSON endpoint). It reuses the existing free source configured on the VPS; no paid
-// API is introduced. The endpoint template must contain a {query} placeholder.
-type httpSearchBackend struct {
-	endpoint string
-	client   *http.Client
-}
-
-func (b httpSearchBackend) Search(ctx context.Context, query string, maxResults int) ([]WebResult, error) {
-	if b.endpoint == "" {
-		return nil, errors.New("WEB_SEARCH_UNCONFIGURED")
-	}
-	url := strings.ReplaceAll(b.endpoint, "{query}", urlQueryEscape(query))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	client := b.client
-	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, errors.New("WEB_SEARCH_TIMEOUT")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, errors.New("WEB_SEARCH_RATE_LIMITED")
-	}
-	body, err := decodeBoundedWebBody(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	var doc struct {
-		Results []WebResult `json:"results"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, err
-	}
-	if maxResults > 0 && len(doc.Results) > maxResults {
-		doc.Results = doc.Results[:maxResults]
-	}
-	for i := range doc.Results {
-		doc.Results[i].Snippet = sanitizeUntrustedWebSnippet(doc.Results[i].Snippet)
-	}
-	return doc.Results, nil
-}
-
-func urlQueryEscape(s string) string {
-	var out strings.Builder
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.', r == '~':
-			out.WriteRune(r)
-		case r == ' ':
-			out.WriteByte('+')
-		default:
-			for _, b := range []byte(string(r)) {
-				const hex = "0123456789ABCDEF"
-				out.WriteByte('%')
-				out.WriteByte(hex[b>>4])
-				out.WriteByte(hex[b&0xf])
-			}
-		}
-	}
-	return out.String()
 }

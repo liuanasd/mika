@@ -104,7 +104,7 @@ func (s *planV2WebSource) document(ctx context.Context, fence *stepKnowledgeFenc
 // tracking, login or challenge redirects) is allowed to cause a second GET.
 func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFence, cfg planV2WebConfig, address, accept string, maxBytes int64) (io.ReadCloser, time.Duration) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil || !cfg.permits(req.URL) || !fence.beforeNetwork(ctx) || cfg != s.config() {
+	if err != nil || !cfg.permits(req.URL) || fence == nil || !fence.beforeNetwork(ctx) || cfg != s.config() {
 		return nil, 0
 	}
 	req.Header.Set("Accept", accept)
@@ -122,6 +122,9 @@ func (s *planV2WebSource) publicGET(ctx context.Context, fence *stepKnowledgeFen
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+	if s.transport != nil {
+		client.Transport = s.transport
 	}
 	resp, err := client.Do(req)
 	if err != nil {
