@@ -12,7 +12,7 @@ on:
       test_filter:
         description: "Gradle --tests filters (space separated)"
         required: false
-        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest"
+        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest com.wangzan101.mika.about.ApkIntegrityTest"
       min_tests:
         description: "Minimum executed tests required"
         required: false
@@ -63,7 +63,7 @@ jobs:
           FILTER: ${{ github.event.inputs.test_filter }}
         run: |
           set -euo pipefail
-          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest}"
+          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest com.wangzan101.mika.about.ApkIntegrityTest}"
           TEST_ARGS=()
           for t in ${FILTER}; do
             [[ "$t" =~ ^[A-Za-z0-9_.*]+$ ]]
@@ -71,6 +71,7 @@ jobs:
           done
           ./gradlew :core:test -x :core:repoTest --tests com.wangzan101.mika.core.cloud.CloudRegistrationApiTest \
             --tests com.wangzan101.mika.core.cloud.PlanStreamResearchTest \
+            --tests com.wangzan101.mika.core.cloud.VisionRegionWireTest \
             :app:testDebugUnitTest "${TEST_ARGS[@]}" --build-cache --parallel --stacktrace --console=plain \
             -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
             -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
