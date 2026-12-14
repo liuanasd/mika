@@ -46,7 +46,7 @@ internal class SecondarySession(
     private val generation = AtomicLong()
     private val inspecting = SecondaryPolicy.InspectionGate()
     private val revoked = AtomicBoolean()
-    private var tried = false
+    private var primaryOnResume = false
     private var disconnect: Job? = null
     private val death = IBinder.DeathRecipient { handBack() }
     private val power get() = app.getSystemService(PowerManager::class.java)
@@ -76,39 +76,50 @@ internal class SecondarySession(
         it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
     }
 
-    /** Opens a public, non-secure, own-content-only sink only for a pinned explicit launch.
-     * A prior helper with no transaction 71, a dead pairing or a refused display takes the
-     * ordinary path. After handoff, never retry the same launch on a different display. */
+    /** A main-screen proposal can be made only after a user-initiated resume.
+     * Never turn a failed probe into an implicit launch on display 0. */
+    private fun unavailable(problem: SecondarySupportResult.Unsupported): Nothing {
+        primaryOnResume = true
+        if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay",
+            "fallback=${problem.status} cause=${problem.code}")
+        throw problem.hold()
+    }
+
+    /** Returning false is reserved for the ordinary, independently checked
+     * primary path. No launch is retried after an ambiguous handoff. */
     suspend fun launch(target: PlanApp, handoff: suspend () -> Unit): Boolean {
         if (running) throw PlanHalt("SECONDARY_HANDOFF", "跨屏前已暂停，回主屏后继续。", "HELD")
-        if (tried || Build.VERSION.SDK_INT < 34 || !IslandPreferences.secondary(app)) return false
-        tried = true
-        val helper = app.phone.hub.shell.value ?: run {
-            if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "fallback=NO_BOUND_HELPER")
-            return false
-        }
-        if (!authorized(helper) || !runCatching { primaryFocus() }.getOrDefault(false) ||
-            !app.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS) ||
-            PlanApplications.sensitivePackage(app, target.pkg) || DevPrivacyFence.privateApp(target.pkg)) {
-            if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "fallback=UNAVAILABLE")
-            return false
-        }
+        if (primaryOnResume || !IslandPreferences.secondary(app)) return false
+        if (PlanApplications.sensitivePackage(app, target.pkg) || DevPrivacyFence.privateApp(target.pkg))
+            throw PlanHalt("PROTECTED_TARGET", "目标应用涉及私密内容，未开启副屏，请亲自处理。", "HELD")
+        val sdk = Build.VERSION.SDK_INT
+        val helper = app.phone.hub.shell.value?.takeIf { sdk >= SecondaryGuard.MIN_SDK && authorized(it) }
+        val support = SecondaryGuard.checkSupport(sdk, helperReady = helper != null,
+            supportsActivities = runCatching {
+                app.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)
+            }.getOrNull(),
+            islandEnabled = FeatureFlags.get(app).capsuleMode() != CapsuleMode.Off)
+        if (support is SecondarySupportResult.Unsupported) unavailable(support)
+        checkNotNull(helper)
+        if (!runCatching { primaryFocus() }.getOrDefault(false))
+            unavailable(SecondaryGuard.noFocus)
         val dm = service.resources.displayMetrics
         val scale = minOf(1f, 720f / minOf(dm.widthPixels, dm.heightPixels),
             1440f / maxOf(dm.widthPixels, dm.heightPixels))
         val sink = runCatching { SecondaryOutput((dm.widthPixels*scale).toInt(), (dm.heightPixels*scale).toInt(),
             (dm.densityDpi*scale).toInt().coerceIn(120,640), ::proof) {
                 power?.let { it.isPowerSaveMode || it.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE } != false
-            } }.getOrNull() ?: return false
+            } }.getOrNull() ?: unavailable(SecondaryGuard.noDisplay)
         var id = Display.INVALID_DISPLAY
         var handed = false
+        var protectedHandoff = false
         var admitted = false
         var reserved = false
         var observedTask: Int? = null
         try {
             id = helper.createIslandDisplay(sink.surface, sink.width, sink.height, sink.dpi)
             if (id <= Display.DEFAULT_DISPLAY || !authorized(helper) || !primaryFocus() ||
-                manager?.getDisplay(id)?.isValid != true || !helper.hasDisplay(id)) return false
+                manager?.getDisplay(id)?.isValid != true || !helper.hasDisplay(id)) unavailable(SecondaryGuard.noDisplay)
             if (PlanApplications.bind(app, target.pkg, target.label) != target)
                 throw PlanHalt("APP_CHANGED", "目标应用已变更，未启动。")
             // Keep display 0 dark before the OS sees the launch. Set the
@@ -116,13 +127,15 @@ internal class SecondarySession(
             withContext(Dispatchers.Main.immediate) {
                 reserved = ControlBorder.reserveSecondary(id)
             }
-            if (!reserved || !authorized(helper)) return false
+            if (!reserved || !authorized(helper)) unavailable(SecondaryGuard.noDisplay)
             handoff()
+            // A rejected stale preflight above must not change the next proposal's display.
+            primaryOnResume = true
             handed = true
             val result = helper.startIslandApp(id, target.pkg, target.component.className)
             if (result == 1) {
                 handed = false // helper positively declined before am start; no OS launch occurred
-                return false
+                unavailable(SecondaryGuard.declined)
             }
             // A successful command is not evidence that the launch reached this display.
             for (attempt in 0 until 10) {
@@ -135,6 +148,7 @@ internal class SecondarySession(
                     val windows = service.windowsOn(id)
                     if (hasProtectedWindow(r, windows)) {
                         sink.stop()
+                        protectedHandoff = true
                         throw PlanHalt("PROTECTED_SCREEN", "已停止副屏采集，请在主屏亲自处理。", "HELD")
                     }
                     if (primaryFocus() && candidateWindow(r, windows) != null) {
@@ -159,22 +173,19 @@ internal class SecondarySession(
                 }
                 delay(140)
             }
-            // The activity was emitted but the ROM did not grant two independent focuses.
-            // Move only this exact task, never type/tap or launch again from a stale plan.
-            return true
+            // No independent focus proof: neither claim success nor move an
+            // unconfirmed launch over the owner's foreground app.
+            unavailable(if (observedTask == null) SecondaryGuard.uncertain else SecondaryGuard.noFocus)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: PlanHalt) {
             throw e
         } catch (_: Exception) {
-            if (handed) throw PlanHalt("SECONDARY_HANDOFF", "已退出副屏，回主屏核对进度。", "HELD")
-            return false
+            unavailable(if (handed) SecondaryGuard.uncertain else SecondaryGuard.noDisplay)
         } finally {
             if (!admitted) {
-                if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay",
-                    if (handed) "fallback=RECHECK_MAIN" else "fallback=NO_SECONDARY_ISSUE")
                 try {
-                    if (id > 0) destroy(helper, id, sink, target, handed, observedTask)
+                    if (id > 0) destroy(helper, id, sink, target, protectedHandoff, observedTask)
                     else sink.close()
                 } finally {
                     if (reserved) ControlBorder.releaseSecondary(id)
@@ -441,18 +452,34 @@ internal class SecondarySession(
  * Unsupported devices are reported truthfully (never faked) with a main-screen fallback. */
 internal sealed interface SecondarySupportResult {
     data object Supported : SecondarySupportResult
-    data class Unsupported(val code: String, val fallbackHint: String) : SecondarySupportResult
+    data class Unsupported(val code: String, val fallbackHint: String) : SecondarySupportResult {
+        val status get() = "UNSUPPORTED_SECONDARY_DISPLAY"
+
+        // Only the existing resumable receipt goes over the wire. The local
+        // cause and hint are not task content, nor a new authorization grant.
+        fun hold() = PlanHalt("NATIVE_HOLD", fallbackHint, "HELD")
+    }
 }
 
 internal object SecondaryGuard {
-    fun checkSupport(sdkInt: Int, helperReady: Boolean): SecondarySupportResult {
-        if (sdkInt < 30) {
-            return SecondarySupportResult.Unsupported("SDK_TOO_OLD", "当前 Android 版本不支持独立虚拟副屏，可切换为主屏执行。")
-        }
-        if (!helperReady) {
-            return SecondarySupportResult.Unsupported("SHELL_HELPER_UNAVAILABLE", "未启用副屏执行通道，请完成无线调试授权或切换为主屏执行。")
-        }
-        return SecondarySupportResult.Supported
+    const val MIN_SDK = 34
+    private fun unsupported(code: String, hint: String) =
+        SecondarySupportResult.Unsupported(code, "${hint}点继续可改用主屏。")
+    val noDisplay = unsupported("DISPLAY_UNAVAILABLE", "无法建立独立副屏，已暂停。")
+    val declined = unsupported("LAUNCH_DECLINED", "当前应用无法在副屏启动。")
+    val noFocus = unsupported("FOCUS_UNCONFIRMED", "无法确认主副屏独立聚焦，已暂停。")
+    val uncertain = unsupported("LAUNCH_UNCONFIRMED", "无法确认副屏启动结果，请先核对。")
+
+    /** Supported means it is safe to attempt creation, not that the ROM has
+     * already provided an independent display, target task or dual focus. */
+    fun checkSupport(sdkInt: Int, helperReady: Boolean, supportsActivities: Boolean? = true,
+                     islandEnabled: Boolean = true): SecondarySupportResult = when {
+        sdkInt < MIN_SDK -> unsupported("SDK_TOO_OLD", "独立副屏需要 Android 14 或更高版本。")
+        supportsActivities == null -> unsupported("ROM_UNCONFIRMED", "无法核实系统的副屏支持情况。")
+        !supportsActivities -> unsupported("ROM_UNSUPPORTED", "当前系统不支持在副屏启动应用。")
+        !islandEnabled -> unsupported("ISLAND_DISABLED", "灵动岛已关闭，无法使用副屏。")
+        !helperReady -> unsupported("SHELL_HELPER_UNAVAILABLE", "未检测到可用且已授权的副屏通道。")
+        else -> SecondarySupportResult.Supported
     }
 
     fun verifyActionDisplay(boundDisplayId: Int, actionDisplayId: Int): Boolean =
