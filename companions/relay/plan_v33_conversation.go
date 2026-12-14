@@ -125,6 +125,12 @@ func (c *controlPlane) conversationV33(w http.ResponseWriter, r *http.Request, i
 			return
 		}
 		system := prompt
+		for _, hit := range trace.Web {
+			if hit.Research != nil {
+				system += hit.Research.guidance()
+				break
+			}
+		}
 		offered := round == 0 && trace.webConfig.backend != "" && in.allowWeb()
 		if offered {
 			system += " For a relevant public technical lookup instead return a JSON object with action_type=web_search and the allowed slots only." + trace.planV2SearchGrammar()
@@ -138,6 +144,7 @@ func (c *controlPlane) conversationV33(w http.ResponseWriter, r *http.Request, i
 		}
 		if offered {
 			if topic, requested := planV2WebRequest(reply); requested && topic.terms() != "" {
+				spec.researchOrigin = reply.researchOrigin
 				c.upstream.research(ctx, cutoff, fence, &trace, 1, topic, spec, true, complexPublicLookup.MatchString(in.Question))
 				continue
 			}

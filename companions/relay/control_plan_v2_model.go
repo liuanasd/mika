@@ -188,7 +188,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				// Leave the final attempt to the executor on this live frame.
 				allow := round+2 < planV2MaxCalls && allowedAttempts+1 < planV2MaxCalls
 				deep := run.Trace.PagePeriod != 0 || run.Trace.Unchanged || complexPublicLookup.MatchString(run.Offered.Goal)
-				if c.upstream.research(ctx, cutoff, fence, &run.Trace, in.Step, topic, spec, allow, deep) {
+				// L2 can be served by the backup or by a visual-only route.
+				// Pin review to the model that physically planned this lookup;
+				// withVision's one-route projection must not erase its peer.
+				planner := spec
+				planner.Model, planner.researchOrigin = physical.Model, response.researchOrigin
+				if _, ok := spec.routes.profile(physical.Model); ok {
+					spec.Model = physical.Model
+				}
+				if c.upstream.research(ctx, cutoff, fence, &run.Trace, in.Step, topic, planner, allow, deep) {
 					round++
 				}
 				if e := planV2BuildContext(&spec, in, run); e != nil {

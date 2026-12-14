@@ -26,14 +26,15 @@ var (
 // These are local policy ceilings, not claims about an upstream tokenizer or
 // the current size of an account's quota. Only the server selects profiles.
 type planV2Capabilities struct {
-	name             string
-	window, output   int
-	emptyRetryOutput int    // optional per-route ceiling; zero keeps ordinary output
-	emptyRetryEffort string // explicitly checked route support; empty preserves legacy policy
-	jsonObject       bool
-	completionOnly   bool
-	reasoning        bool
-	vision           bool
+	name               string
+	backendID, modelID string // optional operator-pinned identities, never in a provider/phone request
+	window, output     int
+	emptyRetryOutput   int    // optional per-route ceiling; zero keeps ordinary output
+	emptyRetryEffort   string // explicitly checked route support; empty preserves legacy policy
+	jsonObject         bool
+	completionOnly     bool
+	reasoning          bool
+	vision             bool
 }
 
 func planV2DefaultProfile(model string) (planV2Capabilities, bool) {

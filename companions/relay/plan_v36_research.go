@@ -24,7 +24,12 @@ type planV36Research struct {
 	Admission    string
 	// v4.4 C09-2: true when no second real model was available and the phase
 	// honestly ran on one model instead of impersonating a multi-AI review.
-	SingleModel bool `json:",omitempty"`
+	SingleModel         bool                `json:",omitempty"`
+	PlannerBackendID    string              `json:"planner_backend_id,omitempty"`
+	VerifierBackendID   string              `json:"verifier_backend_id,omitempty"`
+	IndependentVerified bool                `json:"independent_verified"`
+	Verification        string              `json:"verification,omitempty"`
+	Assessment          *researchAssessment `json:"assessment,omitempty"`
 }
 
 // researchReviewer resolves the other real model ID in this run's routes. The
@@ -36,7 +41,7 @@ func researchReviewer(parent modelRequest) (string, error) {
 		return "", errors.New("MODEL_ID_MISSING")
 	}
 	candidate := r.primary.name
-	if parent.Model == r.primary.name {
+	if strings.EqualFold(parent.Model, r.primary.name) {
 		candidate = r.backup.name
 	}
 	if candidate == "" {
@@ -217,7 +222,9 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 	// v4.4 C09-2: the independent cross-check must run on a genuinely different
 	// model. Same/absent second model -> honest single-model degradation, never
 	// a renamed role passed off as a multi-AI review.
-	if reviewer, err := researchReviewer(parent); err == nil {
+	reviewer, reviewerErr := researchReviewer(parent)
+	audit := report.prepareReviewer(parent, reviewer)
+	if reviewerErr == nil && !report.SingleModel {
 		selection.Model = reviewer
 	} else {
 		report.SingleModel = true
@@ -228,8 +235,19 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 	if meter != nil {
 		before = len(meter.Calls)
 	}
+	// A known duplicate has no independent opinion to contribute. Keep
+	// the executor slot and original evidence; never call the same model
+	// twice under different aliases and label that a second review.
+	if report.SingleModel && parent.routes != nil && parent.routes.backup.name != "" {
+		mergePublicChecks(t.Web[start:], report)
+		planV2Signal{"深度探索", "未配置独立复核模型，仅参考已获取的公开资料。", ""}.emit(ctx)
+		return false
+	}
+	if audit {
+		selection.Messages[0] = stringMessage("system", researchAssessmentRole)
+	}
 	response, err := u.chatPhoneStep(ctx, selection, deadline)
-	order := researchOrder(response, len(checks))
+	order := report.reviewResult(parent, selection, response, err, len(checks), audit)
 	if err == nil && len(order) > 0 && ctx.Err() == nil {
 		report.Admission = "research_selected"
 		planV2Signal{"深度探索", "云端深度探索中（2/3），正在交叉查证公开资料。", "fetching"}.emit(ctx)
@@ -241,8 +259,16 @@ func (u *stepUpstream) researchGroup(ctx context.Context, cutoff time.Time, t *p
 	} else if err == nil {
 		report.Admission = "research_invalid"
 	}
+	if report.SingleModel {
+		report.Admission = "research_single_model"
+	}
 	if meter != nil && !meter.Incomplete && len(meter.Calls) == before+1 {
+		// Preserve the historical per-call ranking classification; it is
+		// not an independence verdict. The latter lives on the report.
 		meter.Calls[before].DecisionAdmission = report.Admission
+		if err == nil && len(order) > 0 {
+			meter.Calls[before].DecisionAdmission = "research_selected"
+		}
 	}
 	mergePublicChecks(t.Web[start:], report)
 	planV2Signal{"深度探索", "云端深度探索中（3/3），正在汇总可用线索。", ""}.emit(ctx)

@@ -165,6 +165,21 @@ func decodePlanV2Profile(d *json.Decoder, p *planV2Capabilities) error {
 		"format": &format, "output_field": &field, "reasoning": &p.reasoning, "vision": &p.vision,
 	}
 	err := readRunObject(d, func(key string) error {
+		// Optional pair. An alias alone cannot prove that two New-API
+		// routes use different backends or underlying models.
+		if key == "backend_id" || key == "model_id" {
+			var id string
+			if d.Decode(&id) != nil || !planV2ModelAlias.MatchString(id) || strings.Contains(id, "//") ||
+				strings.HasPrefix(strings.ToLower(id), "sk-") {
+				return errPlanCapability
+			}
+			if key == "backend_id" {
+				p.backendID = id
+			} else {
+				p.modelID = id
+			}
+			return nil
+		}
 		// This field is optional, but never inherited or implicitly enabled.
 		// Reading a positive integer also rejects null and non-integers.
 		if key == "empty_retry_reasoning_effort" {
@@ -187,7 +202,7 @@ func decodePlanV2Profile(d *json.Decoder, p *planV2Capabilities) error {
 		delete(fields, key)
 		return nil
 	})
-	if err != nil || len(fields) != 0 || !planV2ModelAlias.MatchString(p.name) || strings.Contains(p.name, "//") ||
+	if err != nil || len(fields) != 0 || (p.backendID == "") != (p.modelID == "") || !planV2ModelAlias.MatchString(p.name) || strings.Contains(p.name, "//") ||
 		strings.HasPrefix(strings.ToLower(p.name), "sk-") || p.window < 1024 || p.window > 65536 ||
 		p.output < 128 || p.output > 1024 || p.output >= p.window ||
 		(p.emptyRetryOutput != 0 && (p.emptyRetryOutput < p.output || p.emptyRetryOutput >= p.window)) ||

@@ -117,6 +117,7 @@ type stepInput struct {
 }
 
 type modelRequest struct {
+	researchOrigin      string // request-local digest of planner response identity
 	plannerPrompt       string // operator-only advisory pinned at the planning decision
 	visionFrame         transientJPEG
 	planStep            int
@@ -155,6 +156,7 @@ type modelRequest struct {
 }
 
 type modelResponse struct {
+	researchOrigin string // held for one review only; never serialized
 	// Server-only bounded usage. Never retain model reasoning or infer this
 	// number from completion tokens when the provider didn't report it.
 	planReasoning *int
@@ -422,7 +424,7 @@ func (u *stepUpstream) chatAdmit(ctx context.Context, spec modelRequest, recover
 		usage = n
 	}
 	if spec.planV2 {
-		if e := detail.observePlanReply(wire, normalized); e != nil {
+		if e := detail.observePlanReply(wire, &normalized); e != nil {
 			if errors.Is(e, errUpstreamRateLimit) {
 				u.noteRetryAfter(retryAfter)
 			}

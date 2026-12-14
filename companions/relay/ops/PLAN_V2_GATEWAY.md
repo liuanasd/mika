@@ -48,3 +48,40 @@
 2. 同目录临时文件写完、复核权限和摘要后原子替换，勿原地编辑。保持 PID 不变，从测试手机发出真实愿望，核对客户端收到的结果、任务 ID 与同一时间窗内的 `state=active`、`active_sha256`。恢复上版有效文件后以真实任务再核对。无旧文件时，需以与原环境等价的完整有效配置回退，不能仅删除文件期待进程内回退。
 3. 仅真实遇到上游故障时，按物理调用顺序核对 `http`、`ms`、`fast`（true 表示备用逻辑路由）、重试提示、动作唯一性与任务终态。没有现场触发的故障分支记为 NOT_RUN，不注入伪造响应。
 4. 结合启动日志 `online_learning_worker=off`、成品二进制符号检查、真实任务前后队列状态、服务 PID、NRestarts、MemoryCurrent/Peak 与 OOM/panic/locked 计数。仅编译或静态检查不能签收线上门禁。
+
+## C09：独立复核的判定与真机取证（尚未实测）
+
+主、备及独立视觉路由可在已有 profile 内**成对**声明非敏感的
+`backend_id`（经机主核实的实际服务后端标识）和 `model_id`（该后端实际响应
+`model` 的规范值）。例如在原 profile 中加入
+`"backend_id":"public-provider-a","model_id":"public-model-a"`。这是格式示例，
+不是可用配置。保留原 `model` 作为请求别名。不要把别名、令牌、账号、域名、
+URL 或路由名称当作独立性证明。两个别名可能指向同一模型或同一服务。
+
+1. 在现有受信网关核实两条获准的独立免费模型通道。没有第二条、网关只回显别名、
+   无法核实后端归属时，不填这对标识，不得据此给双模型验收打勾。旧配置依然
+   可以排序公开资料，但 `independent_verified=false`。配置声明不能证明供应商身份；
+   验收另需核对现有网关的脱敏请求记录。
+2. 部署获准的同一候选后，在 iQOO 11S 用公开技术问题，例如“交叉核对 Android
+   如何查看存储空间，再打开系统设置核对存储入口，不作修改”。只在机主同意的
+   环境中实测。不得复制原始截图、真实个人目标、模型正文或私有训练记录。
+3. 在现有只读副本按该任务取证，只输出步号、复核状态、两个不透明摘要和次数：
+
+```sql
+SELECT json_extract(w.value,'$.Step') AS step,
+       json_extract(w.value,'$.Research.planner_backend_id') AS planner,
+       json_extract(w.value,'$.Research.verifier_backend_id') AS verifier,
+       json_extract(w.value,'$.Research.independent_verified') AS verified,
+       json_extract(w.value,'$.Research.verification') AS reason,
+       json_extract(w.value,'$.Research.Sources') AS publishers,
+       json_extract(w.value,'$.Research.HTTPRequests') AS request_count
+  FROM control_plan_v2 p, json_each(p.trace_json,'$.Web') w
+ WHERE p.task_id=:task_id AND json_type(w.value,'$.Research')='object';
+```
+
+4. 两个不同路由、不同后端、不同模型 ID、各自响应身份匹配且复核结构校验通过，
+   才能记 `review_valid`。不同文章/不同站点与不同模型是两项独立检查；
+   `research_selected` 仅表示选中了核对项。复核有效也不代表模型同意、不代表
+   真机任务成功。需另对照实际调用顺序、公开来源、SSE、最终真机回执和服务峰值。
+   否定对照用“不要联网，仅打开设置，不修改”，不得触发公开检索。配置不可用只记
+   `plan_v2_web state=WEB_SEARCH_UNCONFIGURED`，显式关闭记 `off`，不能算联网命中。

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"regexp"
@@ -24,10 +25,11 @@ const (
 )
 
 type planV2WebSource struct {
-	path string
-	mu   sync.Mutex
-	busy bool
-	next time.Time
+	path             string
+	mu               sync.Mutex
+	busy             bool
+	lastConfigStatus string
+	next             time.Time
 	// Owned by the single active lookup. Never cache response bodies.
 	stackRecent map[[32]byte]time.Time
 	stackReady  time.Time
@@ -40,9 +42,30 @@ type planV2WebSource struct {
 
 type planV2WebConfig struct {
 	backend, endpoint string
+	explicitOff       bool
 }
 
 func (s *planV2WebSource) config() planV2WebConfig {
+	if s == nil {
+		return planV2WebConfig{}
+	}
+	cfg := s.readWebConfig()
+	status := cfg.backend
+	if cfg.explicitOff {
+		status = "off"
+	} else if status == "" {
+		status = "WEB_SEARCH_UNCONFIGURED"
+	}
+	s.mu.Lock()
+	if s.lastConfigStatus != status {
+		s.lastConfigStatus = status
+		log.Printf("plan_v2_web state=%s", status)
+	}
+	s.mu.Unlock()
+	return cfg
+}
+
+func (s *planV2WebSource) readWebConfig() planV2WebConfig {
 	var off, cfg planV2WebConfig
 	if s == nil {
 		return off
@@ -86,7 +109,7 @@ func (s *planV2WebSource) config() planV2WebConfig {
 	case !endpointSet && version == 1 && cfg.backend == "android_help":
 		return cfg
 	case !endpointSet && version == 2 && cfg.backend == "off":
-		return off
+		return planV2WebConfig{explicitOff: true}
 	case !endpointSet && version == 2 && cfg.backend == "public_tech":
 		return cfg
 	case version == 2 && cfg.backend == "duckduckgo" && (!endpointSet || cfg.endpoint == duckSearchEndpoint):
@@ -310,7 +333,7 @@ func (t *planV2Trace) planV2WebMemory() []string {
 		if planV2TechTopics[e.Topic] == "" {
 			continue
 		}
-		if report := e.Research; report != nil && report.Sources > 1 && report.Admission == "research_selected" {
+		if report := e.Research; report != nil && report.Sources > 1 && (report.Admission == "research_selected" || report.Admission == "research_single_model") {
 			corroborated := "shared public hints:"
 			for _, label := range report.Shared {
 				if k, ok := planV2HelpLabels[strings.ToLower(label)]; ok && len(corroborated)+len(k) < 64 {

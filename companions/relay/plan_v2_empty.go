@@ -92,8 +92,9 @@ func reportedPlanV2Tokens(raw json.RawMessage) *int {
 
 // Do not decode model analysis or keep free-form response fields. Reject
 // even HTTP 200 error/refusal envelopes before any empty-output retry.
-func (m *planV2Call) observePlanReply(wire []byte, res modelResponse) error {
+func (m *planV2Call) observePlanReply(wire []byte, res *modelResponse) error {
 	var envelope struct {
+		Model   json.RawMessage `json:"model"`
 		Error   json.RawMessage `json:"error"`
 		Refusal json.RawMessage `json:"refusal"`
 		Usage   struct {
@@ -106,6 +107,10 @@ func (m *planV2Call) observePlanReply(wire []byte, res modelResponse) error {
 	if json.Unmarshal(wire, &envelope) != nil {
 		m.Output = "malformed"
 		return errors.New("invalid gateway envelope")
+	}
+	var model string
+	if len(envelope.Model) <= 256 && json.Unmarshal(envelope.Model, &model) == nil && planV2ModelAlias.MatchString(model) {
+		res.researchOrigin = researchIdentity(model)
 	}
 	m.Completion = reportedPlanV2Tokens(envelope.Usage.Completion)
 	m.Prompt = reportedPlanV2Tokens(envelope.Usage.Prompt)
