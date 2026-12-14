@@ -1,0 +1,24 @@
+[Unit]
+Description=Mika private daily draft producer (read-only by default)
+After=mika-relay.service
+ConditionPathExists=/etc/mika-teacher/submit/profiles.json
+ConditionPathExists=/etc/mika-teacher/submit/submit-only.token
+
+[Service]
+Type=oneshot
+User=mika-teacher
+Group=mika-teacher
+UMask=0077
+StateDirectory=mika-teacher
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B -E -s /opt/mika-teacher/mika_teacher_daily.py --profiles-file /etc/mika-teacher/submit/profiles.json --submitter-token-file /etc/mika-teacher/submit/submit-only.token --state-dir /var/lib/mika-teacher
+Restart=no
+TimeoutStartSec=150
+MemoryMax=48M
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32

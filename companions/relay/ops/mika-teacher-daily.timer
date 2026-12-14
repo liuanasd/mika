@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the private Mika producer for the previous Shanghai calendar day
+ConditionPathExists=/etc/mika-teacher/submit/profiles.json
+ConditionPathExists=/etc/mika-teacher/submit/submit-only.token
+
+[Timer]
+OnCalendar=*-*-* 00:20:00 Asia/Shanghai
+Persistent=yes
+Unit=mika-teacher-daily.service
+
+[Install]
+WantedBy=timers.target
