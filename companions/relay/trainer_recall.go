@@ -181,6 +181,13 @@ func trainerCheckProfile(in *planV2Input, t *planV2Trace) bool {
 }
 
 func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *planV2Run) string {
+	return c.trainerRecallWithin(ctx, in, run, 100*time.Millisecond)
+}
+
+// The production entry point retains its original hard budget. SQLite
+// transaction tests exercise the identical selector without using host
+// scheduling latency as evidence about attribution or rollback.
+func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input, run *planV2Run, budget time.Duration) string {
 	t := &run.Trace
 	atEntry := run.Step == 1 || in.RevisionNote != ""
 	record := func(code string) {
@@ -221,7 +228,7 @@ func (c *controlPlane) trainerRecall(ctx context.Context, in *planV2Input, run *
 		}
 		scope = "system"
 	}
-	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	tx, e := c.store.db.BeginTx(ctx, nil)
 	if e != nil {

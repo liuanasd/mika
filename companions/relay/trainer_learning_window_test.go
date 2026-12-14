@@ -40,12 +40,19 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 	signer := digest("fixture-app")
 	system := false
 	in := planV2Input{TaskID: id, Step: 1, GoalRevision: 1, ROMFamily: "OriginOS", AndroidAPI: 36, Goal: "search", Package: pkg, Version: "123",
-		Apps: []planV2App{{Package: pkg, Version: "123", Signer: signer, System: &system}}, Capabilities: []string{"open_app", "tap", "finish"},
+		Apps: []planV2App{{Package: pkg, Version: "123", Signer: signer, System: &system}}, Capabilities: []string{"open_app", "tap", "back", "finish", "fail"},
 		Burst: &burstObservation{Page: digest("home"), ExactText: true}}
 	tr := planV2Trace{TaskID: id, TaskKey: "ge_" + c.planV2MAC("intent", "tenant", normalizeAlias(in.Goal))[:24], TenantID: "tenant", DeviceID: "device",
 		EntryPackage: pkg, EntryVersion: "123", EntrySigningDigest: signer, AppPackage: pkg, AppVersion: "123", SigningDigest: signer,
 		Revision: 1, Durable: true, StepLimit: planV2SessionSteps, State: stateRunning, LearningEpoch: 1, LearningAllowed: true, ReuseAllowed: true}
 	run := planV2Run{Step: 1, Created: c.now().Unix(), Trace: tr, Session: &planV2Session{ExpiresAt: c.now().Unix() + 3600}}
+	// Session exhaustion now rolls over. Only the original V2 protocol
+	// without a durable checkpoint has a terminal, unscoped STEP_LIMIT.
+	if mode == "step_limit" {
+		in.GoalRevision, in.Burst = 0, nil
+		run.Trace.Durable, run.Session = false, nil
+		run.Trace.StepLimit = 2
+	}
 	if strings.HasPrefix(mode, "anonymous") {
 		run.Trace.LearningAllowed, run.Trace.ReuseAllowed, run.Trace.LearningEpoch = false, false, 0
 		run.Trace.ExperienceV1, run.Trace.ExperienceOn = true, true
@@ -57,7 +64,7 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 	if strings.HasPrefix(mode, "cap") {
 		f.exec("INSERT INTO control_trainer_strategy_limits VALUES('trial',2,?,1)", c.trainerScopeBinding(&tr, in.ROMFamily, in.AndroidAPI))
 	}
-	run.Hint = c.trainerRecall(ctx, &in, &run)
+	run.Hint = c.trainerRecallWithin(ctx, &in, &run, 2*time.Second)
 	if run.Hint == "" || run.Trace.TrainerContext == nil {
 		t.Fatal("real trial was not selected")
 	}
@@ -88,7 +95,7 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 		issue := func(action string) {
 			t.Helper()
 			run.Step = in.Step
-			run.Pending = planV2Pending{ID: fmt.Sprintf("act_%032x", n*10+in.Step), Action: action, IssuedAt: c.now().UnixMilli(), Checked: action != "finish"}
+			run.Pending = planV2Pending{ID: fmt.Sprintf("act_%032x", n*10+in.Step), Action: action, IssuedAt: c.now().UnixMilli(), Checked: action != "finish" && action != "fail"}
 			p := &run.Pending
 			if action == "open_app" {
 				p.OpenPackage = pkg
@@ -129,8 +136,10 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 				run.Pending.AdviceMAC = ""
 			}
 		}
-		in.Burst.Page = digest("entry")
-		in.Burst.NavigationText = []string{"e1"}
+		if in.Burst != nil {
+			in.Burst.Page = digest("entry")
+			in.Burst.NavigationText = []string{"e1"}
+		}
 		in.Controls = []planV2Node{{Ref: "e1", Text: "Reader list", Role: "TextView", Resource: pkg + ":id/title", Clickable: true}}
 		receive("APPLIED", "")
 		if strings.HasPrefix(mode, "cap") {
@@ -140,7 +149,7 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 			must(tx.Commit())
 			return
 		}
-		if mode != "selection" && !strings.HasPrefix(mode, "route") {
+		if mode != "selection" && mode != "step_limit" && !strings.HasPrefix(mode, "route") {
 			issue("tap")
 			if run.Trace.BurstSample == nil || !run.Trace.BurstSample.ExactText {
 				t.Fatal("navigation sample was not admitted")
@@ -153,9 +162,15 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 					t.Fatal("five eligible independent samples did not arm the real burst gate")
 				}
 				if mode == "burst_failure" {
-					run.Trace.StepLimit = 2
+					// The device reports this exact navigation as ineffective.
+					// Running out of a durable session is not a terminal failure.
 					receive("NO_CHANGE", "NO_EFFECT")
-					if !run.Trace.BurstBroken || run.Trace.FailureCode != "STEP_LIMIT" {
+					if run.Trace.State != stateRunning || !run.Trace.BurstBroken {
+						t.Fatal("ineffective burst must first return control to the planner")
+					}
+					issue("fail")
+					receive("FAILED", "NO_PATH")
+					if !run.Trace.BurstBroken || run.Trace.State != stateFailed || run.Trace.FailureCode != "FAILED" {
 						t.Fatal("exact burst failure not recognized")
 					}
 					must(tx.Commit())
@@ -199,7 +214,6 @@ func (f portableFixture) learningRun(n int, mode string) planV2Trace {
 			run.Trace.Guarded = true
 		case "step_limit":
 			issue("back")
-			run.Trace.StepLimit = run.Step
 			receive("APPLIED", "")
 			if run.Trace.FailureCode != "STEP_LIMIT" {
 				t.Fatal("missing uncapped limit")
@@ -415,4 +429,20 @@ func TestC10PreUpgradeSelectedOnlyHitCannotPromote(t *testing.T) {
 	f.learningRun(3, "verified")
 	f.countLearning("control_trainer_assets WHERE confidence=70 AND status='active'", 1)
 	f.checkLearningDay(learningDay, 2, 0, 2, 0)
+}
+
+// A busy database must not make the live entry point wait for the caller's
+// longer deadline. The fixture owns SQLite's only available connection.
+func TestC10LiveSelectorRetainsIndependentDeadline(t *testing.T) {
+	f := newLearningFixture(t)
+	system := false
+	in := planV2Input{Goal: "search", Step: 1, ROMFamily: "OriginOS", AndroidAPI: 36, Apps: []planV2App{{Package: "org.example.reader", Version: "123", Signer: digest("test"), System: &system}}}
+	run := planV2Run{Step: 1, Trace: planV2Trace{EntryPackage: "org.example.reader", EntryVersion: "123", EntrySigningDigest: digest("test"), Revision: 1, ExperienceV1: true, ExperienceOn: true}}
+	f.tx(func(_ *sql.Tx) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if hint := f.c.trainerRecall(ctx, &in, &run); hint != "" || len(run.Trace.TrainerHits) != 0 || run.Trace.TrainerAdmission != "selector_unavailable" || ctx.Err() != nil {
+			t.Fatalf("live selector did not stop independently and fail closed: %q %s %v", hint, run.Trace.TrainerAdmission, ctx.Err())
+		}
+	})
 }
