@@ -1,5 +1,5 @@
 """v4.4 C10-2: license-gated open-source cold-start seed importer plus the
-digest-bound approval and canary health gates used by the daily review loop.
+offline approval and canary health checks. Relay owns live decisions.
 
 Only datasets with an explicit commercial/redistribution license are admitted;
 AITW (no clear license) and OpenMobile-Data-v2 (no public card) are blocked by
@@ -10,6 +10,7 @@ and no local large model are introduced.
 
 import hashlib
 import json
+import re
 
 ALLOWED_LICENSES = {"MIT", "Apache-2.0", "CC-BY-4.0"}
 
@@ -19,10 +20,18 @@ def validate_dataset_license(dataset_id: str, license_id: str) -> bool:
 
 
 def verify_approval_digest(candidate_sha256: str, approved_sha256: str) -> bool:
-    return len(candidate_sha256) == 64 and candidate_sha256 == approved_sha256
+    # Mirror the review wire format; identical malformed values are not a proof.
+    return (type(candidate_sha256) is str and type(approved_sha256) is str
+            and re.fullmatch(r"[0-9a-f]{64}", candidate_sha256) is not None
+            and candidate_sha256 == approved_sha256)
 
 
 def evaluate_canary_health(score: float, sample_count: int) -> str:
+    # Reject malformed measurements, including bool (an int subclass) and
+    # non-finite floats. Neither promotion nor rollback is a safe default.
+    if (type(sample_count) is not int or sample_count < 0
+            or type(score) not in (int, float) or not 0 <= score <= 100):
+        raise ValueError("INVALID_CANARY_EVIDENCE")
     if sample_count < 3:
         return "keep_canary"
     if score < 40.0:

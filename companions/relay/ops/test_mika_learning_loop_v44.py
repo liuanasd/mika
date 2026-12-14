@@ -16,6 +16,31 @@ class TestMikaLearningLoopV44(unittest.TestCase):
         self.assertEqual(evaluate_canary_health(82.0, 5), "promote_active")
         self.assertEqual(evaluate_canary_health(20.0, 2), "keep_canary")
 
+    def test_approval_digest_requires_wire_sha256(self):
+        for malformed in ("z" * 64, "A" * 64, "a" * 63, "a" * 65,
+                          "a" * 63 + "\n", " " * 64, None, 1, b"a" * 64):
+            with self.subTest(value=malformed):
+                self.assertFalse(verify_approval_digest(malformed, malformed))
+                self.assertFalse(verify_approval_digest("a" * 64, malformed))
+
+    def test_canary_invalid_inputs_are_not_health_decisions(self):
+        for score in (False, True, None, "75", -1, 101, float("nan"),
+                      float("inf"), float("-inf"), 10**400):
+            with self.subTest(score=score), self.assertRaisesRegex(ValueError, "INVALID_CANARY_EVIDENCE"):
+                evaluate_canary_health(score, 3)
+        for count in (False, True, None, "3", -1, 3.0, 3.1, float("nan"), float("inf")):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "INVALID_CANARY_EVIDENCE"):
+                evaluate_canary_health(80, count)
+
+    def test_canary_thresholds_are_unchanged(self):
+        for score, count, expected in (
+                (0, 0, "keep_canary"), (100, 2, "keep_canary"),
+                (0, 3, "auto_rollback"), (39.99, 3, "auto_rollback"),
+                (40, 3, "keep_canary"), (74.99, 3, "keep_canary"),
+                (75, 3, "promote_active"), (100, 3, "promote_active")):
+            with self.subTest(score=score, count=count):
+                self.assertEqual(evaluate_canary_health(score, count), expected)
+
     def test_open_seed_license_gate(self):
         self.assertTrue(validate_dataset_license("UI-Genie-Agent-16k", "MIT"))
         self.assertTrue(validate_dataset_license("AndroidControl", "Apache-2.0"))
