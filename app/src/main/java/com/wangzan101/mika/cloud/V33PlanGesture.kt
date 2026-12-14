@@ -37,11 +37,13 @@ internal object V33PlanGesture {
         // inverse-map it against this frame's real crop rect into display pixels.
         // The tapped point must remain inside the freshly revalidated crop.
         val mapped = proposal.visionRegion?.let { vr ->
+            planRequire(vr.fits(frame.boundDisplay, item.bounds1000), "STALE_FRAME", "视觉区域与当前目标不一致。")
             val (px, py) = mapNormalizedRegionToDisplayPx(
                 vr.xMin, vr.yMin, vr.xMax, vr.yMax,
                 cropLeft = region.left, cropTop = region.top, cropWidth = region.width(), cropHeight = region.height(),
             )
-            planRequire(region.contains(px.toInt(), py.toInt()), "STALE_FRAME", "视觉坐标超出当前屏幕范围。")
+            planRequire(region.contains(px.toInt(), py.toInt()) && box.contains(px.toInt(), py.toInt()),
+                "STALE_FRAME", "视觉坐标超出当前目标范围。")
             px.toInt() to py.toInt()
         }
         val x = mapped?.first ?: box.centerX()
@@ -105,19 +107,4 @@ internal object V33PlanGesture {
             }
         } ?: false
     }
-}
-
-/** v4.4 C08-2: inverse-map a validated vision_region_v1 normalized [0,1000] box to
- * the target display's physical pixel centre using the real crop rect. Never dispatch
- * raw model pixels; the box must first pass relay validateVisionRegionV1. */
-internal fun mapNormalizedRegionToDisplayPx(
-    xMin: Int, yMin: Int, xMax: Int, yMax: Int,
-    cropLeft: Int, cropTop: Int, cropWidth: Int, cropHeight: Int,
-): Pair<Float, Float> {
-    require(xMin in 0..999 && xMax in (xMin + 1)..1000) { "INVALID_X_REGION" }
-    require(yMin in 0..999 && yMax in (yMin + 1)..1000) { "INVALID_Y_REGION" }
-    require(cropWidth > 0 && cropHeight > 0) { "INVALID_CROP" }
-    val cx = cropLeft + ((xMin + xMax) / 2000f) * cropWidth
-    val cy = cropTop + ((yMin + yMax) / 2000f) * cropHeight
-    return cx to cy
 }

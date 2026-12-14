@@ -441,16 +441,12 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 	var region *VisionRegionV1
 	err := readRunObject(dec, func(k string) error {
 		if k == "vision_region" {
-			// Normalized box only; raw pixels are never accepted.
-			var vr VisionRegionV1
-			if e := dec.Decode(&vr); e != nil || frame == nil || frame.Level != "L2" {
+			if !frame.visionRegionEnabled() {
 				return errGeneralAction
 			}
-			if e := validateVisionRegionV1(vr); e != nil {
-				return errGeneralAction
-			}
-			region = &vr
-			return nil
+			var err error
+			region, err = readVisionRegionV1(dec)
+			return err
 		}
 		if k == "thought_summary" {
 			// Bad optional presentation data must not turn a good Android
@@ -519,12 +515,14 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 			return a, errGeneralAction
 		}
 		if region != nil {
-			// The validated box centre replaces the raw model point.
-			x = (region.XMin + region.XMax) / 2
-			y = (region.YMin + region.YMax) / 2
+			if x != -1 || y != -1 || a.Type == "swipe" {
+				return a, errGeneralAction
+			}
+			a.Ref = frame.groundVisibleRegion(*region)
 			a.VisionRegion = region
+		} else {
+			a.Ref = frame.groundVisiblePoint(x, y)
 		}
-		a.Ref = frame.groundVisiblePoint(x, y)
 		if a.Ref == "" {
 			return a, errGeneralAction
 		}
@@ -555,6 +553,14 @@ func (n planV2Node) canProve() bool {
 }
 
 func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a planV2Action) string {
+	if r := a.VisionRegion; r != nil {
+		if !a.grounded || (a.Type != "tap" && a.Type != "long_press") || !in.visionRegionEnabled() || !run.Offered.visionRegionEnabled() {
+			return "CAPABILITY_NOT_OFFERED"
+		}
+		if a.Ref == "" || run.Offered.groundVisibleRegion(*r) != a.Ref || in.groundVisibleRegion(*r) != a.Ref {
+			return "UNKNOWN_TARGET_REF"
+		}
+	}
 	if planV2Dashboard(in.Package) && !slices.Contains([]string{"open_app", "wait", "observe", "fail"}, a.Type) {
 		return "DASHBOARD_OBJECT_DENIED"
 	}

@@ -83,6 +83,9 @@ type planV2Receipt struct {
 
 type planV2Input struct {
 	perceptionV33
+	// Optional per-request extension, not an executable action or a task-wide grant.
+	AllowVisionRegion bool `json:"vision_region_v1,omitempty"`
+
 	RevisionExpiry  int64              `json:"renew_until,omitempty"`
 	RevisionDistill string             `json:"renew_distill,omitempty"`
 	RevisionReuse   string             `json:"renew_reuse,omitempty"`
@@ -437,7 +440,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		controlError(w, http.StatusBadRequest, code)
 		return
 	}
-	if in.negative() && (in.visual() || in.Image != "" || len(in.Controls) != 0) {
+	if in.negative() && (in.visual() || in.AllowVisionRegion || in.Image != "" || len(in.Controls) != 0) {
 		controlError(w, 400, "INVALID_PLAN_FRAME")
 		return
 	}

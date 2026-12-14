@@ -27,6 +27,10 @@ func planV2Grammar(in *planV2Input, t planV2Trace) string {
 func planV2GrammarWithSyntax(in *planV2Input, t planV2Trace, syntax string, recovering, image bool) string {
 	var out strings.Builder
 	out.WriteString(planV2Instruction)
+	region := image && in.visionRegionEnabled()
+	if region {
+		syntax = planVisionRegionSyntax
+	}
 	out.WriteString(syntax)
 	if t.webOffered {
 		out.WriteString(t.planV2SearchGrammar())
@@ -65,6 +69,8 @@ func planV2GrammarWithSyntax(in *planV2Input, t planV2Trace, syntax string, reco
 		case action == "open_app" && launch:
 			out.WriteString(`
 open_app: package_name (copy an exact other package_name from apps).`)
+		case region && (action == "tap" || action == "long_press") && tap:
+			out.WriteString("\n" + action + ": vision_region (preferred) or x, y (normalized integer center), no target_ref.")
 		case image && (action == "tap" || action == "long_press") && tap:
 			out.WriteString("\n" + action + ": x, y (normalized integer center, no target_ref).")
 		case image && action == "swipe" && scroll:

@@ -29,7 +29,11 @@ private fun JsonObject.string(name: String): String {
     return value.content
 }
 
-internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, step: Int) {
+private data class PlannedStep(val frame: PlanFrame, val reply: JsonObject, val regionOffered: Boolean)
+
+internal class PlanProposal(
+    reply: JsonObject, task: String, frame: PlanFrame, step: Int, regionOffered: Boolean = false,
+) {
     val inBurst = "burst" in reply
     val exactNavigation = (reply["burst"] as? JsonObject)?.get("exact_text") == JsonPrimitive(true)
     val id = reply.string("action_id")
@@ -39,28 +43,7 @@ internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, s
     val direction = reply.string("direction")
     val packageName = reply.string("package_name")
     val reason = reply.string("reason")
-    // v4.4 C08-2: optional validated normalized box; the gesture layer inverse-maps
-    // it against the real crop rect. Raw model pixels never reach this class.
-    val visionRegion: VisionRegion? = (reply["vision_region"] as? JsonObject)?.let { obj ->
-        require(obj.keys.all { it in setOf("display_id", "x_min", "y_min", "x_max", "y_max", "confidence") })
-        fun num(k: String): Double {
-            val v = obj[k]
-            require(v is JsonPrimitive && v.isNumber)
-            return v.content.toDouble()
-        }
-        val r = VisionRegion(
-            displayId = num("display_id").toInt(),
-            xMin = num("x_min").toInt(), yMin = num("y_min").toInt(),
-            xMax = num("x_max").toInt(), yMax = num("y_max").toInt(),
-            confidence = num("confidence"),
-        )
-        require(r.displayId >= 0 && r.xMin in 0..999 && r.xMax in (r.xMin + 1)..1000 &&
-            r.yMin in 0..999 && r.yMax in (r.yMin + 1)..1000 &&
-            r.confidence in 0.35..1.0) { "INVALID_VISION_REGION" }
-        require(type == "tap" || type == "long_press") { "VISION_REGION_NOT_GESTURE" }
-        require(frame.region != null) { "VISION_REGION_NO_CROP" }
-        r
-    }
+    val visionRegion = VisionRegion.decode(reply, regionOffered, frame.boundDisplay.takeIf { frame.region != null })
     init {
         require(reply.keys.all { it in setOf("task_id", "step", "frame_id", "action_id", "action_type",
             "target_ref", "package_name", "text", "direction", "ttl_ms", "learning_allowed",
@@ -85,10 +68,6 @@ internal class PlanProposal(reply: JsonObject, task: String, frame: PlanFrame, s
         require(text.codePointCount(0, text.length) <= if (type == "finish") 320 else 160)
     }
 }
-
-internal data class VisionRegion(
-    val displayId: Int, val xMin: Int, val yMin: Int, val xMax: Int, val yMax: Int, val confidence: Double,
-)
 
 private data class PlanReceipt(val id: String, val result: String, val reason: String = "", val resource: String = "") {
     fun wire() = buildJsonObject {
@@ -336,8 +315,7 @@ internal class V2PlanEngine(
         require(jpeg == null || frame?.region != null)
         require(jpeg != null || frame?.items.orEmpty().none { it.role == V36Glyphs.ROLE || it.glyph != null })
         if (frame != null) {
-            put("perception_level", if (jpeg != null) "L2" else if (frame.region != null) "L3" else "L1")
-            if (jpeg != null) put("image_base64", jpeg)
+            putPlanPerception(jpeg, frame.boundDisplay.takeIf { frame.region != null })
         }
         val experience = frame != null && experienceActive()
         if (!experience || frame?.region != null) burst.clear()
@@ -381,7 +359,7 @@ internal class V2PlanEngine(
     /** The only replay permitted here is the explicit pre-reservation
      * OCR_NEEDED response. It binds the same step, frame id and receipt; a
      * lost response still goes through the checkpoint protocol, never replay. */
-    private suspend fun plan(live: CloudApi, source: PlanFrame, index: Int): Pair<PlanFrame, JsonObject> {
+    private suspend fun plan(live: CloudApi, source: PlanFrame, index: Int): PlannedStep {
         val force = noChange == "NO_EFFECT" || waitingOnPage >= 2 || source.region != null
         if (app.packageName.endsWith(".dev")) {
             val native = source.nativeSource ?: source
@@ -422,9 +400,15 @@ internal class V2PlanEngine(
             if (app.packageName.endsWith(".dev") && frame.region != null) Log.i("MikaPerception",
                 "task_id=$taskId step=$index level=" + (if (image) "L2" else "L3") +
                     " boxes=" + frame.items.size + " image=" + image)
-            val reply = try {
-                live.planV2(body(frame, index, pendingReceipt, if (image) it.jpeg() else null),
-                    onProgress = ::streamed)
+            // Bind the response to the actual request, not to the last known
+            // gateway capability. An OCR_NEEDED retry is a fresh, text-only offer.
+            suspend fun submit(jpeg: String?): PlannedStep {
+                val request = body(frame, index, pendingReceipt, jpeg)
+                val offered = request["vision_region_v1"] == JsonPrimitive(true)
+                return PlannedStep(frame, live.planV2(request, onProgress = ::streamed), offered)
+            }
+            return try {
+                submit(if (image) it.jpeg() else null)
             } catch (e: CloudHttpError) {
                 if (!image || e.status != 409 || e.code != "OCR_NEEDED") throw e
                 visionAvailable = false
@@ -437,10 +421,9 @@ internal class V2PlanEngine(
                     if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
                         "task_id=$taskId step=$index level=L3 downgrade=OCR_NEEDED")
                     frame = V33PlanProjection.textOnly(frame)
-                    live.planV2(body(frame, index, pendingReceipt), onProgress = ::streamed)
+                    submit(null)
                 }
             }
-            return frame to reply
         }
     }
 
@@ -614,7 +597,7 @@ internal class V2PlanEngine(
                     stage = "PLAN"
                     tool = "none"
                     val started = SystemClock.elapsedRealtime()
-                    val (observed, response) = try {
+                    val (observed, response, regionOffered) = try {
                         plan(live, sourceFrame, index)
                     } catch (e: PlanHalt) {
                         // A non-S1/S2 protected page is left with BACK by the outer handler,
@@ -656,7 +639,7 @@ internal class V2PlanEngine(
                         planRequire(resolved != null, "SLOT_MISSING_LOCAL_VALUE", "缺少本地私密槽位值，请补充后继续。")
                         kotlinx.serialization.json.JsonObject(response + ("text" to kotlinx.serialization.json.JsonPrimitive(resolved!!)))
                     } else response
-                    val action = PlanProposal(decodedResponse, taskId, observed, index)
+                    val action = PlanProposal(decodedResponse, taskId, observed, index, regionOffered)
                     visionAvailable = response["vision_available"] == JsonPrimitive(true)
                     val revised = recovery.accept(response, index, steering)
                     if (revised || steering) {

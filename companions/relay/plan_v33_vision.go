@@ -8,6 +8,7 @@ import (
 	"errors"
 	"image/jpeg"
 	"io"
+	"math"
 	"slices"
 	"strings"
 )
@@ -52,7 +53,16 @@ func validVisionJPEG(s transientJPEG) bool {
 	return err == nil && min(cfg.Width, cfg.Height) > 0 && min(cfg.Width, cfg.Height) <= 720 && max(cfg.Width, cfg.Height) <= 2048
 }
 
+// The offered projection deliberately omits pixels. The physical L2 call
+// supplies its frame to the decoder; text-only calls always supply nil.
+func (in *planV2Input) visionRegionEnabled() bool {
+	return in != nil && in.AllowVisionRegion && in.Level == "L2"
+}
+
 func (in *planV2Input) validateV33() string {
+	if in.AllowVisionRegion && in.Level != "L2" {
+		return "INVALID_PERCEPTION"
+	}
 	if !in.visual() {
 		if in.Level != "" && in.Level != "L1" || in.Image != "" || slices.Contains(in.Capabilities, "long_press") || slices.Contains(in.Capabilities, "swipe") {
 			return "INVALID_PERCEPTION"
@@ -95,18 +105,25 @@ func (in *planV2Input) validateV33() string {
 
 const planV36VisionSyntax = "Return one bare JSON object with action_type, listed arguments and thought_summary. Only on tap, long_press and swipe emit x,y integers relative to this sanitized image (top left 0,0; right/bottom 1000,1000). bounds_1000=[left,top,right,bottom]. For finish only, copy target_ref from valid_target_refs.finish (live text evidence)."
 
+const planVisionRegionSyntax = `Return one bare JSON object with action_type, listed arguments and thought_summary.
+vision_region_v1: only for tap or long_press on a clearly visible target, use
+"vision_region":{"display_id":0,"x_min":150,"y_min":130,"x_max":250,"y_max":190,"confidence":0.9} (format example only).
+All four coordinates are integers normalized to [0,1000] on this sanitized image crop, top-left (0,0), bottom-right (1000,1000), never pixels.
+Require x_min < x_max, y_min < y_max and confidence in [0.35,1]. The entire box must fit inside one offered bounds_1000=[left,top,right,bottom] with an unambiguous center.
+Never combine a box with x, y or target_ref. If uncertain, observe or fail, never guess.
+Swipe uses only normalized integer x,y and direction. For finish only, copy target_ref from valid_target_refs.finish (live text evidence).`
+
 func (in *planV2Input) ocrOnly() planV2Input {
 	out := *in
-	out.Level, out.Image = "L3", ""
+	out.Level, out.Image, out.AllowVisionRegion = "L3", "", false
 	out.Controls = slices.DeleteFunc(slices.Clone(in.Controls), func(n planV2Node) bool { return n.Role != "OcrText" })
 	return out
 }
 
 func visualGesture(typ string) bool { return typ == "tap" || typ == "long_press" || typ == "swipe" }
 
-// Discard raw model coordinates immediately. Only an unambiguous reference
-// inside the current sanitized crop may cross the device boundary, where
-// the frame, target and gesture center must be checked again.
+// Raw point coordinates never cross the device boundary. A negotiated box
+// must also resolve to one exact ref, revalidated locally before dispatch.
 func (in *planV2Input) groundVisiblePoint(x, y int) string {
 	ref := ""
 	for _, n := range in.Controls {
@@ -187,6 +204,51 @@ type VisionRegionV1 struct {
 	Confidence float64 `json:"confidence"`
 }
 
+// Reject missing zero-valued edges/display_id as well as duplicate,
+// unknown, fractional or string-valued coordinates in model output.
+func readVisionRegionV1(dec *json.Decoder) (*VisionRegionV1, error) {
+	var r VisionRegionV1
+	integers := map[string]*int{"display_id": &r.DisplayID, "x_min": &r.XMin, "y_min": &r.YMin, "x_max": &r.XMax, "y_max": &r.YMax}
+	fields := 0
+	err := readRunObject(dec, func(key string) error {
+		token, err := dec.Token()
+		n, ok := token.(json.Number)
+		if err != nil || !ok {
+			return errGeneralAction
+		}
+		fields++
+		if key == "confidence" {
+			r.Confidence, err = n.Float64()
+			return err
+		}
+		dst := integers[key]
+		value, err := n.Int64()
+		if dst == nil || err != nil || value < 0 || value > 1000 {
+			return errGeneralAction
+		}
+		*dst = int(value)
+		return nil
+	})
+	if err != nil || fields != 6 || validateVisionRegionV1(r) != nil {
+		return nil, errGeneralAction
+	}
+	return &r, nil
+}
+
+// Only the primary display currently supplies sanitized image crops.
+// Check both the projection seen by the model and the full observation.
+func (in *planV2Input) groundVisibleRegion(r VisionRegionV1) string {
+	if !in.visionRegionEnabled() || r.DisplayID != 0 || validateVisionRegionV1(r) != nil {
+		return ""
+	}
+	ref := in.groundVisiblePoint((r.XMin+r.XMax)/2, (r.YMin+r.YMax)/2)
+	n, ok := in.node(ref)
+	if !ok || len(n.Bounds) != 4 || r.XMin < n.Bounds[0] || r.YMin < n.Bounds[1] || r.XMax > n.Bounds[2] || r.YMax > n.Bounds[3] {
+		return ""
+	}
+	return ref
+}
+
 func validateVisionRegionV1(r VisionRegionV1) error {
 	if r.DisplayID < 0 {
 		return errors.New("INVALID_DISPLAY_ID")
@@ -194,7 +256,7 @@ func validateVisionRegionV1(r VisionRegionV1) error {
 	if r.XMin < 0 || r.YMin < 0 || r.XMax > 1000 || r.YMax > 1000 || r.XMin >= r.XMax || r.YMin >= r.YMax {
 		return errors.New("VISION_REGION_OUT_OF_BOUNDS")
 	}
-	if r.Confidence < 0.35 || r.Confidence > 1.0 {
+	if math.IsNaN(r.Confidence) || r.Confidence < 0.35 || r.Confidence > 1.0 {
 		return errors.New("VISION_CONFIDENCE_LOW")
 	}
 	return nil
