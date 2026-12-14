@@ -352,8 +352,41 @@ internal class V2PlanScreen(
         }
     }
 
+    /** Inspect only the already-bounded native rows. A first OTHER hit by itself tells us
+     * nothing about a later credential/financial control or a missing embedded subtree. */
+    private fun onlySoftDetour(tree: List<Row>, excluded: String, win: AccessibilityWindowInfo): Boolean {
+        if (Build.VERSION.SDK_INT < 34 || !win.isFocused || win.id < 0 || win.displayId != displayId ||
+            tree.firstOrNull()?.node?.windowId != win.id) return false
+        win.title?.let {
+            if (it.length > 320 || !PlanPrivacy.safeLabel(it.toString()) || privateLabel.containsMatchIn(it) ||
+                PlanPrivacy.surfaceClass(it.toString()) !in setOf("", "OTHER")) return false
+        }
+        return ProtectedBack.onlySoft(excluded, tree.first().node.paneTitle?.toString(), tree,
+            tree.sumOf { it.node.childCount }) { row ->
+            val n = row.node
+            if (!n.isVisibleToUser || n.isAccessibilityDataSensitive || n.isPassword || n.isEditable ||
+                n.inputType != InputType.TYPE_NULL || n.isCheckable ||
+                n.className?.toString() !in setOf("android.widget.FrameLayout", "android.widget.LinearLayout",
+                    "android.widget.TextView", "android.widget.RelativeLayout", "android.widget.ScrollView",
+                    "android.view.ViewGroup") || com.wangzan101.mika.DevPrivacyFence.protectedNode(n)) return false
+            var verdict = ""
+            for (label in listOfNotNull(n.text, n.hintText, n.contentDescription, n.paneTitle, n.viewIdResourceName,
+                    n.stateDescription, n.error, n.tooltipText, n.containerTitle)) {
+                if (label.length > 320 || !PlanPrivacy.safeLabel(label.toString()) ||
+                    privateLabel.containsMatchIn(label)) return false
+                when (PlanPrivacy.surfaceClass(label.toString())) {
+                    "OTHER" -> verdict = "OTHER"
+                    "" -> Unit
+                    else -> return false
+                }
+            }
+            verdict
+        }
+    }
+
     private fun inspect(launched: String? = null, read: NavigationRead? = null, visualRead: Boolean = false,
-                        passivePlanningRead: Boolean = false): Live {
+                        passivePlanningRead: Boolean = false, detour: ProtectedBack.Probe? = null): Live {
+        val eventAtStart = if (detour != null) ScreenAccessibility.lastEventUptimeMs(displayId) else 0L
         val generation = ScreenAccessibility.windowGeneration()
         val win = window()
         val root = own(win.root) ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
@@ -446,6 +479,18 @@ internal class V2PlanScreen(
                 if (BuildConfig.APPLICATION_ID.endsWith(".dev"))
                     android.util.Log.i("MikaPrivacy", "rule=STOP_PRIVATE_SURFACE branch=" +
                         (if (challenge) "CHALLENGE_LABEL" else "SPARSE_SENSITIVE") + " class=" + cls.ifEmpty { "UNKNOWN" })
+                if (cls == "OTHER" && detour != null && direct != null && secondary != null &&
+                    ScreenAccessibility.windowGeneration() == generation) {
+                    try {
+                        if (onlySoftDetour(tree, detour.excluded, win)) {
+                            detour.witness = secondary.backFocus(direct, win.displayId)?.takeIf {
+                                it.generation == generation && it.window == win.id && it.lastEvent == eventAtStart
+                            }
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) { /* Keep the original HELD; no proof means no key. */ }
+                }
                 throw PlanHalt("STOP_PRIVATE_SURFACE", "已在涉及身份、财产或安全验证的页面暂停，未上传该页。",
                     "HELD", privacy = if (cls == "OTHER") "OTHER" else "")
             }
@@ -892,6 +937,7 @@ internal class V2PlanScreen(
     suspend fun stable(
         launched: String? = null,
         repeatFrame: Boolean = true,
+        detour: ProtectedBack.Probe? = null,
         ready: (PlanFrame) -> Boolean = { true },
     ): PlanFrame = withContext(Dispatchers.IO) {
         var previous: PlanFrame? = null
@@ -904,7 +950,7 @@ internal class V2PlanScreen(
             try {
                 // If Android silently declined the launch, the last observations must describe
                 // the actual previous app rather than fabricate a successful transition.
-                val frame = withNodes { inspect(launched.takeIf { attempt < rounds - 4 }).frame }
+                val frame = withNodes { inspect(launched.takeIf { attempt < rounds - 4 }, detour = detour).frame }
                 if ((!repeatFrame || previous?.same(frame) == true) && (ready(frame) || attempt == rounds - 1))
                     return@withContext frame
                 previous = frame
@@ -1341,7 +1387,7 @@ internal class V2PlanScreen(
                 action != null -> requireNotNull(node).performAction(action, input).also { accepted ->
                     if (accepted && proposal.type == "scroll" && displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(requireNotNull(node))
                 }
-                proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back(frame.window) == true
+                proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back(frame.window, frame.boundDisplay) == true
                 proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                 else -> false
             }

@@ -174,8 +174,7 @@ internal class V2PlanEngine(
     private var touched = false
     private var issued = false
     private var step = 0
-    // Consecutive BACK returns past non-S1/S2 protected pages without a successful planning round.
-    private var privacyBacks = 0
+    private val privacyBack = ProtectedBack()
 
     private fun captureAudit(status: String) {
         if (!app.packageName.endsWith(".dev")) return
@@ -196,32 +195,50 @@ internal class V2PlanEngine(
 
     private fun running() = valid() && SystemClock.elapsedRealtime() < expires
     private fun requireCurrent() = planRequire(running(), "SESSION_CHANGED", "任务已停止或已过期。")
-    /** A non-S1/S2 protected page (e.g. a profile/"我的" page) is never collected; leave it with
-     * BACK and continue the task. Bounded: at most 3 consecutive returns without a successful
-     * planning round, then the original whole-task human hold applies. S1/S2 never reach here. */
-    private suspend fun backPastProtected(e: PlanHalt, displayId: Int): Boolean {
-        if (e.privacy != "OTHER" || e.reason !in setOf("STOP_PRIVATE_SURFACE", "PROTECTED_SCREEN")) return false
-        val limit = (app.cloud.state.value.device?.privacyBackLimit ?: 3).coerceIn(0, 10)
-        if (privacyBacks >= limit || !running()) return false
-        privacyBacks++
-        if (app.packageName.endsWith(".dev"))
-            Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_back=$privacyBacks rule=${e.reason} class=OTHER")
-        // v4.4 C04-2: a secondary-display task must never fall back to the main-screen
-        // global BACK; route per boundDisplay and report a single-screen obstacle on failure.
-        if (!performDisplayScopedBack(displayId) { secondary.back(it) }) return false
-        delay(700)
-        return true
-    }
-
-    /** v4.4 C04-2: display-scoped safe back. Main display keeps the accessibility global
-     * BACK; any other display delegates to the secondary session and never degrades. */
-    internal suspend fun performDisplayScopedBack(displayId: Int, secondaryBack: suspend (Int) -> Boolean): Boolean {
-        if (displayId == android.view.Display.DEFAULT_DISPLAY) {
-            return withContext(Dispatchers.Main.immediate) {
-                source.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            }
+    /** Recovery exists only inside the post-observation of one acknowledged non-write.
+     * Never infer a display from a missing frame or consume a stale preflight after a pause. */
+    private suspend fun backPastProtected(
+        prior: PlanFrame, origin: ProtectedBack.Focus, detour: ProtectedBack.Focus, target: PlanApp,
+        excluded: String, deadline: Long, boundRevision: Int, boundStep: Int,
+    ): PlanFrame? {
+        fun valid() = running() && source === ScreenAccessibility.instance.value &&
+            !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+            !issued && !touched && revision == boundRevision &&
+            step == boundStep && pendingStep == step && recovery.note.isEmpty() && proof.isEmpty() &&
+            secondary.displayId == origin.display && SystemClock.elapsedRealtime() < deadline
+        fun focus() = secondary.backFocus(target, origin.display)
+        try {
+            val returned = withContext(Dispatchers.IO) {
+                val job = currentCoroutineContext()
+                privacyBack.recover(origin, detour,
+                    pageKey = planHash((target.pkg + ":" + excluded).toByteArray()),
+                    limit = app.cloud.state.value.device?.privacyBackLimit ?: 3,
+                    valid = { job.ensureActive(); valid() }, focus = ::focus,
+                    main = {
+                        valid() && ScreenAccessibility.mainInteractionCount() == detour.interactions &&
+                            ScreenAccessibility.windowGeneration() == detour.generation &&
+                            ScreenAccessibility.lastEventUptimeMs(origin.display) == detour.lastEvent &&
+                            source.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    },
+                    secondary = { display, window ->
+                        secondary.back(window, display) { valid() && focus() == detour }
+                    },
+                    waitForChange = { delay(90) })
+            } ?: return null
+            // A key acknowledgement is not a receipt. Require the old public window, a new
+            // generation, and two equal native reads matching the original public frame.
+            if (!valid() || focus() != returned) return null
+            val fresh = screen.stable()
+            if (!valid() || !prior.same(fresh) || !fresh.visualEligible || fresh.generation != returned.generation ||
+                focus() != returned) return null
+            burst.clear()
+            return fresh
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The original privacy hold survives Binder failure, S1/S2 or any ambiguous result.
+            return null
         }
-        return secondaryBack(displayId)
     }
 
     /** v4.4 C04-2: local-only slot lookup (local_slots_v1). Plaintext never leaves device. */
@@ -600,9 +617,6 @@ internal class V2PlanEngine(
                     val (observed, response, regionOffered) = try {
                         plan(live, sourceFrame, index)
                     } catch (e: PlanHalt) {
-                        // A non-S1/S2 protected page is left with BACK by the outer handler,
-                        // never reported as a whole-task hold.
-                        if (e.privacy == "OTHER") throw e
                         // Never acknowledge a protected/unavailable visual page as
                         // observed. Report a hold for the actual prior action only.
                         if (e.verdict == "HELD" && pending != null && proof.isEmpty()) {
@@ -612,7 +626,6 @@ internal class V2PlanEngine(
                         }
                         throw e
                     }
-                    privacyBacks = 0
                     val received = SystemClock.elapsedRealtime()
                     requireCurrent()
                     currentCoroutineContext().ensureActive()
@@ -708,7 +721,6 @@ internal class V2PlanEngine(
                         return reportHalt(live, r, e.userMessage)
                     }
                 } catch (e: PlanHalt) {
-                    if (backPastProtected(e, frame?.boundDisplay ?: android.view.Display.DEFAULT_DISPLAY)) { frame = null; continue }
                     if (e.verdict == "HELD") {
                         if (app.packageName.endsWith(".dev"))
                             Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_hold rule=${e.reason} class=" +
@@ -877,6 +889,22 @@ internal class V2PlanEngine(
             return candidates.any { it.path == item.path } || candidates.size == 1 &&
                 frame.items.count { it.editable && it.resource == item.resource } == 1
         }
+        // Never infer a wrong turn from the model, previous imagery or an incidental
+        // "account" label. Only the current user's explicit destination veto can qualify.
+        val excluded = if (a.type == "tap" && !a.inBurst && !isEffect && !touched && !issued && revision == 1 &&
+            target != null && frame.region == null && frame.visualEligible && frame.foreground == null &&
+            (V2Burst.exactRow(frame, target, goal) || PlanPrivacy.navigationTap(target) &&
+                !PlanPrivacy.guard(goal, target, null))) ProtectedBack.excludedPage(goal) else null
+        val principal = if (excluded != null) apps.singleOrNull { it.pkg == frame.pkg } else null
+        val boundRevision = revision
+        val boundStep = step
+        var origin = principal?.let {
+            try {
+                secondary.backFocus(it, frame.boundDisplay)?.takeIf { focus ->
+                    focus.window == frame.window && focus.generation == frame.generation
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        }
         try {
             stage = "BEFORE_HANDOFF"
             val acknowledged = try {
@@ -894,6 +922,7 @@ internal class V2PlanEngine(
                 }, handoff = {
                     requireCurrent()
                     planRequire(!a.inBurst || experienceActive(), "STALE_FRAME", "已关闭经验复用，重新识别当前页面。")
+                    if (origin != null && (handed || origin?.generation != ScreenAccessibility.windowGeneration())) origin = null
                     if (effectKey != null) {
                         issued = true
                         touched = true
@@ -943,19 +972,30 @@ internal class V2PlanEngine(
                 launching -> 600L
                 else -> 380L
             })
-            val nativeAfter = screen.stable(
-                launched = a.packageName.takeIf { launching && acknowledged },
-                repeatFrame = !reversibleToggle,
-            ) { candidate ->
-                when {
-                    frame.region != null -> true
-                    a.type == "tap" -> !candidate.same(frame)
-                    !acknowledged || target == null -> true
-                    a.type == "input_text" -> matchesField(candidate, target)
-
-                    isEffect -> !candidate.same(frame)
-                    else -> true
+            val from = origin
+            val probe = if (from != null && excluded != null && acknowledged && handed &&
+                tapRoute in setOf("node", "parent")) ProtectedBack.Probe(excluded) else null
+            val nativeAfter = try {
+                screen.stable(
+                    launched = a.packageName.takeIf { launching && acknowledged },
+                    repeatFrame = !reversibleToggle,
+                    detour = probe,
+                ) { candidate ->
+                    when {
+                        frame.region != null -> true
+                        a.type == "tap" -> !candidate.same(frame)
+                        !acknowledged || target == null -> true
+                        a.type == "input_text" -> matchesField(candidate, target)
+                        isEffect -> !candidate.same(frame)
+                        else -> true
+                    }
                 }
+            } catch (e: PlanHalt) {
+                val detour = probe?.witness
+                if (e.reason != "STOP_PRIVATE_SURFACE" || e.privacy != "OTHER" || e.verdict != "HELD" ||
+                    from == null || detour == null || principal == null || excluded == null) throw e
+                backPastProtected(frame, from, detour, principal, excluded, deadline, boundRevision, boundStep)
+                    ?: throw e
             }
             val observedStep = step
             val observedRevision = revision

@@ -248,7 +248,46 @@ internal class SecondarySession(
         }
     }
 
-    fun back(expectedWindow: Int): Boolean {
+    /** Only query the already-authorized helper. Accessibility window IDs are NOT
+     * Android task IDs. Unknown task, lock, display or helper state means no recovery. */
+    fun backFocus(target: PlanApp, display: Int): ProtectedBack.Focus? {
+        if (Build.VERSION.SDK_INT < 34 || display != displayId || !current() ||
+            service !== ScreenAccessibility.instance.value || app.appAccess.sensitiveUi ||
+            app.phone.smsLogin.privateLoginActive || power?.isInteractive != true ||
+            app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false) return null
+        val helper = app.phone.hub.shell.value ?: return null
+        val control = app.phone.shellControl
+        val generation = ScreenAccessibility.windowGeneration()
+        val event = ScreenAccessibility.lastEventUptimeMs(display)
+        val touches = ScreenAccessibility.mainInteractionCount()
+        if (control.status.value != BuiltinShellStatus.Running || control.paused || control.rootStart ||
+            !(control.paired || control.shizukuStart) || helper.identity()?.firstOrNull() != 2000 ||
+            PlanApplications.bind(app, target.pkg, target.label) != target) return null
+        val task = helper.topTaskId(display)
+        if (task <= 0 || helper.packageOfTask(task) != target.pkg || helper.displayOfTask(task) != display) return null
+        val active = route.get()
+        if (display != Display.DEFAULT_DISPLAY && (active == null || active.displayId != display ||
+                active.task != task || active.target != target || !sameTask(active) || !primaryFocus())) return null
+        val all = service.windowsOnAllDisplays
+        // A global BACK has no display selector. Require unambiguous primary focus.
+        if (display == Display.DEFAULT_DISPLAY && (active != null || all.size() != 1)) return null
+        val windows = all[display] ?: return null
+        val win = windows.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
+        if (!win.isFocused || win.displayId != display || win.isInPictureInPictureMode ||
+            (display == Display.DEFAULT_DISPLAY && !win.isActive) || win.parent != null || win.childCount != 0 ||
+            windows.any { it.id != win.id && (it.isFocused || it.isActive ||
+                it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) }) return null
+        // No child prefetch, labels, screenshots or OCR for a focus probe.
+        val root = win.getRoot(0) ?: return null
+        if (root.windowId != win.id || root.packageName?.toString() != target.pkg || root.isPassword ||
+            root.isAccessibilityDataSensitive || displayId != display || route.get() !== active ||
+            helper !== app.phone.hub.shell.value || helper.topTaskId(display) != task ||
+            generation != ScreenAccessibility.windowGeneration() || event != ScreenAccessibility.lastEventUptimeMs(display) ||
+            touches != ScreenAccessibility.mainInteractionCount() || !current()) return null
+        return ProtectedBack.Focus(display, task, target.pkg, win.id, generation, event, touches, helper)
+    }
+
+    fun back(expectedWindow: Int, expectedDisplay: Int, fresh: () -> Boolean = { true }): Boolean {
         fun hold(): Nothing {
             revoke()
             throw PlanHalt("SECONDARY_HANDOFF", "副屏返回无法核验，已暂停，请在主屏核对。", "HELD")
@@ -257,11 +296,12 @@ internal class SecondarySession(
         try {
             @Suppress("DEPRECATION")
             val uid = app.packageManager.getApplicationInfo(r.target.pkg, 0).uid
+            if (r.displayId != expectedDisplay) hold()
             val win = candidateWindow(r)?.takeIf { it.id == expectedWindow } ?: hold()
             // v4.4 C07-1: a secondary action must never leak to the main display.
             assertDisplayIsolation(r.displayId, win.displayId)
             verifyWindow(win)
-            if (route.get() !== r || !authorized(r.helper) ||
+            if (route.get() !== r || !authorized(r.helper) || !fresh() ||
                 !r.helper.backIslandApp(r.displayId, r.task, r.target.pkg, uid)) hold()
             return true
         } catch (e: PlanHalt) {
