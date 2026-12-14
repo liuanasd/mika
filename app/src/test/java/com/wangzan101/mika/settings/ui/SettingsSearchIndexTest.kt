@@ -36,6 +36,25 @@ class SettingsSearchIndexTest {
     }
 
     @Test
+    fun taskIslandSearchOpensTheRealPageWithoutRetiredBallControls() {
+        val retired = setOf(
+            SettingsFocusKey.CAPSULE_IDLE_OPACITY, SettingsFocusKey.CAPSULE_CARD_SIZE,
+            SettingsFocusKey.CAPSULE_HIDE_AT_EDGE, SettingsFocusKey.CAPSULE_HIDE_FULLSCREEN,
+            SettingsFocusKey.CAPSULE_QUICK_SETTINGS, SettingsFocusKey.CAPSULE_HOLD_TO_TALK,
+        )
+        assertEquals(6, retired.size)
+        assertTrue(retired.intersect(SettingsFocusKey.ALL).isEmpty())
+        val items = SettingsSearchIndex.resolve(entries) { ResFileTexts.chinese.string(it, emptyArray()) }
+        val island = items.single { it.entry.id == "capsule" }
+        assertEquals("灵动岛", island.title)
+        assertEquals(SettingsDestination.Page(SettingsPage.Capsule), island.entry.destination)
+        for (query in listOf("灵动岛", "有任务时显示", "关闭")) {
+            assertTrue(query, SettingsSearch.search(items, query).any { it.item == island })
+        }
+        assertFalse(entries.any { (it.destination as? SettingsDestination.Page)?.item in retired })
+    }
+
+    @Test
     fun entryIdsAreUniqueAndStable() {
         val ids = entries.map { it.id }
         assertEquals(ids.distinct(), ids)
@@ -96,7 +115,10 @@ class SettingsSearchIndexTest {
         assertTrue(SettingsSearch.search(items, "无线调试").any { it.item.entry.id == "shell_transport" })
         assertEquals("voice_tts", SettingsSearch.search(items, "朗读").first().item.entry.id)
         assertEquals("lock_screen_credential", SettingsSearch.search(items, "锁屏").first().item.entry.id)
-        assertTrue(SettingsSearch.search(items, "锁屏").any { it.item.entry.id == "lock_screen_tasks" })
+        val manual = SettingsSearch.search(items, "锁屏").single { it.item.entry.id == "lock_screen_tasks" }.item
+        assertEquals("仅允许手动解锁", manual.title)
+        assertEquals(SettingsDestination.Page(SettingsPage.DuringWork, SettingsFocusKey.LOCK_SCREEN_TASKS), manual.entry.destination)
+        assertTrue(SettingsSearch.search(items, "锁屏安全").any { it.item == manual })
         assertTrue(SettingsSearch.search(items, "Scheduled").isEmpty())
         // 子页带着它在哪:沙盒在「高级 › 运行环境」下面
         val sandbox = items.single { it.entry.id == "sandbox" }

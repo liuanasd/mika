@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">Segurança do bloqueio de tela</string>
+    <string name="device_manual_title">Apenas desbloqueio manual</string>
+    <string name="device_manual_note">As ações no celular aguardam até que você o desbloqueie. O Mika precisa verificar a tela novamente antes de continuar.</string>
+    <string name="device_wake_group">Apenas ativação remota da tela</string>
+    <string name="device_wake_title">Permitir acender a tela remotamente</string>
+    <string name="device_wake_note">A opção é desativada sempre que o processo do app é reiniciado. Um computador autorizado só pode acender a tela, nunca desbloqueá-la.</string>
+    <string name="device_legacy_title">Dados antigos de bloqueio de tela</string>
+    <string name="device_legacy_present">Pode haver dados antigos no dispositivo. O Mika não os lê nem os descriptografa.</string>
+    <string name="device_legacy_absent">Nenhum arquivo conhecido de dados antigos de bloqueio de tela foi encontrado.</string>
+    <string name="device_legacy_remove">Remover dados antigos de bloqueio de tela</string>
+    <string name="device_legacy_confirm_title">Remover os dados antigos de bloqueio de tela?</string>
+    <string name="device_legacy_confirm_note">Apenas os arquivos antigos de bloqueio de tela do Mika serão removidos. O bloqueio de tela do Android e as credenciais das suas contas habituais não serão alterados.</string>
+    <string name="device_legacy_confirm">Confirmar remoção</string>
+    <string name="device_legacy_operation_failed">Não foi possível concluir a operação. Verifique o armazenamento local e tente novamente.</string>
+
+    <string name="recovery_dispatch">Confira as solicitações na fila antes de enviá-las de novo. O Mika não vai reenviá-las automaticamente.</string>
+    <string name="recovery_ledger">O registro de tarefas está cheio ou indisponível. O recebimento de novas tarefas foi pausado. Verifique o resultado original antes de tentar de novo.</string>
+    <string name="recovery_multiple">Várias tarefas foram interrompidas. Confira o que aconteceu antes de repetir qualquer ação. O Mika não vai repeti-las automaticamente.</string>
+    <string name="recovery_preparing">A tarefa foi interrompida durante a preparação. O Mika não vai reiniciá-la automaticamente. Confira o estado atual primeiro.</string>
+    <string name="recovery_paused">A tarefa foi interrompida enquanto aguardava sua resposta. Nenhuma autorização foi presumida. Verifique o estado da tarefa primeiro.</string>
+    <string name="recovery_delivery">O envio foi interrompido. Confira se o resultado chegou. O Mika não vai reenviá-lo automaticamente.</string>
+    <string name="recovery_unverified">A tarefa foi interrompida e o resultado não foi confirmado. Confira o que aconteceu antes de agir novamente.</string>
+    <string name="recovery_stopped_plugin">Tarefa interrompida. O processo do plug-in terminou, mas os efeitos são desconhecidos. Confira o que aconteceu antes de repetir a ação.</string>
+
+    <string name="plugin_retired_setting">O endereço de tradução foi desativado. Remova esta configuração e não insira credenciais.</string>
+    <string name="plugin_translation_unavailable">Só há suporte para segmentação off-line. Remova as configurações de endereços antigos. É necessário usar o plug-in off-line, um inicializador compatível e utilitários de sistema compatíveis.</string>
+    <string name="plugin_supervisor_unavailable">Os scripts e ganchos de instruções estão indisponíveis. É necessário um supervisor arm64 verificado e Android 11 ou posterior.</string>
+
+    <string name="about_update_metadata_missing">Faltam informações para verificar a atualização. Atualize os dados antes de baixar.</string>
+    <string name="about_update_refresh_metadata">Atualizar detalhes da versão</string>
+</resources>

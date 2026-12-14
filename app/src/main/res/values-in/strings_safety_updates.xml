@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">Keamanan kunci layar</string>
+    <string name="device_manual_title">Hanya buka kunci secara manual</string>
+    <string name="device_manual_note">Tindakan di ponsel akan menunggu hingga Anda membuka kuncinya sendiri. Mika harus memeriksa layar lagi sebelum melanjutkan.</string>
+    <string name="device_wake_group">Hanya menyalakan layar dari jarak jauh</string>
+    <string name="device_wake_title">Izinkan layar dinyalakan dari jarak jauh</string>
+    <string name="device_wake_note">Dinonaktifkan setiap kali proses aplikasi dimulai ulang. Komputer yang diizinkan hanya dapat menyalakan layar, tidak dapat membuka kunci.</string>
+    <string name="device_legacy_title">Data kunci layar versi lama</string>
+    <string name="device_legacy_present">Data lama mungkin masih tersimpan di perangkat. Mika tidak membaca atau mendekripsinya.</string>
+    <string name="device_legacy_absent">Tidak ditemukan berkas data kunci layar lama yang dikenali.</string>
+    <string name="device_legacy_remove">Hapus data kunci layar lama</string>
+    <string name="device_legacy_confirm_title">Hapus data kunci layar lama?</string>
+    <string name="device_legacy_confirm_note">Hanya berkas data kunci layar lama milik Mika yang akan dihapus. Kunci layar Android dan kredensial akun biasa tidak akan berubah.</string>
+    <string name="device_legacy_confirm">Konfirmasi penghapusan</string>
+    <string name="device_legacy_operation_failed">Tindakan belum selesai. Periksa penyimpanan lokal lalu coba lagi.</string>
+
+    <string name="recovery_dispatch">Periksa permintaan dalam antrean sebelum mengirimnya lagi. Mika tidak akan mengirim ulang secara otomatis.</string>
+    <string name="recovery_ledger">Catatan tugas tidak tersedia atau penuh. Penerimaan tugas baru dijeda. Periksa hasil awal sebelum mencoba lagi.</string>
+    <string name="recovery_multiple">Beberapa tugas terputus. Periksa hasil sebenarnya sebelum mengulangi tindakan apa pun. Mika tidak akan mengulanginya secara otomatis.</string>
+    <string name="recovery_preparing">Tugas terputus saat persiapan. Mika tidak akan memulainya lagi secara otomatis. Periksa statusnya terlebih dahulu.</string>
+    <string name="recovery_paused">Tugas terputus saat menunggu tanggapan Anda. Anda tidak dianggap telah menyetujui. Periksa statusnya terlebih dahulu.</string>
+    <string name="recovery_delivery">Pengiriman terputus. Periksa apakah hasilnya sudah sampai. Mika tidak akan mengirim ulang secara otomatis.</string>
+    <string name="recovery_unverified">Tugas terputus dan hasilnya belum dikonfirmasi. Periksa apa yang terjadi sebelum bertindak lagi.</string>
+    <string name="recovery_stopped_plugin">Tugas dihentikan. Proses plugin telah berakhir, tetapi hasil tindakannya belum diketahui. Periksa sebelum mengulangi tindakan.</string>
+
+    <string name="plugin_retired_setting">Endpoint terjemahan sudah tidak digunakan. Hapus setelan ini dan jangan masukkan kredensial.</string>
+    <string name="plugin_translation_unavailable">Hanya segmentasi offline yang didukung. Hapus setelan endpoint lama. Diperlukan plugin offline, peluncur dan utilitas sistem yang didukung.</string>
+    <string name="plugin_supervisor_unavailable">Skrip dan hook perintah tidak tersedia. Diperlukan supervisor arm64 yang terverifikasi dan Android 11 atau yang lebih baru.</string>
+
+    <string name="about_update_metadata_missing">Informasi verifikasi pembaruan belum lengkap. Muat ulang detail pembaruan sebelum mengunduh.</string>
+    <string name="about_update_refresh_metadata">Muat ulang detail pembaruan</string>
+</resources>

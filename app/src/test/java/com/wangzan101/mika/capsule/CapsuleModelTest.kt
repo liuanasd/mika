@@ -86,9 +86,15 @@ class CapsuleModelTest {
         assertTrue(!CapsuleKind.KeptPage.active && !CapsuleKind.KeptPage.needsYou)
     }
 
-    @Test fun modeParsesWithAlwaysDefault() {
-        assertEquals(CapsuleMode.Always, CapsuleMode.parse(null))
-        assertEquals(CapsuleMode.Always, CapsuleMode.parse("something-old"))
+    @Test fun modeDefaultsToTasksOnlyAndKeepsExplicitChoices() {
+        assertEquals(CapsuleMode.DuringTasks, CapsuleMode.DEFAULT)
+        for (stored in listOf(null, "", "something-old")) {
+            val mode = CapsuleMode.parse(stored)
+            assertEquals(CapsuleMode.DuringTasks, mode)
+            assertEquals(CapsuleView.Hidden, model.update(inputs(mode = mode), 0))
+            assertEquals(CapsuleKind.Running, shown(model.update(inputs(run("task", running()), mode = mode), 1)).kind)
+        }
+        assertTrue(CapsuleFullscreen.hideIdle(alwaysOn = false, fullscreen = false, interacting = false))
         CapsuleMode.entries.forEach { assertEquals(it, CapsuleMode.parse(it.name)) }
     }
 

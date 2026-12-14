@@ -13,27 +13,35 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class FeatureFlagsCapsuleTest {
-    @Test fun capsuleDefaultsToAlways() {
-        assertEquals(CapsuleMode.Always, FeatureFlags(MemoryPrefs()).capsuleMode())
+    @Test fun capsuleDefaultsToTasksOnlyWithoutWritingAPreference() {
+        val prefs = MemoryPrefs()
+        assertEquals(CapsuleMode.DuringTasks, FeatureFlags(prefs).capsuleMode())
+        assertEquals(false, prefs.contains("capsule_mode"))
     }
 
     @Test fun capsuleChoiceIsKeptAndUnknownFallsBack() {
         val prefs = MemoryPrefs()
-        FeatureFlags(prefs).setCapsuleMode(CapsuleMode.Off)
-        assertEquals(CapsuleMode.Off, FeatureFlags(prefs).capsuleMode())
+        for (explicit in CapsuleMode.entries) {
+            FeatureFlags(prefs).setCapsuleMode(explicit)
+            assertEquals(explicit, FeatureFlags(prefs).capsuleMode())
+        }
         prefs.edit().putString("capsule_mode", "Sometimes").commit()
-        assertEquals(CapsuleMode.Always, FeatureFlags(prefs).capsuleMode())
+        assertEquals(CapsuleMode.DuringTasks, FeatureFlags(prefs).capsuleMode())
     }
 
     @Test fun changesEmitCurrentThenEachChange() = runTest {
         val flags = FeatureFlags(MemoryPrefs())
-        assertEquals(CapsuleMode.Always, flags.capsuleModeChanges().first())
+        assertEquals(CapsuleMode.DuringTasks, flags.capsuleModeChanges().first())
         val seen = mutableListOf<CapsuleMode>()
-        val job = launch { flags.capsuleModeChanges().take(2).toList(seen) }
+        val job = launch { flags.capsuleModeChanges().take(4).toList(seen) }
         runCurrent()
         flags.setCapsuleMode(CapsuleMode.Off)
+        runCurrent()
+        flags.setCapsuleMode(CapsuleMode.Always)
+        runCurrent()
+        flags.setCapsuleMode(CapsuleMode.DuringTasks)
         job.join()
-        assertEquals(listOf(CapsuleMode.Always, CapsuleMode.Off), seen)
+        assertEquals(listOf(CapsuleMode.DuringTasks, CapsuleMode.Off, CapsuleMode.Always, CapsuleMode.DuringTasks), seen)
     }
 
     @Test fun idleOpacitySnapsPersistsAndEmits() = runTest {

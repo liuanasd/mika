@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">امنیت قفل صفحه</string>
+    <string name="device_manual_title">فقط باز کردن دستی قفل</string>
+    <string name="device_manual_note">عملیات گوشی تا زمانی که خودتان قفل را باز کنید منتظر می‌ماند. پیش از ادامه، Mika باید صفحه را دوباره بررسی کند.</string>
+    <string name="device_wake_group">فقط روشن کردن صفحه از راه دور</string>
+    <string name="device_wake_title">اجازهٔ روشن کردن صفحه از راه دور</string>
+    <string name="device_wake_note">با هر بار راه‌اندازی مجدد فرایند برنامه، این گزینه خاموش می‌شود. رایانهٔ مجاز فقط می‌تواند صفحه را روشن کند و امکان باز کردن قفل را ندارد.</string>
+    <string name="device_legacy_title">داده‌های قدیمی قفل صفحه</string>
+    <string name="device_legacy_present">ممکن است داده‌های قدیمی در دستگاه باقی مانده باشند. Mika آن‌ها را نمی‌خواند و رمزگشایی نمی‌کند.</string>
+    <string name="device_legacy_absent">هیچ فایل شناخته‌شده‌ای از داده‌های قدیمی قفل صفحه یافت نشد.</string>
+    <string name="device_legacy_remove">حذف داده‌های قدیمی قفل صفحه</string>
+    <string name="device_legacy_confirm_title">داده‌های قدیمی قفل صفحه حذف شوند؟</string>
+    <string name="device_legacy_confirm_note">فقط فایل‌های قدیمی مربوط به قفل صفحه در Mika حذف می‌شوند. قفل صفحهٔ Android و اطلاعات ورود حساب‌های عادی تغییر نمی‌کنند.</string>
+    <string name="device_legacy_confirm">تأیید حذف</string>
+    <string name="device_legacy_operation_failed">عملیات کامل نشد. فضای ذخیره‌سازی محلی را بررسی و دوباره امتحان کنید.</string>
+
+    <string name="recovery_dispatch">پیش از ارسال دوباره، درخواست‌های در صف را بررسی کنید. Mika آن‌ها را خودکار دوباره نمی‌فرستد.</string>
+    <string name="recovery_ledger">سوابق کارها در دسترس نیست یا ظرفیت آن پر شده است. پذیرش کارهای جدید موقتاً متوقف شده است. پیش از تلاش مجدد، نتیجهٔ قبلی را بررسی کنید.</string>
+    <string name="recovery_multiple">چند کار قطع شده است. پیش از تکرار هر اقدامی، نتیجهٔ واقعی را بررسی کنید. Mika این کارها را خودکار تکرار نمی‌کند.</string>
+    <string name="recovery_preparing">کار هنگام آماده‌سازی قطع شد. Mika آن را دوباره به‌طور خودکار شروع نمی‌کند. ابتدا وضعیت فعلی را بررسی کنید.</string>
+    <string name="recovery_paused">کار هنگام انتظار برای پاسخ شما قطع شد. این به معنای تأیید شما نیست. ابتدا وضعیت کار را بررسی کنید.</string>
+    <string name="recovery_delivery">ارسال قطع شد. بررسی کنید که نتیجه رسیده باشد. Mika آن را خودکار دوباره نمی‌فرستد.</string>
+    <string name="recovery_unverified">کار قطع شد و نتیجه تأیید نشده است. پیش از تکرار هر اقدامی بررسی کنید چه اتفاقی افتاده است.</string>
+    <string name="recovery_stopped_plugin">کار متوقف شد و فرایند افزونه پایان یافت، اما نتیجهٔ عملیات نامشخص است. پیش از تکرار آن، نتیجهٔ واقعی را بررسی کنید.</string>
+
+    <string name="plugin_retired_setting">نقطهٔ پایانی ترجمه از دسترس خارج شده است. این تنظیم را حذف کنید و اطلاعات ورود وارد نکنید.</string>
+    <string name="plugin_translation_unavailable">فقط بخش‌بندی آفلاین پشتیبانی می‌شود. تنظیمات قدیمی نقطهٔ پایانی را حذف کنید. افزونهٔ آفلاین، راه‌انداز و ابزارهای سیستمی پشتیبانی‌شده لازم‌اند.</string>
+    <string name="plugin_supervisor_unavailable">اسکریپت‌ها و قلاب‌های دستور در دسترس نیستند. Android 11 یا جدیدتر و راه‌انداز تأییدشدهٔ arm64 لازم است.</string>
+
+    <string name="about_update_metadata_missing">اطلاعات اعتبارسنجی به‌روزرسانی کامل نیست. پیش از بارگیری، اطلاعات به‌روزرسانی را تازه کنید.</string>
+    <string name="about_update_refresh_metadata">تازه‌سازی اطلاعات به‌روزرسانی</string>
+</resources>

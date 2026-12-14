@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">Bảo mật khóa màn hình</string>
+    <string name="device_manual_title">Chỉ mở khóa thủ công</string>
+    <string name="device_manual_note">Các thao tác trên điện thoại sẽ chờ bạn tự mở khóa. Mika phải kiểm tra lại màn hình trước khi tiếp tục.</string>
+    <string name="device_wake_group">Chỉ bật sáng màn hình từ xa</string>
+    <string name="device_wake_title">Cho phép bật sáng màn hình từ xa</string>
+    <string name="device_wake_note">Tùy chọn này sẽ tắt mỗi khi tiến trình ứng dụng khởi động lại. Máy tính được cấp quyền chỉ có thể bật sáng màn hình, không thể mở khóa.</string>
+    <string name="device_legacy_title">Dữ liệu khóa màn hình phiên bản cũ</string>
+    <string name="device_legacy_present">Có thể vẫn còn dữ liệu cũ trên thiết bị. Mika không đọc hoặc giải mã dữ liệu này.</string>
+    <string name="device_legacy_absent">Không tìm thấy tệp dữ liệu khóa màn hình cũ nào đã biết.</string>
+    <string name="device_legacy_remove">Xóa dữ liệu khóa màn hình cũ</string>
+    <string name="device_legacy_confirm_title">Xóa dữ liệu khóa màn hình cũ?</string>
+    <string name="device_legacy_confirm_note">Chỉ các tệp dữ liệu khóa màn hình cũ của Mika bị xóa. Khóa màn hình Android và thông tin đăng nhập của các tài khoản thông thường không thay đổi.</string>
+    <string name="device_legacy_confirm">Xác nhận xóa</string>
+    <string name="device_legacy_operation_failed">Thao tác chưa hoàn tất. Hãy kiểm tra bộ nhớ thiết bị rồi thử lại.</string>
+
+    <string name="recovery_dispatch">Hãy kiểm tra các yêu cầu trong hàng đợi trước khi gửi lại. Mika sẽ không tự động gửi lại.</string>
+    <string name="recovery_ledger">Nhật ký tác vụ không dùng được hoặc đã đầy. Việc tiếp nhận tác vụ mới đã tạm dừng. Hãy kiểm tra kết quả ban đầu trước khi thử lại.</string>
+    <string name="recovery_multiple">Nhiều tác vụ bị gián đoạn. Hãy kiểm tra kết quả thực tế trước khi lặp lại bất kỳ thao tác nào. Mika sẽ không tự động thực hiện lại.</string>
+    <string name="recovery_preparing">Tác vụ bị gián đoạn trong lúc chuẩn bị. Mika sẽ không tự động khởi động lại tác vụ. Hãy kiểm tra trạng thái trước.</string>
+    <string name="recovery_paused">Tác vụ bị gián đoạn trong lúc chờ bạn phản hồi. Hệ thống không coi đó là sự chấp thuận. Hãy kiểm tra trạng thái trước.</string>
+    <string name="recovery_delivery">Quá trình gửi bị gián đoạn. Hãy kiểm tra xem kết quả đã đến nơi chưa. Mika sẽ không tự động gửi lại.</string>
+    <string name="recovery_unverified">Tác vụ bị gián đoạn và chưa xác nhận được kết quả. Hãy kiểm tra tình hình thực tế trước khi thao tác lại.</string>
+    <string name="recovery_stopped_plugin">Tác vụ đã dừng. Tiến trình của trình bổ trợ đã kết thúc nhưng chưa rõ kết quả thao tác. Hãy kiểm tra trước khi thực hiện lại.</string>
+
+    <string name="plugin_retired_setting">Điểm cuối dịch thuật đã ngừng hoạt động. Hãy xóa tùy chọn này và không nhập thông tin đăng nhập.</string>
+    <string name="plugin_translation_unavailable">Chỉ hỗ trợ phân đoạn ngoại tuyến. Hãy xóa cấu hình điểm cuối cũ. Cần có trình bổ trợ ngoại tuyến, trình khởi chạy và các tiện ích hệ thống được hỗ trợ.</string>
+    <string name="plugin_supervisor_unavailable">Không dùng được tập lệnh và hook lời nhắc. Cần trình giám sát arm64 đã xác minh và Android 11 trở lên.</string>
+
+    <string name="about_update_metadata_missing">Thông tin xác minh bản cập nhật chưa đầy đủ. Hãy làm mới thông tin trước khi tải xuống.</string>
+    <string name="about_update_refresh_metadata">Làm mới thông tin cập nhật</string>
+</resources>

@@ -43,7 +43,7 @@ object SettingsFocusKey {
     const val BACKGROUND_SKIN = "background_skin"
     const val APP_LANGUAGE = "app_language"
 
-    // 悬浮胶囊
+    // 仅保留旧悬浮胶囊的兼容标识。灵动岛页没有这些定位项，不能将它们登记为可跳转的控件。
     const val CAPSULE_IDLE_OPACITY = "capsule_idle_opacity"
     const val CAPSULE_CARD_SIZE = "capsule_card_size"
     const val CAPSULE_HIDE_AT_EDGE = "capsule_hide_at_edge"
@@ -71,7 +71,7 @@ object SettingsFocusKey {
     const val MCP_HISTORY = "mcp_history"
     const val REMOTE_DEVICE_ACCESS = "remote_device_access"
 
-    /** 全部页内定位标识,供单测核对索引没有漏标或拼错。 */
+    /** 现有页面上能真实定位的全部控件标识，须与搜索索引一一对应。 */
     val ALL: Set<String> = setOf(
         ANTI_BAN_PROTECTION,
         PERSONAL_START,
@@ -103,12 +103,6 @@ object SettingsFocusKey {
         ACCENT_COLOR,
         BACKGROUND_SKIN,
         APP_LANGUAGE,
-        CAPSULE_IDLE_OPACITY,
-        CAPSULE_CARD_SIZE,
-        CAPSULE_HIDE_AT_EDGE,
-        CAPSULE_HIDE_FULLSCREEN,
-        CAPSULE_QUICK_SETTINGS,
-        CAPSULE_HOLD_TO_TALK,
         SCHEDULED_QUIET,
         LIVE_TASK_UPDATES,
         RECENTS_EXCLUSION,

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">Безопасность блокировки экрана</string>
+    <string name="device_manual_title">Только ручная разблокировка</string>
+    <string name="device_manual_note">Действия на телефоне приостановлены, пока вы сами не разблокируете его. Перед продолжением Mika должна заново проверить экран.</string>
+    <string name="device_wake_group">Только удалённое включение экрана</string>
+    <string name="device_wake_title">Разрешить удалённое включение экрана</string>
+    <string name="device_wake_note">Выключается при каждом перезапуске процесса приложения. Авторизованный компьютер может только включить экран, но не разблокировать его.</string>
+    <string name="device_legacy_title">Старые данные блокировки экрана</string>
+    <string name="device_legacy_present">На устройстве могли остаться старые данные. Mika не читает и не расшифровывает их.</string>
+    <string name="device_legacy_absent">Известные файлы со старыми данными блокировки экрана не найдены.</string>
+    <string name="device_legacy_remove">Удалить старые данные блокировки экрана</string>
+    <string name="device_legacy_confirm_title">Удалить старые данные блокировки экрана?</string>
+    <string name="device_legacy_confirm_note">Будут удалены только старые файлы Mika с данными блокировки экрана. Блокировка экрана Android и данные для входа в обычные аккаунты не изменятся.</string>
+    <string name="device_legacy_confirm">Подтвердить удаление</string>
+    <string name="device_legacy_operation_failed">Не удалось завершить операцию. Проверьте память устройства и повторите попытку.</string>
+
+    <string name="recovery_dispatch">Проверьте запросы в очереди перед повторной отправкой. Mika не отправит их повторно автоматически.</string>
+    <string name="recovery_ledger">Журнал задач недоступен или заполнен. Приём новых задач приостановлен. Перед повторной попыткой проверьте исходный результат.</string>
+    <string name="recovery_multiple">Несколько задач прервано. Прежде чем повторять действия, проверьте результат. Mika не будет выполнять их снова автоматически.</string>
+    <string name="recovery_preparing">Задача прервана при подготовке. Mika не перезапустит её автоматически. Сначала проверьте её состояние.</string>
+    <string name="recovery_paused">Задача прервана в ожидании вашего ответа. Согласие не было дано автоматически. Сначала проверьте состояние задачи.</string>
+    <string name="recovery_delivery">Отправка прервана. Проверьте, доставлен ли результат. Mika не отправит его повторно автоматически.</string>
+    <string name="recovery_unverified">Задача прервана, результат не подтверждён. Проверьте, что произошло, прежде чем повторять какие-либо действия.</string>
+    <string name="recovery_stopped_plugin">Задача остановлена. Процесс плагина завершился, но результат действий неизвестен. Проверьте его перед повторным запуском.</string>
+
+    <string name="plugin_retired_setting">Адрес сервиса перевода больше не используется. Удалите эту настройку и не вводите учётные данные.</string>
+    <string name="plugin_translation_unavailable">Поддерживается только автономная сегментация. Удалите настройки старого адреса сервиса. Нужны автономный плагин, совместимая программа запуска и системные утилиты.</string>
+    <string name="plugin_supervisor_unavailable">Скрипты и обработчики промптов недоступны. Нужны Android 11 или новее и проверенный супервизор arm64.</string>
+
+    <string name="about_update_metadata_missing">Недостаточно данных для проверки обновления. Обновите сведения перед загрузкой.</string>
+    <string name="about_update_refresh_metadata">Обновить сведения о версии</string>
+</resources>

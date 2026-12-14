@@ -231,11 +231,15 @@ class CapsuleCardModelTest {
 
     @Test fun hideHintMentionsTheTileOnlyWhenItCanBeAdded() {
         // 没打开「允许添加到快捷设置」时只说去设置里打开;打开了也提快捷设置磁贴
+        val title = com.wangzan101.mika.capsule.ui.CapsuleSettingsCopy.TITLE
+        assertEquals("灵动岛", title)
         val plain = CardCopy.hiddenHint()
-        assertTrue(plain, "设置 › 悬浮胶囊" in plain)
-        assertFalse(plain, "磁贴" in plain)
         val tile = CardCopy.hiddenHint(tile = true)
-        assertTrue(tile, "设置 › 悬浮胶囊" in tile)
-        assertTrue(tile, "「Mika 胶囊」磁贴" in tile)
+        for (hint in listOf(plain, tile)) {
+            assertTrue(hint, "设置 › $title" in hint)
+            assertFalse(hint, "悬浮胶囊" in hint)
+        }
+        assertFalse(plain, "磁贴" in plain)
+        assertTrue(tile, "「Mika 灵动岛」磁贴" in tile)
     }
 }

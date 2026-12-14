@@ -46,7 +46,7 @@
         <item quantity="other">一次做 %1$d 步</item>
     </plurals>
     <string name="and_more">" 等"</string>
-    <string name="capsule_hide">关闭悬浮胶囊</string>
-    <string name="capsule_hidden_hint">悬浮胶囊已关闭，可在「%1$s › %2$s」里重新打开</string>
-    <string name="capsule_hidden_hint_tile">悬浮胶囊已关闭，可在「%1$s › %2$s」里重新打开，也可以点快捷设置里的「%3$s」磁贴</string>
+    <string name="capsule_hide">关闭灵动岛</string>
+    <string name="capsule_hidden_hint">灵动岛已关闭，可在「%1$s › %2$s」里重新打开</string>
+    <string name="capsule_hidden_hint_tile">灵动岛已关闭，可在「%1$s › %2$s」里重新打开，也可以点快捷设置里的「%3$s」磁贴</string>
 </resources>

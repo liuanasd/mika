@@ -78,7 +78,8 @@ internal object SettingsSearchIndex {
         pageItem(SettingsPage.DuringWork, SettingsFocusKey.TOKEN_BUDGET, R.string.settings_task_token_budget, listOf(PREFERENCES, R.string.settings_during_work)),
         pageItem(SettingsPage.DuringWork, SettingsFocusKey.SHOW_TASK_COST, R.string.settings_show_task_cost, listOf(PREFERENCES, R.string.settings_during_work)),
         pageItem(SettingsPage.DuringWork, SettingsFocusKey.PARALLEL_TASKS, R.string.settings_parallel, listOf(PREFERENCES, R.string.settings_during_work)),
-        pageItem(SettingsPage.DuringWork, SettingsFocusKey.LOCK_SCREEN_TASKS, R.string.device_manual_title, listOf(PREFERENCES, R.string.settings_during_work)),
+        pageItem(SettingsPage.DuringWork, SettingsFocusKey.LOCK_SCREEN_TASKS, R.string.device_manual_title,
+            listOf(PREFERENCES, R.string.settings_during_work), aliases = listOf(R.string.device_manual_group)),
         pageItem(SettingsPage.DuringWork, SettingsFocusKey.LOCK_SCREEN_CREDENTIAL, R.string.device_legacy_title, listOf(PREFERENCES, R.string.settings_during_work)),
         pageItem(SettingsPage.DuringWork, SettingsFocusKey.SELF_CONFIG, R.string.settings_self_config, listOf(PREFERENCES, R.string.settings_during_work)),
         pageItem(SettingsPage.DuringWork, SettingsFocusKey.SELF_OPERATE, R.string.settings_self_operate, listOf(PREFERENCES, R.string.settings_during_work)),
@@ -87,7 +88,8 @@ internal object SettingsSearchIndex {
         pageItem(SettingsPage.DuringWork, SettingsFocusKey.OPERATING_PACE, R.string.settings_pace, listOf(PREFERENCES, R.string.settings_during_work)),
         SettingsSearchEntry("app_pace", Page(SettingsPage.AppPace), R.string.settings_pace_per_app, listOf(PREFERENCES, R.string.settings_during_work)),
 
-        SettingsSearchEntry("capsule", Page(SettingsPage.Capsule), R.string.capsule_settings_title, listOf(PREFERENCES)),
+        SettingsSearchEntry("capsule", Page(SettingsPage.Capsule), R.string.capsule_settings_title,
+            listOf(PREFERENCES), aliases = listOf(R.string.capsule_mode_tasks, R.string.capsule_mode_off)),
 
         SettingsSearchEntry("language", Page(SettingsPage.Language), R.string.settings_language_appearance, listOf(PREFERENCES)),
         pageItem(

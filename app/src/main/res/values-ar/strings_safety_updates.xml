@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">أمان قفل الشاشة</string>
+    <string name="device_manual_title">فتح القفل يدويًا فقط</string>
+    <string name="device_manual_note">تنتظر إجراءات الهاتف حتى تفتح القفل بنفسك. يجب على Mika فحص الشاشة مجددًا قبل المتابعة.</string>
+    <string name="device_wake_group">إيقاظ الشاشة عن بُعد فقط</string>
+    <string name="device_wake_title">السماح بإيقاظ الشاشة عن بُعد</string>
+    <string name="device_wake_note">يُعطّل هذا الخيار عند كل إعادة تشغيل لعملية التطبيق. يمكن للكمبيوتر المصرّح له إيقاظ الشاشة فقط ولا يمكنه فتح القفل.</string>
+    <string name="device_legacy_title">بيانات قفل الشاشة القديمة</string>
+    <string name="device_legacy_present">قد تبقى بيانات قديمة على الجهاز. لا يقرؤها Mika ولا يفك تشفيرها.</string>
+    <string name="device_legacy_absent">لم يتم العثور على ملفات معروفة لبيانات قفل الشاشة القديمة.</string>
+    <string name="device_legacy_remove">إزالة بيانات قفل الشاشة القديمة</string>
+    <string name="device_legacy_confirm_title">هل تريد إزالة بيانات قفل الشاشة القديمة؟</string>
+    <string name="device_legacy_confirm_note">ستُزال فقط ملفات بيانات قفل الشاشة القديمة الخاصة بتطبيق Mika. لن يتغير قفل شاشة Android أو بيانات اعتماد حساباتك العادية.</string>
+    <string name="device_legacy_confirm">تأكيد الإزالة</string>
+    <string name="device_legacy_operation_failed">لم تكتمل العملية. تحقّق من مساحة التخزين المحلية وحاول مجددًا.</string>
+
+    <string name="recovery_dispatch">راجع الطلبات في قائمة الانتظار قبل إرسالها مجددًا. لن يعيد Mika إرسالها تلقائيًا.</string>
+    <string name="recovery_ledger">سجل المهام غير متاح أو ممتلئ. تم تعليق قبول المهام الجديدة. تحقّق من النتيجة الأصلية قبل إعادة المحاولة.</string>
+    <string name="recovery_multiple">انقطعت عدة مهام. تحقّق مما حدث فعليًا قبل تكرار أي إجراء. لن يعيد Mika تنفيذها تلقائيًا.</string>
+    <string name="recovery_preparing">انقطعت المهمة أثناء الإعداد. لن يعيد Mika تشغيلها تلقائيًا. تحقّق من حالتها أولًا.</string>
+    <string name="recovery_paused">انقطعت المهمة أثناء انتظار ردّك. لم يُعتبر ذلك موافقة منك. تحقّق من حالتها أولًا.</string>
+    <string name="recovery_delivery">انقطع الإرسال. تحقّق من وصول النتيجة. لن يعيد Mika إرسالها تلقائيًا.</string>
+    <string name="recovery_unverified">انقطعت المهمة ولم تُؤكّد النتيجة. تحقّق مما حدث قبل تكرار أي إجراء.</string>
+    <string name="recovery_stopped_plugin">توقفت المهمة وانتهت عملية الإضافة، لكن نتيجة الإجراء غير معروفة. تحقّق مما حدث قبل تكراره.</string>
+
+    <string name="plugin_retired_setting">أُوقفت نقطة نهاية الترجمة. أزِل هذا الإعداد ولا تُدخل بيانات اعتماد.</string>
+    <string name="plugin_translation_unavailable">يتوفر التقسيم دون اتصال فقط. أزِل إعدادات نقاط النهاية القديمة. يلزم استخدام إضافة تعمل دون اتصال ومشغّل وأدوات نظام مدعومة.</string>
+    <string name="plugin_supervisor_unavailable">لا تتوفر البرامج النصية وخطّافات التعليمات. يلزم مشغّل arm64 تم التحقّق منه ونظام Android 11 أو أحدث.</string>
+
+    <string name="about_update_metadata_missing">معلومات التحقّق من التحديث غير مكتملة. حدّث التفاصيل قبل التنزيل.</string>
+    <string name="about_update_refresh_metadata">تحديث تفاصيل الإصدار</string>
+</resources>

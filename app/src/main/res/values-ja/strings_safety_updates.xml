@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">画面ロックの安全設定</string>
+    <string name="device_manual_title">手動でのみロック解除</string>
+    <string name="device_manual_note">ご自身でロックを解除するまで、スマートフォンの操作を待機します。再開前に Mika が画面を再確認します。</string>
+    <string name="device_wake_group">リモート操作は画面の点灯のみ</string>
+    <string name="device_wake_title">リモートでの画面点灯を許可</string>
+    <string name="device_wake_note">アプリのプロセスが再起動するたびにオフになります。許可されたパソコンでも画面の点灯のみが可能で、ロックは解除できません。</string>
+    <string name="device_legacy_title">旧バージョンの画面ロックデータ</string>
+    <string name="device_legacy_present">端末に以前のデータが残っている可能性があります。Mika が読み取ったり復号したりすることはありません。</string>
+    <string name="device_legacy_absent">旧バージョンの既知の画面ロックデータファイルは見つかりませんでした。</string>
+    <string name="device_legacy_remove">以前の画面ロックデータを削除</string>
+    <string name="device_legacy_confirm_title">以前の画面ロックデータを削除しますか？</string>
+    <string name="device_legacy_confirm_note">Mika の以前の画面ロックデータファイルだけを削除します。Android の画面ロックや通常のアカウントの認証情報は変更されません。</string>
+    <string name="device_legacy_confirm">削除する</string>
+    <string name="device_legacy_operation_failed">操作が完了しませんでした。端末のストレージを確認してから再度お試しください。</string>
+
+    <string name="recovery_dispatch">再送信する前に待機中のリクエストを確認してください。Mika が自動で再送信することはありません。</string>
+    <string name="recovery_ledger">タスクの記録を利用できないか、空き容量がありません。新規タスクの受付を一時停止しました。再試行の前に元の結果を確認してください。</string>
+    <string name="recovery_multiple">複数のタスクが中断されました。再操作の前に実際の結果を確認してください。Mika は自動で再実行しません。</string>
+    <string name="recovery_preparing">準備中にタスクが中断されました。Mika はタスクを自動で再開しません。まず現在の状態を確認してください。</string>
+    <string name="recovery_paused">ユーザーの対応を待つ間にタスクが中断されました。承認済みとはみなされていません。まず状態を確認してください。</string>
+    <string name="recovery_delivery">送信が中断されました。結果が届いたか確認してください。Mika は自動で再送信しません。</string>
+    <string name="recovery_unverified">タスクが中断され、結果は未確認です。再操作の前に実際の結果を確認してください。</string>
+    <string name="recovery_stopped_plugin">タスクを停止しました。プラグインのプロセスは終了しましたが、操作の結果は不明です。再実行前に確認してください。</string>
+
+    <string name="plugin_retired_setting">翻訳エンドポイントは廃止されました。この設定を削除し、認証情報は入力しないでください。</string>
+    <string name="plugin_translation_unavailable">オフラインでの分割のみ対応しています。古いエンドポイント設定を削除し、オフライン版プラグイン、対応するランチャーとシステムツールを使用してください。</string>
+    <string name="plugin_supervisor_unavailable">スクリプトとプロンプトフックは使用できません。Android 11 以降と検証済みの arm64 ランチャーが必要です。</string>
+
+    <string name="about_update_metadata_missing">更新の検証情報が不足しています。ダウンロードする前に更新情報を再取得してください。</string>
+    <string name="about_update_refresh_metadata">更新情報を再取得</string>
+</resources>

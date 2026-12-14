@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_manual_group">Ekran kilidi güvenliği</string>
+    <string name="device_manual_title">Yalnızca elle kilit açma</string>
+    <string name="device_manual_note">Siz kilidi açana kadar telefondaki işlemler bekler. Devam etmeden önce Mika ekranı yeniden kontrol etmelidir.</string>
+    <string name="device_wake_group">Uzaktan yalnızca ekranı uyandırma</string>
+    <string name="device_wake_title">Ekranın uzaktan uyandırılmasına izin ver</string>
+    <string name="device_wake_note">Uygulama işlemi her yeniden başladığında kapanır. Yetkilendirilmiş bilgisayar yalnızca ekranı uyandırabilir, kilidi açamaz.</string>
+    <string name="device_legacy_title">Eski ekran kilidi verileri</string>
+    <string name="device_legacy_present">Cihazda eski veriler kalmış olabilir. Mika bu verileri okumaz ve şifrelerini çözmez.</string>
+    <string name="device_legacy_absent">Bilinen eski ekran kilidi veri dosyaları bulunamadı.</string>
+    <string name="device_legacy_remove">Eski ekran kilidi verilerini kaldır</string>
+    <string name="device_legacy_confirm_title">Eski ekran kilidi verileri kaldırılsın mı?</string>
+    <string name="device_legacy_confirm_note">Yalnızca Mika’nın eski ekran kilidi veri dosyaları kaldırılır. Android ekran kilidiniz ve normal hesaplarınızın oturum açma bilgileri değişmez.</string>
+    <string name="device_legacy_confirm">Kaldırmayı onayla</string>
+    <string name="device_legacy_operation_failed">İşlem tamamlanamadı. Yerel depolamayı kontrol edip yeniden deneyin.</string>
+
+    <string name="recovery_dispatch">Tekrar göndermeden önce sıradaki isteklerinizi kontrol edin. Mika bunları otomatik olarak yeniden göndermez.</string>
+    <string name="recovery_ledger">Görev kayıtları kullanılamıyor veya dolu. Yeni görev alımı duraklatıldı. Yeniden denemeden önce ilk sonucu kontrol edin.</string>
+    <string name="recovery_multiple">Birden fazla görev kesintiye uğradı. Bir işlemi yinelemeden önce ne olduğunu kontrol edin. Mika görevleri otomatik olarak tekrarlamaz.</string>
+    <string name="recovery_preparing">Görev hazırlık sırasında kesintiye uğradı. Mika görevi otomatik olarak yeniden başlatmaz. Önce durumunu kontrol edin.</string>
+    <string name="recovery_paused">Yanıtınız beklenirken görev kesintiye uğradı. Onay verdiğiniz varsayılmadı. Önce görevin durumunu kontrol edin.</string>
+    <string name="recovery_delivery">Gönderim kesintiye uğradı. Sonucun ulaşıp ulaşmadığını kontrol edin. Mika otomatik olarak tekrar göndermez.</string>
+    <string name="recovery_unverified">Görev kesintiye uğradı ve sonuç doğrulanamadı. İşlemi tekrarlamadan önce ne olduğunu kontrol edin.</string>
+    <string name="recovery_stopped_plugin">Görev durduruldu. Eklenti işlemi sona erdi ancak etkileri bilinmiyor. İşlemi tekrarlamadan önce sonucu kontrol edin.</string>
+
+    <string name="plugin_retired_setting">Çeviri uç noktası kullanımdan kaldırıldı. Bu ayarı silin ve kimlik bilgilerinizi girmeyin.</string>
+    <string name="plugin_translation_unavailable">Yalnızca çevrimdışı bölümleme desteklenir. Eski uç nokta ayarlarını kaldırın. Çevrimdışı eklenti, desteklenen bir başlatıcı ve sistem araçları gerekir.</string>
+    <string name="plugin_supervisor_unavailable">Betikler ve istem kancaları kullanılamıyor. Doğrulanmış bir arm64 denetleyicisi ve Android 11 veya daha yeni bir sürüm gerekir.</string>
+
+    <string name="about_update_metadata_missing">Güncelleme doğrulama bilgileri eksik. İndirmeden önce güncelleme bilgilerini yenileyin.</string>
+    <string name="about_update_refresh_metadata">Güncelleme bilgilerini yenile</string>
+</resources>
