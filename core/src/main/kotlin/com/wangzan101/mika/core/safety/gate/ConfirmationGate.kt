@@ -129,6 +129,9 @@ class ConfirmationGate {
         if (verb !in KEEPS_GRANT) grant = null
     }
 
+    /** A hard refusal must not leave the previous one-shot approval pending. Keep denials intact. */
+    @Synchronized internal fun discardGrant() { grant = null }
+
     @Synchronized fun reset() {
         pending = null
         grant = null

@@ -128,6 +128,9 @@ object IrreversibleDetector {
     private val FINANCIAL_JOB = Regex(
         "(支付|付款|转账|结算)(?:产品(?:经理|总监)|(?:研发|开发|测试|运维)?工程师|架构师|运营(?:经理|专员)?|专员|会计)(?![\\p{L}\\p{N}])",
     )
+    /** Only the complete title; no action cues, suffix, amount or combined label. */
+    internal fun financialJobTitle(label: String): Boolean = FINANCIAL_JOB.matches(Hant.fold(label).trim())
+
     private val JOB_ACTION_CUES = listOf("请", "确认", "确定", "立即", "马上", "现在", "去", "点击", "点此", "滑动", "继续", "完成", "一键", "同意", "提交", "给", "向", "为")
     private val JOB_PAYMENT_DETAILS = listOf("工资", "薪资", "薪酬", "薪水", "费用", "服务费", "手续费", "劳务费", "报酬", "款项")
 

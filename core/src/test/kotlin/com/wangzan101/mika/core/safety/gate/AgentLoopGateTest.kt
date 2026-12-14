@@ -1,6 +1,20 @@
 package com.wangzan101.mika.core.safety.gate
 
 import com.wangzan101.mika.core.action.ApprovalSettings
+import com.wangzan101.mika.core.action.ConfirmChoice
+import com.wangzan101.mika.core.action.ActionExecutor
+import com.wangzan101.mika.core.action.ActionOutcome
+import com.wangzan101.mika.core.action.ActionRecorder
+import com.wangzan101.mika.core.action.Origin
+import com.wangzan101.mika.core.safety.guard.OperationGuards
+import com.wangzan101.mika.core.tool.execute
+import com.wangzan101.mika.core.run.InputReceipt
+import com.wangzan101.mika.core.run.RunId
+import com.wangzan101.mika.core.run.RunInbox
+import com.wangzan101.mika.core.run.RunInput
+import com.wangzan101.mika.core.run.RunSpec
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import com.wangzan101.mika.core.agent.AgentLoop
 import com.wangzan101.mika.core.agent.FailKind
 import com.wangzan101.mika.core.agent.FakeModel
@@ -127,6 +141,66 @@ private fun StepModel.tapLocated(): (List<Message>) -> ModelReply = {
 class AgentLoopGateTest {
     private fun loop(m: FakeModel, s: ChatScreen, sink: RunSink = RunSink.NONE, gate: ConfirmationGate? = ConfirmationGate(), maxSteps: Int = 60) =
         AgentLoop(m, toolDispatcher(s), "BASE", maxSteps = maxSteps, sink = sink, confirmations = gate)
+
+    @Test fun operatorReleaseRequiresMatchingIdAndFreshObservationNeverReplaysPayment() = runTest {
+        val screen = ChatScreen().apply { button = "立即支付" }
+        val records = mutableMapOf<String, PendingAction>()
+        val dispatcher = toolDispatcher(screen)
+        dispatcher.sensitiveGate = SensitiveActionGate("test", object : PendingActionStore {
+            override fun putIf(id: String, expected: PendingActionStatus?, value: PendingAction): Boolean {
+                if (records[id]?.status != expected) return false
+                records[id] = value
+                return true
+            }
+        })
+        val model = FakeModel(OBSERVE, tapSend(), OBSERVE, failure("人工处理后停止"))
+        val agent = AgentLoop(model, dispatcher, "BASE", confirmations = ConfirmationGate())
+        val inbox = RunInbox()
+        val run = async { agent.run(RunSpec(RunId("test"), "交给用户", "thread"), inbox) }
+        val waiting = withTimeout(10_000L) {
+            agent.state.first { it is TaskState.WaitingConfirmation } as TaskState.WaitingConfirmation
+        }
+        val pending = requireNotNull(waiting.request.hardPending)
+        assertEquals(SensitiveReason.PAYMENT, pending.reason)
+        assertEquals(InputReceipt.NoPendingInteraction, inbox.send(RunInput.Confirm(ConfirmChoice.Once, "other")))
+        assertEquals(PendingActionStatus.AWAITING_HUMAN, records.getValue(pending.id).status)
+        assertTrue(screen.taps.isEmpty())
+        screen.button = "返回"
+        assertEquals(InputReceipt.Accepted, inbox.send(RunInput.Confirm(ConfirmChoice.Once, pending.id)))
+        assertEquals(TaskState.Failed("人工处理后停止", FailKind.GaveUp), run.await())
+        assertEquals(PendingActionStatus.REOBSERVE, records.values.single().status)
+        assertEquals("sensitive_action_reobserve", model.result(2).s("error"))
+        assertEquals("false", model.result(2).s("executed"))
+        assertEquals(2, screen.reads)
+        assertTrue(screen.taps.isEmpty())
+    }
+
+    @Test fun hardDenialDiscardsOnlyTheUnusedGrantNotPreviousRefusals() = runTest {
+        val gate = ConfirmationGate()
+        val s = ChatScreen().apply { button = "提交订单" }
+        val dispatcher = toolDispatcher(s)
+        dispatcher.execute(call("phone_observe"))
+        val executor = ActionExecutor(dispatcher, OperationGuards(), gate, gate = {}, recorder = ActionRecorder(RunSink.NONE))
+        val denied = ConfirmationRequest(IrrevAction.delete, "对象", "删除", null, s.app)
+        assertEquals(DeclareResult.Pending, gate.declare(denied, s.app))
+        gate.decide(false)
+        val order = denied.copy(action = IrrevAction.order)
+        assertEquals(DeclareResult.Pending, gate.declare(order, s.app))
+        gate.decide(true)
+        assertTrue(gate.hasGrant)
+        val out = executor.run(call("phone_tap", """{"ref":"@e3","snapshotId":"s1"}"""), Origin.Model(1))
+        assertTrue(out is ActionOutcome.Refused)
+        val refusal = out as ActionOutcome.Refused
+        assertEquals("approval_unavailable", refusal.code)
+        assertEquals("PAYMENT", refusal.hit?.matched)
+        assertEquals("false", refusal.content.s("executed"))
+        assertTrue(s.taps.isEmpty())
+        assertFalse(gate.hasGrant)
+        assertEquals(DeclareResult.Declined, gate.declare(denied, s.app))
+        assertEquals(DeclareResult.Pending, gate.declare(order, s.app))
+        gate.decide(true)
+        assertTrue(gate.hasGrant)
+    }
 
     @Test fun blockedWithoutConfirmation() = runTest {
         val s = ChatScreen(); val sink = ListSink()

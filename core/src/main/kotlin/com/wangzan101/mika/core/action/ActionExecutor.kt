@@ -28,6 +28,8 @@ import com.wangzan101.mika.core.run.record.Redactor
 import com.wangzan101.mika.core.run.record.RunEvent
 import com.wangzan101.mika.core.learn.replay.Anchors
 import com.wangzan101.mika.core.learn.replay.effectiveWrite
+import com.wangzan101.mika.core.screen.uistate.ActionTarget
+import com.wangzan101.mika.core.screen.uistate.UiElement
 import com.wangzan101.mika.core.screen.uistate.BackAffordance
 import com.wangzan101.mika.core.screen.uistate.Described
 import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
@@ -76,7 +78,7 @@ internal suspend fun <T : Any> boundedPhoneAction(capMs: Long = PHONE_ACTION_CAP
 class ActionExecutor(
     private val tools: ToolDispatcher,
     private val guards: OperationGuards,
-    confirmations: ConfirmationGate?,
+    private val confirmations: ConfirmationGate?,
     private val gate: suspend () -> Unit,
     val recorder: ActionRecorder,
     /** 不动屏幕的工具的守卫;没有为 null。 */
@@ -265,6 +267,37 @@ class ActionExecutor(
         }
     }
 
+    /**
+     * A job title link is not a transfer instruction; a pointer hover is not a delete command.
+     * Discount only the literal label, never a classified action, a changed/unknown target or
+     * the page checks. Both observations must independently identify the very same element.
+     */
+    private fun nonActivatingLabel(
+        tool: String, verb: Verb?, aim: ActionTarget, fresh: ScreenSnapshot?, element: UiElement?,
+    ): Boolean {
+        val old = aim.aimed ?: return false
+        if (fresh == null || element == null || aim.bySight || !element.clickable || element.editable ||
+            element.secret || !element.placeholder.isNullOrBlank() || old.packageName != fresh.packageName ||
+            old.web != fresh.web || aim.args["ref"] != JsonPrimitive(element.ref) ||
+            aim.args["snapshotId"] != JsonPrimitive(old.snapshotId)) return false
+        val jobLink = verb == Verb.Tap && element.role == "link" &&
+            IrreversibleDetector.financialJobTitle(element.name) &&
+            aim.args.keys.all { it in setOf("ref", "snapshotId", "reason") }
+        val hover = verb == Verb.Interact && tools.surfaceOf(tool) == "web" && fresh.web != null &&
+            aim.args["action"] == JsonPrimitive("hover") &&
+            aim.args.keys.all { it in setOf("ref", "snapshotId", "reason", "action") } &&
+            element.role == "button" && element.name.lowercase() in setOf("delete", "删除", "刪除")
+        if (!jobLink && !hover) return false
+        return listOf(old, fresh).all { page ->
+            !page.protected && !page.changedDuringRead && page.hasWindow && page.captureError == null &&
+                page.unreadableApp == null && (page.packageName != null || page.web != null) &&
+                page.web?.dialog == null && page.web?.truncated != true &&
+                page.elements.singleOrNull { it.ref == element.ref } == element &&
+                SensitiveActionRules.classify(page, element, null) == null &&
+                (!jobLink || !IrreversibleDetector.hasPayableAmount(page))
+        }
+    }
+
     private suspend fun aimed(
         given: Part.ToolCall, origin: Origin, followUp: FollowUp, reads: GuardScope?, givenArgs: JsonObject, offScreen: Boolean, verb: Verb?,
         navigation: ((ScreenSnapshot?) -> Unit)? = null,
@@ -323,10 +356,13 @@ class ActionExecutor(
             val element = fresh?.let { ClassifiedRisk.target(verb, hardAim.args, it) }
             val priorElement = aimed?.let { ClassifiedRisk.target(verb, hardAim.args, it) }
             val hit = IrreversibleDetector.classify(tools.gateTarget(call.name), hardAim.args, aimed, fresh)?.action
-            val context = listOfNotNull(element, priorElement).filterNot { it.secret }
+            val context = if (hit == null && nonActivatingLabel(call.name, verb, hardAim, fresh, element)) ""
+            else listOfNotNull(element, priorElement).filterNot { it.secret }
                 .joinToString(" ") { it.name + " " + it.placeholder.orEmpty() }
             SensitiveActionRules.classify(fresh ?: aimed, element ?: priorElement, hit, context)
         } else null
+        // A pending legacy grant is obsolete even if this path returns before decision.judge().
+        if (hardReason != null) confirmations?.discardGrant()
         // Known sensitive operations must not fall through to ordinary approval when a gate is absent.
         if (hardGate == null && hardReason != null) {
             // Keep the old refusal code for replay/batch consumers, but never suggest ordinary approval.

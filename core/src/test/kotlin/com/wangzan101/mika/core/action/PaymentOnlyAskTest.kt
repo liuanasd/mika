@@ -178,6 +178,31 @@ class PaymentOnlyAskTest {
         }
     }
 
+    @Test fun financialLinkExceptionNeverCoversAPaymentOrACommand() = runTest {
+        for ((role, label, hasTotal) in listOf(
+            Triple("button", "转账会计", false),
+            Triple("link", "确认转账会计", false),
+            Triple("link", "转账会计工资", false),
+            Triple("link", "转账会计 ¥25", false),
+            Triple("link", "转账会计", true),
+        )) {
+            val s = Chat(page = applicationPage.map {
+                when (it.ref) {
+                    "@e1" -> it.copy(name = label, role = role)
+                    "@e2" -> if (hasTotal) it.copy(name = "合计 ¥25") else it
+                    else -> it
+                }
+            })
+            val m = FakeModel(OBSERVE, tap("@e1"), GIVE_UP)
+            loop(m, s).run("查看")
+            val refusal = m.result(2)
+            assertEquals(label, "approval_unavailable", refusal.s("error"))
+            assertEquals(label, "PAYMENT", refusal.s("matched"))
+            assertEquals(label, "false", refusal.s("executed"))
+            assertTrue(label, s.taps.isEmpty())
+        }
+    }
+
     @Test fun financialJobTitleAndSalaryDoNotTurnContactIntoPayment() = runTest {
         val s = Chat(page = applicationPage.map {
             if (it.ref == "@e1") it.copy(name = "跨境支付产品经理") else it

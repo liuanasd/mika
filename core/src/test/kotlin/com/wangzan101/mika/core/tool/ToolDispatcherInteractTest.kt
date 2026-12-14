@@ -231,6 +231,26 @@ class ToolDispatcherInteractTest {
         }
     }
 
+    @Test fun onlyAnUnchangedOrdinaryHoverAvoidsTheDeleteLabel() = runTest {
+        val hover = """{"action":"hover","ref":"@e2","snapshotId":"wt1-1"}"""
+        val web = shop(field, trash)
+        assertEquals("true", gated(web, hover).s("ok"))
+        assertEquals(1, web.calls.count { it.startsWith("hover ") })
+        assertTrue(web.calls.none { it.startsWith("tap") || it.startsWith("combo") })
+        for ((webPage, args, reason) in listOf(
+            Triple(shop(field.copy(secret = true), trash), hover, "CREDENTIAL"),
+            Triple(shop(field.copy(name = "确认支付", editable = false), trash), hover, "PAYMENT"),
+            Triple(shop(field, trash.copy(name = "删除账户")), hover, "DESTRUCTIVE"),
+            Triple(shop(field, trash), hover.replace("wt1-1", "unknown"), "DESTRUCTIVE"),
+        )) {
+            val result = gated(webPage, args)
+            assertEquals("approval_unavailable", result.s("error"))
+            assertEquals(reason, result.s("matched"))
+            assertEquals("false", result.s("executed"))
+            assertTrue(webPage.calls.none { it.startsWith("hover") || it.startsWith("tap") })
+        }
+    }
+
     @Test fun selectThatMaySubmitNeedsConfirmation() = runTest {
         for (args in listOf("""{"action":"select","ref":"@e3","snapshotId":"wt1-1","option":"删除账户"}""",
             """{"action":"select","ref":"@e2","snapshotId":"wt1-1","option":"x"}""")) {
