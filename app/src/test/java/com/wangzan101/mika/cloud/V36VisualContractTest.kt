@@ -45,7 +45,7 @@ class V36VisualContractTest {
         // while genuine S1/S2 targets remain strictly blocked.
         listOf(
             valid.copy(protectedParent = true),
-            valid.copy(resource = "app:id/pay"),
+            valid.copy(resource = "app:id/pay_now"),
             valid.copy(text = "请输入密码"),
         ).forEach {
             assertEquals("PROTECTED_TARGET", assertThrows(PlanHalt::class.java) {
