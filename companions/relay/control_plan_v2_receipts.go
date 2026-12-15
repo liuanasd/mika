@@ -651,7 +651,7 @@ func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w 
 			controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
 			return true
 		}
-		err = c.readVC88Residual(ctx, tx, r, id, task.ID, &old)
+		err = c.readPriorVersionCancelResidual(ctx, tx, r, id, task.ID, &old)
 		if errors.Is(err, sql.ErrNoRows) {
 			controlError(w, http.StatusNotFound, "TASK_NOT_FOUND")
 			return true
