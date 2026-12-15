@@ -242,7 +242,13 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) p
 			}
 		}
 		// Equal labels do not imply equal controls. Keep every ref distinct.
-		control := planV2ContextControl{Bounds: n.Bounds, Surface: n.Surface, Ref: n.Ref, Role: n.Role, Resource: n.Resource, Text: n.Text, Flags: flags, Hint: n.Hint}
+		// Strip redundant package prefix on full-gesture / L2 frames to save context tokens for 5 screenshots.
+		fullGestures := slices.Contains(in.Capabilities, "drag") || slices.Contains(in.Capabilities, "multi_touch")
+		resID := n.Resource
+		if fullGestures || in.Level == "L2" {
+			resID = strings.TrimPrefix(resID, in.Package+":id/")
+		}
+		control := planV2ContextControl{Bounds: n.Bounds, Surface: n.Surface, Ref: n.Ref, Role: n.Role, Resource: resID, Text: n.Text, Flags: flags, Hint: n.Hint}
 		if n.Surface == "heading" || n.Surface == "disabled" {
 			control.Ref = ""
 			if n.canProve() && len(t.Steps) > 0 && slices.Contains(in.Capabilities, "finish") {
@@ -251,6 +257,11 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) p
 		}
 		data.Controls = append(data.Controls, control)
 		for _, action := range modelCaps {
+			if fullGestures && in.Level == "L2" && action != "finish" && action != "input_text" {
+				// On L2 visual frames, controls already carry target_ref & bounds_1000;
+				// omit duplicating 50+ refs across tap/double_tap/long_press/scroll to preserve token budget for 5 images.
+				continue
+			}
 			if (action == "long_press" && n.Surface != "disabled") || (action == "swipe" && n.Scrollable && in.visual()) ||
 				(action == "tap" && (n.Clickable || n.Editable || (n.Surface != "disabled" && (len(n.Bounds) == 4 || n.Text != "")))) ||
 				(action == "double_tap" && n.Surface != "disabled") ||
@@ -672,7 +683,11 @@ func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Ru
 		merged.Goal = run.Session.Tree.merged()
 		in = &merged
 	}
-	view := planV2View(in, 80)
+	controlLimit := 80
+	if in.Level == "L2" {
+		controlLimit = 32
+	}
+	view := planV2View(in, controlLimit)
 	// In a durable session this is the merged wish, including revisions.
 	if run.Trace.webOffered && planV2NoWeb.MatchString(view.Goal) {
 		run.Trace.webOffered = false

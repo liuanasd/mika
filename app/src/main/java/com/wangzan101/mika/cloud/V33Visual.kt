@@ -172,7 +172,7 @@ internal object V33Visual {
                     val lane = VisionOcrLane.select(ocrBusy.get(), Build.VERSION.SDK_INT, wantImage, rebindIcons)
                     if(lane == VisionOcrLane.UNAVAILABLE) return@withContext Issued("OCR_UNAVAILABLE")
                     val dims=V33VisualPolicy.size(b.area.width(),b.area.height())
-                        ?: return@withContext Issued(uncertain(CaptureDetail.INVALID_PROJECTION_SIZE))
+                        ?: return@withContext Issued(uncertain(CaptureDetail.INVALID_PROJECTION_SIZE),detail=CaptureDetail.INVALID_PROJECTION_SIZE)
                     lastRequest=SystemClock.elapsedRealtime()
                     stage=V33DevPerception.Stage.POST_HARDWARE
                     val shot=native(service,b,dims,leaseValid)
@@ -235,8 +235,14 @@ internal object V33Visual {
                     } finally { frame.recycle() }
                 } catch(e:CancellationException){ throw e }
                 catch(e:V33VisualWindow.Refusal){ Issued(diagnostic(e.code,e.detail),detail=e.detail) }
-                catch(_:SecurityException){ Issued(diagnostic("CAPTURE_UNAVAILABLE", CaptureDetail.ACCESS_DENIED)) }
-                catch(_:Exception){ Issued(uncertain(CaptureDetail.CAPTURE_FAILURE)) }
+                catch(e:SecurityException){
+                    DevTraceLog.i("MikaPerception", "capture_security_err stage=$stage err=${e.javaClass.simpleName}:${e.message}")
+                    Issued(diagnostic("CAPTURE_UNAVAILABLE", CaptureDetail.ACCESS_DENIED), detail=CaptureDetail.ACCESS_DENIED)
+                }
+                catch(e:Exception){
+                    DevTraceLog.i("MikaPerception", "capture_exception stage=$stage err=${e.javaClass.simpleName}:${e.message}")
+                    Issued(uncertain(CaptureDetail.CAPTURE_FAILURE), detail=CaptureDetail.CAPTURE_FAILURE)
+                }
                 }
                 pending=null
                 received
@@ -268,38 +274,38 @@ internal object V33Visual {
                                 }
                                 if(hw.width.toLong()*hw.height>16_777_216L)
                                     return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_LIMIT)
-                                val sx=(b.area.left-coord.left).coerceIn(0, (hw.width - 1).coerceAtLeast(0))
-                                val sy=(b.area.top-coord.top).coerceIn(0, (hw.height - 1).coerceAtLeast(0))
-                                val sw=b.area.width().coerceIn(1, (hw.width - sx).coerceAtLeast(1))
-                                val sh=b.area.height().coerceIn(1, (hw.height - sy).coerceAtLeast(1))
-                                val part=if (coord.contains(b.area)) {
-                                    Bitmap.createBitmap(hw, sx, sy, sw, sh)
-                                } else {
-                                    Bitmap.createBitmap(hw, 0, 0, hw.width, hw.height)
-                                }
+                                // Convert HARDWARE bitmap to ARGB_8888 software FIRST before any crop/Canvas draw!
+                                // Calling Bitmap.createBitmap(hw, sx, sy, sw, sh) on a HARDWARE bitmap throws
+                                // IllegalStateException ("Software rendering doesn't support hardware bitmaps").
+                                val soft=hw.copy(Bitmap.Config.ARGB_8888,false) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_COPY)
                                 try {
-                                    val soft=part.copy(Bitmap.Config.ARGB_8888,false) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_COPY)
+                                    val sx=(b.area.left-coord.left).coerceIn(0, (soft.width - 1).coerceAtLeast(0))
+                                    val sy=(b.area.top-coord.top).coerceIn(0, (soft.height - 1).coerceAtLeast(0))
+                                    val sw=b.area.width().coerceIn(1, (soft.width - sx).coerceAtLeast(1))
+                                    val sh=b.area.height().coerceIn(1, (soft.height - sy).coerceAtLeast(1))
+                                    val srcRect = if (coord.contains(b.area)) Rect(sx, sy, sx + sw, sy + sh) else Rect(0, 0, soft.width, soft.height)
+                                    val projected=Bitmap.createBitmap(dims.first,dims.second,Bitmap.Config.ARGB_8888)
                                     try {
-                                        val projected=Bitmap.createBitmap(dims.first,dims.second,Bitmap.Config.ARGB_8888)
-                                        try {
-                                            val canvas=Canvas(projected)
-                                            canvas.drawBitmap(soft,null,Rect(0,0,projected.width,projected.height),
-                                                Paint(Paint.FILTER_BITMAP_FLAG))
-                                            val ink=Paint().apply { color=Color.BLACK; isAntiAlias=false }
-                                            b.masks.forEach { r ->
-                                                // Expand mask across resampling edges; no system chrome or keyboard included.
-                                                val x=scaled(r,b.area,dims.first,dims.second)
-                                                x.inset(-2,-2)
-                                                canvas.drawRect(x,ink)
-                                            }
-                                            Shot("OK",projected)
-                                        } catch(t:Throwable) { projected.recycle(); throw t }
-                                    } finally { soft.recycle() }
-                                } finally { if(part!==hw) part.recycle() }
+                                        val canvas=Canvas(projected)
+                                        canvas.drawBitmap(soft,srcRect,Rect(0,0,projected.width,projected.height),
+                                            Paint(Paint.FILTER_BITMAP_FLAG))
+                                        val ink=Paint().apply { color=Color.BLACK; isAntiAlias=false }
+                                        b.masks.forEach { r ->
+                                            // Expand mask across resampling edges; no system chrome or keyboard included.
+                                            val x=scaled(r,b.area,dims.first,dims.second)
+                                            x.inset(-2,-2)
+                                            canvas.drawRect(x,ink)
+                                        }
+                                        Shot("OK",projected)
+                                    } catch(t:Throwable) { projected.recycle(); throw t }
+                                } finally { soft.recycle() }
                             } finally { hw.recycle() }
                         }
                     } catch(e:V33VisualWindow.Refusal){Shot(e.code,detail=e.detail)}
-                      catch(_:Exception){Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.CALLBACK_FAILURE)}
+                      catch(e:Exception){
+                        DevTraceLog.i("MikaPerception", "capture_cb_exception err=${e.javaClass.simpleName}:${e.message}")
+                        Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.CALLBACK_FAILURE)
+                    }
                     if(!done(out)) out.bitmap?.recycle()
                 }
                 override fun onFailure(errorCode:Int) {

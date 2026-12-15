@@ -323,8 +323,12 @@ internal object V33VisualWindow {
                 val screen=service.getSystemService(android.hardware.display.DisplayManager::class.java)
                     ?.getDisplay(Display.DEFAULT_DISPLAY) ?: uncertain(CaptureDetail.NO_DISPLAY)
                 val displayContext=service.createDisplayContext(screen)
-                val wm=displayContext.createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,null)
-                    .getSystemService(WindowManager::class.java) ?: uncertain(CaptureDetail.NO_WINDOW_MANAGER)
+                val wm=runCatching {
+                    displayContext.createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,null)
+                        .getSystemService(WindowManager::class.java)
+                }.getOrNull()
+                    ?: service.getSystemService(WindowManager::class.java)
+                    ?: uncertain(CaptureDetail.NO_WINDOW_MANAGER)
                 val metrics=wm.maximumWindowMetrics
                 val display=Rect(metrics.bounds)
                 val insets=metrics.windowInsets.getInsetsIgnoringVisibility(
