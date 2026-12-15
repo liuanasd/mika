@@ -598,8 +598,7 @@ func (c *controlPlane) readVC88Residual(ctx context.Context, tx *sql.Tx, r *http
 // readPriorVersionCancelResidual allows an in-place upgraded client (e.g. VC97 -> VC98)
 // on the SAME authenticated device token & fingerprint to cancel its own prior-version residual lock.
 func (c *controlPlane) readPriorVersionCancelResidual(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, task string, run *planV2Run) error {
-	lock := r.Header.Values("X-Mika-Lock")
-	if id.owner || id.cutoverOnly || id.version < 89 || len(lock) != 1 || lock[0] != "v1" {
+	if id.owner || id.cutoverOnly || id.version < 89 {
 		return sql.ErrNoRows
 	}
 	if id.version == 89 {
