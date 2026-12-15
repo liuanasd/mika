@@ -72,6 +72,9 @@ skill_multi_ai_explore: problem (当前卡点), context (已尝试路径与界�
 	if t.Durable {
 		out.WriteString("\nFollow latest goal revision and original constraints. Resume here. Reuse verified facts across apps; recheck stale ones. Memory alone is not final proof.")
 	}
+	if strings.Contains(in.Goal, "投递") || strings.Contains(strings.ToUpper(in.Goal), "BOSS") || strings.Contains(in.Goal, "立即沟通") || strings.Contains(in.Goal, "招聘") {
+		out.WriteString("\n【招聘平台防封拟人化铁律】进入任意职位详情页后，必须先向下滑动一次阅读完整岗位职责与公司详情，确认真正匹配且未投过该公司后再点击「立即沟通」（严禁刚进详情页就秒点立即沟通）；对不匹配或已投公司自然返回跳过，保持“看几个、投一个”的真人节律；若页面跳到登录页/账号异常/滑块验证，严禁点击登录或拖动滑块，必须立刻 fail(USER_INPUT_NEEDED) 暂停交还机主。")
+	}
 	for _, n := range in.Controls {
 		tap = tap || n.Clickable
 		edit = edit || n.Editable

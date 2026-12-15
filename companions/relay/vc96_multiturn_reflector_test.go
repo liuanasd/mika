@@ -370,9 +370,11 @@ func TestVC96ReflectorTriggersAndLoopHardRejection(t *testing.T) {
 }
 
 func TestRelayLoginGateAndDurableEmptyOutputHold(t *testing.T) {
-	// 1. Login gate screen (BOSS GetStartedActivity2) detected when S1 is OFF, ignored when S1 override is ON.
+	// 1. Login gate screen (BOSS GetStartedActivity2 / SMS login) detected on non-login goals even if S1 override is ON,
+	//    and only bypassed when BOTH S1 override is ON AND the goal explicitly requests login.
 	loginIn := &planV2Input{
 		Package: "com.hpbr.bosszhipin",
+		Goal:    "打开BOSS直聘，投递c++和linux相关的岗位",
 		Controls: []planV2Node{
 			{Ref: "e1", Text: "微信登录", Resource: "com.hpbr.bosszhipin:id/tv_action_name"},
 			{Ref: "e2", Text: "一键登录", Resource: "com.hpbr.bosszhipin:id/tv_action_name"},
@@ -383,10 +385,28 @@ func TestRelayLoginGateAndDurableEmptyOutputHold(t *testing.T) {
 	if !isLoginGateScreen(loginIn) {
 		t.Fatal("expected login gate screen to be detected when S1 is OFF")
 	}
-	loginS1On := *loginIn
-	loginS1On.SafetyOverrideS1 = true
-	if isLoginGateScreen(&loginS1On) {
-		t.Fatal("expected login gate screen NOT to block when S1 override is ON")
+	loginS1OnNonLoginGoal := *loginIn
+	loginS1OnNonLoginGoal.SafetyOverrideS1 = true
+	if !isLoginGateScreen(&loginS1OnNonLoginGoal) {
+		t.Fatal("unexpected mid-task logout on non-login goal must still pause even when S1 override is ON")
+	}
+	loginS1OnExplicitGoal := loginS1OnNonLoginGoal
+	loginS1OnExplicitGoal.Goal = "帮我登录BOSS直聘账号"
+	if isLoginGateScreen(&loginS1OnExplicitGoal) {
+		t.Fatal("explicit login goal with S1 override ON must be allowed")
+	}
+	smsLogin := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Goal:    "投递c++岗位",
+		Controls: []planV2Node{
+			{Ref: "e1", Text: "登录/注册"},
+			{Ref: "e2", Text: "首次验证通过即注册BOSS直聘账号"},
+			{Ref: "e3", Text: "接收不到短信"},
+			{Ref: "e4", Text: "下一步"},
+		},
+	}
+	if !isLoginGateScreen(smsLogin) {
+		t.Fatal("expected SMS login/register gate screen to be detected")
 	}
 	normalFeed := &planV2Input{
 		Package: "com.hpbr.bosszhipin",

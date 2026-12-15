@@ -68,11 +68,14 @@ internal class AntiBanController(
     }
 
     /**
-     * Lightweight natural browsing rhythm (0.5–1.3s) between ordinary browsing steps
-     * when anti-ban is enabled; 0 when disabled.
+     * Natural human browsing rhythm (1.2–3.2s, with ~15% occasional 3.5–5.8s reading hesitation)
+     * between ordinary browsing steps when anti-ban is enabled; 0 when disabled.
      */
     fun browsePaceDelayMs(enabled: Boolean): Long {
         if (!enabled) return 0L
+        if (rng.nextDouble() < 0.15) {
+            return rng.nextLong(BROWSE_HESITATION_MIN_MS, BROWSE_HESITATION_MAX_MS + 1)
+        }
         return rng.nextLong(BROWSE_PACE_MIN_MS, BROWSE_PACE_MAX_MS + 1)
     }
 
@@ -107,22 +110,24 @@ internal class AntiBanController(
     }
 
     companion object {
-        const val BROWSE_PACE_MIN_MS = 500L
-        const val BROWSE_PACE_MAX_MS = 1_300L
+        const val BROWSE_PACE_MIN_MS = 1_200L
+        const val BROWSE_PACE_MAX_MS = 3_200L
+        const val BROWSE_HESITATION_MIN_MS = 3_500L
+        const val BROWSE_HESITATION_MAX_MS = 5_800L
         const val TAP_DWELL_MIN_MS = 55L
         const val TAP_DWELL_MAX_MS = 115L
-        const val SWIPE_DUR_MIN_MS = 280L
-        const val SWIPE_DUR_MAX_MS = 520L
+        const val SWIPE_DUR_MIN_MS = 320L
+        const val SWIPE_DUR_MAX_MS = 660L
         const val NORMAL_STEP_MIN_MS = 1_200L
         const val NORMAL_STEP_MAX_MS = 2_800L
-        const val DELIVERY_READ_MIN_MS = 3_500L
-        const val DELIVERY_READ_MAX_MS = 7_500L
-        const val POST_DELIVERY_MIN_MS = 12_000L
-        const val POST_DELIVERY_MAX_MS = 24_000L
-        const val BATCH_SIZE = 8
-        const val BATCH_REST_MIN_MS = 45_000L
-        const val BATCH_REST_MAX_MS = 85_000L
-        const val HOURLY_SOFT_CAP = 35
+        const val DELIVERY_READ_MIN_MS = 5_500L
+        const val DELIVERY_READ_MAX_MS = 11_500L
+        const val POST_DELIVERY_MIN_MS = 25_000L
+        const val POST_DELIVERY_MAX_MS = 55_000L
+        const val BATCH_SIZE = 4
+        const val BATCH_REST_MIN_MS = 55_000L
+        const val BATCH_REST_MAX_MS = 110_000L
+        const val HOURLY_SOFT_CAP = 25
         const val HOUR_MS = 3_600_000L
         const val MAX_HOURLY_WAIT_MS = 300_000L
 
@@ -151,7 +156,7 @@ internal class AntiBanController(
          * Never bypassed even if S1/S2/S3 toggles are enabled.
          */
         private val riskControlBanner = Regex(
-            """滑动验证|拖动滑块|拼图验证|图形验证码|行为验证|点击图中|人机验证|安全验证中|操作过于频繁|操作太频繁|沟通次数已达上限|今日沟通已达上限|账号存在异常|账号异常|异常访问|请完成验证|verify you are human|complete the captcha""",
+            """滑动验证|拖动滑块|拼图验证|图形验证码|行为验证|点击图中|人机验证|安全验证中|操作过于频繁|操作太频繁|沟通次数已达上限|今日沟通已达上限|账号存在异常|账号异常|异常访问|请完成验证|首次验证通过即注册|账号已下线|请重新登录|登录已过期|verify you are human|complete the captcha""",
             RegexOption.IGNORE_CASE,
         )
 
@@ -204,7 +209,11 @@ internal class AntiBanController(
                     }
                 }
             }
-            if (isDeliveryIntent(thoughtSummary)) {
+            // Only fall back to thought_intent when tapping in the bottom CTA zone (normY >= 750)
+            // or when coordinates are absent, preventing false-positive counts when opening a job card
+            // in the upper/middle list whose thought mentions "后续立即沟通".
+            val inActionBarZone = normY == null || normY >= 750
+            if (inActionBarZone && isDeliveryIntent(thoughtSummary)) {
                 return VisualDeliveryMatch(
                     isDelivery = true,
                     matchedLabel = "立即沟通",
@@ -407,11 +416,11 @@ internal class AntiBanController(
             val dx = p2x - p0x
             val dy = p2y - p0y
             val dist = hypot(dx, dy).coerceAtLeast(1.0)
-            // Perpendicular unit vector for natural thumb/finger arc curvature (3%..9% of length).
+            // Perpendicular unit vector for natural thumb/finger arc curvature (4%..11% of length).
             val perpX = -dy / dist
             val perpY = dx / dist
             val sign = if (rng.nextBoolean()) 1.0 else -1.0
-            val arcMag = (dist * rng.nextDouble(0.03, 0.09)).coerceIn(8.0, 56.0) * sign
+            val arcMag = (dist * rng.nextDouble(0.04, 0.11)).coerceIn(12.0, 78.0) * sign
             val midBias = rng.nextDouble(0.42, 0.58)
             val p1x = (p0x + dx * midBias + perpX * arcMag).coerceIn(minX.toDouble(), maxX.toDouble())
             val p1y = (p0y + dy * midBias + perpY * arcMag).coerceIn(minY.toDouble(), maxY.toDouble())

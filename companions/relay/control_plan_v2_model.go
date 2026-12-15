@@ -57,14 +57,30 @@ func hasSensitiveObservation(in *planV2Input) bool {
 	return false
 }
 
-// isLoginGateScreen detects dedicated app login/sign-in gate pages (e.g.
-// one-tap phone login, WeChat login, SMS login) when S1 protection is active,
-// so the agent pauses cleanly for the owner instead of attempting unauthorized login.
-func isLoginGateScreen(in *planV2Input) bool {
-	if in == nil || in.SafetyOverrideS1 || in.allowSensitiveExecution() || planV2Dashboard(in.Package) {
+// goalExplicitlyRequestsLogin returns true only if the user's goal explicitly
+// asks Mika to perform a login/sign-in flow.
+func goalExplicitlyRequestsLogin(goal string) bool {
+	g := strings.ToLower(strings.TrimSpace(goal))
+	if g == "" {
 		return false
 	}
-	if len(in.Controls) == 0 || len(in.Controls) > 18 {
+	return strings.Contains(g, "登录") || strings.Contains(g, "登陆") ||
+		strings.Contains(g, "sign in") || strings.Contains(g, "log in") ||
+		strings.Contains(g, "注册账号")
+}
+
+// isLoginGateScreen detects dedicated app login/sign-in/logout gate pages (e.g.
+// BOSS GetStartedActivity2 one-tap/WeChat/SMS login). Even if S1 override is ON,
+// an unexpected mid-task app logout on a non-login task pauses cleanly for the
+// owner instead of blindly tapping random login methods.
+func isLoginGateScreen(in *planV2Input) bool {
+	if in == nil || planV2Dashboard(in.Package) {
+		return false
+	}
+	if (in.SafetyOverrideS1 || in.allowSensitiveExecution()) && goalExplicitlyRequestsLogin(in.Goal) {
+		return false
+	}
+	if len(in.Controls) == 0 || len(in.Controls) > 28 {
 		return false
 	}
 	strongCTA := false
@@ -79,14 +95,17 @@ func isLoginGateScreen(in *planV2Input) bool {
 			strings.Contains(txt, "其他方式登录") || strings.Contains(txt, "账号登录") ||
 			strings.Contains(txt, "密码登录") || strings.Contains(txt, "立即登录") ||
 			strings.Contains(txt, "本机号码") || strings.Contains(txt, "rv_login_actions") ||
-			strings.Contains(txt, "tv_other_login") {
+			strings.Contains(txt, "tv_other_login") || strings.Contains(txt, "登录/注册") ||
+			strings.Contains(txt, "首次验证通过即注册") || strings.Contains(txt, "接收不到短信") ||
+			strings.Contains(txt, "或通过以下方式登录") || strings.Contains(txt, "短信登录") {
 			strongCTA = true
 			signals++
 			continue
 		}
 		if strings.Contains(txt, "用户协议") || strings.Contains(txt, "隐私政策") ||
-			strings.Contains(txt, "login") || strings.Contains(txt, "登录/注册") ||
-			strings.Contains(txt, "同意并登录") || strings.Contains(txt, "sign in") {
+			strings.Contains(txt, "login") || strings.Contains(txt, "同意并登录") ||
+			strings.Contains(txt, "sign in") || strings.Contains(txt, "下一步") ||
+			strings.Contains(txt, "验证码") {
 			signals++
 		}
 	}
@@ -100,7 +119,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		return planV2Action{
 			Type:         "fail",
 			Reason:       "NEED_HUMAN",
-			summary:      "检测到当前应用已跳转至登录页（S1 安全保护开启），请您手动完成登录后点击继续。",
+			summary:      "检测到目标应用已跳转至登录/验证页，已自动暂停防误点，请您手动完成登录后点击继续。",
 			progressNote: run.Trace.ProgressNote,
 		}, nil
 	}

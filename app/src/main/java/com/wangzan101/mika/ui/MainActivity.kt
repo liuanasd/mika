@@ -748,14 +748,25 @@ private fun MikaRoot(
     LaunchedEffect(sharedDraft) {
         val draft = sharedDraft?.draft
         if (draft != null) {
-            val accepted = app.chat.openSharedDraft(
-                draft,
-                inCurrentConversation = sharedDraft.inCurrentConversation,
-                rejected = sharedDraft.rejected,
-                overLimit = sharedDraft.overLimit,
-            )
-            if (accepted) { viewingConversation = true; nav.reset() }
-            onSharedDraftOpened(accepted, draft)
+            val cloudOnlyCanvas = app.cloud.devicePlanner && com.wangzan101.mika.settings.Problem.NoModel in check.problems
+            if (cloudOnlyCanvas && draft.attachments.isEmpty()) {
+                val text = draft.text.trim()
+                if (text.isNotEmpty()) {
+                    app.cloud.inputCoordinator.updateDraft(text)
+                }
+                viewingConversation = false
+                nav.reset()
+                onSharedDraftOpened(true, draft)
+            } else {
+                val accepted = app.chat.openSharedDraft(
+                    draft,
+                    inCurrentConversation = sharedDraft.inCurrentConversation,
+                    rejected = sharedDraft.rejected,
+                    overLimit = sharedDraft.overLimit,
+                )
+                if (accepted) { viewingConversation = true; nav.reset() }
+                onSharedDraftOpened(accepted, draft)
+            }
         }
     }
     // 消费任务或内部通知入口提交的自身操作请求。
@@ -892,6 +903,7 @@ private fun MikaRoot(
                     val readyRelease = readyUpdate?.takeIf { autoUpdate && it.apkUrl == updateState.update?.apkUrl }
                     val updateBackdrop = if (readyRelease != null) rememberGlassBackdrop() else null
                     Box(Modifier.fillMaxSize().glassSource(updateBackdrop)) {
+                        val preferCloudDashboard = !viewingConversation || (app.cloud.devicePlanner && com.wangzan101.mika.settings.Problem.NoModel in check.problems)
                         if (route == Route.Personal) PersonalAgentScreen(
                             runtime = app.personal,
                             voice = app.voice,
@@ -901,7 +913,7 @@ private fun MikaRoot(
                             onModels = { nav.push(Route.Models) },
                             onPickSpeech = { nav.push(Route.SpeechModel) },
                             onOpenVoicePacks = { nav.push(Route.VoicePacks) },
-                        ) else if (!viewingConversation) com.wangzan101.mika.cloud.MikaTaskDashboard(
+                        ) else if (preferCloudDashboard) com.wangzan101.mika.cloud.MikaTaskDashboard(
                             app = app,
                             onRun = { runId = it; nav.push(Route.Run) },
                         ) else ChatScreen(
@@ -1170,7 +1182,8 @@ private fun MikaRoot(
                 reopen = nav.reopenDrawer,
                 onReopened = nav::drawerReopened,
                 onRegularChat = {
-                    viewingConversation = app.chat.ui.value.exchanges.isNotEmpty() || app.chat.ui.value.input.isNotBlank()
+                    val cloudOnlyCanvas = app.cloud.devicePlanner && com.wangzan101.mika.settings.Problem.NoModel in check.problems
+                    viewingConversation = !cloudOnlyCanvas && (app.chat.ui.value.exchanges.isNotEmpty() || app.chat.ui.value.input.isNotBlank())
                     nav.reset()
                 },
                 resetKey = nav.resetSerial,

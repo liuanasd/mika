@@ -117,7 +117,14 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     // Volatile and purpose-bound: a correction cannot silently become a new task.
     val editId = plan?.taskId?.takeIf { planBusy }
     val draft by app.cloud.inputCoordinator.draft.collectAsState()
-    LaunchedEffect(consentScope, editId) { app.cloud.inputCoordinator.clearDraft() }
+    var lastDraftScope by remember { mutableStateOf<Pair<String?, String?>>(consentScope to editId) }
+    LaunchedEffect(consentScope, editId) {
+        val key = consentScope to editId
+        if (key != lastDraftScope) {
+            lastDraftScope = key
+            app.cloud.inputCoordinator.clearDraft()
+        }
+    }
     var dialogue by remember(consentScope) { mutableStateOf(emptyList<CloudConversationTurn>()) }
     var answering by remember(consentScope) { mutableStateOf(false) }
     var hiddenId by remember(consentScope) { mutableStateOf<String?>(null) }

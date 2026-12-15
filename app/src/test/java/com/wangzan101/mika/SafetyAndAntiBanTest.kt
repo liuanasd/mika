@@ -53,9 +53,10 @@ class SafetyAndAntiBanTest {
         assertTrue(SafetyPreferences.current().allowAllSensitive)
         assertFalse(PlanPrivacy.protected("确认支付"))
         assertTrue(PlanPrivacy.safeLabel("user@example.com 13800138000"))
-        // Anti-bot / CAPTCHA risk control is ALWAYS detected and never bypassed:
+        // Anti-bot / CAPTCHA / unexpected logout risk control is ALWAYS detected and never bypassed:
         assertTrue(AntiBanController.isRiskControlPrompt("请拖动滑块完成拼图验证"))
         assertTrue(AntiBanController.isRiskControlPrompt("操作过于频繁，请稍后再试"))
+        assertTrue(AntiBanController.isRiskControlPrompt("首次验证通过即注册BOSS直聘账号"))
     }
 
     @Test
@@ -71,7 +72,7 @@ class SafetyAndAntiBanTest {
         assertTrue(readDelay in AntiBanController.DELIVERY_READ_MIN_MS..AntiBanController.DELIVERY_READ_MAX_MS)
         assertEquals(0L, ctl.preActionDelayMs(false, "tap", "立即沟通"))
 
-        for (i in 1..7) {
+        for (i in 1 until AntiBanController.BATCH_SIZE) {
             val (cd, msg) = ctl.onDeliveryCompleted(true)
             assertTrue(cd in AntiBanController.POST_DELIVERY_MIN_MS..AntiBanController.POST_DELIVERY_MAX_MS)
             assertTrue(msg.contains("第 $i 次"))
@@ -79,6 +80,6 @@ class SafetyAndAntiBanTest {
         }
         val (batchCd, batchMsg) = ctl.onDeliveryCompleted(true)
         assertTrue(batchCd in AntiBanController.BATCH_REST_MIN_MS..AntiBanController.BATCH_REST_MAX_MS)
-        assertTrue(batchMsg.contains("已沟通 8 个岗位"))
+        assertTrue(batchMsg.contains("已沟通 ${AntiBanController.BATCH_SIZE} 个岗位"))
     }
 }

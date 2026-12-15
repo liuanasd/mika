@@ -360,14 +360,26 @@ internal object V33PlanGesture {
                 val maxY = (displayBounds.bottom - padY).coerceAtLeast(minY + 1)
                 val (sx, sy, ex, ey) = when (fingerDir) {
                     "up" -> {
-                        val startY = maxOf(cy, displayBounds.top + (h * 68) / 100).coerceIn(minY, maxY)
-                        val endY = (startY - (h * 45) / 100).coerceIn(minY, maxY)
-                        intArrayOf(cx.coerceIn(minX, maxX), startY, cx.coerceIn(minX, maxX), endY)
+                        val travelPct = if (antiBanOn) Random.Default.nextInt(36, 57) else 45
+                        val startPct = if (antiBanOn) Random.Default.nextInt(64, 78) else 68
+                        val laneX = if (antiBanOn && (proposal.x == null || proposal.x in 460..540)) {
+                            displayBounds.left + (w * Random.Default.nextInt(36, 69)) / 100
+                        } else cx
+                        val driftX = if (antiBanOn) Random.Default.nextInt(-(w * 9) / 100, (w * 9) / 100 + 1) else 0
+                        val startY = maxOf(cy, displayBounds.top + (h * startPct) / 100).coerceIn(minY, maxY)
+                        val endY = (startY - (h * travelPct) / 100).coerceIn(minY, maxY)
+                        intArrayOf(laneX.coerceIn(minX, maxX), startY, (laneX + driftX).coerceIn(minX, maxX), endY)
                     }
                     "down" -> {
-                        val startY = minOf(cy, displayBounds.top + (h * 32) / 100).coerceIn(minY, maxY)
-                        val endY = (startY + (h * 45) / 100).coerceIn(minY, maxY)
-                        intArrayOf(cx.coerceIn(minX, maxX), startY, cx.coerceIn(minX, maxX), endY)
+                        val travelPct = if (antiBanOn) Random.Default.nextInt(36, 57) else 45
+                        val startPct = if (antiBanOn) Random.Default.nextInt(24, 38) else 32
+                        val laneX = if (antiBanOn && (proposal.x == null || proposal.x in 460..540)) {
+                            displayBounds.left + (w * Random.Default.nextInt(36, 69)) / 100
+                        } else cx
+                        val driftX = if (antiBanOn) Random.Default.nextInt(-(w * 9) / 100, (w * 9) / 100 + 1) else 0
+                        val startY = minOf(cy, displayBounds.top + (h * startPct) / 100).coerceIn(minY, maxY)
+                        val endY = (startY + (h * travelPct) / 100).coerceIn(minY, maxY)
+                        intArrayOf(laneX.coerceIn(minX, maxX), startY, (laneX + driftX).coerceIn(minX, maxX), endY)
                     }
                     "left" -> {
                         val startX = maxOf(cx, displayBounds.left + (w * 72) / 100).coerceIn(minX, maxX)

@@ -69,7 +69,10 @@ class Vc96HumanizedAntiBanTest {
         )
         assertEquals(13, pts.size)
         val totalDur = pts.last().tMs
-        assertTrue("Duration $totalDur must be in 280..520ms", totalDur in 280L..520L)
+        assertTrue(
+            "Duration $totalDur must be in ${AntiBanController.SWIPE_DUR_MIN_MS}..${AntiBanController.SWIPE_DUR_MAX_MS}ms",
+            totalDur in AntiBanController.SWIPE_DUR_MIN_MS..AntiBanController.SWIPE_DUR_MAX_MS,
+        )
         // Must have genuine lateral curvature (not a robotic straight line).
         val maxLateralOffset = pts.maxOf { abs(it.x - 720) }
         assertTrue("Bézier swipe should have slight natural arc, got lateral=$maxLateralOffset", maxLateralOffset >= 5)
@@ -110,6 +113,12 @@ class Vc96HumanizedAntiBanTest {
         )
         assertFalse(browseCard.isDelivery)
 
+        // 3b. Opening a mid-screen job card (normY=375) must NOT false-positive on thought_intent mentioning 立即沟通.
+        val openJobCard = AntiBanController.matchDeliveryByPointOrThought(
+            items = items, normX = 250, normY = 375, thoughtSummary = "点开查看详情后再准备点击立即沟通",
+        )
+        assertFalse("Mid-screen card tap must not count as delivery", openJobCard.isDelivery)
+
         // 4. Already-communicated control ("继续沟通") must NOT trigger delivery.
         val already = AntiBanController.matchDeliveryByPointOrThought(
             items = items, normX = 620, normY = 740, thoughtSummary = "查看已沟通岗位",
@@ -119,12 +128,21 @@ class Vc96HumanizedAntiBanTest {
         // 5. Verify actual AntiBanController read dwell, post-delivery cooldown, and browse pace ranges.
         val controller = AntiBanController(rng = Random(7), clockMs = { 1_000_000L })
         val readWait = controller.preActionDelayMs(true, "tap", hitBounds.matchedLabel)
-        assertTrue("Read dwell $readWait must be in 3500..7500ms", readWait in 3_500L..7_500L)
+        assertTrue(
+            "Read dwell $readWait must be in ${AntiBanController.DELIVERY_READ_MIN_MS}..${AntiBanController.DELIVERY_READ_MAX_MS}ms",
+            readWait in AntiBanController.DELIVERY_READ_MIN_MS..AntiBanController.DELIVERY_READ_MAX_MS,
+        )
         val (cooldown, msg) = controller.onDeliveryCompleted(true)
-        assertTrue("Post-delivery cooldown $cooldown must be in 12000..24000ms", cooldown in 12_000L..24_000L)
+        assertTrue(
+            "Post-delivery cooldown $cooldown must be in ${AntiBanController.POST_DELIVERY_MIN_MS}..${AntiBanController.POST_DELIVERY_MAX_MS}ms",
+            cooldown in AntiBanController.POST_DELIVERY_MIN_MS..AntiBanController.POST_DELIVERY_MAX_MS,
+        )
         assertTrue(msg.contains("防封保护"))
         val pace = controller.browsePaceDelayMs(true)
-        assertTrue("Browse pace $pace must be in 500..1300ms", pace in 500L..1_300L)
+        assertTrue(
+            "Browse pace $pace must be in ${AntiBanController.BROWSE_PACE_MIN_MS}..${AntiBanController.BROWSE_HESITATION_MAX_MS}ms",
+            pace in AntiBanController.BROWSE_PACE_MIN_MS..AntiBanController.BROWSE_HESITATION_MAX_MS,
+        )
         assertEquals(0L, controller.browsePaceDelayMs(false))
     }
 }
