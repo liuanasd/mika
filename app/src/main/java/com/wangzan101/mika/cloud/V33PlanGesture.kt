@@ -286,9 +286,10 @@ internal object V33PlanGesture {
                     true
                 } else {
                     route("a11y_tap")
-                    logGesture("tap", "a11y_tap", detail)
-                    dispatchA11yStrokes(service, displayId,
+                    val ok = dispatchA11yStrokes(service, displayId,
                         listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(x to y)), 0L, press)), x to y)
+                    logGesture("tap", "a11y_tap", "$detail ok=$ok")
+                    ok
                 }
             }
             "double_tap" -> {

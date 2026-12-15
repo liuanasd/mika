@@ -237,13 +237,26 @@ open class ScreenAccessibility : AccessibilityService() {
         return dispatch(displayId, (0 until count).map { i -> GestureDescription.StrokeDescription(at, i * (holdMs + gapMs), holdMs.coerceAtLeast(1)) })
     }
 
-    /** 多指并发手势穿透通道（支持多组独立 startTime/duration 路径及副屏 displayId）。 */
+    /** 多指并发手势穿透通道（供云端 Plan V2 已持有 GuardedMainDisplay 租约时调用，支持多组独立 startTime/duration 路径及副屏 displayId）。 */
     suspend fun dispatchStrokes(displayId: Int, strokes: List<GestureDescription.StrokeDescription>): Boolean =
-        dispatch(displayId, strokes)
+        dispatch(displayId, strokes, allowGuarded = true)
 
-    private suspend fun dispatch(displayId: Int, strokes: List<GestureDescription.StrokeDescription>): Boolean {
+    private suspend fun dispatch(
+        displayId: Int,
+        strokes: List<GestureDescription.StrokeDescription>,
+        allowGuarded: Boolean = false,
+    ): Boolean {
         val service = instance.value ?: return false
-        val standalone = GuardedMainDisplay.standaloneEpoch() ?: return false
+        val expectedEpoch = if (allowGuarded) {
+            GuardedMainDisplay.guardedEpoch() ?: GuardedMainDisplay.standaloneEpoch() ?: return false
+        } else {
+            GuardedMainDisplay.standaloneEpoch() ?: return false
+        }
+        fun epochStillValid(): Boolean = if (allowGuarded) {
+            (GuardedMainDisplay.guardedEpoch() ?: GuardedMainDisplay.standaloneEpoch()) == expectedEpoch
+        } else {
+            GuardedMainDisplay.standaloneEpoch() == expectedEpoch
+        }
         // 手势指定屏要 Android 11;更早只能在主屏上做
         val builder = GestureDescription.Builder()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) builder.setDisplayId(displayId)
@@ -261,7 +274,7 @@ open class ScreenAccessibility : AccessibilityService() {
 
                     override fun onCancelled(gestureDescription: GestureDescription) { done(false) }
                 }
-                if (instance.value !== service || standalone != GuardedMainDisplay.standaloneEpoch() ||
+                if (instance.value !== service || !epochStillValid() ||
                     !service.dispatchGesture(gesture, callback, null)) done(false)
             }
             if (result != null) return result
