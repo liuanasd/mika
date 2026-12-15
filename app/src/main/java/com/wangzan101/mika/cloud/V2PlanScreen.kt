@@ -1076,13 +1076,14 @@ internal class V2PlanScreen(
             it.node.isVisibleToUser && !it.directlyBlocked && (SafetyPreferences.current().allowS1 || !it.node.isPassword) }
         .firstOrNull { clickableRow(it, target) }
 
+    internal data class NodeGateInput(
+        val isPassword: Boolean = false,
+        val directlyBlocked: Boolean = false,
+        val protectedNode: Boolean = false,
+        val protectedPaneTitle: Boolean = false,
+    )
+
     internal companion object {
-        internal data class NodeGateInput(
-            val isPassword: Boolean = false,
-            val directlyBlocked: Boolean = false,
-            val protectedNode: Boolean = false,
-            val protectedPaneTitle: Boolean = false,
-        )
 
         /**
          * Pure-JVM visual capture gate.

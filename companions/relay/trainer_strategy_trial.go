@@ -71,7 +71,7 @@ func (c *controlPlane) trialControl(t *planV2Trace) string {
 		action := t.Steps[i].ActionType
 		if i == len(t.Steps)-1 {
 			action = "back"
-		} else if action != "observe" && action != "back" {
+		} else if action != "observe" && action != "wait" && action != "back" {
 			return ""
 		}
 		chain = c.planV2MAC("trainer-trial-page-v1", chain, t.PageHistory[i], action)
@@ -145,7 +145,7 @@ func (c *controlPlane) noteStrategyTrial(in *planV2Input, run *planV2Run, physic
 		}
 	default:
 		if in.Package != h.Package || in.Version != h.AppVersion || !slices.Contains(in.Capabilities, "finish") || len(in.Controls) == 0 ||
-			(a.Type != "back" && a.Type != "observe" && a.Type != "fail") {
+			(a.Type != "back" && a.Type != "observe" && a.Type != "wait" && a.Type != "fail") {
 			return
 		}
 		if a.Type == "fail" {
@@ -202,7 +202,7 @@ func (c *controlPlane) adverseTrial(t *planV2Trace, h trainerHit, control strate
 		return false
 	}
 	for i, s := range t.Steps[:n-2] {
-		if s.Result != "APPLIED" || s.Reason != "" || (i == 0 && s.ActionType != "open_app") || (i > 0 && s.ActionType != "observe" && s.ActionType != "back") {
+		if s.Result != "APPLIED" || s.Reason != "" || (i == 0 && s.ActionType != "open_app") || (i > 0 && s.ActionType != "observe" && s.ActionType != "wait" && s.ActionType != "back") {
 			return false
 		}
 	}

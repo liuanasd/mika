@@ -82,7 +82,7 @@ func (c *controlPlane) strategyReviewProof(ctx context.Context, tx *sql.Tx, a st
 		return proof, sql.ErrNoRows
 	}
 	for _, s := range t.Steps[:len(t.Steps)-1] {
-		if s.Result != "APPLIED" || !slices.Contains([]string{"open_app", "observe", "back", "scroll"}, s.ActionType) {
+		if s.Result != "APPLIED" || !slices.Contains([]string{"open_app", "observe", "wait", "back", "scroll"}, s.ActionType) {
 			return proof, sql.ErrNoRows
 		}
 	}
