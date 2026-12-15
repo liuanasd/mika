@@ -57,8 +57,53 @@ func hasSensitiveObservation(in *planV2Input) bool {
 	return false
 }
 
+// isLoginGateScreen detects dedicated app login/sign-in gate pages (e.g.
+// one-tap phone login, WeChat login, SMS login) when S1 protection is active,
+// so the agent pauses cleanly for the owner instead of attempting unauthorized login.
+func isLoginGateScreen(in *planV2Input) bool {
+	if in == nil || in.SafetyOverrideS1 || in.allowSensitiveExecution() || planV2Dashboard(in.Package) {
+		return false
+	}
+	if len(in.Controls) == 0 || len(in.Controls) > 18 {
+		return false
+	}
+	strongCTA := false
+	signals := 0
+	for _, n := range in.Controls {
+		txt := strings.ToLower(strings.TrimSpace(n.Text + " " + n.Hint + " " + n.Resource))
+		if txt == "" {
+			continue
+		}
+		if strings.Contains(txt, "一键登录") || strings.Contains(txt, "微信登录") ||
+			strings.Contains(txt, "手机号登录") || strings.Contains(txt, "验证码登录") ||
+			strings.Contains(txt, "其他方式登录") || strings.Contains(txt, "账号登录") ||
+			strings.Contains(txt, "密码登录") || strings.Contains(txt, "立即登录") ||
+			strings.Contains(txt, "本机号码") || strings.Contains(txt, "rv_login_actions") ||
+			strings.Contains(txt, "tv_other_login") {
+			strongCTA = true
+			signals++
+			continue
+		}
+		if strings.Contains(txt, "用户协议") || strings.Contains(txt, "隐私政策") ||
+			strings.Contains(txt, "login") || strings.Contains(txt, "登录/注册") ||
+			strings.Contains(txt, "同意并登录") || strings.Contains(txt, "sign in") {
+			signals++
+		}
+	}
+	return strongCTA && signals >= 2
+}
+
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
 	var empty planV2Action
+	if isLoginGateScreen(in) && slices.Contains(in.Capabilities, "fail") {
+		run.Pending.CycleStop = true
+		return planV2Action{
+			Type:         "fail",
+			Reason:       "NEED_HUMAN",
+			summary:      "检测到当前应用已跳转至登录页（S1 安全保护开启），请您手动完成登录后点击继续。",
+			progressNote: run.Trace.ProgressNote,
+		}, nil
+	}
 	// Capability 1: Server-side 3-tier fuzzy App matching (seed -> SQLite alias cache -> lightweight LLM).
 	if in.Step == 1 && len(in.InstalledApps) > 0 && run.Trace.PendingAlias == nil {
 		catalog := sanitizeCatalogApps(in.InstalledApps, in.allowSensitiveExecution())
@@ -270,27 +315,34 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			sysMsg := spec.planV2System(planV2GrammarWithSyntax(groundedFrame, run.Trace, planV36VisionSyntax, spec.compact > 0, true))
 			currentUser := spec.Messages[len(spec.Messages)-1]
 			historyLimit := len(run.Trace.Steps)
-			if historyLimit > 20 {
-				historyLimit = 20
+			if historyLimit > 10 {
+				historyLimit = 10
+			}
+			minOutHeadroom := min(prof.outputFor(spec.outputTier), 1024)
+			if prof.window < 4096 {
+				minOutHeadroom = min(minOutHeadroom, 512)
+			}
+			if minOutHeadroom < 256 {
+				minOutHeadroom = 256
 			}
 			var msgs []modelMessage
 			var attachments map[int]transientJPEG
 			for {
 				msgs, attachments = buildMultiTurnMessages(sysMsg, currentUser, run.Trace.Steps, historyLimit, in.Step, in.Image, cached, budget)
 				inTok := planV2InputTokensWithImages(msgs, len(attachments))
-				if prof.window-inTok >= 128 {
+				if prof.window-inTok >= minOutHeadroom {
 					break
 				}
-				if historyLimit > 8 {
-					historyLimit = max(8, historyLimit-2)
+				if historyLimit > 4 {
+					historyLimit = max(4, historyLimit-2)
 					continue
 				}
 				if budget > 1 {
 					budget--
 					continue
 				}
-				if historyLimit > 4 {
-					historyLimit -= 2
+				if historyLimit > 0 {
+					historyLimit = max(0, historyLimit-2)
 					continue
 				}
 				break

@@ -292,6 +292,14 @@ func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelR
 	retry.Messages = append([]modelMessage(nil), s.Messages...)
 	retry.Messages[0] = retry.planV2System(retry.planV2RetryGrammar(&view))
 	retry.Messages[lastIdx] = stringMessage("user", strings.TrimSuffix(compact.String(), "\n"))
+	// On empty/invalid-reply retries, trim older multi-turn history to at most 4 recent pairs
+	// (system + 8 history msgs + current user = 10 msgs) so 16K models regain output headroom.
+	if len(retry.Messages) > 10 {
+		trimmed := make([]modelMessage, 0, 10)
+		trimmed = append(trimmed, retry.Messages[0])
+		trimmed = append(trimmed, retry.Messages[len(retry.Messages)-9:]...)
+		retry.Messages = trimmed
+	}
 	// The old uncompressed prompt is not the fallback eligibility test.
 	// Only a configured, compatible route that fits the compact view wins.
 	if run.ordinaryRoutes != nil {

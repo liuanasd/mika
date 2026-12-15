@@ -368,3 +368,78 @@ func TestVC96ReflectorTriggersAndLoopHardRejection(t *testing.T) {
 		t.Fatal("expected page oscillation to trigger reflection")
 	}
 }
+
+func TestRelayLoginGateAndDurableEmptyOutputHold(t *testing.T) {
+	// 1. Login gate screen (BOSS GetStartedActivity2) detected when S1 is OFF, ignored when S1 override is ON.
+	loginIn := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Controls: []planV2Node{
+			{Ref: "e1", Text: "微信登录", Resource: "com.hpbr.bosszhipin:id/tv_action_name"},
+			{Ref: "e2", Text: "一键登录", Resource: "com.hpbr.bosszhipin:id/tv_action_name"},
+			{Ref: "e3", Text: "其他方式登录", Resource: "com.hpbr.bosszhipin:id/tv_other_login"},
+			{Ref: "e4", Text: "已阅读并同意《BOSS直聘用户协议》和《隐私政策》"},
+		},
+	}
+	if !isLoginGateScreen(loginIn) {
+		t.Fatal("expected login gate screen to be detected when S1 is OFF")
+	}
+	loginS1On := *loginIn
+	loginS1On.SafetyOverrideS1 = true
+	if isLoginGateScreen(&loginS1On) {
+		t.Fatal("expected login gate screen NOT to block when S1 override is ON")
+	}
+	normalFeed := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Controls: []planV2Node{
+			{Ref: "e1", Text: "C++开发实习生"},
+			{Ref: "e2", Text: "立即沟通"},
+			{Ref: "e3", Text: "推荐"},
+		},
+	}
+	if isLoginGateScreen(normalFeed) {
+		t.Fatal("normal job list must not be flagged as login gate")
+	}
+
+	// 2. Durable session holds on transient MODEL_EMPTY_OUTPUT; single-shot task does not.
+	now := time.Now()
+	c := &controlPlane{now: func() time.Time { return now }}
+	singleRun := &planV2Run{
+		Step:    1,
+		Created: now.Unix(),
+		Pending: planV2Pending{
+			ID:         "act_0123456789abcdef0123456789abcdef",
+			Checkpoint: &planV2Checkpoint{Observation: strings.Repeat("a", 64), StartedAt: now.UnixMilli(), ReadyAt: now.Add(time.Minute).UnixMilli()},
+		},
+		Trace: planV2Trace{
+			Revision: 1,
+			State:    stateRunning,
+			Metrics:  &planV2Metrics{Version: 1, Attempts: 1},
+		},
+	}
+	if c.holdPlanV2(singleRun, planV2Error{502, "MODEL_EMPTY_OUTPUT"}) {
+		t.Fatal("non-session single-shot task must not hold on MODEL_EMPTY_OUTPUT")
+	}
+	durableRun := &planV2Run{
+		Step:    1,
+		Created: now.Unix(),
+		Session: &planV2Session{
+			ExpiresAt: now.Add(time.Hour).Unix(),
+			Replans:   0,
+		},
+		Pending: planV2Pending{
+			ID:         "act_0123456789abcdef0123456789abcdef",
+			Checkpoint: &planV2Checkpoint{Observation: strings.Repeat("a", 64), StartedAt: now.UnixMilli(), ReadyAt: now.Add(time.Minute).UnixMilli()},
+		},
+		Trace: planV2Trace{
+			Durable: true,
+			State:   stateRunning,
+			Metrics: &planV2Metrics{Version: 1, Attempts: 1},
+		},
+	}
+	if !c.holdPlanV2(durableRun, planV2Error{502, "MODEL_EMPTY_OUTPUT"}) {
+		t.Fatal("durable session must hold cleanly on transient MODEL_EMPTY_OUTPUT instead of crashing")
+	}
+	if durableRun.Pending.Checkpoint.Cause != "MODEL_EMPTY_OUTPUT" {
+		t.Fatalf("expected checkpoint cause MODEL_EMPTY_OUTPUT, got %q", durableRun.Pending.Checkpoint.Cause)
+	}
+}

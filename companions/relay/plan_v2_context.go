@@ -713,8 +713,8 @@ func planV2BuildRoutedContext(spec *modelRequest, in *planV2Input, run *planV2Ru
 	}
 	data := planV2ProjectContext(&view, run.Trace, publicAdvice)
 	maxHistoryTurns := len(run.Trace.Steps)
-	if maxHistoryTurns > 20 {
-		maxHistoryTurns = 20
+	if maxHistoryTurns > 10 {
+		maxHistoryTurns = 10
 	}
 	for {
 		// The inner document is model text, not HTML. Preserve literal
