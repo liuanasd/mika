@@ -120,6 +120,8 @@ func TestPlanV2PromptLiveStepAndFrozenRetries(t *testing.T) {
 			in.Level, in.Image = "", ""
 			in.Capabilities = []string{"tap", "wait", "observe", "fail"}
 			in.Controls = []planV2Node{{Ref: "e1", Role: "Button", Text: fmt.Sprintf("Help %d", step), Clickable: true}}
+		} else {
+			in.Capabilities = append(in.Capabilities, "wait")
 		}
 		if step == 1 {
 			in.Package = "com.wangzan101.mika.dev"
@@ -152,7 +154,7 @@ func TestPlanV2PromptLiveStepAndFrozenRetries(t *testing.T) {
 		w := httptest.NewRecorder()
 		g.ServeHTTP(w, r)
 		var out planV2Output
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Type != "observe" || out.ActionID == "" ||
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Type != "wait" || out.ActionID == "" ||
 			(w.Header().Get(visionRegionHeader) == "v1") != (step == 3) {
 			t.Fatalf("step=%d status=%d result=%s", step, w.Code, w.Body.String())
 		}

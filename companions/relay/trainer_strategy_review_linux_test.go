@@ -119,7 +119,7 @@ func (f *strategyPairFixture) task(n int, mode string) string {
 	t.Helper()
 	sys := false
 	const pkg = "org.example.reader"
-	in := planV2Input{TaskID: fmt.Sprintf("task_%032x", n), Step: 1, GoalRevision: 1, Goal: "search", ROMFamily: "OriginOS", AndroidAPI: 36, Package: "com.wangzan101.mika.dev", Version: "89", Capabilities: []string{"open_app", "observe", "back", "finish", "fail"}, Apps: []planV2App{{Package: pkg, Label: "Reader", Version: "123", Signer: digest("fixture-app"), System: &sys}}}
+	in := planV2Input{TaskID: fmt.Sprintf("task_%032x", n), Step: 1, GoalRevision: 1, Goal: "search", ROMFamily: "OriginOS", AndroidAPI: 36, Package: "com.wangzan101.mika.dev", Version: "89", Capabilities: []string{"open_app", "wait", "observe", "back", "finish", "fail"}, Apps: []planV2App{{Package: pkg, Label: "Reader", Version: "123", Signer: digest("fixture-app"), System: &sys}}}
 	if mode == "goal" || mode == "adverse_goal" {
 		in.Goal = "search another"
 	}
@@ -186,7 +186,7 @@ func (f *strategyPairFixture) task(n int, mode string) string {
 	in.Package, in.Version = pkg, "123"
 	if mode != "" {
 		in.Controls = []planV2Node{{Ref: "e1", Text: "Reader list", Role: "TextView", Resource: pkg + ":id/list"}}
-		step(planV2Action{Type: "observe"})
+		step(planV2Action{Type: "wait"})
 		step(planV2Action{Type: "back"})
 	}
 	in.Controls = []planV2Node{{Ref: "e1", Text: "Reader details", Role: "TextView", Resource: pkg + ":id/title"}}

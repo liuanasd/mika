@@ -60,7 +60,8 @@ internal object V33PlanProjection {
         if (result.lines.isEmpty()) {
             // Pure-graphics game / Canvas screen with zero OCR text: still ship the sanitized JPEG
             // with a valid central VisualRegion anchor so the VLM can issue [0,1000] gestures.
-            if (result.image == null || result.image.isEmpty()) return null
+            val img = result.image
+            if (img == null || img.isEmpty()) return null
             val canvasAnchor = PlanControl(
                 ref = "e1", resource = "", text = "", role = V36Glyphs.ROLE,
                 clickable = true, editable = false, scrollable = true,
