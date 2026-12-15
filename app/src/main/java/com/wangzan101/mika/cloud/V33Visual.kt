@@ -182,7 +182,7 @@ internal object V33Visual {
                         // blacked out by b.masks in native()). Never replace real screen pixels
                         // with a blank white wireframe!
                         val jpeg = if (wantImage && !rebindIcons) {
-                            VisualJpeg.encodeBounded(frame, V33VisualPolicy.MAX_BYTES)?.also { bytes ->
+                            VisualJpeg.encodeBounded(frame, VisualJpeg.MAX_BYTES)?.also { bytes ->
                                 audit?.projection(frame.width, frame.height, bytes.size, 0)
                             }
                         } else null
