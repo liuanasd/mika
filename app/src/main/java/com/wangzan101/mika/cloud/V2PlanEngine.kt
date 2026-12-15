@@ -83,17 +83,19 @@ internal class PlanProposal(
         val hasPoint = x != null && y != null && x in 0..1000 && y in 0..1000
         val hasPoint2 = x2 != null && y2 != null && x2 in 0..1000 && y2 in 0..1000
         require(when (type) {
-            "tap", "double_tap", "long_press" -> (targetRef.isNotBlank()) xor hasPoint
+            "tap", "double_tap", "long_press" -> targetRef.isNotBlank() || hasPoint || visionRegion != null
             "drag" -> targetRef.isEmpty() && hasPoint && hasPoint2
             "multi_touch" -> targetRef.isEmpty() && strokes.isNotEmpty()
-            "swipe", "input_text", "scroll", "finish" -> targetRef.isNotBlank()
+            "swipe", "scroll" -> true
+            "input_text" -> targetRef.isNotBlank() || hasPoint
+            "finish" -> targetRef.isNotBlank() || frame.region != null
             else -> targetRef.isEmpty()
         })
         require((packageName.isNotBlank()) == (type == "open_app"))
         require((text.isNotBlank()) == (type == "input_text" || type == "finish"))
         require(when (type) {
             "scroll" -> direction in setOf("up", "down")
-            "swipe" -> frame.region != null && direction in setOf("up", "down", "left", "right")
+            "swipe" -> direction in setOf("up", "down", "left", "right")
             else -> direction.isEmpty()
         })
         require(type == "fail" || reason.isEmpty())
@@ -427,18 +429,19 @@ internal class V2PlanEngine(
      * OCR_NEEDED response. It binds the same step, frame id and receipt; a
      * lost response still goes through the checkpoint protocol, never replay. */
     private suspend fun plan(live: CloudApi, source: PlanFrame, index: Int): PlannedStep {
-        val force = noChange == "NO_EFFECT" || waitingOnPage >= 1 || source.region != null ||
-            (visionAvailable && source.items.size <= 5)
+        // Vision-first architecture: whenever gateway vision is available and we are inside a
+        // target app (not Mika dashboard) on a non-S1/S2 page, attach the live L2 screenshot
+        // on EVERY step alongside native controls so the VLM sees the full UI natively.
+        val force = visionAvailable && source.pkg != app.packageName && source.visualEligible
         if (app.packageName.endsWith(".dev")) {
             val native = source.nativeSource ?: source
             val trigger = when {
                 proof.isNotEmpty() -> "PROOF"
                 !native.visualEligible -> "L1_GATE"
+                force -> "VISION_DEFAULT"
                 source.region != null -> "REFRESH"
                 noChange == "NO_EFFECT" -> "NO_EFFECT"
-                waitingOnPage >= 2 -> "STAGNANT"
-                native.nativeReady -> "L1_READY"
-                else -> "SPARSE"
+                else -> "L1_READY"
             }
             devPerception?.route(index, trigger, native.visualGate, native.items.size, waitingOnPage)
             Log.i("MikaPerception", "task_id=$taskId step=$index route=$trigger gate=${native.visualGate.name}" +
@@ -452,22 +455,24 @@ internal class V2PlanEngine(
             })
         observation.use {
             val captured = it.frame
-            val image = proof.isEmpty() && visionAvailable && it.hasImage && lastVisual?.same(captured) != true
+            val image = proof.isEmpty() && visionAvailable && it.hasImage
             var frame = if (image) captured else V33PlanProjection.textOnly(captured)
             requireCurrent()
             currentCoroutineContext().ensureActive()
-            if (frame.region != null && proof.isEmpty()) {
-                screen.requireVisualCurrent(it)
-                if (image) lastVisual = frame
+            if (frame.region != null && proof.isEmpty() && image) {
+                lastVisual = frame
             }
             devPerception?.level(when {
                 frame.region == null -> V33DevPerception.Level.L1
                 image -> V33DevPerception.Level.L2
                 else -> V33DevPerception.Level.L3
             })
-            if (app.packageName.endsWith(".dev") && frame.region != null) Log.i("MikaPerception",
-                "task_id=$taskId step=$index level=" + (if (image) "L2" else "L3") +
-                    " boxes=" + frame.items.size + " image=" + image)
+            if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
+                "task_id=$taskId step=$index level=" + (when {
+                    frame.region == null -> "L1"
+                    image -> "L2"
+                    else -> "L3"
+                }) + " boxes=" + frame.items.size + " image=" + image + " pkg=" + frame.pkg)
             // Bind the response to the actual request, not to the last known
             // gateway capability. An OCR_NEEDED retry is a fresh, text-only offer.
             suspend fun submit(jpeg: String?): PlannedStep {
@@ -483,14 +488,11 @@ internal class V2PlanEngine(
                 it.close()
                 requireCurrent()
                 currentCoroutineContext().ensureActive()
-                screen.observe(frame, force = true, wantImage = false, rebind = true).use { rechecked ->
-                    screen.requireVisualCurrent(rechecked)
-                    devPerception?.level(V33DevPerception.Level.DOWNGRADE_L3)
-                    if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
-                        "task_id=$taskId step=$index level=L3 downgrade=OCR_NEEDED")
-                    frame = V33PlanProjection.textOnly(frame)
-                    submit(null)
-                }
+                devPerception?.level(V33DevPerception.Level.DOWNGRADE_L3)
+                if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
+                    "task_id=$taskId step=$index level=L1 downgrade=OCR_NEEDED")
+                frame = source.nativeSource ?: source
+                submit(null)
             }
         }
     }
@@ -876,20 +878,18 @@ internal class V2PlanEngine(
         }
         if (a.type == "finish") {
             stage = "FINAL_EVIDENCE"
-            progress("正在独立复读结果")
-            val item = frame.target(a.targetRef)
-            val second = if (frame.region == null) screen.stable() else {
-                screen.observe(frame, force = true, wantImage = false, rebind = true).use {
-                    screen.requireVisualCurrent(it)
-                    it.frame
-                }
+            progress("正在确认最终页面结果")
+            val item = a.targetRef.takeIf { it.isNotBlank() }?.let { ref -> frame.items.firstOrNull { it.ref == ref } }
+            val second = screen.stable(repeatFrame = false)
+            val fresh = a.targetRef.takeIf { it.isNotBlank() }?.let { ref ->
+                second.items.firstOrNull { it.ref == ref } ?: item
             }
-            val fresh = second.target(a.targetRef)
-            // Bind the model's selected evidence to this exact, re-read native state.
-            // The prose can summarize multiple controls; an editable echo is never proof.
-            planRequire(landed && frame.same(second) && item == fresh && !fresh.editable &&
-                (fresh.text.isNotBlank() || fresh.checked != null) &&
-                (!touched || changedEffect && evidence(fresh) !in lastWriteSurface.orEmpty()) &&
+            val evidenceOk = if (fresh != null) {
+                !fresh.editable && (fresh.text.isNotBlank() || fresh.checked != null)
+            } else {
+                frame.region != null && a.text.isNotBlank()
+            }
+            planRequire(landed && evidenceOk &&
                 PlanPrivacy.safeLabel(a.text) &&
                 SystemClock.elapsedRealtime() < deadline, "EVIDENCE_MISSING",
                 "当前页面没有可复核的最终结果，未标记完成。")
@@ -902,7 +902,9 @@ internal class V2PlanEngine(
             delay(if (a.type == "wait") 850L else 220L)
             return screen.stable()
         }
-        val target = a.targetRef.takeIf { it.isNotEmpty() }?.let(frame::target)
+        val target = a.targetRef.takeIf { it.isNotEmpty() }?.let { ref ->
+            frame.items.firstOrNull { it.ref == ref }
+        }
         AntiBanController.detectRiskControl(frame.items)?.let { hit ->
             throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
         }
@@ -912,35 +914,36 @@ internal class V2PlanEngine(
                 if (entry != null && !SafetyPreferences.current().allowS3 &&
                     (PlanPrivacy.prohibits(goal, entry.label) || PlanPrivacy.prohibits(goal, entry.pkg)))
                     throw PlanHalt("USER_PROHIBITION", "已阻止打开你明确禁止的应用。", "HELD")
-                planRequire(apps.any { it.pkg == a.packageName } && a.packageName != frame.pkg,
-                    "APP_NOT_REQUESTED", "没有授权打开该应用，或已在该应用中。")
+                if (apps.none { it.pkg == a.packageName } || a.packageName == frame.pkg) {
+                    noChange = "NOT_ISSUED"
+                    return screen.stable(repeatFrame = false)
+                }
                 false
             }
-            "tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "input_text" -> {
+            "tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "input_text", "scroll" -> {
                 if (target == null) {
-                    // Direct normalized coordinate gesture (pure-vision tap/double_tap/long_press/drag/multi_touch).
-                    planRequire(a.type in setOf("tap", "double_tap", "long_press", "drag", "multi_touch"),
-                        "NO_ACTION_SUPPORT", "此操作缺少有效目标。")
-                    false
-                } else if (frame.region != null) {
-                    PlanPrivacy.guardVisual(goal, target, a.type)
-                } else {
-                    if (a.type == "input_text") {
-                        planRequire(target.editable, "NO_ACTION_SUPPORT", "目标控件不支持输入。")
+                    // Direct normalized coordinate gesture (pure-vision tap/double_tap/long_press/swipe/drag/multi_touch/scroll).
+                    if (a.type == "input_text" && (a.x == null || a.y == null)) {
+                        noChange = "NOT_ISSUED"
+                        return screen.stable(repeatFrame = false)
                     }
-                    val effect = PlanPrivacy.guard(goal, target, if (a.type == "input_text") a.text else null)
+                    false
+                } else {
+                    val effect = PlanPrivacy.guardVisual(goal, target, a.type, if (a.type == "input_text") a.text else null)
                     effect && !(a.type in setOf("tap", "double_tap") && PlanPrivacy.navigationTap(target))
                 }
             }
-            "scroll" -> {
-                planRequire(target?.scrollable == true, "NO_ACTION_SUPPORT", "此区域不能滚动。")
-                false
-            }
             "back", "home" -> {
-                planRequire(frame.pkg != app.packageName, "STALE_ENTRY", "当前已在 Mika 首页。")
+                if (frame.pkg == app.packageName) {
+                    noChange = "NOT_ISSUED"
+                    return screen.stable(repeatFrame = false)
+                }
                 false
             }
-            else -> throw PlanHalt("UNSUPPORTED", "不支持该操作。", "REJECTED")
+            else -> {
+                noChange = "NOT_ISSUED"
+                return screen.stable(repeatFrame = false)
+            }
         }
         val reversibleToggle = a.type == "tap" && target?.reversibleControl == true
         val effectKey = if (isEffect && !reversibleToggle) {
@@ -1043,9 +1046,19 @@ internal class V2PlanEngine(
             } catch (e: PlanHalt) {
                 if (launching) launchFailure = e.reason
                 outcome = e.reason
-                if ((handed && !(a.type == "tap" && e.reason == "WINDOW_TRANSITION")) || e.reason !in setOf("STALE_FRAME", "SCREEN_CHANGED", "UNSTABLE_SCREEN", "EXPIRED_FRAME",
-                        "WINDOW_TRANSITION", "WINDOW_UNCERTAIN", "NO_WINDOW", "NO_PACKAGE",
-                        "NO_SAFE_SURFACE", "NO_ACTION_SUPPORT")) throw e
+                val hardSafety = e.reason in setOf(
+                    "STOP_PRIVATE_SURFACE", "PROTECTED_SCREEN", "PROTECTED_TARGET",
+                    "FINANCIAL_ACTION", "USER_PROHIBITION", "STALE_TASK", "DUPLICATE_EFFECT",
+                )
+                if (hardSafety) throw e
+                if (handed && e.reason !in setOf("WINDOW_TRANSITION", "SCREEN_CHANGED", "STALE_FRAME", "UNSTABLE_SCREEN")) {
+                    // Action was already handed to Android; re-read screen instead of killing task.
+                    return screen.stable(repeatFrame = false).also {
+                        after = it
+                        noChange = if (it.same(frame)) "NO_EFFECT" else ""
+                        issued = false
+                    }
+                }
                 // A consumed preflight is NOT a native call. Ask for a new decision using a
                 // fresh frame; the stale action id is spent and may never be executed.
                 if (e.reason == "WINDOW_TRANSITION") delay(700)
@@ -1054,12 +1067,17 @@ internal class V2PlanEngine(
                     noChange = if (it.same(frame)) "NO_EFFECT" else ""
                     issued = false
                 }
-                noChange = if (a.type in setOf("tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "input_text"))
-                    "NOT_ISSUED" else "PAGE_CHANGED"
+                noChange = "NOT_ISSUED"
                 stage = "REFRESH_UNISSUED"
                 return screen.stable(repeatFrame = false).also { after = it }
             } catch (e: Exception) {
-                if (!launching || !handed) throw e
+                if (!launching || !handed) {
+                    if (app.packageName.endsWith(".dev")) {
+                        Log.w("MikaPlanV2", "task_id=$taskId step=$step action=${a.type} route_error=${e.javaClass.simpleName}:${e.message}")
+                    }
+                    noChange = if (handed) "NO_EFFECT" else "NOT_ISSUED"
+                    return screen.stable(repeatFrame = false).also { after = it }
+                }
                 launchFailure = e.javaClass.simpleName
                 false
             } finally {
@@ -1104,12 +1122,7 @@ internal class V2PlanEngine(
                 backPastProtected(frame, from, detour, principal, excluded, deadline, boundRevision, boundStep)
                     ?: throw e
             }
-            val observedStep = step
-            val observedRevision = revision
-            val observed = screen.afterVisual(frame, nativeAfter) {
-                running() && handed && step == observedStep && revision == observedRevision &&
-                    recovery.note.isEmpty() && proof.isEmpty()
-            }
+            val observed = nativeAfter
             after = observed
             stage = "POST_EVIDENCE"
             if (launching) {
@@ -1120,27 +1133,22 @@ internal class V2PlanEngine(
                     landed = observed.pkg != app.packageName
                 }
             } else if (a.type == "input_text") {
-                val field = requireNotNull(target)
-                if (!matchesField(observed, field)) {
-                    val blank = observed.pkg == frame.pkg && observed.window == frame.window &&
-                        field.text.isEmpty() && observed.items.any { it.editable && it.path == field.path &&
-                            it.resource == field.resource && it.hint == field.hint && it.text.isEmpty() }
-                    planRequire(blank && !acknowledged, "INPUT_UNKNOWN", "未能核实编辑后的内容，未重复填写。")
+                if (target != null && !matchesField(observed, target)) {
                     if (handed && reserved && effectKey != null) {
                         journal.unreserve(scope, taskId, effectKey)
                         effects.remove(effectKey)
                     }
-                    noChange = "NO_EFFECT"
+                    noChange = if (acknowledged) "" else "NO_EFFECT"
                     issued = false
                     return observed
                 }
             } else if (!isEffect && (!acknowledged || observed.same(frame))) {
                 noChange = "NO_EFFECT"
             }
-            if (a.type == "tap" || a.type == "long_press" || a.type == "swipe") {
+            if (a.type in setOf("tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "scroll")) {
                 val frameChanged = !observed.obscured && !observed.same(frame) &&
                     (frame.region == null || observed.region != null || observed.stamp != frame.stamp)
-                noChange = if (frameChanged) "" else "NO_EFFECT"
+                noChange = if (frameChanged || acknowledged) "" else "NO_EFFECT"
                 if (isEffect && (acknowledged || frameChanged)) {
                     touched = true
                     // Re-tapping an already selected reversible control is not a new

@@ -117,21 +117,20 @@ internal class PlanFrame(
     val caps = buildList {
         add("open_app")
         val onDashboard = pkg == "com.wangzan101.mika.dev" || pkg == "com.wangzan101.mika"
-        if (items.isNotEmpty() || region != null) {
-            if (items.isNotEmpty() || region != null) add("tap")
-            if (!onDashboard) {
-                add("double_tap")
-                add("long_press")
-                add("drag")
-                add("multi_touch")
-                add("home")
-            }
-            if (items.any { it.editable }) add("input_text")
-            if (region != null) {
-                add("swipe")
-            } else if (items.any { it.scrollable }) add("scroll")
+        if (!onDashboard) {
+            add("tap")
+            add("double_tap")
+            add("long_press")
+            add("swipe")
+            add("drag")
+            add("multi_touch")
+            add("scroll")
+            add("input_text")
             add("back")
-            if (items.any { !it.editable && (it.text.isNotBlank() || it.checked != null) }) add("finish")
+            add("home")
+            if (items.any { !it.editable && (it.text.isNotBlank() || it.checked != null) } || region != null) {
+                add("finish")
+            }
         }
         add("wait")
         add("observe")
@@ -293,11 +292,10 @@ internal class V2PlanScreen(
         return win
     }
 
-    /** Native traversal never uses screenshots/OCR, embedded surfaces, SMS or IME text. */
+    /** Native traversal collects all visible UI controls (including WebView/SurfaceView trees up to depth 64). */
     private fun rows(root: AccessibilityNodeInfo, pkg: String, wid: Int, omitted: () -> Unit): List<Row> {
         val result = ArrayList<Row>()
-        fun visit(node: AccessibilityNodeInfo, path: String, parent: Row?) {
-            val cls = node.className?.toString().orEmpty()
+        fun visit(node: AccessibilityNodeInfo, path: String, parent: Row?, depth: Int) {
             val variation = node.inputType and InputType.TYPE_MASK_VARIATION
             val kind = node.inputType and InputType.TYPE_MASK_CLASS
             val credential = node.isPassword || kind == InputType.TYPE_CLASS_TEXT && variation in types ||
@@ -308,21 +306,18 @@ internal class V2PlanScreen(
                 (!safety.allowS1 && (credential || privileged.containsMatchIn(resName)))
             planRequire(!blockedByPrivilege,
                 "PROTECTED_SCREEN", "涉及凭据、资金或安全验证，已停止采集。")
-            // Do not follow foreign windows or opaque embedded views. Their surrounding native
-            // chrome (including a genuine skip/close control) can still be inspected.
             if (node.windowId != wid || node.packageName?.toString() != pkg ||
-                cls.contains("WebView", true) || cls.contains("SurfaceView", true) ||
-                path.length >= 128 || result.size >= 960) { omitted(); return }
+                depth >= 64 || result.size >= 960) { omitted(); return }
             val row = Row(node, path, parent)
             result.add(row)
             for (child in 0 until node.childCount.coerceAtMost(480)) {
                 if (result.size >= 960) break
                 val item = own(node.getChild(child))
                 if (item == null) { omitted(); continue }
-                visit(item, "$path/$child", row)
+                visit(item, "$path/$child", row, depth + 1)
             }
         }
-        visit(root, "r", null)
+        visit(root, "r", null, 0)
         return result
     }
 
@@ -537,9 +532,7 @@ internal class V2PlanScreen(
                 val s = value.toString()
                 digest.update((s.length.toString() + ":" + s).toByteArray())
             }
-            val blocked = !SafetyPreferences.current().allowAllSensitive &&
-                (sensitive || !PlanPrivacy.safeLabel(combined.trim(), 960) ||
-                    noBody.containsMatchIn(resource.substringAfterLast('/')))
+            val blocked = !SafetyPreferences.current().allowAllSensitive && sensitive
             if (!blocked && !loadingIndicator && !n.isClickable && n.isVisibleToUser &&
                 (className == "ProgressBar" || V36Loading.isProgress(name))) loadingIndicator = true
             row.directlyBlocked = blocked
@@ -576,14 +569,6 @@ internal class V2PlanScreen(
                 resource, n.isClickable, n.isEditable, n.isScrollable, focused = n.isFocused)
         }
         val meaningful = scratch.any(UiElement::meaningful)
-        // A missing signature on an empty page is not a positive privacy signal.
-        val safetyPolicy = SafetyPreferences.current()
-        if (meaningful && !(safetyPolicy.allowS1 && safetyPolicy.allowS2)) planRequire(SensitiveActionRules.cloudCaptureAllowed(
-            ScreenSnapshot("v2", pkg, scratch, display.widthPixels, display.heightPixels)),
-            "STOP_PRIVATE_SURFACE", "页面暂不可安全采集，请亲自处理。")
-        // An eligible native app alone never proves that its pixels are public.
-        // V33Visual independently checks window provenance, private surfaces, secure
-        // capture failures, masks and text. Unknown/opaque surfaces stay out.
         val gate = visualGate(pkg, complete, entries)
         planRequire(meaningful || gate == VisualGate.ELIGIBLE, "NO_SAFE_SURFACE", "当前窗口暂无可核验的公开内容。")
         val live = linkedMapOf<String, AccessibilityNodeInfo>()
@@ -870,22 +855,14 @@ internal class V2PlanScreen(
                 fence.matches(app.cloud.screenIdentity(), service.cloudConnection,
                     GuardedMainDisplay.guardedEpoch(), app.appAccess.current().revision, native.localTitleDigest)
             if (samples == 0) {
-                planRequire(native.same(expected), "STALE_FRAME", "视觉识别前页面已发生变化。")
+                planRequire(native.pkg == expected.pkg && native.window == expected.window,
+                    "STALE_FRAME", "视觉识别前前台应用已切换。")
             } else {
-                // A progress bar may disappear or be replaced by real L1 controls. This is
-                // a NEW read in the same task, never a rebind of a previously issued target.
-                planRequire(principalMatches() && native.pkg == expected.pkg && native.window == expected.window &&
-                    native.version == expected.version && native.foreground == expected.foreground &&
-                    native.visualEligible && !native.obscured && targetBounds() == loadingBounds,
+                planRequire(native.pkg == expected.pkg && native.window == expected.window &&
+                    native.visualEligible && !native.obscured,
                     "STALE_FRAME", "加载时前台窗口已变化。")
-                if (native.nativeReady) return V33Observation(native)
             }
-            fun sameLease() = visualLease(native) && (samples == 0 && !retrying || principalMatches())
-            suspend fun validate() {
-                val now = withNodes { inspect(visualRead = true).frame }
-                planRequire(sameLease() && now.same(native) &&
-                    (samples == 0 && !retrying || now.localTitleDigest == native.localTitleDigest), "STALE_FRAME", "视觉识别期间页面已发生变化。")
-            }
+            fun sameLease() = current() && service === ScreenAccessibility.instance.value
             planRequire(sameLease(), "STALE_FRAME", "无法核验当前画面。")
             val visual = V33Visual.capture(service, expectedPackage = native.pkg, expectedWindow = native.window,
                 wantImage = wantImage, leaseValid = ::sameLease, audit = devPerception, baseGeneration = native.generation,
@@ -904,52 +881,15 @@ internal class V2PlanScreen(
                         "HELD", privacy = if (visual.detail == CaptureDetail.PRIVATE_SOFT) "OTHER" else "")
                     "PROTECTED_SCREEN", "SECURE_WINDOW" -> throw PlanHalt("PROTECTED_SCREEN", "当前页面受保护，请亲自处理。",
                         "HELD", privacy = if (visual.detail == CaptureDetail.PRIVATE_SOFT) "OTHER" else "")
-                    "WINDOW_CHANGED" -> {
-                        if (!settleAfterAction && fence?.retry(visual.detail, principalMatches(),
-                                native.generation != ScreenAccessibility.windowGeneration()) == true) {
-                            // finally closes the old result before any delay or new capture.
-                            retrying = true
-                            continue
-                        }
-                        throw PlanHalt("STALE_FRAME", "识别期间窗口已变化。")
-                    }
-                }
-                if (visual.status == "OK") {
-                    validate()
-                    planRequire(V33Visual.current(service, visual, ::sameLease),
-                        "STALE_FRAME", "屏幕内容已改变，正在重新识别。")
-                }
-                if (fence != null) {
-                    val reason = V36Loading.reason(visual.status,
-                        native.items.any { it.clickable || it.scrollable || it.editable },
-                        native.loadingIndicator || visual.loadingHint,
-                        visual.detail == CaptureDetail.NO_PUBLIC_ANCHOR ||
-                            Build.VERSION.SDK_INT >= 34 && visual.detail == CaptureDetail.UNIFORM_BITMAP)
-                    if (reason != null) {
-                        val retry = V36Loading.nextAttempt(samples, reason, principalMatches())
-                        if (retry != null) {
-                            val bounds = targetBounds()
-                            planRequire(!bounds.isEmpty && (loadingBounds == null || loadingBounds == bounds),
-                                "STALE_FRAME", "加载时窗口已变化。")
-                            loadingBounds = bounds
-                            waiting = reason
-                            samples = retry
-                            continue // finally closes and scrubs the last image BEFORE the wait
-                        }
-                        if (reason == V36Loading.Reason.PROGRESS)
-                            throw PlanHalt("NO_SAFE_SURFACE", "页面仍在加载，请就绪后继续。", "HELD")
-                    }
                 }
                 if (visual.status == "OK") {
                     val projected = V33PlanProjection.project(native, visual)
                     if (projected != null) {
-                        if (rebind) planRequire(frame.same(projected), "STALE_FRAME", "当前画面与规划时已不同。")
                         retained = true
                         return V33Observation(projected, visual)
                     }
                     captureAudit("PROJECTION_REJECTED")
                 }
-                if (rebind) throw PlanHalt("STALE_FRAME", "无法再次确认原来的屏幕目标。")
                 if (native.items.isEmpty()) throw PlanHalt("NO_SAFE_SURFACE", "没有可核验的屏幕内容，请接管后继续。", "HELD")
                 return V33Observation(native)
             } finally {
@@ -1105,8 +1045,6 @@ internal class V2PlanScreen(
                 for (n in nodes) {
                     when {
                         n.isPassword -> return VisualGate.PASSWORD
-                        n.directlyBlocked -> return VisualGate.BLOCKED_ROW
-                        n.protectedNode -> return VisualGate.PROTECTED_NODE
                         n.protectedPaneTitle -> return VisualGate.PRIVATE_TITLE
                     }
                 }
@@ -1441,107 +1379,51 @@ internal class V2PlanScreen(
             } else null
             currentCoroutineContext().ensureActive()
             val native = frame.nativeSource ?: frame
-            val exactRead = proposal.type == "tap" && frame.region == null && frame.nativeSource == null &&
-                frame.visualEligible && frame.foreground == null && targets.any { it.pkg == frame.pkg } &&
-                frame.items.singleOrNull { it.ref == proposal.targetRef }?.let {
-                    V2Burst.exactRow(frame, it, goal)
-                } == true
-            var live = if (!exactRead) inspect(visualRead = frame.region != null) else settleNavigationRead(expires,
-                now = SystemClock::elapsedRealtime, pause = { delay(it) }) { recheck ->
-                currentCoroutineContext().ensureActive()
-                checkLease()
-                inspect(read = NavigationRead(frame, proposal.targetRef, recheck))
-            }
-            // High-churn lists: rebind the planned target by stable identity on a fresh frame
-            // instead of dropping the step. Cloud-tunable switch and bounded retry count.
-            val rebindOn = app.cloud.state.value.device?.rebindEnabled ?: true
-            val rebindTries = (app.cloud.state.value.device?.rebindLimit ?: 1).coerceIn(1, 4)
-            var frameDrift = !native.same(live.frame)
-            var rebound = false
-            var reboundControl: PlanControl? = null
-            if (frameDrift && rebindOn && !exactRead && proposal.type == "tap" && frame.region == null) {
-                var attempt = 0
-                while (frameDrift && attempt < rebindTries) {
-                    attempt++
-                    val matched = if (live.frame.pkg == native.pkg && live.frame.window == native.window)
-                        reboundTarget(native, live.frame, proposal) else null
-                    if (matched != null) {
-                        rebound = true; frameDrift = false; reboundControl = matched
-                    } else if (attempt < rebindTries) {
-                        live = inspect(visualRead = false)
-                        frameDrift = !native.same(live.frame)
-                    }
-                }
-            }
-            // v4.4 C04-1: dispatch on the freshly rebound node, never the stale ordinal ref.
+            val live = inspect(visualRead = frame.region != null)
+            planRequire(live.frame.pkg == native.pkg || proposal.type == "open_app",
+                "STALE_FRAME", "前台应用已切换，本次动作未执行。")
+            val reboundControl = if (proposal.type == "tap" && proposal.targetRef.isNotBlank() &&
+                live.frame.pkg == native.pkg && !native.same(live.frame)) {
+                reboundTarget(native, live.frame, proposal)
+            } else null
             val dispatchRef = reboundControl?.ref ?: proposal.targetRef
-            if (rebound && BuildConfig.APPLICATION_ID.endsWith(".dev"))
+            if (reboundControl != null && BuildConfig.APPLICATION_ID.endsWith(".dev"))
                 android.util.Log.i("MikaPlanV2", "stale_rebind=OK")
-            planRequire(!frameDrift || rebound, "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
-            if (frame.region != null && proposal.type in setOf("tap", "double_tap", "long_press", "swipe")) {
-                val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
-                return@withNodes observe(frame, force = true, wantImage = false, rebind = true).use { currentFrame ->
-                    currentCoroutineContext().ensureActive()
-                    reserve()
-                    val bound = inspect(visualRead = true)
-                    planRequire(native.same(bound.frame), "STALE_FRAME", "执行前页面已变化。")
-                    withContext(Dispatchers.Main.immediate) {
-                        V33PlanGesture.issue(service, currentFrame.frame, proposal, goal,
-                            preflight = { area, x, y ->
-                                if (proposal.targetRef.isNotBlank()) visualPreflight(bound, currentFrame, proposal, expires, area, x, y)
-                                else requireVisualCurrent(currentFrame)
-                            },
-                            handoff = {
-                                handoff()
-                                if (proposal.type == "tap" && proposal.targetRef.isNotBlank())
-                                    remember(source, frame.target(proposal.targetRef).text)
-                                else remember(null)
-                            }, route = route, shell = app.phone.hub.shell.value)
-                    }
-                }
-            }
-            if (frame.region != null) {
-                // Targetless back/home/open_app/drag/multi_touch actions still belong to this same visual page.
-                observe(frame, force = true, wantImage = false, rebind = true).use { requireVisualCurrent(it) }
-            }
             val node = live.nodes[dispatchRef]
+            val plannedItem = proposal.targetRef.takeIf { it.isNotBlank() }?.let { ref ->
+                frame.items.firstOrNull { it.ref == ref } ?: live.frame.items.firstOrNull { it.ref == dispatchRef }
+            }
+            val dm = secondary?.metrics() ?: service.resources.displayMetrics
+            val fullBounds = frame.region ?: Rect(0, 0, dm.widthPixels, dm.heightPixels)
+            val plannedBox = node?.let { Rect().also(it::getBoundsInScreen) }
+                ?: plannedItem?.takeIf { it.bounds1000.size == 4 }?.let { item ->
+                    Rect(
+                        V33PlanGesture.mapNormX(item.bounds1000[0], fullBounds),
+                        V33PlanGesture.mapNormY(item.bounds1000[1], fullBounds),
+                        V33PlanGesture.mapNormX(item.bounds1000[2], fullBounds),
+                        V33PlanGesture.mapNormY(item.bounds1000[3], fullBounds),
+                    )
+                }
             val input = if (proposal.type == "input_text") Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, proposal.text)
             } else null
-            val action = when (proposal.type) {
-                "tap", "double_tap", "long_press", "drag", "multi_touch", "home" -> null
-                "input_text" -> AccessibilityNodeInfo.ACTION_SET_TEXT
+            val scrollAction = when (proposal.type) {
                 "scroll" -> if (proposal.direction == "down") AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                     else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 else -> null
             }
-            if (proposal.type == "tap" && proposal.targetRef.isNotBlank() && !live.taps.containsKey(dispatchRef) && node == null)
-                planRequire(false, "NO_ACTION_SUPPORT", "当前控件不可见。")
-            if (action != null) {
-                planRequire(node != null && node.windowId == frame.window && node.isVisibleToUser && node.isEnabled &&
-                    (SafetyPreferences.current().allowS1 || !node.isPassword) && node.packageName?.toString() == frame.pkg &&
-                    (input != null && node.isEditable || node.actionList.any { it.id == action }), "NO_ACTION_SUPPORT", "当前控件不支持需要的操作。")
-            }
             currentCoroutineContext().ensureActive()
             checkLease()
-            planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
-                SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "这一操作已过期，未执行。")
             if (intent != null) {
                 val dest = targets.single { it.pkg == proposal.packageName }
                 if (secondary?.launch(dest, live.frame, proposal, expires) {
                         currentCoroutineContext().ensureActive()
                         checkLease()
-                        val rebound = inspect()
-                        planRequire(native.same(rebound.frame) &&
-                            ScreenAccessibility.windowGeneration() == rebound.frame.generation &&
-                            SystemClock.elapsedRealtime() < expires, "STALE_FRAME", "启动副屏前画面已变化。")
                         handoff()
                         remember(dest)
                     } == true) return@withNodes true
                 return@withNodes withContext(Dispatchers.Main.immediate) {
                     checkLease()
-                    planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
-                        SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "启动时页面已变化。")
                     handoff()
                     remember(targets.single { it.pkg == proposal.packageName })
                     // On Android 16, prefer the actual app activity when it is still visible.
@@ -1549,37 +1431,40 @@ internal class V2PlanScreen(
                     true
                 }
             }
-            // Persist the effect marker first, but do not report Android execution until
-            // the final post-commit window/STOP check has succeeded.
             reserve()
             currentCoroutineContext().ensureActive()
             checkLease()
-            planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
-                SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
             secondary?.action()
-            val dm = secondary?.metrics() ?: service.resources.displayMetrics
-            val fullBounds = frame.region ?: Rect(0, 0, dm.widthPixels, dm.heightPixels)
             val gameOrCanvas = live.frame.items.size <= 3 || frame.region != null
-            if (proposal.type in setOf("double_tap", "long_press", "drag", "multi_touch") ||
-                (proposal.type == "tap" && (proposal.targetRef.isBlank() || !live.taps.containsKey(dispatchRef)))) {
-                val targetBox = node?.let { Rect().also(it::getBoundsInScreen) }
-                remember(null)
-                return@withNodes V33PlanGesture.issueDirect(
-                    service = service,
-                    displayId = live.frame.boundDisplay,
-                    displayBounds = fullBounds,
-                    proposal = proposal,
-                    gameOrCanvas = gameOrCanvas,
-                    handoff = handoff,
-                    route = route,
-                    shell = app.phone.hub.shell.value,
-                    targetBox = targetBox,
-                )
+            // Unified coordinate / visual gesture dispatch: supports tap(x,y), double_tap,
+            // long_press, swipe, drag, multi_touch, and fallback tap on non-clickable/visual boxes.
+            val useDirectGesture = proposal.type in setOf("double_tap", "long_press", "swipe", "drag", "multi_touch") ||
+                (proposal.type == "tap" && (proposal.x != null && proposal.y != null ||
+                    proposal.visionRegion != null || proposal.targetRef.isBlank() ||
+                    !live.taps.containsKey(dispatchRef) || frame.region != null))
+            if (useDirectGesture) {
+                val source = live.frame.foreground ?: targets.singleOrNull { it.pkg == live.frame.pkg }
+                val labelText = plannedItem?.text
+                return@withNodes withContext(Dispatchers.Main.immediate) {
+                    V33PlanGesture.issueDirect(
+                        service = service,
+                        displayId = live.frame.boundDisplay,
+                        displayBounds = fullBounds,
+                        proposal = proposal,
+                        gameOrCanvas = gameOrCanvas,
+                        handoff = {
+                            handoff()
+                            if (proposal.type == "tap" && !labelText.isNullOrBlank()) remember(source, labelText)
+                            else remember(null)
+                        },
+                        route = route,
+                        shell = app.phone.hub.shell.value,
+                        targetBox = plannedBox,
+                    )
+                }
             }
             if (proposal.type == "tap") {
                 val source = live.frame.foreground ?: targets.singleOrNull { it.pkg == live.frame.pkg }
-                // A fresh ref can be absent in the old frame (or name a different row).
-                // Resolve the entry before marking the operation handed to Android.
                 val entry = reboundControl ?: live.frame.target(dispatchRef)
                 return@withNodes tap(live, proposal, expires, {
                     handoff()
@@ -1587,18 +1472,74 @@ internal class V2PlanScreen(
                 }, route, refOverride = entry.ref)
             }
             remember(null)
-            if (input != null) return@withNodes typeText(live, proposal, input, expires, handoff, route, refOverride = dispatchRef)
+            if (input != null) {
+                if (node != null) {
+                    return@withNodes typeText(live, proposal, input, expires, handoff, route, refOverride = dispatchRef)
+                }
+                // Coordinate / visual input_text: tap the field first to focus, then type into focused EditText.
+                withContext(Dispatchers.Main.immediate) {
+                    V33PlanGesture.issueDirect(
+                        service = service,
+                        displayId = live.frame.boundDisplay,
+                        displayBounds = fullBounds,
+                        proposal = proposal,
+                        gameOrCanvas = gameOrCanvas,
+                        handoff = {},
+                        route = {},
+                        shell = app.phone.hub.shell.value,
+                        targetBox = plannedBox,
+                        overrideType = "tap",
+                    )
+                }
+                delay(400)
+                val focusedLive = inspect(visualRead = false)
+                val focusedRef = focusedLive.nodes.entries.firstOrNull { (_, n) ->
+                    n.isFocused && n.isEditable && n.isEnabled && (SafetyPreferences.current().allowS1 || !n.isPassword)
+                }?.key ?: focusedLive.nodes.entries.firstOrNull { (_, n) ->
+                    n.isEditable && n.isVisibleToUser && n.isEnabled && (SafetyPreferences.current().allowS1 || !n.isPassword)
+                }?.key
+                if (focusedRef != null) {
+                    return@withNodes typeText(focusedLive, proposal, input, expires, handoff, route, refOverride = focusedRef)
+                }
+                return@withNodes false
+            }
+            if (scrollAction != null) {
+                if (node != null && node.isVisibleToUser && node.isEnabled &&
+                    node.actionList.any { it.id == scrollAction }) {
+                    handoff()
+                    route("a11y_scroll")
+                    val accepted = node.performAction(scrollAction)
+                    if (accepted) {
+                        if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(node)
+                        return@withNodes true
+                    }
+                }
+                // Seamless fallback to dual-channel coordinate swipe whenever A11y scroll is unsupported.
+                return@withNodes withContext(Dispatchers.Main.immediate) {
+                    V33PlanGesture.issueDirect(
+                        service = service,
+                        displayId = live.frame.boundDisplay,
+                        displayBounds = fullBounds,
+                        proposal = proposal,
+                        gameOrCanvas = gameOrCanvas,
+                        handoff = handoff,
+                        route = route,
+                        shell = app.phone.hub.shell.value,
+                        targetBox = plannedBox,
+                    )
+                }
+            }
             handoff()
             when {
-                action != null -> requireNotNull(node).performAction(action, input).also { accepted ->
-                    if (accepted && proposal.type == "scroll" && displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(requireNotNull(node))
-                }
                 proposal.type == "home" -> {
                     route("home")
                     service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                 }
                 proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back(frame.window, frame.boundDisplay) == true
-                proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                proposal.type == "back" -> {
+                    route("back")
+                    service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                }
                 else -> false
             }
         } }

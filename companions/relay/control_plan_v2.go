@@ -400,6 +400,7 @@ func (in *planV2Input) validate() string {
 func (in *planV2Input) validateObservation() string {
 	refs := map[string]bool{}
 	filtered := in.Controls[:0]
+	hardProtectedDropped := false
 	for _, n := range in.Controls {
 		if !planV2Ref.MatchString(n.Ref) || refs[n.Ref] || !planV2Role.MatchString(n.Role) || !boundedText(n.Text, 160) || !boundedText(n.Hint, 96) || (!n.Editable && n.Hint != "") || len(n.Resource) > 160 {
 			return "INVALID_PLAN_CONTROL"
@@ -423,8 +424,15 @@ func (in *planV2Input) validateObservation() string {
 			return "INVALID_PLAN_CONTROL"
 		}
 		_, resourceName, _ := strings.Cut(n.Resource, ":id/")
-		if !in.allowSensitiveExecution() && (!planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) || planV2LiveProtected.MatchString(n.Text+" "+n.Hint+" "+resourceName)) {
-			continue
+		if !in.allowSensitiveExecution() {
+			if planV2LiveProtected.MatchString(n.Text + " " + n.Hint + " " + resourceName) {
+				hardProtectedDropped = true
+				continue
+			}
+			if !planV2Public(n.Text, 160) || !planV2Public(n.Hint, 96) {
+				// Scrub non-public contact/number snippets cleanly without killing the visual frame.
+				continue
+			}
 		}
 		if !resourcePattern.MatchString(n.Resource) || (!in.allowSensitiveExecution() && !planV2Public(n.Resource, 160)) {
 			n.Resource = ""
@@ -432,7 +440,7 @@ func (in *planV2Input) validateObservation() string {
 		// Scrubbed ordinary field text is transient planning context, not evidence.
 		filtered = append(filtered, n)
 	}
-	if len(filtered) != len(in.Controls) && in.visual() && !in.allowSensitiveExecution() {
+	if hardProtectedDropped && in.visual() && !in.allowSensitiveExecution() {
 		return "PROTECTED_SCREEN"
 	}
 	in.Controls = filtered

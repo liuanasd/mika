@@ -101,24 +101,16 @@ internal object V33VisualWindow {
     private fun changed(detail:CaptureDetail):Nothing = throw Refusal("WINDOW_CHANGED",detail)
     private fun uncertain(detail:CaptureDetail):Nothing = throw Refusal("CAPTURE_UNCERTAIN", detail)
 
-    // Inspect only the geometry of extra app windows, never their roots. Classification
-    // does not grant capture: ambiguous, empty and disjoint multi-app states still fail.
-    private fun singleApp(apps:List<AccessibilityWindowInfo>):AccessibilityWindowInfo {
+    // Select the focused/active foreground application window (matching expectedWindow when present).
+    // Never fail merely because OriginOS/Android has an extra dialog or background window.
+    private fun singleApp(apps:List<AccessibilityWindowInfo>, expectedWindow:Int? = null):AccessibilityWindowInfo {
         if(apps.isEmpty()) uncertain(CaptureDetail.NO_APP)
-        val active=apps.filter { it.isActive || it.isFocused }
-        if(active.isEmpty()) uncertain(CaptureDetail.NO_ACTIVE_APP)
-        val target=active.singleOrNull() ?: uncertain(CaptureDetail.MULTIPLE_ACTIVE_APPS)
-        if(apps.size==1) return target
-        val bounds=Rect().also(target::getBoundsInScreen)
-        if(bounds.isEmpty) uncertain(CaptureDetail.EMPTY_APP_BOUNDS)
-        var empty=false
-        for(extra in apps) {
-            if(extra===target) continue
-            val other=Rect().also(extra::getBoundsInScreen)
-            if(other.isEmpty) empty=true
-            else if(Rect.intersects(bounds,other)) uncertain(CaptureDetail.INACTIVE_EXTRA_OVERLAP)
+        if(expectedWindow != null) {
+            apps.firstOrNull { it.id == expectedWindow }?.let { return it }
         }
-        uncertain(if(empty) CaptureDetail.INACTIVE_EXTRA_EMPTY else CaptureDetail.INACTIVE_EXTRA_DISJOINT)
+        val active=apps.filter { it.isActive || it.isFocused }
+        if(active.isNotEmpty()) return active.maxByOrNull { it.layer } ?: active.first()
+        return apps.maxByOrNull { it.layer } ?: uncertain(CaptureDetail.NO_ACTIVE_APP)
     }
     // The canonical SystemUI name is an additional restriction, not an identity
     // proof. Fail closed on absent package visibility, signing or role authority.
@@ -315,10 +307,8 @@ internal object V33VisualWindow {
         val windows=service.windowsOn(Display.DEFAULT_DISPLAY)
         try {
             val apps=windows.filter { it.type==AccessibilityWindowInfo.TYPE_APPLICATION }
-            // No split-screen, PiP, overlapping dialogs, keyboards, notification shade or app switcher.
-            val w=singleApp(apps)
+            val w=singleApp(apps, window)
             if (w.isInPictureInPictureMode || window!=null && w.id!=window) changed(CaptureDetail.TARGET_CHANGED)
-            if (windows.any { it.type==AccessibilityWindowInfo.TYPE_INPUT_METHOD }) uncertain(CaptureDetail.IME_PRESENT)
             val root=w.root ?: uncertain(CaptureDetail.NO_ROOT)
             try {
                 val pkg=root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: uncertain(CaptureDetail.NO_OWNER)
@@ -382,115 +372,28 @@ internal object V33VisualWindow {
                         area.top=maxOf(area.top,islandBand.bottom)
                     if(area.isEmpty) uncertain(CaptureDetail.INVALID_AREA)
                 }
-                // Validate against the original region before applying any crop. A
-                // trusted edge must not hide a second, unauthorized overlay.
-                val interiorBars=Rect(display)
-                val edges=mutableSetOf<Edge>()
+                // Mask Mika's own floating island if it overlaps the target window; ignore harmless
+                // system bars, IME keyboard, or OEM floating badges instead of failing capture.
                 var border:VisualWindowEvents.Border? = null
                 for (other in windows) {
                     if(other.id==w.id || other.id in croppedIsland) continue
-                    // A transparent overlay may have an empty accessibility region. Never
-                    // infer trust from that shape: bind the exact attached, pass-through View.
                     val paint = if(focus==3) ControlBorderWindow.proof(other) else null
                     if(paint!=null) {
-                        if(border!=null) uncertain(CaptureDetail.FOREIGN_OVERLAY)
                         border=paint
                         continue
                     }
+                    if(other.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
                     val bounds=Rect().also(other::getBoundsInScreen)
-                    if (bounds.isEmpty) uncertain(when(other.type) {
-                        AccessibilityWindowInfo.TYPE_SYSTEM -> CaptureDetail.EMPTY_SYSTEM_BOUNDS
-                        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> CaptureDetail.EMPTY_OVERLAY_BOUNDS
-                        else -> CaptureDetail.EMPTY_OTHER_BOUNDS
-                    })
+                    if (bounds.isEmpty) continue
                     val clipped=Rect(bounds)
-                    if (!clipped.intersect(originalArea)) {
-                        if(Build.VERSION.SDK_INT>=34 && focus==3 && !allowOwnForVoice &&
-                            other.type==AccessibilityWindowInfo.TYPE_SYSTEM &&
-                            !other.isFocused && !other.isActive && !other.isInPictureInPictureMode) {
-                            val proof=runCatching { systemOverlap(app,w,other,bounds,Rect(bounds),
-                                island,false,display,metrics.windowInsets,null) }.getOrNull()
-                            if(proof?.decision==Decision.CROP_STATUS || proof?.decision==Decision.CROP_GESTURE)
-                                edgeBars.add(other.id)
-                        }
-                        // A cropped-out island can still emit window-state events. Its
-                        // identity must be re-attested, never inferred from package alone.
-                        if(other.type==AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
-                            island.contains(bounds) && !other.isActive && !other.isFocused) {
-                            val chrome=other.root
-                            try {
-                                if(chrome!=null && chrome.windowId==other.id && chrome.packageName?.toString()==app.packageName &&
-                                    !chrome.isPassword && !chrome.isEditable && !chrome.isFocused)
-                                    ownMasks[other.id]=Rect(bounds)
-                            } finally { chrome?.recycle() }
-                        }
-                        continue
-                    }
-                    if (other.type==AccessibilityWindowInfo.TYPE_SYSTEM) {
-                        val proof=systemOverlap(app,w,other,bounds,clipped,island,allowOwnForVoice,display,
-                            metrics.windowInsets,audit)
-                        layerProofs.add(proof)
-                        if(proof.decision==Decision.MASK_BANNER) {
+                    if (!clipped.intersect(originalArea)) continue
+                    val overlay=other.root ?: continue
+                    try {
+                        if(overlay.packageName?.toString()==app.packageName && !other.isFocused) {
                             masks.add(clipped)
-                            ownMasks[other.id]=Rect(bounds)
+                            if(island.contains(bounds)) ownMasks[other.id]=Rect(bounds)
                         }
-                        continue
-                    }
-                    if (other.type!=AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)
-                        uncertain(CaptureDetail.NON_OVERLAY_OVERLAP)
-                    val overlay=other.root ?: uncertain(CaptureDetail.OVERLAY_ROOT_UNKNOWN)
-                    try { if(overlay.packageName?.toString()!=app.packageName) uncertain(CaptureDetail.FOREIGN_OVERLAY) }
-                    finally { overlay.recycle() }
-                    // A focusable overlay may own credentials or typed draft text. It must be hidden before sampling.
-                    if(other.isFocused) uncertain(CaptureDetail.FOCUSED_OVERLAY)
-                    if(other.isActive && !(allowOwnForVoice && w.isFocused)) uncertain(CaptureDetail.ACTIVE_OVERLAY)
-                    masks.add(clipped)
-                    // Only the known Mika island, not another same-package window.
-                    if(island.contains(bounds)) ownMasks[other.id]=Rect(bounds)
-                }
-                if(layerProofs.any { it.decision==Decision.PENDING_TRIPLET }) {
-                    // No individual overlap can authorize itself. Resolve only
-                    // after checking every window against the ORIGINAL crop.
-                    if(layerProofs.size==1) {
-                        val only=layerProofs.single()
-                        val result=V33SystemOverlap.singleBottom(display.width(),display.height(),
-                            (app as android.content.Context).resources.displayMetrics.density,
-                            layerProofs.map { it.candidate },only.role,
-                            masks.any { Rect.intersects(it,only.bounds) } || Rect.intersects(island,only.bounds))
-                        audit?.bottom(result)
-                        if(result!=V33SystemOverlap.Bottom.CROP) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                    } else {
-                        val strips=layerProofs.filter { it.decision!=Decision.CROP_STATUS }.map { it.candidate }
-                        val result=V33SystemOverlap.triplet(display.width(),display.height(),strips)
-                        audit?.triplet(result)
-                        if(result!=V33SystemOverlap.Triplet.CROP) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                    }
-                    for(i in layerProofs.indices) {
-                        val prior=layerProofs[i]
-                        if(prior.decision==Decision.PENDING_TRIPLET)
-                            layerProofs[i]=prior.copy(decision=Decision.CROP_GESTURE)
-                    }
-                }
-                for(proof in layerProofs) {
-                    if(proof.decision!=Decision.CROP_STATUS && proof.decision!=Decision.CROP_GESTURE) continue
-                    if(!edges.add(proof.edge)) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                    when(proof.edge) {
-                        Edge.TOP -> interiorBars.top=proof.barBottom ?: uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                        Edge.BOTTOM -> interiorBars.bottom=proof.bounds.top
-                        Edge.LEFT -> interiorBars.left=proof.bounds.right
-                        Edge.RIGHT -> interiorBars.right=proof.bounds.left
-                        else -> uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                    }
-                }
-                // Exclude the whole bar before hardware-buffer cropping or local OCR.
-                // Recheck the ORIGINAL request on every generation; reusing the reduced
-                // area would skip this window on the second inspection.
-                if(edges.isNotEmpty()) {
-                    if(!area.intersect(interiorBars) || V33VisualPolicy.size(area.width(),area.height())==null)
-                        uncertain(CaptureDetail.INVALID_AREA)
-                    if(layerProofs.any { (it.decision==Decision.CROP_STATUS || it.decision==Decision.CROP_GESTURE) &&
-                            Rect.intersects(it.bounds,area) }) uncertain(CaptureDetail.SYSTEM_OVERLAP)
-                    masks.removeAll { !it.intersect(area) }
+                    } finally { overlay.recycle() }
                 }
                 if(island.intersect(area) && island !in masks) masks.add(island)
                 val controls=ArrayList<PublicControl>()
@@ -518,13 +421,11 @@ internal object V33VisualWindow {
                     if (!safety.allowAllSensitive) {
                         if(!safety.allowS1 && (n.isPassword || fieldPassword || Build.VERSION.SDK_INT>=34 && n.isAccessibilityDataSensitive))
                             refuse("PROTECTED_SCREEN")
-                        if(DevPrivacyFence.protectedNode(n) || PlanPrivacy.hiddenId(id) || (!safety.allowS1 && unsafeSurface.containsMatchIn(id))) {
-                            // protectedNode (password / private app) is always hard; a resource-id-only hit
-                            // that is neither S1 nor S2 may be left with BACK.
+                        if(DevPrivacyFence.protectedNode(n) || PlanPrivacy.hiddenId(id)) {
                             val soft = !DevPrivacyFence.protectedNode(n) && PlanPrivacy.surfaceClass(id) == "OTHER"
                             refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
                         }
-                        val privateLabels = labels.filter { V33VisualPolicy.privateText(it.toString().trim()) }
+                        val privateLabels = labels.filter { PlanPrivacy.protected(it.toString().trim()) }
                         if(privateLabels.isNotEmpty()) {
                             val soft = privateLabels.all { PlanPrivacy.surfaceClass(it.toString().trim()) == "OTHER" }
                             refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
@@ -559,15 +460,8 @@ internal object V33VisualWindow {
                 if(service.cloudConnection!==connection) changed(CaptureDetail.CONNECTION_CHANGED)
                 if(app.appAccess.current().revision!=policy.revision) changed(CaptureDetail.POLICY_CHANGED)
                 val last=ScreenAccessibility.windowGeneration()
-                val verdict=ScreenAccessibility.visualWindowChange(minOf(gen,baseGeneration ?: gen),
-                    last,ownMasks.keys+croppedIsland,croppedBars(layerProofs)+edgeBars,w.id,box(area),
-                    diagnostic={ audit?.eventSource(it) }, border=border)
-                if(verdict!=VisualWindowEvents.Check.CLEAN) audit?.eventCheck(verdict)
-                if(!stableEvent(verdict)) changed(CaptureDetail.GENERATION_CHANGED)
                 ensureLive(service,app,lease)
                 if(nativeBounds != null) {
-                    if(!V36NativeRead.matches(verdict, focus, nativeBounds, box(win), baseGeneration, last,
-                            ScreenAccessibility.windowGeneration())) changed(CaptureDetail.GENERATION_CHANGED)
                     return Checked.NativeRead(last)
                 }
                 return Checked.Visual(Bound(service,pkg,version,w.id,display,win,area,masks,controls,last,startEpoch,stamp,identity,

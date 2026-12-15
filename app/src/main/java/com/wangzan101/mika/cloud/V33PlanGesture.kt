@@ -145,94 +145,34 @@ internal object V33PlanGesture {
         shell: IMikaShell? = null,
     ): Boolean {
         val region = requireNotNull(frame.region)
-        val hasRef = proposal.targetRef.isNotBlank()
-        val x: Int
-        val y: Int
-        if (hasRef) {
-            val item = frame.target(proposal.targetRef)
-            PlanPrivacy.guardVisual(goal, item, proposal.type)
-            val box = rect(item, region)
-            // v4.4 C08-2: inverse-map validated vision_region_v1 against this frame's crop rect.
-            val mapped = proposal.visionRegion?.let { vr ->
-                planRequire(vr.fits(frame.boundDisplay, item.bounds1000), "STALE_FRAME", "视觉区域与当前目标不一致。")
-                val (px, py) = mapNormalizedRegionToDisplayPx(
-                    vr.xMin, vr.yMin, vr.xMax, vr.yMax,
-                    cropLeft = region.left, cropTop = region.top, cropWidth = region.width(), cropHeight = region.height(),
-                )
-                planRequire(region.contains(px.toInt(), py.toInt()) && box.contains(px.toInt(), py.toInt()),
-                    "STALE_FRAME", "视觉坐标超出当前目标范围。")
-                px.toInt() to py.toInt()
-            }
-            x = mapped?.first ?: box.centerX()
-            y = mapped?.second ?: box.centerY()
-            // Relaxed: allow overlapping icon containers/badges without hard-refusing taps.
-            planRequire(!proposal.inBurst && box.width() >= 2 && box.height() >= 2 && region.contains(x, y),
-                "NO_ACTION_SUPPORT", "屏幕控件位置不够清晰，未执行。")
-        } else {
-            val nx = requireNotNull(proposal.x) { "missing x" }
-            val ny = requireNotNull(proposal.y) { "missing y" }
-            x = mapNormX(nx, region)
-            y = mapNormY(ny, region)
+        val targetItem = proposal.targetRef.takeIf { it.isNotBlank() }?.let { ref ->
+            frame.items.firstOrNull { it.ref == ref }
         }
-        var x2 = x
-        var y2 = y
+        if (targetItem != null) {
+            PlanPrivacy.guardVisual(goal, targetItem, proposal.type)
+        }
+        val targetBox = targetItem?.takeIf { it.bounds1000.size == 4 }?.let { rect(it, region) }
         val gameOrCanvas = frame.items.size <= 3 || frame.region != null
-        val landscape = region.width() > region.height()
-        val duration = when (proposal.type) {
-            "tap" -> TouchRoutePolicy.effectivePressMs(TouchRoutePolicy.MIN_GAME_PRESS_MS, landscape, gameOrCanvas)
-            "double_tap" -> TouchRoutePolicy.effectivePressMs(TouchRoutePolicy.MIN_GAME_PRESS_MS, landscape, gameOrCanvas)
-            "long_press" -> (proposal.durationMs?.toLong() ?: (ViewConfiguration.getLongPressTimeout().toLong() + 150L))
-                .coerceIn(250L, 3_000L)
-            "swipe" -> {
-                val w = region.width()
-                val h = region.height()
-                when (proposal.direction) {
-                    "up" -> y2 = maxOf(y - h / 3, region.top + h / 12)
-                    "down" -> y2 = minOf(y + h / 3, region.bottom - h / 12)
-                    "left" -> x2 = maxOf(x - w / 3, region.left + w / 12)
-                    "right" -> x2 = minOf(x + w / 3, region.right - w / 12)
-                    else -> throw PlanHalt("NO_ACTION_SUPPORT", "不支持的滑动方向。")
-                }
-                planRequire(abs(x - x2) + abs(y - y2) >= minOf(w, h) / 9 &&
-                    (if (x != x2) abs(x - x2) >= w / 9 else abs(y - y2) >= h / 9),
-                    "NO_ACTION_SUPPORT", "滑动空间不足，未执行。")
-                360L
-            }
-            else -> throw PlanHalt("NO_ACTION_SUPPORT", "不支持该屏幕手势。")
-        }
-        val swept = Rect(minOf(x, x2), minOf(y, y2), maxOf(x, x2) + 1, maxOf(y, y2) + 1)
-        planRequire(region.contains(swept), "STALE_FRAME", "手势超出当前可操作范围。")
-        currentCoroutineContext().ensureActive()
-        preflight(swept, x, y)
-        handoff()
-        val preferShell = TouchRoutePolicy.shouldPreferShellTouch(
+        return issueDirect(
+            service = service,
             displayId = frame.boundDisplay,
-            shellAlive = isShellAlive(shell),
-            carefulApp = true,
-            screenWidth = region.width(),
-            screenHeight = region.height(),
-            hasGameOrCanvasSurface = gameOrCanvas,
+            displayBounds = region,
+            proposal = proposal,
+            gameOrCanvas = gameOrCanvas,
+            handoff = {
+                preflight(region, region.centerX(), region.centerY())
+                handoff()
+            },
+            route = route,
+            shell = shell,
+            targetBox = targetBox,
         )
-        if (proposal.type == "double_tap") {
-            return issueDoubleTapPoints(service, frame.boundDisplay, x, y, duration, preferShell, shell, route)
-        }
-        val pts = if (proposal.type == "swipe") listOf(x to y, x2 to y2) else listOf(x to y)
-        if (preferShell && injectShellSingleStroke(shell, frame.boundDisplay, pts, duration)) {
-            route("shell_visual_" + proposal.type)
-            if (frame.boundDisplay == Display.DEFAULT_DISPLAY) {
-                com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)
-            }
-            return true
-        }
-        route("visual_" + proposal.type)
-        val stroke = GestureDescription.StrokeDescription(buildStrokePath(pts), 0L, duration)
-        return dispatchA11yStrokes(service, frame.boundDisplay, listOf(stroke), x to y)
     }
 
     /**
-     * Direct full-screen dual-channel gesture dispatcher for `tap(x,y)`, `double_tap`,
-     * `long_press(x,y,duration_ms)`, `drag(x1,y1,x2,y2,duration_ms)`, and `multi_touch(strokes)`
-     * on BOTH primary and virtual secondary displays.
+     * Unified dual-channel gesture dispatcher for `tap`, `double_tap`, `long_press`,
+     * `swipe`, `scroll`, `drag`, and `multi_touch` on BOTH primary and virtual secondary displays.
+     * Prefers Shizuku/Shell InputManager.injectInputEvent when alive, hot-falls back to A11y dispatchGesture.
      */
     suspend fun issueDirect(
         service: AccessibilityService,
@@ -244,28 +184,40 @@ internal object V33PlanGesture {
         route: (String) -> Unit,
         shell: IMikaShell? = null,
         targetBox: Rect? = null,
+        overrideType: String = proposal.type,
     ): Boolean {
         val landscape = displayBounds.width() > displayBounds.height()
-        val preferShell = TouchRoutePolicy.shouldPreferShellTouch(
+        val shellAlive = isShellAlive(shell)
+        val preferShell = shellAlive && TouchRoutePolicy.shouldPreferShellTouch(
             displayId = displayId,
-            shellAlive = isShellAlive(shell),
-            carefulApp = false,
+            shellAlive = true,
+            carefulApp = true,
             screenWidth = displayBounds.width(),
             screenHeight = displayBounds.height(),
             hasGameOrCanvasSurface = gameOrCanvas,
         )
         currentCoroutineContext().ensureActive()
-        return when (proposal.type) {
+        fun logGesture(kind: String, usedRoute: String, coords: String) {
+            if (com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev")) {
+                android.util.Log.i(
+                    "MikaPlanV2",
+                    "gesture action=$kind route=$usedRoute display=$displayId coords=$coords",
+                )
+            }
+        }
+        return when (overrideType) {
             "tap" -> {
                 val (x, y) = resolvePoint(proposal, displayBounds, targetBox)
                 val press = TouchRoutePolicy.effectivePressMs(TouchRoutePolicy.MIN_GAME_PRESS_MS, landscape, gameOrCanvas)
                 handoff()
                 if (preferShell && injectShellSingleStroke(shell, displayId, listOf(x to y), press)) {
                     route("shell_tap")
+                    logGesture("tap", "shell_tap", "($x,$y)")
                     if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)
                     true
                 } else {
                     route("a11y_tap")
+                    logGesture("tap", "a11y_tap", "($x,$y)")
                     dispatchA11yStrokes(service, displayId,
                         listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(x to y)), 0L, press)), x to y)
                 }
@@ -274,7 +226,9 @@ internal object V33PlanGesture {
                 val (x, y) = resolvePoint(proposal, displayBounds, targetBox)
                 val press = TouchRoutePolicy.effectivePressMs(TouchRoutePolicy.MIN_GAME_PRESS_MS, landscape, gameOrCanvas)
                 handoff()
-                issueDoubleTapPoints(service, displayId, x, y, press, preferShell, shell, route)
+                val ok = issueDoubleTapPoints(service, displayId, x, y, press, preferShell, shell, route)
+                logGesture("double_tap", if (preferShell) "shell_double_tap" else "a11y_double_tap", "($x,$y)")
+                ok
             }
             "long_press" -> {
                 val (x, y) = resolvePoint(proposal, displayBounds, targetBox)
@@ -283,21 +237,97 @@ internal object V33PlanGesture {
                 handoff()
                 if (preferShell && injectShellSingleStroke(shell, displayId, listOf(x to y), duration)) {
                     route("shell_long_press")
+                    logGesture("long_press", "shell_long_press", "($x,$y,${duration}ms)")
                     if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)
                     true
                 } else {
                     route("a11y_long_press")
+                    logGesture("long_press", "a11y_long_press", "($x,$y,${duration}ms)")
                     dispatchA11yStrokes(service, displayId,
                         listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(x to y)), 0L, duration)), x to y)
                 }
             }
+            "swipe", "scroll" -> {
+                val w = displayBounds.width().coerceAtLeast(10)
+                val h = displayBounds.height().coerceAtLeast(10)
+                val cx = when {
+                    proposal.x != null -> mapNormX(proposal.x, displayBounds)
+                    targetBox != null && targetBox.width() > 4 -> targetBox.centerX().coerceIn(displayBounds.left, displayBounds.right - 1)
+                    else -> displayBounds.centerX()
+                }
+                val cy = when {
+                    proposal.y != null -> mapNormY(proposal.y, displayBounds)
+                    targetBox != null && targetBox.height() > 4 -> targetBox.centerY().coerceIn(displayBounds.top, displayBounds.bottom - 1)
+                    else -> displayBounds.centerY()
+                }
+                val dir = proposal.direction.ifBlank { "up" }
+                // For scroll: direction="down" means reveal lower content (finger swipes upward);
+                // direction="up" means reveal upper content (finger swipes downward).
+                val fingerDir = if (proposal.type == "scroll") {
+                    when (dir) {
+                        "down" -> "up"
+                        "up" -> "down"
+                        else -> dir
+                    }
+                } else dir
+                val padX = (w / 12).coerceAtLeast(12)
+                val padY = (h / 10).coerceAtLeast(24)
+                val minX = displayBounds.left + padX
+                val maxX = (displayBounds.right - padX).coerceAtLeast(minX + 1)
+                val minY = displayBounds.top + padY
+                val maxY = (displayBounds.bottom - padY).coerceAtLeast(minY + 1)
+                val (sx, sy, ex, ey) = when (fingerDir) {
+                    "up" -> {
+                        val startY = maxOf(cy, displayBounds.top + (h * 68) / 100).coerceIn(minY, maxY)
+                        val endY = (startY - (h * 45) / 100).coerceIn(minY, maxY)
+                        intArrayOf(cx.coerceIn(minX, maxX), startY, cx.coerceIn(minX, maxX), endY)
+                    }
+                    "down" -> {
+                        val startY = minOf(cy, displayBounds.top + (h * 32) / 100).coerceIn(minY, maxY)
+                        val endY = (startY + (h * 45) / 100).coerceIn(minY, maxY)
+                        intArrayOf(cx.coerceIn(minX, maxX), startY, cx.coerceIn(minX, maxX), endY)
+                    }
+                    "left" -> {
+                        val startX = maxOf(cx, displayBounds.left + (w * 72) / 100).coerceIn(minX, maxX)
+                        val endX = (startX - (w * 50) / 100).coerceIn(minX, maxX)
+                        intArrayOf(startX, cy.coerceIn(minY, maxY), endX, cy.coerceIn(minY, maxY))
+                    }
+                    "right" -> {
+                        val startX = minOf(cx, displayBounds.left + (w * 28) / 100).coerceIn(minX, maxX)
+                        val endX = (startX + (w * 50) / 100).coerceIn(minX, maxX)
+                        intArrayOf(startX, cy.coerceIn(minY, maxY), endX, cy.coerceIn(minY, maxY))
+                    }
+                    else -> {
+                        val startY = (displayBounds.top + (h * 70) / 100).coerceIn(minY, maxY)
+                        val endY = (displayBounds.top + (h * 25) / 100).coerceIn(minY, maxY)
+                        intArrayOf(displayBounds.centerX(), startY, displayBounds.centerX(), endY)
+                    }
+                }
+                val duration = (proposal.durationMs?.toLong() ?: 360L).coerceIn(120L, 2_000L)
+                val steps = 8
+                val pts = (0..steps).map { i ->
+                    val t = i.toFloat() / steps
+                    (sx + ((ex - sx) * t).roundToInt()) to (sy + ((ey - sy) * t).roundToInt())
+                }
+                handoff()
+                if (preferShell && injectShellSingleStroke(shell, displayId, pts, duration)) {
+                    route("shell_" + proposal.type)
+                    logGesture(proposal.type, "shell_" + proposal.type, "($sx,$sy)->($ex,$ey)")
+                    if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(sx, sy)
+                    true
+                } else {
+                    route("a11y_" + proposal.type)
+                    logGesture(proposal.type, "a11y_" + proposal.type, "($sx,$sy)->($ex,$ey)")
+                    dispatchA11yStrokes(service, displayId,
+                        listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(sx to sy, ex to ey)), 0L, duration)), sx to sy)
+                }
+            }
             "drag" -> {
-                val x1 = mapNormX(requireNotNull(proposal.x), displayBounds)
-                val y1 = mapNormY(requireNotNull(proposal.y), displayBounds)
-                val x2 = mapNormX(requireNotNull(proposal.x2), displayBounds)
-                val y2 = mapNormY(requireNotNull(proposal.y2), displayBounds)
+                val x1 = mapNormX(proposal.x ?: 500, displayBounds)
+                val y1 = mapNormY(proposal.y ?: 700, displayBounds)
+                val x2 = mapNormX(proposal.x2 ?: 500, displayBounds)
+                val y2 = mapNormY(proposal.y2 ?: 300, displayBounds)
                 val duration = (proposal.durationMs?.toLong() ?: 420L).coerceIn(100L, 4_000L)
-                // Generate smooth intermediate samples for real-finger joystick/slider drags.
                 val steps = 8
                 val pts = (0..steps).map { i ->
                     val t = i.toFloat() / steps
@@ -306,10 +336,12 @@ internal object V33PlanGesture {
                 handoff()
                 if (preferShell && injectShellSingleStroke(shell, displayId, pts, duration)) {
                     route("shell_drag")
+                    logGesture("drag", "shell_drag", "($x1,$y1)->($x2,$y2,${duration}ms)")
                     if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x1, y1)
                     true
                 } else {
                     route("a11y_drag")
+                    logGesture("drag", "a11y_drag", "($x1,$y1)->($x2,$y2,${duration}ms)")
                     dispatchA11yStrokes(service, displayId,
                         listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(x1 to y1, x2 to y2)), 0L, duration)), x1 to y1)
                 }
@@ -323,24 +355,37 @@ internal object V33PlanGesture {
                     val durMs = maxOf(st.durationMs.toLong().coerceIn(50L, 4_000L), TouchRoutePolicy.MIN_GAME_PRESS_MS)
                     GestureDescription.StrokeDescription(buildStrokePath(mappedPts), startMs, durMs)
                 }
-                planRequire(strokes.isNotEmpty(), "NO_ACTION_SUPPORT", "多指手势缺少有效路径。")
+                if (strokes.isEmpty()) return false
                 val firstPt = proposal.strokes.first().points.first().let {
                     mapNormX(it.x, displayBounds) to mapNormY(it.y, displayBounds)
                 }
                 handoff()
                 route("a11y_multi_touch")
+                logGesture("multi_touch", "a11y_multi_touch", "strokes=${strokes.size}")
                 dispatchA11yStrokes(service, displayId, strokes, firstPt)
             }
-            else -> throw PlanHalt("NO_ACTION_SUPPORT", "不支持该屏幕手势。")
+            else -> false
         }
     }
 
     private fun resolvePoint(proposal: PlanProposal, displayBounds: Rect, targetBox: Rect?): Pair<Int, Int> {
+        proposal.visionRegion?.let { vr ->
+            val (px, py) = mapNormalizedRegionToDisplayPx(
+                vr.xMin, vr.yMin, vr.xMax, vr.yMax,
+                cropLeft = displayBounds.left, cropTop = displayBounds.top,
+                cropWidth = displayBounds.width(), cropHeight = displayBounds.height(),
+            )
+            return px.toInt().coerceIn(displayBounds.left, (displayBounds.right - 1).coerceAtLeast(displayBounds.left)) to
+                py.toInt().coerceIn(displayBounds.top, (displayBounds.bottom - 1).coerceAtLeast(displayBounds.top))
+        }
         if (proposal.x != null && proposal.y != null) {
             return mapNormX(proposal.x, displayBounds) to mapNormY(proposal.y, displayBounds)
         }
-        val box = requireNotNull(targetBox) { "missing target bounds" }
-        return box.centerX() to box.centerY()
+        if (targetBox != null && targetBox.width() > 0 && targetBox.height() > 0) {
+            return targetBox.centerX().coerceIn(displayBounds.left, (displayBounds.right - 1).coerceAtLeast(displayBounds.left)) to
+                targetBox.centerY().coerceIn(displayBounds.top, (displayBounds.bottom - 1).coerceAtLeast(displayBounds.top))
+        }
+        return displayBounds.centerX() to displayBounds.centerY()
     }
 
     private suspend fun issueDoubleTapPoints(

@@ -647,33 +647,49 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 	}
 	fullGestures := frame != nil && (slices.Contains(frame.Capabilities, "drag") || slices.Contains(frame.Capabilities, "multi_touch"))
 	if frame != nil && frame.Level == "L2" && (a.Type == "tap" || a.Type == "long_press" || a.Type == "swipe") {
-		if a.Ref != "" || planV2Dashboard(frame.Package) {
+		if planV2Dashboard(frame.Package) {
 			return a, errGeneralAction
 		}
 		if region != nil {
-			if hasPoint || a.Type == "swipe" {
+			if hasPoint || a.Ref != "" || a.Type == "swipe" {
 				return a, errGeneralAction
 			}
-			a.Ref = frame.groundVisibleRegion(*region)
-			a.VisionRegion = region
-			if a.Ref == "" {
-				return a, errGeneralAction
-			}
-			a.grounded = true
-		} else if hasPoint {
-			if ref := frame.groundVisiblePoint(x, y); ref != "" {
+			if ref := frame.groundVisibleRegion(*region); ref != "" {
 				a.Ref = ref
+				a.VisionRegion = region
 				a.grounded = true
-				// Keep legacy grounded wire shape clean when bound to a known L2 box.
-				a.X, a.Y = nil, nil
-			} else if a.Type == "swipe" || !fullGestures {
+			} else if fullGestures {
+				// Universal pure-vision tap/long_press: convert any unboxed vision_region directly
+				// to its normalized [0..1000] center coordinates instead of rejecting it!
+				cx := (region.XMin + region.XMax) / 2
+				cy := (region.YMin + region.YMax) / 2
+				a.X, a.Y = &cx, &cy
+				a.VisionRegion = nil
+			} else {
 				return a, errGeneralAction
 			}
-			// Full-gesture clients (VC93+) also allow direct pure-vision [0,1000] normalized coordinates!
+		} else if a.Ref != "" {
+			// Hybrid L2 (VC95+): allow direct target_ref on native/OCR controls alongside coordinates.
+			if !fullGestures {
+				return a, errGeneralAction
+			}
+		} else if hasPoint {
+			if !fullGestures {
+				if ref := frame.groundVisiblePoint(x, y); ref != "" {
+					a.Ref = ref
+					a.grounded = true
+					a.X, a.Y = nil, nil
+				} else {
+					return a, errGeneralAction
+				}
+			}
+			// Full-gesture clients (VC95+) dispatch exact normalized [0..1000] (x, y) coordinates directly!
+		} else if a.Type == "swipe" && fullGestures && a.Direction != "" {
+			// Allow targetless swipe(direction="up"/"down"/"left"/"right") directly!
 		} else {
 			return a, errGeneralAction
 		}
-	} else if region != nil || (hasPoint && a.Type == "tap" && !fullGestures) || (hasPoint && a.Type == "long_press" && durationMs == 0 && !fullGestures) || (hasPoint && a.Type == "swipe") {
+	} else if region != nil || (hasPoint && a.Type == "tap" && !fullGestures) || (hasPoint && a.Type == "long_press" && durationMs == 0 && !fullGestures) || (hasPoint && a.Type == "swipe" && !fullGestures) {
 		return a, errGeneralAction
 	}
 	if !slices.Contains(planV2ActionTypes, a.Type) {
@@ -705,15 +721,18 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 			return a, errGeneralAction
 		}
 	case "input_text":
-		if a.Ref == "" || a.Text == "" || a.Package != "" || a.Direction != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+		if ((a.Ref == "" && (!fullGestures || a.X == nil)) || a.Text == "" || a.Package != "" || a.Direction != "" || hasPoint2 || len(a.Strokes) > 0) {
 			return a, errGeneralAction
 		}
 	case "finish":
-		if a.Ref == "" || a.Text == "" || a.Package != "" || a.Direction != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+		if (a.Ref == "" && (!fullGestures || frame == nil || frame.Level != "L2")) || a.Text == "" || a.Package != "" || a.Direction != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
 			return a, errGeneralAction
 		}
 	case "scroll", "swipe":
-		if a.Ref == "" || a.Direction == "" || a.Package != "" || a.Text != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+		if a.Direction == "" || a.Package != "" || a.Text != "" || hasPoint2 || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+		if !fullGestures && (a.Ref == "" || a.X != nil) {
 			return a, errGeneralAction
 		}
 	case "back", "home", "wait", "observe":
@@ -772,12 +791,34 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 		}
 		return ""
 	}
-	// Pure-vision normalized coordinate tap / double_tap / long_press without target_ref.
-	if a.Ref == "" && a.X != nil && a.Y != nil && (a.Type == "tap" || a.Type == "double_tap" || a.Type == "long_press") {
-		if !slices.Contains(in.Capabilities, a.Type) {
-			return "CAPABILITY_NOT_OFFERED"
+	fullGestures := slices.Contains(in.Capabilities, "drag") || slices.Contains(in.Capabilities, "multi_touch")
+	// Pure-vision / targetless coordinate gestures without target_ref.
+	if a.Ref == "" {
+		switch a.Type {
+		case "tap", "double_tap", "long_press":
+			if a.X != nil && a.Y != nil && slices.Contains(in.Capabilities, a.Type) {
+				return ""
+			}
+		case "swipe":
+			if fullGestures && slices.Contains(in.Capabilities, "swipe") && slices.Contains([]string{"up", "down", "left", "right"}, a.Direction) {
+				return ""
+			}
+		case "scroll":
+			if fullGestures && slices.Contains(in.Capabilities, "scroll") && (a.Direction == "up" || a.Direction == "down") {
+				return ""
+			}
+		case "input_text":
+			if fullGestures && a.X != nil && a.Y != nil && slices.Contains(in.Capabilities, "input_text") &&
+				strings.TrimSpace(a.Text) != "" && boundedText(a.Text, 160) &&
+				(in.allowSensitiveExecution() || (planV2Public(a.Text, 160) && !planV2Protected.MatchString(a.Text))) {
+				return ""
+			}
+		case "finish":
+			if fullGestures && in.Level == "L2" && strings.TrimSpace(a.Text) != "" && boundedText(a.Text, 320) &&
+				(in.allowSensitiveExecution() || planV2Public(a.Text, 320)) && len(run.Trace.Steps) > 0 {
+				return ""
+			}
 		}
-		return ""
 	}
 	n, ok := run.Offered.node(a.Ref)
 	if !ok {
@@ -812,10 +853,13 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 			return "NOT_CLICKABLE"
 		}
 	case "swipe":
-		if !in.visual() || (n.Role != "OcrText" && n.Role != "VisualRegion") || len(n.Bounds) != 4 || !slices.Contains(in.Capabilities, a.Type) {
+		if !slices.Contains(in.Capabilities, a.Type) {
 			return "CAPABILITY_NOT_OFFERED"
 		}
-		if !n.Scrollable || !slices.Contains([]string{"up", "down", "left", "right"}, a.Direction) {
+		if !fullGestures && (!in.visual() || (n.Role != "OcrText" && n.Role != "VisualRegion") || len(n.Bounds) != 4 || !n.Scrollable) {
+			return "CAPABILITY_NOT_OFFERED"
+		}
+		if !slices.Contains([]string{"up", "down", "left", "right"}, a.Direction) {
 			return "INVALID_SCROLL"
 		}
 	case "tap":
@@ -825,11 +869,11 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 			return "NOT_CLICKABLE"
 		}
 	case "scroll":
-		if !n.Scrollable || (a.Direction != "up" && a.Direction != "down") {
+		if (!fullGestures && !n.Scrollable) || (a.Direction != "up" && a.Direction != "down") {
 			return "INVALID_SCROLL"
 		}
 	case "input_text":
-		if !n.Editable || strings.TrimSpace(a.Text) == "" || !boundedText(a.Text, 160) ||
+		if (!fullGestures && !n.Editable) || strings.TrimSpace(a.Text) == "" || !boundedText(a.Text, 160) ||
 			(!in.allowSensitiveExecution() && (!planV2Public(a.Text, 160) || planV2Protected.MatchString(a.Text))) {
 			return "INVALID_FIELD_VALUE"
 		}

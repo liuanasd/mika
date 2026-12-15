@@ -79,9 +79,10 @@ func (in *planV2Input) validateV33() string {
 		}
 		return ""
 	}
+	fullGestures := slices.Contains(in.Capabilities, "drag") || slices.Contains(in.Capabilities, "multi_touch")
 	for _, cap := range in.Capabilities {
 		switch cap {
-		case "open_app", "tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "back", "home", "finish", "wait", "observe", "fail":
+		case "open_app", "tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "input_text", "scroll", "back", "home", "finish", "wait", "observe", "fail":
 		default:
 			return "INVALID_PERCEPTION"
 		}
@@ -94,15 +95,27 @@ func (in *planV2Input) validateV33() string {
 		b := n.Bounds
 		ocr := n.Role == "OcrText" && strings.TrimSpace(n.Text) != ""
 		region := n.Role == "VisualRegion" && in.Level == "L2" && n.Text == ""
-		if (!ocr && !region) || n.Resource != "" || n.Surface != "" || n.Checked != nil || n.Editable || n.Hint != "" || n.RowRef != "" ||
-			!n.Clickable || !n.Scrollable || len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > 1000 || b[3] > 1000 || b[0] >= b[2] || b[1] >= b[3] {
-			return "INVALID_OCR_CONTROL"
-		}
 		if region {
+			if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > 1000 || b[3] > 1000 || b[0] >= b[2] || b[1] >= b[3] {
+				return "INVALID_VISUAL_REGION"
+			}
 			regions++
 			if regions > 12 || b[2]-b[0] > 510 || b[3]-b[1] > 510 {
 				return "INVALID_VISUAL_REGION"
 			}
+			continue
+		}
+		if in.Level == "L2" && fullGestures {
+			// Hybrid L2 frame (VC95+): allow BOTH native controls (including EditText / ScrollView /
+			// TextView with normalized bounds_1000) AND OCR text boxes alongside the real screenshot.
+			if len(b) != 0 && (len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > 1000 || b[3] > 1000 || b[0] >= b[2] || b[1] >= b[3]) {
+				return "INVALID_OCR_CONTROL"
+			}
+			continue
+		}
+		if !ocr || n.Resource != "" || n.Surface != "" || n.Checked != nil || n.Editable || n.Hint != "" || n.RowRef != "" ||
+			!n.Clickable || !n.Scrollable || len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] > 1000 || b[3] > 1000 || b[0] >= b[2] || b[1] >= b[3] {
+			return "INVALID_OCR_CONTROL"
 		}
 	}
 	return ""

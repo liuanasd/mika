@@ -38,11 +38,16 @@ class V36VisualContractTest {
 
     @Test fun noCapabilityOnUnboundOrRelabelledRegions() {
         val valid = region()
-        for (verb in listOf("tap", "long_press", "swipe")) assertFalse(PlanPrivacy.guardVisual("打开下一页", valid, verb))
-        listOf(valid.copy(glyph = null), valid.copy(role = "OcrText"),
-            valid.copy(text = "自报目标"), valid.copy(actionLabel = ""),
-            valid.copy(editable = true), valid.copy(protectedParent = true),
-            valid.copy(resource = "app:id/pay")).forEach {
+        for (verb in listOf("tap", "double_tap", "long_press", "swipe", "drag")) {
+            assertFalse(PlanPrivacy.guardVisual("打开下一页", valid, verb))
+        }
+        // Ordinary non-S1/S2 controls are allowed under universal visual execution,
+        // while genuine S1/S2 targets remain strictly blocked.
+        listOf(
+            valid.copy(protectedParent = true),
+            valid.copy(resource = "app:id/pay"),
+            valid.copy(text = "请输入密码"),
+        ).forEach {
             assertEquals("PROTECTED_TARGET", assertThrows(PlanHalt::class.java) {
                 PlanPrivacy.guardVisual("操作界面", it, "tap")
             }.reason)

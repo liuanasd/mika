@@ -57,51 +57,53 @@ internal object V33PlanProjection {
         if (!native.visualEligible || native.obscured || native.region != null ||
             result.status != "OK") return null
         val allowAllSensitive = com.wangzan101.mika.settings.SafetyPreferences.current().allowAllSensitive
-        if (result.lines.isEmpty()) {
-            // Pure-graphics game / Canvas screen with zero OCR text: still ship the sanitized JPEG
-            // with a valid central VisualRegion anchor so the VLM can issue [0,1000] gestures.
+        // Hybrid L2 frame: retain native accessibility controls (preserving editable, scrollable,
+        // text, resource, bounds_1000 for input_text / native tap / finish) AND supplement with
+        // any non-duplicate OCR text boxes; for pure-graphics/WebView/game screens with zero
+        // controls, synthesize a valid central VisualRegion anchor so the real JPEG always ships.
+        val controls = mutableListOf<PlanControl>()
+        var bytes = 0
+        for (item in native.items) {
+            if (controls.size >= 80) break
+            val size = item.projected().toString().toByteArray().size + 1
+            if (bytes + size > 33_000) break
+            bytes += size
+            controls += item
+        }
+        val existingTexts = controls.mapTo(HashSet()) { V33VisualPolicy.folded(it.text) }
+        var nextIdx = controls.size
+        for (line in result.lines) {
+            if (controls.size >= 80) break
+            val text = line.text.trim()
+            val glyph = line.glyph
+            if (text.isEmpty() != (glyph != null)) continue
+            if (!allowAllSensitive) {
+                planRequire(!PlanPrivacy.protected(text), "STOP_PRIVATE_SURFACE", "页面涉及隐私，请亲自处理。")
+            }
+            if (text.isNotEmpty() && V33VisualPolicy.folded(text) in existingTexts) continue
+            val box = line.bounds
+            val normalized = normalized(box, crop) ?: continue
+            nextIdx++
+            val ref = "e$nextIdx"
+            val role = if (glyph == null) "OcrText" else V36Glyphs.ROLE
+            val item = PlanControl(ref, "", text.take(160), role, true, false, true, "", null,
+                false, "", false, glyph?.shape?.actionLabel.orEmpty(), bounds1000 = normalized, glyph = glyph)
+            val size = item.projected().toString().toByteArray().size + 1
+            if (bytes + size > 33_000) break
+            bytes += size
+            controls += item
+            if (text.isNotEmpty()) existingTexts += V33VisualPolicy.folded(text)
+        }
+        if (controls.isEmpty()) {
             val img = result.image
             if (img == null || img.isEmpty()) return null
-            val canvasAnchor = PlanControl(
+            controls += PlanControl(
                 ref = "e1", resource = "", text = "", role = V36Glyphs.ROLE,
                 clickable = true, editable = false, scrollable = true,
                 hint = "", checked = null, search = false, path = "",
                 protectedParent = false, actionLabel = "",
                 bounds1000 = listOf(250, 250, 750, 750),
             )
-            return PlanFrame(native.pkg, native.version, native.stamp, native.window, native.generation,
-                listOf(canvasAnchor), newPlanId(), native.foreground, native.nodeCount, native.visualGate, Rect(crop), native)
-        }
-        val controls = mutableListOf<PlanControl>()
-        val proof = mutableListOf<UiElement>()
-        var bytes = 0
-        for (line in result.lines) {
-            val text = line.text.trim()
-            val glyph = line.glyph
-            if (text.isEmpty() != (glyph != null)) continue
-            // Do not silently drop sensitive rows and then upload their pixels unless owner enabled override.
-            if (!allowAllSensitive) {
-                planRequire(!PlanPrivacy.protected(text), "STOP_PRIVATE_SURFACE", "页面涉及隐私，请亲自处理。")
-            }
-            if (!PlanPrivacy.safeLabel(text, 160)) continue
-            val box = line.bounds
-            val normalized = normalized(box, crop) ?: continue
-            val ref = "e" + (controls.size + 1)
-            val role = if (glyph == null) "OcrText" else V36Glyphs.ROLE
-            val item = PlanControl(ref, "", text, role, true, false, true, "", null,
-                false, "", false, glyph?.shape?.actionLabel.orEmpty(), bounds1000 = normalized, glyph = glyph)
-            proof += UiElement(ref, item.role, text, box.centerX(), box.centerY(),
-                listOf(box.left, box.top, box.right, box.bottom), null, true, false, true)
-            val size = item.projected().toString().toByteArray().size + 1
-            if (controls.size >= 80 || bytes + size > 33_000) break
-            bytes += size
-            controls += item
-        }
-        if (controls.isEmpty()) return null
-        if (!allowAllSensitive) {
-            planRequire(SensitiveActionRules.cloudCaptureAllowed(
-                ScreenSnapshot("visual", native.pkg, proof, crop.right, crop.bottom)),
-                "STOP_PRIVATE_SURFACE", "当前页面无法安全识别，请亲自处理。")
         }
         return PlanFrame(native.pkg, native.version, native.stamp, native.window, native.generation,
             controls, newPlanId(), native.foreground, native.nodeCount, native.visualGate, Rect(crop), native)

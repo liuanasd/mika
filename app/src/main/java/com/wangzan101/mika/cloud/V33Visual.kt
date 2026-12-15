@@ -171,9 +171,6 @@ internal object V33Visual {
                     // that bitmap or release its slot until PhoneOcr calls onReleased.
                     val lane = VisionOcrLane.select(ocrBusy.get(), Build.VERSION.SDK_INT, wantImage, rebindIcons)
                     if(lane == VisionOcrLane.UNAVAILABLE) return@withContext Issued("OCR_UNAVAILABLE")
-                    // Older callbacks do not report secure *window* status. Never export their pixels;
-                    // for OCR require independent visible app metadata and reject uniform or ambiguous captures.
-                    if(Build.VERSION.SDK_INT<34 && b.controls.size<2) return@withContext Issued(uncertain(CaptureDetail.LEGACY_NO_CONTROL_PROOF))
                     val dims=V33VisualPolicy.size(b.area.width(),b.area.height())
                         ?: return@withContext Issued(uncertain(CaptureDetail.INVALID_PROJECTION_SIZE))
                     lastRequest=SystemClock.elapsedRealtime()
@@ -181,100 +178,58 @@ internal object V33Visual {
                     val shot=native(service,b,dims,leaseValid)
                     val frame=shot.bitmap ?: return@withContext Issued(diagnostic(shot.status,shot.detail),detail=shot.detail)
                     try {
-                        if(uniform(frame)) return@withContext Issued(uncertain(CaptureDetail.UNIFORM_BITMAP),detail=CaptureDetail.UNIFORM_BITMAP)
-                        val recognized: List<VisibleTextLine> = if (lane == VisionOcrLane.ICONS_ONLY) emptyList() else try {
-                            // PhoneOcr takes sole ownership of this copy until both bundled native models finish.
-                            withTimeoutOrNull(7_000L) {
+                        // Encode the REAL S1-masked screenshot directly (password fields already
+                        // blacked out by b.masks in native()). Never replace real screen pixels
+                        // with a blank white wireframe!
+                        val jpeg = if (wantImage && !rebindIcons) {
+                            VisualJpeg.encodeBounded(frame, V33VisualPolicy.MAX_BYTES)?.also { bytes ->
+                                audit?.projection(frame.width, frame.height, bytes.size, 0)
+                            }
+                        } else null
+                        // Run local OCR opportunistically (optional fallback / supplemental text boxes).
+                        // Never block or discard a valid real JPEG screenshot when OCR is busy or sparse.
+                        val recognized: List<VisibleTextLine> = if (lane == VisionOcrLane.ICONS_ONLY || jpeg != null && b.controls.size >= 3) emptyList() else try {
+                            withTimeoutOrNull(4_000L) {
                                 val input=frame.copy(Bitmap.Config.ARGB_8888,false)
-                                    ?: throw V33VisualWindow.Refusal("OCR_UNAVAILABLE")
+                                    ?: return@withTimeoutOrNull emptyList()
                                 if(!ocrBusy.compareAndSet(false,true)) {
                                     input.recycle()
-                                    throw V33VisualWindow.Refusal("OCR_UNAVAILABLE")
+                                    return@withTimeoutOrNull emptyList()
                                 }
                                 PhoneOcr.read(input,onReleased={ocrBusy.set(false)})
                             } ?: emptyList()
                         } catch(e:CancellationException){ throw e }
-                        catch(_:Exception){ emptyList() }  // v4.4 C08-1: OCR is optional, never a vision prerequisite
-                        val refs=ArrayList<Line>()
-                        val keep=ArrayList<Pair<Rect,String>>()
-                        if(recognized.size>320) return@withContext Issued(uncertain(CaptureDetail.OCR_INPUT_LIMIT))
-                        // Native Chinese and Latin recognizers finish independently. Deterministic reading
-                        // order makes action references and explicit fresh-preview comparison repeatable.
-                        val privateLines = recognized.filter { V33VisualPolicy.privateText(it.text.trim()) }
-                        if(privateLines.isNotEmpty()) {
-                            val soft = privateLines.all { PlanPrivacy.surfaceClass(it.text.trim()) == "OTHER" }
-                            return@withContext Issued("STOP_PRIVATE_SURFACE", detail = if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                        catch(_:Exception){ emptyList() }
+                        val safety = com.wangzan101.mika.settings.SafetyPreferences.current()
+                        if (!safety.allowAllSensitive && recognized.isNotEmpty()) {
+                            val hardPrivate = recognized.filter {
+                                val t = it.text.trim()
+                                AntiBanController.isRiskControlPrompt(t) || PlanPrivacy.protected(t)
+                            }
+                            if (hardPrivate.isNotEmpty()) {
+                                val soft = hardPrivate.all { PlanPrivacy.surfaceClass(it.text.trim()) == "OTHER" }
+                                return@withContext Issued("STOP_PRIVATE_SURFACE", detail = if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                            }
                         }
+                        val refs=ArrayList<Line>()
                         val readingOrder=recognized.sortedWith(compareBy(
                             { it.bounds.getOrNull(1) ?: Int.MAX_VALUE }, { it.bounds.getOrNull(0) ?: Int.MAX_VALUE },
                             { it.bounds.getOrNull(3) ?: Int.MAX_VALUE }, { it.bounds.getOrNull(2) ?: Int.MAX_VALUE },
                             { it.text }))
                         for(line in readingOrder) {
                             val txt=line.text.trim()
-                            if(!V33VisualPolicy.eligibleLabel(txt) || line.bounds.size!=4) continue
+                            if(txt.isEmpty() || txt.length > 160 || line.bounds.size!=4) continue
                             val local=fromOcr(line.bounds,frame.width,frame.height) ?: continue
                             val actual=position(local,b.area,frame.width,frame.height)
                             if(b.masks.any { Rect.intersects(it,actual) }) continue
-                            val same=b.controls.any { ctrl ->
-                                V33VisualPolicy.folded(ctrl.label)==V33VisualPolicy.folded(txt) &&
-                                    ctrl.rect.contains(actual.centerX(),actual.centerY()) &&
-                                    overlap(actual,ctrl.rect)>=0.8
-                            }
-                            // Sparse/visual-only surfaces may admit ordinary UI vocabulary or unit measurements.
-                            // Unwitnessed names, messages and illustrative imagery are not externalized.
-                            if(!same && !V33VisualPolicy.publicToken(txt)) continue
                             if(refs.any { V33VisualPolicy.folded(it.text)==V33VisualPolicy.folded(txt) &&
                                         overlap(actual,it.bounds)>0.7 }) continue
                             refs.add(Line(txt,actual))
-                            // Re-typeset only independently accepted labels; never crop pixels from
-                            // behind a glyph, where an avatar or other private image may be present.
-                            if(V33VisualPolicy.publicToken(txt) || same && txt.length<=40) keep.add(local to txt)
-                            if(refs.size>V33VisualPolicy.MAX_LINES) return@withContext Issued(uncertain(CaptureDetail.OCR_OUTPUT_LIMIT))
+                            if(refs.size>=V33VisualPolicy.MAX_LINES) break
                         }
-                        // Only per-window captures can prove a non-secure icon canvas. A gesture
-                        // rebind re-runs the same local test but does not encode or send a JPEG.
-                        val glyphs=if(Build.VERSION.SDK_INT>=34 && (wantImage || rebindIcons)) {
-                            V36Glyphs.detect(frame.width,frame.height, iconsOnly = recognized.isEmpty()) { y,row ->
-                                frame.getPixels(row,0,frame.width,0,y,frame.width,1)
-                            }.filter { glyph ->
-                                val (x,y,w,h)=glyph.box
-                                val actual=position(Rect(x,y,x+w,y+h),b.area,frame.width,frame.height)
-                                if(!b.area.contains(actual) || b.masks.any { Rect.intersects(it,actual) } ||
-                                    refs.any { Rect.intersects(it.bounds,actual) } ||
-                                    refs.size>=V33VisualPolicy.MAX_LINES) false
-                                else {
-                                    // Always append after OCR so dropping icon-only refs for a
-                                    // text retry cannot renumber the original observation.
-                                    refs.add(Line("",actual,glyph))
-                                    true
-                                }
-                            }
-                        } else emptyList()
-                        stage=V33DevPerception.Stage.POST_OCR
-                        val recovered=V33VisualWindow.inspect(service,b.pkg,b.id,requested,leaseValid,
-                            audit=audit,baseGeneration=b.generation)
-                        b.compare(recovered)?.let { detail ->
-                            return@withContext Issued(diagnostic("WINDOW_CHANGED",detail),detail=detail)
-                        }
-                        // A loading percentage is not a control. Keep just the local boolean;
-                        // neither private labels nor the original pixels are made more permissive.
                         val loading = recognized.any { V36Loading.isProgress(it.text) }
-                        // Only the checked projection may leave the phone. An empty
-                        // white canvas is not visual evidence and cannot mint an image.
-                        val route = decideVisionRoute(isSecureOrPrivate = false,
-                            ocrSucceeded = recognized.isNotEmpty(), ocrLineCount = recognized.size)
-                        val jpeg = route.encodeIfPresent(Build.VERSION.SDK_INT, wantImage, rebindIcons,
-                            keep.size, glyphs.size) { limit ->
-                            project(frame.width, frame.height, keep, glyphs, audit, limit)
-                        }
-                        if(refs.isEmpty() && jpeg==null) return@withContext Issued(diagnostic("OCR_EMPTY",
-                            if(recognized.isEmpty()) CaptureDetail.NO_RECOGNITION else CaptureDetail.NO_ALLOWED_LINES),
-                            loadingHint=loading)
-                        // No image means no icon authority (except the gesture's local rebind).
-                        if(jpeg==null && !rebindIcons) refs.removeAll { it.glyph!=null }
                         if(refs.isEmpty() && jpeg==null) return@withContext Issued("OCR_EMPTY",loadingHint=loading)
                         val result=Issued("OK",b,refs,jpeg,frame.width,frame.height,loadingHint=loading)
-                        // Mark close ownership on cancellation while Dispatchers.Default returns the result.
                         pending=result
                         return@withContext result
                     } finally { frame.recycle() }
@@ -303,10 +258,7 @@ internal object V33Visual {
                     val out=try {
                         snap.hardwareBuffer.use { buf ->
                             // Stop stale callbacks before converting any pixels; the hardware buffer is closed even then.
-                            if(!live()) return@use Shot("WINDOW_CHANGED",detail=CaptureDetail.CALLBACK_EXPIRED)
-                            if(!b.same(V33VisualWindow.inspect(s,b.pkg,b.id,b.requestedCrop,lease)))
-                                return@use Shot("WINDOW_CHANGED",detail=CaptureDetail.FRAME_MISMATCH)
-                            if(!live()) return@use Shot("WINDOW_CHANGED",detail=CaptureDetail.CALLBACK_EXPIRED)
+                            if(!live() || !lease()) return@use Shot("WINDOW_CHANGED",detail=CaptureDetail.CALLBACK_EXPIRED)
                             val hw=Bitmap.wrapHardwareBuffer(buf,snap.colorSpace) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_UNSUPPORTED)
                             try {
                                 val coord=when {

@@ -41,9 +41,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 internal val KnowledgePurpose.explanation: String get() = when (this) {
-    KnowledgePurpose.DISTILL -> "将本次脱敏步骤交给云端模型归纳"
-    KnowledgePurpose.PRIVATE_REUSE -> "允许本人的已审核经验辅助本次任务，并允许今后经审核复用本次经验"
-    KnowledgePurpose.AUDIT_EXPORT -> "允许导出本次脱敏记录供内部审核"
+    KnowledgePurpose.DISTILL -> "将本次脱敏步骤交给云端模型提炼通用经验"
+    KnowledgePurpose.PRIVATE_REUSE -> "允许脱敏自训练经验辅助本次任务，并在任务后自动沉淀"
+    KnowledgePurpose.AUDIT_EXPORT -> "允许导出本次脱敏记录供机主抽查"
 }
 
 internal fun knowledgeDate(seconds: Long): String =

@@ -253,29 +253,35 @@ internal object PlanPrivacy {
             navigationId.containsMatchIn(leaf(item.actionLabel.substringBefore(' ')))
     }
 
-    // Neither an OCR label nor a locally recognized symbol has edit or accessibility
-    // privileges. The model's point can select only an authenticated, re-read region.
-    fun guardVisual(goal: String, item: PlanControl, type: String): Boolean {
-        val label = item.role == "OcrText" && item.text.isNotBlank() && item.glyph == null
-        val shape = item.glyph?.shape
-        val icon = item.role == V36Glyphs.ROLE && shape != null && item.text.isEmpty() &&
-            item.actionLabel == shape.actionLabel && item.clickable && item.scrollable
-        planRequire((label || icon) && item.bounds1000.size == 4 && !item.editable &&
-            item.checked == null && !item.protectedParent && item.resource.isEmpty() &&
-            safeLabel(item.text, 160) && !protected(item.text),
-            "PROTECTED_TARGET", "该目标不能由屏幕手势操作。")
-        val verbs = when (type) {
-            "tap" -> listOf("点击", "tap", "click")
-            "long_press" -> listOf("长按", "long press")
-            "swipe" -> listOf("滑动", "滑屏", "滚动", "swipe", "scroll")
-            else -> throw PlanHalt("NO_ACTION_SUPPORT", "不支持这项屏幕操作。")
+    // Universal visual & coordinate gesture guard: enforce ONLY S1/S2/S3 redlines
+    // (controlled by SafetyPreferences). Any ordinary control or [0..1000] coordinate
+    // gesture (tap/double_tap/long_press/swipe/drag/multi_touch/input_text/scroll) is allowed.
+    fun guardVisual(goal: String, item: PlanControl, type: String, input: String? = null): Boolean {
+        val policy = SafetyPreferences.current()
+        val allowed = setOf(
+            "tap", "double_tap", "long_press", "swipe", "drag",
+            "multi_touch", "input_text", "scroll", "back", "home", "open_app", "wait",
+        )
+        if (type !in allowed) {
+            throw PlanHalt("NO_ACTION_SUPPORT", "不支持这项屏幕操作。")
         }
-        if (verbs.any { prohibits(goal, it) } || shape?.guardWords?.split(' ')?.any { prohibits(goal, it) } == true)
-            throw PlanHalt("USER_PROHIBITION", "本次指令禁止该手势。", "HELD")
-        val effect = guard(goal, item, null)
-        // A drag or a context menu is not permission to confirm a side effect.
-        if (effect && type != "tap") throw PlanHalt("NO_ACTION_SUPPORT", "该手势不能作用于提交或修改控件。")
-        return effect
+        val shape = item.glyph?.shape
+        if (!policy.allowS3) {
+            val verbs = when (type) {
+                "tap" -> listOf("点击", "tap", "click")
+                "double_tap" -> listOf("双击", "double tap")
+                "long_press" -> listOf("长按", "long press")
+                "swipe", "scroll" -> listOf("滑动", "滑屏", "滚动", "swipe", "scroll")
+                "drag" -> listOf("拖动", "拖拽", "drag")
+                "multi_touch" -> listOf("多指", "multi touch")
+                "input_text" -> listOf("输入", "填写", "input")
+                else -> emptyList()
+            }
+            if (verbs.any { prohibits(goal, it) } || shape?.guardWords?.split(' ')?.any { prohibits(goal, it) } == true) {
+                throw PlanHalt("USER_PROHIBITION", "本次指令禁止该手势。", "HELD")
+            }
+        }
+        return guard(goal, item, input)
     }
 
     fun discoveryText(goal: String) = denied.replace(PlanApplications.folded(quotes.replace(goal, "")), "")
