@@ -26,7 +26,10 @@ jobs:
         with:
           cache-provider: basic
       - name: Test and build side-by-side debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -PdevInstall --stacktrace
+        run: |
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug -PdevInstall --stacktrace --console=plain \
+            -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
       - uses: actions/upload-artifact@v7
         with:
           name: Mika-Dev-debug-APK

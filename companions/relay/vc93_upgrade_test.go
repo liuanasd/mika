@@ -257,3 +257,27 @@ func TestTrainerThreeTierTipsShortcutsAndSpotCheck(t *testing.T) {
 		t.Fatalf("expected only the 1 trusted experience to be recalled after banning the other, got %v", recalled)
 	}
 }
+
+func TestL1ControlsWithBounds1000AcceptedByValidateV33(t *testing.T) {
+	in := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Controls: []planV2Node{
+			{Ref: "e1", Role: "TextView", Text: "c++开发实习生", Bounds: []int{50, 200, 950, 300}, Clickable: false},
+			{Ref: "e2", Role: "Button", Text: "立即沟通", Bounds: []int{600, 900, 960, 970}, Clickable: true},
+		},
+	}
+	in.Level = "L1"
+	if code := in.validateV33(); code != "" {
+		t.Fatalf("expected L1 controls with normalized bounds_1000 to pass validateV33, got %q", code)
+	}
+	bad := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Controls: []planV2Node{
+			{Ref: "e1", Role: "TextView", Text: "bad", Bounds: []int{900, 200, 100, 300}},
+		},
+	}
+	bad.Level = "L1"
+	if code := bad.validateV33(); code != "INVALID_PERCEPTION" {
+		t.Fatalf("expected malformed L1 bounds_1000 to be rejected, got %q", code)
+	}
+}

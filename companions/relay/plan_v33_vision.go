@@ -68,7 +68,12 @@ func (in *planV2Input) validateV33() string {
 			return "INVALID_PERCEPTION"
 		}
 		for _, n := range in.Controls {
-			if n.Bounds != nil || n.Role == "OcrText" || n.Role == "VisualRegion" {
+			if n.Role == "OcrText" || n.Role == "VisualRegion" {
+				return "INVALID_PERCEPTION"
+			}
+			// L1 controls (VC94+) may carry normalized bounds_1000 for reliable coordinate fallback.
+			if len(n.Bounds) != 0 && (len(n.Bounds) != 4 || n.Bounds[0] < 0 || n.Bounds[1] < 0 ||
+				n.Bounds[2] > 1000 || n.Bounds[3] > 1000 || n.Bounds[0] >= n.Bounds[2] || n.Bounds[1] >= n.Bounds[3]) {
 				return "INVALID_PERCEPTION"
 			}
 		}

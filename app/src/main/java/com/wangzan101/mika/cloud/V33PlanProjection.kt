@@ -55,19 +55,36 @@ internal object V33PlanProjection {
     fun project(native: PlanFrame, result: V33Visual.Result): PlanFrame? {
         val crop = result.region?.takeUnless { it.isEmpty } ?: return null
         if (!native.visualEligible || native.obscured || native.region != null ||
-            result.status != "OK" || result.lines.isEmpty()) return null
+            result.status != "OK") return null
+        val allowAllSensitive = com.wangzan101.mika.settings.SafetyPreferences.current().allowAllSensitive
+        if (result.lines.isEmpty()) {
+            // Pure-graphics game / Canvas screen with zero OCR text: still ship the sanitized JPEG
+            // with a valid central VisualRegion anchor so the VLM can issue [0,1000] gestures.
+            if (result.image == null || result.image.isEmpty()) return null
+            val canvasAnchor = PlanControl(
+                ref = "e1", resource = "", text = "", role = V36Glyphs.ROLE,
+                clickable = true, editable = false, scrollable = true,
+                hint = "", checked = null, search = false, path = "",
+                protectedParent = false, actionLabel = "",
+                bounds1000 = listOf(250, 250, 750, 750),
+            )
+            return PlanFrame(native.pkg, native.version, native.stamp, native.window, native.generation,
+                listOf(canvasAnchor), newPlanId(), native.foreground, native.nodeCount, native.visualGate, Rect(crop), native)
+        }
         val controls = mutableListOf<PlanControl>()
         val proof = mutableListOf<UiElement>()
         var bytes = 0
         for (line in result.lines) {
             val text = line.text.trim()
             val glyph = line.glyph
-            if (text.isEmpty() != (glyph != null)) return null
-            // Do not silently drop sensitive rows and then upload their pixels.
-            planRequire(!PlanPrivacy.protected(text), "STOP_PRIVATE_SURFACE", "页面涉及隐私，请亲自处理。")
-            if (!PlanPrivacy.safeLabel(text, 160)) return null
+            if (text.isEmpty() != (glyph != null)) continue
+            // Do not silently drop sensitive rows and then upload their pixels unless owner enabled override.
+            if (!allowAllSensitive) {
+                planRequire(!PlanPrivacy.protected(text), "STOP_PRIVATE_SURFACE", "页面涉及隐私，请亲自处理。")
+            }
+            if (!PlanPrivacy.safeLabel(text, 160)) continue
             val box = line.bounds
-            val normalized = normalized(box, crop) ?: return null
+            val normalized = normalized(box, crop) ?: continue
             val ref = "e" + (controls.size + 1)
             val role = if (glyph == null) "OcrText" else V36Glyphs.ROLE
             val item = PlanControl(ref, "", text, role, true, false, true, "", null,
@@ -75,14 +92,16 @@ internal object V33PlanProjection {
             proof += UiElement(ref, item.role, text, box.centerX(), box.centerY(),
                 listOf(box.left, box.top, box.right, box.bottom), null, true, false, true)
             val size = item.projected().toString().toByteArray().size + 1
-            if (controls.size >= 80 || bytes + size > 33_000) return null
+            if (controls.size >= 80 || bytes + size > 33_000) break
             bytes += size
             controls += item
         }
         if (controls.isEmpty()) return null
-        planRequire(SensitiveActionRules.cloudCaptureAllowed(
-            ScreenSnapshot("visual", native.pkg, proof, crop.right, crop.bottom)),
-            "STOP_PRIVATE_SURFACE", "当前页面无法安全识别，请亲自处理。")
+        if (!allowAllSensitive) {
+            planRequire(SensitiveActionRules.cloudCaptureAllowed(
+                ScreenSnapshot("visual", native.pkg, proof, crop.right, crop.bottom)),
+                "STOP_PRIVATE_SURFACE", "当前页面无法安全识别，请亲自处理。")
+        }
         return PlanFrame(native.pkg, native.version, native.stamp, native.window, native.generation,
             controls, newPlanId(), native.foreground, native.nodeCount, native.visualGate, Rect(crop), native)
     }

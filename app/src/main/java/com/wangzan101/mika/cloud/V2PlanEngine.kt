@@ -427,7 +427,8 @@ internal class V2PlanEngine(
      * OCR_NEEDED response. It binds the same step, frame id and receipt; a
      * lost response still goes through the checkpoint protocol, never replay. */
     private suspend fun plan(live: CloudApi, source: PlanFrame, index: Int): PlannedStep {
-        val force = noChange == "NO_EFFECT" || waitingOnPage >= 2 || source.region != null
+        val force = noChange == "NO_EFFECT" || waitingOnPage >= 1 || source.region != null ||
+            (visionAvailable && source.items.size <= 5)
         if (app.packageName.endsWith(".dev")) {
             val native = source.nativeSource ?: source
             val trigger = when {

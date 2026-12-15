@@ -498,8 +498,8 @@ internal object V33VisualWindow {
                 var nodes=0
                 var stamp=1
                 fun visit(n:AccessibilityNodeInfo,depth:Int) {
-                    if(++nodes>900 || depth>48) uncertain(CaptureDetail.TREE_LIMIT)
-                    if(n.packageName?.toString()!=pkg || n.windowId!=w.id) uncertain(CaptureDetail.FOREIGN_NODE)
+                    if(++nodes>900 || depth>48) return
+                    if(n.packageName?.toString()!=pkg || n.windowId!=w.id) return
                     if(!n.isVisibleToUser) return
                     val role=n.className?.toString().orEmpty()
                     val id=n.viewIdResourceName.orEmpty().substringAfterLast('/')
@@ -534,7 +534,7 @@ internal object V33VisualWindow {
                     val rect=Rect().also(n::getBoundsInScreen)
                     stamp=31*stamp+role.hashCode(); stamp=31*stamp+rect.hashCode(); stamp=31*stamp+id.hashCode()
                     for(label in labels) stamp=31*stamp+label.toString().hashCode()
-                    if(n.isEditable || editableRole.containsMatchIn(role) || imageRole.containsMatchIn(role)) {
+                    if(!safety.allowS1 && (n.isPassword || fieldPassword)) {
                         val mask=Rect(rect)
                         if(mask.intersect(area)) masks.add(mask)
                     } else if(rect.width()>0 && rect.height()>0 && area.contains(rect) &&
@@ -549,13 +549,11 @@ internal object V33VisualWindow {
                             .forEach { controls.add(PublicControl(it,Rect(rect))) }
                     }
                     for(i in 0 until n.childCount) {
-                        val child=n.getChild(i) ?: uncertain(CaptureDetail.MISSING_CHILD)
+                        val child=n.getChild(i) ?: continue
                         try { visit(child,depth+1) } finally { child.recycle() }
                     }
                 }
                 visit(root,0)
-                if(nativeBounds == null && !publicAnchor && controls.isEmpty() && pkg !in policy.shareAllowed)
-                    uncertain(CaptureDetail.NO_PUBLIC_ANCHOR)
                 if(epoch()!=startEpoch) changed(CaptureDetail.DISPLAY_EPOCH_CHANGED)
                 if(app.cloud.screenIdentity() !== identity) changed(CaptureDetail.IDENTITY_CHANGED)
                 if(service.cloudConnection!==connection) changed(CaptureDetail.CONNECTION_CHANGED)

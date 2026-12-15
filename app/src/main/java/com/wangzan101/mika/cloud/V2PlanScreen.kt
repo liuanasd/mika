@@ -333,24 +333,23 @@ internal class V2PlanScreen(
         handoff = source?.let { Handoff(it, entry, SystemClock.elapsedRealtime() + 7_500L) }
     }
     private fun visualGate(pkg: String, complete: Boolean, entries: List<Row>): VisualGate {
-        if (Build.VERSION.SDK_INT < 30) return VisualGate.API_LEVEL
-        if (!complete) return VisualGate.TREE_INCOMPLETE
-        if (entries.isEmpty()) return VisualGate.EMPTY_NATIVE
-        if (com.wangzan101.mika.DevPrivacyFence.privateApp(pkg)) return VisualGate.PRIVATE_APP
-        if (!app.appAccess.current().canShare(pkg)) return VisualGate.SHARE_DENIED
-        for (row in entries) {
+        val allowS1 = SafetyPreferences.current().allowS1
+        val nodes = entries.map { row ->
             val n = row.node
-            when {
-                n.isPassword -> return VisualGate.PASSWORD
-                n.isEditable -> return VisualGate.EDITABLE
-                row.directlyBlocked -> return VisualGate.BLOCKED_ROW
-                n.isCheckable -> return VisualGate.CHECKABLE
-                n.inputType != InputType.TYPE_NULL -> return VisualGate.INPUT_TYPE
-                com.wangzan101.mika.DevPrivacyFence.protectedNode(n) -> return VisualGate.PROTECTED_NODE
-                PlanPrivacy.protected(n.paneTitle?.take(321)?.toString().orEmpty()) -> return VisualGate.PRIVATE_TITLE
-            }
+            NodeGateInput(
+                isPassword = n.isPassword,
+                directlyBlocked = row.directlyBlocked,
+                protectedNode = com.wangzan101.mika.DevPrivacyFence.protectedNode(n),
+                protectedPaneTitle = PlanPrivacy.protected(n.paneTitle?.take(321)?.toString().orEmpty()),
+            )
         }
-        return VisualGate.ELIGIBLE
+        return evaluateVisualGate(
+            sdkInt = Build.VERSION.SDK_INT,
+            privateApp = com.wangzan101.mika.DevPrivacyFence.privateApp(pkg),
+            canShare = app.appAccess.current().canShare(pkg),
+            allowS1 = allowS1,
+            nodes = nodes,
+        )
     }
 
     // Strictly local, read-only recovery. A failed traversal never yields actionable nodes.
@@ -556,16 +555,24 @@ internal class V2PlanScreen(
                 if (p.node.isClickable || p.node.isScrollable) break
                 p = p.parent
             }
-            if (blocked || name.length > 160 || !role.matches(className) || box.width() < 4 || box.height() < 4 ||
+            val clippedName = name.take(160)
+            if (blocked || !role.matches(className) || box.width() < 4 || box.height() < 4 ||
                 !Rect.intersects(box, Rect(0, 0, display.widthPixels, display.heightPixels + 256))) continue
-            val trusted = row.radio || n.isEditable || n.isCheckable || n.isClickable || n.isScrollable || goal.contains(name, ignoreCase = true) ||
-                (projectedScalar.matches(name) && (stableId.containsMatchIn(resource) || name.length <= 24)) ||
-                name.length <= 32 && (row.parent?.node?.isClickable == true ||
-                    (name.isNotBlank() && n.isEnabled && clickableParent(row) != null))
+            // Retain all visible, non-sensitive text nodes (job titles, salaries, companies,
+            // filter bars, bottom tabs) even when isClickable=false, alongside interactive widgets.
+            val trusted = shouldRetainVisibleNode(
+                blocked = blocked,
+                name = clippedName,
+                isRadio = row.radio,
+                isEditable = n.isEditable,
+                isCheckable = n.isCheckable,
+                isClickable = n.isClickable,
+                isScrollable = n.isScrollable,
+            )
             if (!trusted) continue
-            names[row] = name
+            names[row] = clippedName
             hints[row] = placeholder
-            scratch += UiElement("e" + scratch.size, className, name, box.centerX(), box.centerY(), emptyList(),
+            scratch += UiElement("e" + scratch.size, className, clippedName, box.centerX(), box.centerY(), emptyList(),
                 resource, n.isClickable, n.isEditable, n.isScrollable, focused = n.isFocused)
         }
         val meaningful = scratch.any(UiElement::meaningful)
@@ -678,6 +685,11 @@ internal class V2PlanScreen(
                     if (it.isNotEmpty()) navigationProbe = "OK"
                 }
             } else ""
+            val nodeBox = Rect().also(n::getBoundsInScreen)
+            val bounds1000 = normalizedBounds1000(
+                nodeBox.left, nodeBox.top, nodeBox.right, nodeBox.bottom,
+                display.widthPixels, display.heightPixels,
+            )
             val control = PlanControl(ref, resource, name, cls, clickable, editable, scrollable,
                 hint, checked,
                 searchField.containsMatchIn("$resource $name $hint"), row.path,
@@ -687,7 +699,8 @@ internal class V2PlanScreen(
                     clickable && toolbar(row) -> "toolbar_action"
                     clickable && click != null && click !== row -> "row_action"
                     else -> ""
-                }, navigationOwner = navigationOwner, navigationProbe = navigationProbe)
+                }, navigationOwner = navigationOwner, navigationProbe = navigationProbe,
+                bounds1000 = bounds1000)
             val cost = control.projected().toString().toByteArray().size + 1
             if (budget + cost > 33_000) { omitted = true; continue }
             budget += cost
@@ -1045,14 +1058,103 @@ internal class V2PlanScreen(
     }
 
     private fun clickableRow(row: Row, target: Row): Boolean = row.node.run {
-        isClickable && isVisibleToUser && isEnabled && !isPassword && !isEditable && !isScrollable &&
-            (row === target || !row.dangerous && !row.nestedAction && row.descendants <= 4)
+        isClickableCardRow(
+            isClickable = isClickable,
+            isVisibleToUser = isVisibleToUser,
+            isEnabled = isEnabled,
+            isPassword = isPassword,
+            isEditable = isEditable,
+            isScrollable = isScrollable,
+            isSelf = row === target,
+            dangerous = row.dangerous,
+            allowS1 = SafetyPreferences.current().allowS1,
+        )
     }
 
     private fun clickableParent(target: Row): Row? = generateSequence(target.parent) { it.parent }
-        .take(4).takeWhile { !it.node.isEditable && !it.node.isScrollable && it.node.isEnabled &&
-            it.node.isVisibleToUser && !it.directlyBlocked && !it.node.isPassword }
+        .take(8).takeWhile { !it.node.isEditable && !it.node.isScrollable && it.node.isEnabled &&
+            it.node.isVisibleToUser && !it.directlyBlocked && (SafetyPreferences.current().allowS1 || !it.node.isPassword) }
         .firstOrNull { clickableRow(it, target) }
+
+    internal companion object {
+        internal data class NodeGateInput(
+            val isPassword: Boolean = false,
+            val directlyBlocked: Boolean = false,
+            val protectedNode: Boolean = false,
+            val protectedPaneTitle: Boolean = false,
+        )
+
+        /**
+         * Pure-JVM visual capture gate.
+         * Removes legacy TREE_INCOMPLETE / EMPTY_NATIVE / EDITABLE / CHECKABLE / INPUT_TYPE blocks
+         * so games (empty tree), complex feeds (incomplete tree), and normal pages with search bars
+         * or tabs/checkboxes all return ELIGIBLE for L2 multimodal VLM screenshots.
+         */
+        internal fun evaluateVisualGate(
+            sdkInt: Int,
+            privateApp: Boolean,
+            canShare: Boolean,
+            allowS1: Boolean,
+            nodes: List<NodeGateInput>,
+        ): VisualGate {
+            if (sdkInt < 30) return VisualGate.API_LEVEL
+            if (!allowS1 && privateApp) return VisualGate.PRIVATE_APP
+            if (!canShare) return VisualGate.SHARE_DENIED
+            if (!allowS1) {
+                for (n in nodes) {
+                    when {
+                        n.isPassword -> return VisualGate.PASSWORD
+                        n.directlyBlocked -> return VisualGate.BLOCKED_ROW
+                        n.protectedNode -> return VisualGate.PROTECTED_NODE
+                        n.protectedPaneTitle -> return VisualGate.PRIVATE_TITLE
+                    }
+                }
+            }
+            return VisualGate.ELIGIBLE
+        }
+
+        /**
+         * Removes legacy !nestedAction and descendants <= 4 blocks so complex job/product/feed
+         * cards with 10+ children and nested X/favorite buttons remain clickable targets.
+         */
+        internal fun isClickableCardRow(
+            isClickable: Boolean,
+            isVisibleToUser: Boolean,
+            isEnabled: Boolean,
+            isPassword: Boolean,
+            isEditable: Boolean,
+            isScrollable: Boolean,
+            isSelf: Boolean,
+            dangerous: Boolean,
+            allowS1: Boolean = false,
+        ): Boolean = isClickable && isVisibleToUser && isEnabled &&
+            (allowS1 || !isPassword) && !isEditable && !isScrollable &&
+            (isSelf || !dangerous)
+
+        internal fun shouldRetainVisibleNode(
+            blocked: Boolean,
+            name: String,
+            isRadio: Boolean,
+            isEditable: Boolean,
+            isCheckable: Boolean,
+            isClickable: Boolean,
+            isScrollable: Boolean,
+        ): Boolean {
+            if (blocked) return false
+            return isRadio || isEditable || isCheckable || isClickable || isScrollable || name.isNotBlank()
+        }
+
+        internal fun normalizedBounds1000(
+            left: Int, top: Int, right: Int, bottom: Int, screenW: Int, screenH: Int,
+        ): List<Int> {
+            if (screenW <= 0 || screenH <= 0 || right <= left || bottom <= top) return emptyList()
+            val l = ((left.coerceIn(0, screenW).toLong() * 1000L) / screenW).toInt().coerceIn(0, 999)
+            val t = ((top.coerceIn(0, screenH).toLong() * 1000L) / screenH).toInt().coerceIn(0, 999)
+            val r = ((right.coerceIn(0, screenW).toLong() * 1000L) / screenW).toInt().coerceIn(l + 1, 1000)
+            val b = ((bottom.coerceIn(0, screenH).toLong() * 1000L) / screenH).toInt().coerceIn(t + 1, 1000)
+            return listOf(l, t, r, b)
+        }
+    }
 
     /** Do not use a cloud-provided coordinate. A gesture belongs to the exact currently bound node. */
     private fun gestureFor(live: Live, row: Row): GestureDescription? {

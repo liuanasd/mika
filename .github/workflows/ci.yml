@@ -109,7 +109,10 @@ jobs:
       # assembleDebug 验证单测碰不到的打包路径：31MB 的 rootfs、jniLibs 旧式解压、AIDL、Compose。
       # 编译设备测试以检查设置交互等回归用例；这里没有连接设备，不执行 instrumentation。
       - name: Unit tests, debug build, and device test compilation
-        run: ./gradlew :app:testDebugUnitTest --rerun :app:assembleDebug :app:compileDebugAndroidTestKotlin --stacktrace --profile
+        run: |
+          ./gradlew :app:testDebugUnitTest --rerun :app:assembleDebug :app:compileDebugAndroidTestKotlin --stacktrace --profile --console=plain \
+            -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
       - name: Upload Gradle task timing profile
         if: always()
         uses: actions/upload-artifact@v7
