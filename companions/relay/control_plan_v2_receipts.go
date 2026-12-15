@@ -486,11 +486,19 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		run.Trace.Metrics.Replanned++
 	}
 	p.Action = out.Type
-	p.UserSummary = summarizeUserFrameForHistory(in)
-	p.ThoughtSummary = out.summary
-	p.ActionSummary = summarizeActionForHistory(out.planV2Action, in)
+	userSum := summarizeUserFrameForHistory(in)
+	actionSum := summarizeActionForHistory(out.planV2Action, in)
 	p.ProgressNote = out.progressNote
 	p.HadImage = in.Level == "L2"
+	// Store redacted multi-turn text history strictly in memory (never written to SQLite trace_json).
+	c.visionCache().PutTurn(in.TaskID, cachedTurnMemory{
+		Step:           in.Step,
+		UserSummary:    userSum,
+		ThoughtSummary: out.summary,
+		ActionSummary:  actionSum,
+		ProgressNote:   out.progressNote,
+		HadImage:       in.Level == "L2",
+	})
 	if out.progressNote != "" {
 		run.Trace.ProgressNote = out.progressNote
 	}

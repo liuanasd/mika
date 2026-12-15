@@ -156,9 +156,16 @@ func TestVC96UpstreamMultiImageLimitFallback5To3To2To1PreservesTextHistory(t *te
 
 	inBase := fixtureV36Image(t)
 	taskID := "task_" + strings.Repeat("9", 32)
-	// Pre-populate ring buffer with steps 1..5 so step 6 starts with 5 images.
+	// Pre-populate ring buffer with steps 1..5 frames & turn memory so step 6 starts with 5 images.
 	for k := 1; k <= 5; k++ {
 		g.control.visionCache().Put(taskID, k, inBase.Image, false)
+		g.control.visionCache().PutTurn(taskID, cachedTurnMemory{
+			Step:           k,
+			UserSummary:    fmt.Sprintf("app=%s item=%d", inBase.Package, k),
+			ThoughtSummary: fmt.Sprintf("思考%d", k),
+			ActionSummary:  fmt.Sprintf(`{"action_type":"tap","x":%d,"y":%d,"thought_summary":"思考%d"}`, 100+k*150, 200+k*120, k),
+			HadImage:       true,
+		})
 	}
 
 	var observedImages []int

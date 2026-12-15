@@ -62,10 +62,10 @@ type planV2Pending struct {
 	LocalOnly                                              bool   `json:",omitempty"` // pre-upgrade in-flight proposals only
 	ID, Action, Resource, Role, Before, Proof, OpenPackage string
 	IssuedAt                                               int64
-	// Sanitized multi-turn step history & Notetaker metadata carried into planV2TraceStep upon receipt.
-	UserSummary    string `json:",omitempty"`
-	ThoughtSummary string `json:",omitempty"`
-	ActionSummary  string `json:",omitempty"`
+	// Sanitized multi-turn step history kept ephemeral; only ProgressNote / TapXY persist.
+	UserSummary    string `json:"-"`
+	ThoughtSummary string `json:"-"`
+	ActionSummary  string `json:"-"`
 	ProgressNote   string `json:",omitempty"`
 	TapX           int    `json:",omitempty"`
 	TapY           int    `json:",omitempty"`

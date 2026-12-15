@@ -19,9 +19,19 @@ type cachedVisionFrame struct {
 	StoredAt time.Time
 }
 
+type cachedTurnMemory struct {
+	Step           int
+	UserSummary    string
+	ThoughtSummary string
+	ActionSummary  string
+	ProgressNote   string
+	HadImage       bool
+}
+
 type taskVisionRing struct {
 	TaskID    string
 	Frames    []cachedVisionFrame
+	Turns     []cachedTurnMemory
 	UpdatedAt time.Time
 }
 
@@ -205,7 +215,56 @@ func (vc *planV2VisionCache) Recent(taskID string, maxFrames int, upToStep int) 
 	return filtered
 }
 
-// Delete immediately releases all cached screenshots for a completed/cancelled task.
+// PutTurn stores redacted multi-turn text history in memory (never written to SQLite trace_json
+// so raw UI labels never cross the persisted privacy/trainer boundary).
+func (vc *planV2VisionCache) PutTurn(taskID string, turn cachedTurnMemory) {
+	if vc == nil || taskID == "" || turn.Step <= 0 {
+		return
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	now := vc.now()
+	vc.sweepExpiredLocked(now)
+	ring := vc.tasks[taskID]
+	if ring == nil {
+		ring = &taskVisionRing{TaskID: taskID}
+		vc.tasks[taskID] = ring
+	}
+	ring.UpdatedAt = now
+	for i := range ring.Turns {
+		if ring.Turns[i].Step == turn.Step {
+			ring.Turns[i] = turn
+			return
+		}
+	}
+	ring.Turns = append(ring.Turns, turn)
+	sort.Slice(ring.Turns, func(i, j int) bool { return ring.Turns[i].Step < ring.Turns[j].Step })
+	if len(ring.Turns) > 24 {
+		ring.Turns = ring.Turns[len(ring.Turns)-24:]
+	}
+}
+
+// Turns returns a copy of in-memory multi-turn history entries for taskID.
+func (vc *planV2VisionCache) Turns(taskID string) map[int]cachedTurnMemory {
+	if vc == nil || taskID == "" {
+		return nil
+	}
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	now := vc.now()
+	vc.sweepExpiredLocked(now)
+	ring := vc.tasks[taskID]
+	if ring == nil || len(ring.Turns) == 0 {
+		return nil
+	}
+	out := make(map[int]cachedTurnMemory, len(ring.Turns))
+	for _, t := range ring.Turns {
+		out[t.Step] = t
+	}
+	return out
+}
+
+// Delete immediately releases all cached screenshots and turn memory for a completed/cancelled task.
 func (vc *planV2VisionCache) Delete(taskID string) {
 	if vc == nil || taskID == "" {
 		return

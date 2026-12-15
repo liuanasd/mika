@@ -116,10 +116,35 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		run.Trace.webOffered = false
 		_, retryUntil = researchDeadlines(time.Now(), cutoff)
 	}
+	if in.Step == 1 {
+		c.visionCache().Delete(in.TaskID)
+	}
+	// Hydrate in-memory multi-turn text history onto run.Trace.Steps (never persisted to SQLite).
+	if turns := c.visionCache().Turns(in.TaskID); len(turns) > 0 {
+		for i := range run.Trace.Steps {
+			st := &run.Trace.Steps[i]
+			if mem, ok := turns[st.Number]; ok {
+				if st.UserSummary == "" {
+					st.UserSummary = mem.UserSummary
+				}
+				if st.ThoughtSummary == "" {
+					st.ThoughtSummary = mem.ThoughtSummary
+				}
+				if st.ActionSummary == "" {
+					st.ActionSummary = mem.ActionSummary
+				}
+			}
+		}
+	}
 	// Reflection-on-Demand: zero extra LLM cost on normal steps; triggers ONLY
 	// on 2x consecutive Unchanged/NO_EFFECT, page oscillation (A->B->A->B), or
 	// repeated taps within normalized distance < 60 in the last 6 steps.
-	reflTrigger := detectReflectionTrigger(&run.Trace)
+	// Never interfere with an active controlled A/B trainer strategy trial.
+	strategyTrialActive := len(run.Trace.TrainerHits) == 1 && run.Trace.TrainerHits[0].Trial != nil
+	var reflTrigger reflectionTrigger
+	if !strategyTrialActive {
+		reflTrigger = detectReflectionTrigger(&run.Trace)
+	}
 	if reflTrigger.Triggered && !planV2Dashboard(in.Package) {
 		if advice := c.runOnDemandReflector(ctx, cutoff, spec, in, run, reflTrigger); advice != "" {
 			run.Trace.reflectionAdvice = advice

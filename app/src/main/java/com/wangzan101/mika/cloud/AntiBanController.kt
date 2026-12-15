@@ -262,23 +262,53 @@ internal class AntiBanController(
             targetBox: Rect?,
             enabled: Boolean,
             rng: Random = Random.Default,
+        ): Pair<Int, Int> = gaussianPointInBounds(
+            x = x,
+            y = y,
+            displayLeft = displayBounds.left,
+            displayTop = displayBounds.top,
+            displayRight = displayBounds.right,
+            displayBottom = displayBounds.bottom,
+            boxLeft = targetBox?.left,
+            boxTop = targetBox?.top,
+            boxRight = targetBox?.right,
+            boxBottom = targetBox?.bottom,
+            enabled = enabled,
+            rng = rng,
+        )
+
+        internal fun gaussianPointInBounds(
+            x: Int,
+            y: Int,
+            displayLeft: Int,
+            displayTop: Int,
+            displayRight: Int,
+            displayBottom: Int,
+            boxLeft: Int? = null,
+            boxTop: Int? = null,
+            boxRight: Int? = null,
+            boxBottom: Int? = null,
+            enabled: Boolean,
+            rng: Random = Random.Default,
         ): Pair<Int, Int> {
-            val minX = (displayBounds.left + 2).coerceAtMost((displayBounds.right - 2).coerceAtLeast(displayBounds.left))
-            val maxX = (displayBounds.right - 2).coerceAtLeast(minX)
-            val minY = (displayBounds.top + 2).coerceAtMost((displayBounds.bottom - 2).coerceAtLeast(displayBounds.top))
-            val maxY = (displayBounds.bottom - 2).coerceAtLeast(minY)
+            val minX = (displayLeft + 2).coerceAtMost((displayRight - 2).coerceAtLeast(displayLeft))
+            val maxX = (displayRight - 2).coerceAtLeast(minX)
+            val minY = (displayTop + 2).coerceAtMost((displayBottom - 2).coerceAtLeast(displayTop))
+            val maxY = (displayBottom - 2).coerceAtLeast(minY)
             if (!enabled) {
                 return x.coerceIn(minX, maxX) to y.coerceIn(minY, maxY)
             }
-            val safeBox = targetBox?.takeIf { it.width() >= 16 && it.height() >= 16 }
-            val dxMax = if (safeBox != null) min(14, max(2, safeBox.width() / 5)) else 10
-            val dyMax = if (safeBox != null) min(14, max(2, safeBox.height() / 5)) else 10
+            val boxW = if (boxLeft != null && boxRight != null) boxRight - boxLeft else 0
+            val boxH = if (boxTop != null && boxBottom != null) boxBottom - boxTop else 0
+            val hasSafeBox = boxW >= 16 && boxH >= 16
+            val dxMax = if (hasSafeBox) min(14, max(2, boxW / 5)) else 10
+            val dyMax = if (hasSafeBox) min(14, max(2, boxH / 5)) else 10
             val dx = gaussianDelta(dxMax / 2.2, dxMax, rng)
             val dy = gaussianDelta(dyMax / 2.2, dyMax, rng)
-            val lowX = if (safeBox != null) max(minX, safeBox.left + 3) else minX
-            val highX = if (safeBox != null) min(maxX, safeBox.right - 3).coerceAtLeast(lowX) else maxX
-            val lowY = if (safeBox != null) max(minY, safeBox.top + 3) else minY
-            val highY = if (safeBox != null) min(maxY, safeBox.bottom - 3).coerceAtLeast(lowY) else maxY
+            val lowX = if (hasSafeBox && boxLeft != null) max(minX, boxLeft + 3) else minX
+            val highX = if (hasSafeBox && boxRight != null) min(maxX, boxRight - 3).coerceAtLeast(lowX) else maxX
+            val lowY = if (hasSafeBox && boxTop != null) max(minY, boxTop + 3) else minY
+            val highY = if (hasSafeBox && boxBottom != null) min(maxY, boxBottom - 3).coerceAtLeast(lowY) else maxY
             return (x + dx).coerceIn(lowX, highX) to (y + dy).coerceIn(lowY, highY)
         }
 
@@ -311,12 +341,40 @@ internal class AntiBanController(
             requestedDurationMs: Long? = null,
             steps: Int = 12,
             rng: Random = Random.Default,
+        ): List<TimedTouchPoint> = humanizedBezierStrokeInBounds(
+            sx = sx,
+            sy = sy,
+            ex = ex,
+            ey = ey,
+            displayLeft = displayBounds.left,
+            displayTop = displayBounds.top,
+            displayRight = displayBounds.right,
+            displayBottom = displayBounds.bottom,
+            enabled = enabled,
+            requestedDurationMs = requestedDurationMs,
+            steps = steps,
+            rng = rng,
+        )
+
+        internal fun humanizedBezierStrokeInBounds(
+            sx: Int,
+            sy: Int,
+            ex: Int,
+            ey: Int,
+            displayLeft: Int,
+            displayTop: Int,
+            displayRight: Int,
+            displayBottom: Int,
+            enabled: Boolean,
+            requestedDurationMs: Long? = null,
+            steps: Int = 12,
+            rng: Random = Random.Default,
         ): List<TimedTouchPoint> {
             val count = steps.coerceIn(4, 24)
-            val minX = displayBounds.left + 2
-            val maxX = (displayBounds.right - 2).coerceAtLeast(minX)
-            val minY = displayBounds.top + 2
-            val maxY = (displayBounds.bottom - 2).coerceAtLeast(minY)
+            val minX = displayLeft + 2
+            val maxX = (displayRight - 2).coerceAtLeast(minX)
+            val minY = displayTop + 2
+            val maxY = (displayBottom - 2).coerceAtLeast(minY)
             if (!enabled) {
                 val dur = (requestedDurationMs ?: 360L).coerceIn(100L, 4_000L)
                 return (0..count).map { i ->

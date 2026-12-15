@@ -251,7 +251,8 @@ func (c *controlPlane) runOnDemandReflector(
 		return fallbackReflectionAdvice(trig)
 	}
 
-	resp, err := c.upstream.chatPhoneStep(ctx, req, callUntil)
+	reflectCtx := context.WithValue(ctx, planV2MeterKey{}, (*planV2Metrics)(nil))
+	resp, err := c.upstream.chatPhoneStep(reflectCtx, req, callUntil)
 	if err != nil && errorsIsImageLimit(err) && len(attachments) > 1 {
 		// Retry Reflector with just current frame (or text-only) so reflection never fails on multi-image cap.
 		req.Messages = []modelMessage{stringMessage("system", sys), stringMessage("user", traj.String())}
@@ -260,7 +261,7 @@ func (c *controlPlane) runOnDemandReflector(
 		} else {
 			req.visionAttachments = nil
 		}
-		resp, err = c.upstream.chatPhoneStep(ctx, req, callUntil)
+		resp, err = c.upstream.chatPhoneStep(reflectCtx, req, callUntil)
 	}
 	advice := ""
 	if err == nil && len(resp.Choices) > 0 {

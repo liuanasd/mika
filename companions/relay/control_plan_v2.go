@@ -244,10 +244,11 @@ type planV2TraceStep struct {
 	Number                                                                               int
 	ActionType, AppPackage, BeforeAnchor, PageAnchor, TargetResource, Result, EvidenceID string
 	ExternalSeedRelease                                                                  string `json:",omitempty"`
-	// Multi-turn sanitized conversation memory (never stores raw pixels or S1/S2 secrets).
-	UserSummary    string `json:",omitempty"`
-	ThoughtSummary string `json:",omitempty"`
-	ActionSummary  string `json:",omitempty"`
+	// Multi-turn sanitized conversation memory: kept ephemeral (json:"-") so raw UI
+	// labels or model prose never persist into SQLite control_plan_v2.trace_json.
+	UserSummary    string `json:"-"`
+	ThoughtSummary string `json:"-"`
+	ActionSummary  string `json:"-"`
 	ProgressNote   string `json:",omitempty"`
 	TapX           int    `json:",omitempty"`
 	TapY           int    `json:",omitempty"`

@@ -1,6 +1,5 @@
 package com.wangzan101.mika.cloud
 
-import android.graphics.Rect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -11,23 +10,43 @@ import kotlin.random.Random
 
 class Vc96HumanizedAntiBanTest {
 
+    private fun testControl(
+        ref: String,
+        role: String,
+        text: String,
+        bounds1000: List<Int>,
+    ) = PlanControl(
+        ref = ref,
+        resource = "",
+        text = text,
+        role = role,
+        clickable = true,
+        editable = false,
+        scrollable = false,
+        hint = "",
+        checked = null,
+        search = false,
+        path = "0/$ref",
+        protectedParent = false,
+        actionLabel = "",
+        bounds1000 = bounds1000,
+    )
+
     @Test
     fun gaussianTapJitterStaysWithinSafeBoundsAndClustersNearCenter() {
         val rng = Random(42)
-        val display = Rect(0, 0, 1440, 3200)
-        val box = Rect(200, 400, 600, 520) // center (400, 460)
         var nearCenterCount = 0
         val total = 300
         for (i in 0 until total) {
-            val (x, y) = AntiBanController.gaussianPointAround(
+            val (x, y) = AntiBanController.gaussianPointInBounds(
                 x = 400, y = 460,
-                displayBounds = display,
-                targetBox = box,
+                displayLeft = 0, displayTop = 0, displayRight = 1440, displayBottom = 3200,
+                boxLeft = 200, boxTop = 400, boxRight = 600, boxBottom = 520,
                 enabled = true,
                 rng = rng,
             )
-            assertTrue("x out of safe box: $x", x in (box.left + 3)..(box.right - 3))
-            assertTrue("y out of safe box: $y", y in (box.top + 3)..(box.bottom - 3))
+            assertTrue("x out of safe box: $x", x in 203..597)
+            assertTrue("y out of safe box: $y", y in 403..517)
             if (abs(x - 400) <= 7 && abs(y - 460) <= 7) nearCenterCount++
         }
         assertTrue("Gaussian samples should cluster near center ($nearCenterCount/$total)", nearCenterCount > total / 2)
@@ -41,11 +60,10 @@ class Vc96HumanizedAntiBanTest {
     @Test
     fun quadraticBezierEaseInOutSwipeProducesCurvedNonUniformPathIn280To520Ms() {
         val rng = Random(96)
-        val display = Rect(0, 0, 1440, 3200)
-        val pts = AntiBanController.humanizedBezierStroke(
+        val pts = AntiBanController.humanizedBezierStrokeInBounds(
             sx = 720, sy = 2400,
             ex = 720, ey = 900,
-            displayBounds = display,
+            displayLeft = 0, displayTop = 0, displayRight = 1440, displayBottom = 3200,
             enabled = true,
             rng = rng,
         )
@@ -67,24 +85,9 @@ class Vc96HumanizedAntiBanTest {
     @Test
     fun pureVisionCoordinateReverseLookupAndThoughtIntentTriggerDeliveryAntiBan() {
         val items = listOf(
-            PlanControl(
-                ref = "e1",
-                role = "Button",
-                text = "立即沟通",
-                bounds1000 = listOf(300, 880, 950, 960),
-            ),
-            PlanControl(
-                ref = "e2",
-                role = "TextView",
-                text = "C++开发实习生",
-                bounds1000 = listOf(40, 180, 700, 260),
-            ),
-            PlanControl(
-                ref = "e3",
-                role = "Button",
-                text = "继续沟通",
-                bounds1000 = listOf(300, 700, 950, 780),
-            ),
+            testControl(ref = "e1", role = "Button", text = "立即沟通", bounds1000 = listOf(300, 880, 950, 960)),
+            testControl(ref = "e2", role = "TextView", text = "C++开发实习生", bounds1000 = listOf(40, 180, 700, 260)),
+            testControl(ref = "e3", role = "Button", text = "继续沟通", bounds1000 = listOf(300, 700, 950, 780)),
         )
 
         // 1. Pure-vision tap landing inside "立即沟通" bounds_1000 triggers delivery protection.
