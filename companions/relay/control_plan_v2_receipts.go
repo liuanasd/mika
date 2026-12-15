@@ -595,6 +595,33 @@ func (c *controlPlane) readVC88Residual(ctx context.Context, tx *sql.Tx, r *http
 	return sql.ErrNoRows
 }
 
+// readPriorVersionCancelResidual allows an in-place upgraded client (e.g. VC97 -> VC98)
+// on the SAME authenticated device token & fingerprint to cancel its own prior-version residual lock.
+func (c *controlPlane) readPriorVersionCancelResidual(ctx context.Context, tx *sql.Tx, r *http.Request, id controlIdentity, task string, run *planV2Run) error {
+	lock := r.Header.Values("X-Mika-Lock")
+	if id.owner || id.cutoverOnly || id.version < 89 || len(lock) != 1 || lock[0] != "v1" {
+		return sql.ErrNoRows
+	}
+	if id.version == 89 {
+		return c.readVC88Residual(ctx, tx, r, id, task, run)
+	}
+	minPrev := max(89, id.version-12)
+	for prev := id.version - 1; prev >= minPrev; prev-- {
+		cand := id
+		cand.version = prev
+		var tmp planV2Run
+		if _, err := c.readPlanV2(ctx, tx, r, cand, task, &tmp); err != nil {
+			continue
+		}
+		switch tmp.Trace.State {
+		case stateRunning, stateHuman, stateCancelled:
+			*run = tmp
+			return nil
+		}
+	}
+	return sql.ErrNoRows
+}
+
 func (c *controlPlane) writePlanV2Projection(ctx context.Context, tx *sql.Tx, w http.ResponseWriter, r *http.Request, id controlIdentity, task controlTask) bool {
 	var binding string
 	var invalid, proven, durable, grouped bool
@@ -716,7 +743,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 		// Negotiated cancellations name an observed row. Never turn a missing,
 		// invalidated or differently bound one into a successful startup STOP.
 		if errors.Is(err, sql.ErrNoRows) && in.ExpectedState == "" && in.Status == "" {
-			err = c.readVC88Residual(ctx, tx, r, id, in.TaskID, &run)
+			err = c.readPriorVersionCancelResidual(ctx, tx, r, id, in.TaskID, &run)
 			if err == nil {
 				residual = &run
 			}
