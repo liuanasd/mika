@@ -79,10 +79,9 @@ internal object PlanApplications {
         val sentence = folded(goal)
         val named = available.filter { (pkg, name) ->
             val key = folded(name)
-            val asciiHead = Regex("^[a-z0-9]{3,}").find(key)?.value
-            (key.length >= 2 && sentence.contains(key)) ||
-                (asciiHead != null && Regex("(^|[^a-z0-9])${Regex.escape(asciiHead)}([^a-z0-9]|$)").containsMatchIn(sentence)) ||
-                goal.contains(pkg)
+            val asciiHead = key.takeWhile { it in 'a'..'z' || it in '0'..'9' }.takeIf { it.length >= 3 }
+            val asciiMatch = asciiHead != null && sentence.split(Regex("[^a-z0-9]+")).any { it == asciiHead }
+            (key.length >= 2 && sentence.contains(key)) || asciiMatch || goal.contains(pkg)
         }.filter { (_, name) -> !PlanPrivacy.prohibits(goal, name) }
         val strongest = named.filterNot { (_, label) ->
             named.any { (_, larger) -> folded(larger) != folded(label) && folded(larger).contains(folded(label)) }
