@@ -163,6 +163,10 @@ func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV
 		}
 		hints = append(hints, trainerHints[h.Hint])
 	}
+	if t.TrainerExpIntent != "" && t.EntryPackage != "" {
+		expHints := recallTrainerExperiences(ctx, tx, t.EntryPackage, t.TrainerExpIntent)
+		hints = append(hints, expHints...)
+	}
 	return strings.Join(hints, " ")
 }
 
@@ -254,14 +258,17 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 	}
 	defer tx.Rollback()
 	if run.Step != 1 && in.RevisionNote == "" {
-		if len(t.TrainerHits) == 0 {
+		if len(t.TrainerHits) == 0 && t.TrainerExpIntent == "" {
 			return ""
 		}
 		if s := c.trainerLiveHint(ctx, tx, t); s != "" {
-			c.trialReference(ctx, tx, run)
+			if len(t.TrainerHits) > 0 {
+				c.trialReference(ctx, tx, run)
+			}
 			return s
 		}
 		t.TrainerHits = nil
+		t.TrainerExpIntent = ""
 		return ""
 	}
 	goal := in.Goal
@@ -301,11 +308,15 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 		}
 		t.TrainerHits = append(t.TrainerHits, h)
 	}
+	t.TrainerExpIntent = ""
 	expHints := recallTrainerExperiences(ctx, tx, app.Package, intent)
+	if len(expHints) > 0 {
+		t.TrainerExpIntent = intent
+	}
 	if len(t.TrainerHits) == 0 {
 		if len(expHints) > 0 {
 			record("hit")
-			return strings.Join(expHints, " ")
+			return c.trainerLiveHint(ctx, tx, t)
 		}
 		record("compatible_card_missing")
 		return ""
@@ -315,14 +326,11 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 		record("live_check_failed")
 		t.TrainerHits = nil
 		if len(expHints) > 0 {
-			return strings.Join(expHints, " ")
+			return c.trainerLiveHint(ctx, tx, t)
 		}
 	} else {
 		record("hit")
 		c.trialReference(ctx, tx, run)
-		if len(expHints) > 0 {
-			s = s + " " + strings.Join(expHints, " ")
-		}
 	}
 	return s
 }

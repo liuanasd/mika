@@ -358,7 +358,7 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 		t := &run.Trace
 		t.disableAnonymousExperience()
 		t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
-		t.TrainerHits, t.TrainerContext, t.BurstSample = nil, nil, nil
+		t.TrainerHits, t.TrainerContext, t.BurstSample, t.TrainerExpIntent = nil, nil, nil, ""
 	}
 	if err == nil && run.Trace.Durable != (in.GoalRevision > 0) {
 		return run, errPlanV2Stale

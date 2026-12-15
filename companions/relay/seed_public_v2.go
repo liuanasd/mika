@@ -53,7 +53,7 @@ func (c *controlPlane) planV2LiveAdvice(ctx context.Context, tx *sql.Tx, run *pl
 		}
 		return current.Text
 	}
-	if len(run.Trace.TrainerHits) > 0 {
+	if len(run.Trace.TrainerHits) > 0 || run.Trace.TrainerExpIntent != "" {
 		return c.trainerLiveHint(ctx, tx, &run.Trace)
 	}
 	return planV2HintTx(ctx, tx, run.Trace)

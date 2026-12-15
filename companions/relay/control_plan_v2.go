@@ -184,6 +184,7 @@ type planV2Trace struct {
 	Subgoals         []subgoalProgressV1 `json:",omitempty"`
 	TrainerHits      []trainerHit        `json:",omitempty"`
 	TrainerContext   *trainerContext     `json:",omitempty"`
+	TrainerExpIntent string              `json:",omitempty"` // intent key used when private Tips/Shortcuts were recalled
 	TrainerAdmission string              `json:",omitempty"` // closed technical reason; no prompt or UI values
 	TrainerLimitStop string              `json:",omitempty"` // private diagnostic only: budget exhaustion is not an asset verdict
 	ExperienceV1     bool                `json:",omitempty"`
