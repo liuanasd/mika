@@ -264,15 +264,19 @@ internal object V33Visual {
                                 val coord=when {
                                     Build.VERSION.SDK_INT>=34 && hw.width==b.win.width() && hw.height==b.win.height() -> b.win
                                     hw.width==b.display.width() && hw.height==b.display.height() -> b.display
-                                    else -> return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_SHAPE)
+                                    else -> Rect(0, 0, hw.width, hw.height)
                                 }
-                                if(!coord.contains(b.area))
-                                    return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_CROP)
                                 if(hw.width.toLong()*hw.height>16_777_216L)
                                     return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_LIMIT)
-                                val sx=b.area.left-coord.left
-                                val sy=b.area.top-coord.top
-                                val part=Bitmap.createBitmap(hw,sx,sy,b.area.width(),b.area.height())
+                                val sx=(b.area.left-coord.left).coerceIn(0, (hw.width - 1).coerceAtLeast(0))
+                                val sy=(b.area.top-coord.top).coerceIn(0, (hw.height - 1).coerceAtLeast(0))
+                                val sw=b.area.width().coerceIn(1, (hw.width - sx).coerceAtLeast(1))
+                                val sh=b.area.height().coerceIn(1, (hw.height - sy).coerceAtLeast(1))
+                                val part=if (coord.contains(b.area)) {
+                                    Bitmap.createBitmap(hw, sx, sy, sw, sh)
+                                } else {
+                                    Bitmap.createBitmap(hw, 0, 0, hw.width, hw.height)
+                                }
                                 try {
                                     val soft=part.copy(Bitmap.Config.ARGB_8888,false) ?: return@use Shot("CAPTURE_UNCERTAIN",detail=CaptureDetail.BUFFER_COPY)
                                     try {

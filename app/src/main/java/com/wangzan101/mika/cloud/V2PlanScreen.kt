@@ -872,9 +872,10 @@ internal class V2PlanScreen(
                 currentCoroutineContext().ensureActive()
                 checkLease()
                 captureAudit(visual.status)
+                DevTraceLog.i("MikaPerception", "capture_result status=${visual.status} detail=${visual.detail} hasImg=${visual.image != null} imgBytes=${visual.image?.size ?: 0} pkg=${native.pkg}")
                 if (BuildConfig.APPLICATION_ID.endsWith(".dev") &&
                     visual.status in setOf("STOP_PRIVATE_SURFACE", "PROTECTED_SCREEN", "SECURE_WINDOW"))
-                    android.util.Log.i("MikaPrivacy", "rule=" + visual.status + " branch=VISUAL class=" +
+                    DevTraceLog.i("MikaPrivacy", "rule=" + visual.status + " branch=VISUAL class=" +
                         (if (visual.detail == CaptureDetail.PRIVATE_SOFT) "OTHER" else "S1S2_OR_UNCLASSIFIED"))
                 when (visual.status) {
                     "STOP_PRIVATE_SURFACE" -> throw PlanHalt("STOP_PRIVATE_SURFACE", "当前页面涉及隐私，请亲自处理。",

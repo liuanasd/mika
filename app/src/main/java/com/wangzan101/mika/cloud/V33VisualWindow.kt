@@ -335,10 +335,17 @@ internal object V33VisualWindow {
                 val rootBox=Rect().also(root::getBoundsInScreen)
                 val area=Rect(win)
                 if (win.isEmpty) uncertain(CaptureDetail.EMPTY_APP_BOUNDS)
-                if (rootBox.isEmpty) uncertain(CaptureDetail.EMPTY_ROOT_BOUNDS)
-                if (!display.contains(win)) uncertain(CaptureDetail.APP_OFF_DISPLAY)
-                if (!area.intersect(interior)) uncertain(CaptureDetail.INSET_EMPTY)
-                if (!area.intersect(rootBox)) uncertain(CaptureDetail.ROOT_DISJOINT)
+                if (!area.intersect(display)) uncertain(CaptureDetail.APP_OFF_DISPLAY)
+                val withInsets = Rect(area)
+                if (withInsets.intersect(interior) && V33VisualPolicy.size(withInsets.width(), withInsets.height()) != null) {
+                    area.set(withInsets)
+                }
+                if (!rootBox.isEmpty) {
+                    val withRoot = Rect(area)
+                    if (withRoot.intersect(rootBox) && V33VisualPolicy.size(withRoot.width(), withRoot.height()) != null) {
+                        area.set(withRoot)
+                    }
+                }
                 if (crop!=null && !area.intersect(crop)) uncertain(CaptureDetail.CROP_DISJOINT)
                 if (V33VisualPolicy.size(area.width(),area.height())==null) uncertain(CaptureDetail.INVALID_AREA)
                 val masks=ArrayList<Rect>()

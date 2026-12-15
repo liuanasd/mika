@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -95,25 +96,78 @@ func (s modelRequest) planV2Alternate() (modelRequest, bool) {
 			}
 		}
 	}
-	if r.backup.output < 128 || planV2InputTokens(s.Messages) > r.backup.window-128 {
+	if r.backup.output < 128 || planV2InputTokensWithImages(s.Messages, s.visionFrameCount()) > r.backup.window-128 {
 		return s, false
 	}
 	s.Model = r.backup.name
 	return s, true
 }
 
+func (s modelRequest) visionFrameCount() int {
+	if len(s.visionAttachments) > 0 {
+		return len(s.visionAttachments)
+	}
+	if s.visionFrame != "" {
+		return 1
+	}
+	return 0
+}
+
+func (s modelRequest) orderedVisionFrames() []transientJPEG {
+	if len(s.visionAttachments) > 0 {
+		keys := make([]int, 0, len(s.visionAttachments))
+		for k := range s.visionAttachments {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		out := make([]transientJPEG, 0, len(keys))
+		for _, k := range keys {
+			out = append(out, s.visionAttachments[k])
+		}
+		return out
+	}
+	if s.visionFrame != "" {
+		return []transientJPEG{s.visionFrame}
+	}
+	return nil
+}
+
+func validGatewayMessageContent(raw json.RawMessage) bool {
+	if visibleResponseText(raw) {
+		return true
+	}
+	if len(raw) == 0 || raw[0] != '[' {
+		return false
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if part.Type == "text" && strings.TrimSpace(part.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Validate again for each physical request, including the alternate model.
-// Do not silently downgrade images, discard controls, replay a session or
-// reduce the result grammar to fit a narrower model. Attach the optional
-// ephemeral image only below, outside the ordinary text/context ledger.
+// Supports arbitrary multi-turn conversations (system + user/assistant turns + live user)
+// and multi-image ephemeral attachments without leaking pixels into transcripts or SQLite.
 func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 	p, ok := spec.routes.profile(spec.Model)
 	if !ok || spec.knowledge == nil || len(spec.Tools) != 0 || len(spec.ToolChoice) != 0 ||
-		len(spec.Messages) != 2 || spec.Messages[0].Role != "system" || spec.Messages[1].Role != "user" {
+		len(spec.Messages) < 2 || spec.Messages[0].Role != "system" || spec.Messages[len(spec.Messages)-1].Role != "user" {
 		return nil, errPlanCapability
 	}
-	for _, m := range spec.Messages {
-		if len(m.ToolCalls) != 0 || m.ToolCallID != "" || m.Name != "" || !visibleResponseText(m.Content) {
+	for i, m := range spec.Messages {
+		if i > 0 && m.Role != "user" && m.Role != "assistant" {
+			return nil, errPlanCapability
+		}
+		if len(m.ToolCalls) != 0 || m.ToolCallID != "" || m.Name != "" || !validGatewayMessageContent(m.Content) {
 			return nil, errPlanCapability
 		}
 	}
@@ -129,12 +183,24 @@ func planV2GatewayBody(spec modelRequest) ([]byte, error) {
 		Format     map[string]string `json:"response_format,omitempty"`
 		Reasoning  string            `json:"reasoning_effort,omitempty"`
 	}{Model: spec.Model, Messages: spec.Messages}
-	if spec.visionFrame != "" {
+	if len(spec.visionAttachments) > 0 {
+		if !p.vision {
+			return nil, errPlanCapability
+		}
+		payload.Messages = append([]modelMessage(nil), spec.Messages...)
+		for idx, frame := range spec.visionAttachments {
+			if idx <= 0 || idx >= len(payload.Messages) || payload.Messages[idx].Role != "user" || len(frame) == 0 || len(frame) > visionBase64Limit {
+				return nil, errPlanCapability
+			}
+			payload.Messages[idx].Content = visionEnvelope(spec.Messages[idx].Content)
+		}
+	} else if spec.visionFrame != "" {
 		if !p.vision || len(spec.visionFrame) > visionBase64Limit {
 			return nil, errPlanCapability
 		}
 		payload.Messages = append([]modelMessage(nil), spec.Messages...)
-		payload.Messages[1].Content = visionEnvelope(spec.Messages[1].Content)
+		last := len(payload.Messages) - 1
+		payload.Messages[last].Content = visionEnvelope(spec.Messages[last].Content)
 	}
 	if p.completionOnly {
 		payload.Completion = cap

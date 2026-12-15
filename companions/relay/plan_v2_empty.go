@@ -51,7 +51,7 @@ func (p planV2Capabilities) outputFor(tier uint8) int {
 }
 
 func (s modelRequest) planV2OutputLimit(p planV2Capabilities) int {
-	return min(s.MaxTokens, p.outputFor(s.outputTier), p.window-planV2InputTokens(s.Messages))
+	return min(s.MaxTokens, p.outputFor(s.outputTier), p.window-planV2InputTokensWithImages(s.Messages, s.visionFrameCount()))
 }
 
 func (s modelRequest) planV2Effort(p planV2Capabilities) string {
@@ -68,10 +68,13 @@ func (s modelRequest) planV2CallMetadata() planV2Call {
 	p, _ := s.routes.profile(s.Model)
 	call := planV2Call{Step: s.planStep, Route: "primary", Cap: s.planV2OutputLimit(p),
 		Compact: s.compact, ReasoningEffort: s.planV2Effort(p), WebContextBytes: s.webContextBytes}
-	if len(s.Messages) == 2 {
-		call.SystemBytes, call.ContextBytes = len(s.Messages[0].Content), len(s.Messages[1].Content)
+	if len(s.Messages) >= 2 {
+		call.SystemBytes = len(s.Messages[0].Content)
+		for _, m := range s.Messages[1:] {
+			call.ContextBytes += len(m.Content)
+		}
 	}
-	if s.visionFrame != "" {
+	if s.visionFrameCount() > 0 {
 		call.Route = "vision"
 	}
 	if s.Model == s.routes.backup.name {
@@ -220,7 +223,7 @@ func (s modelRequest) planV2EmptyRetry(run *planV2Run, res modelResponse, cause 
 	// applies its OWN effort/output policy, including the alternate.
 	schemaFirst := !s.emptyRetry && errors.Is(cause, errPlanReply)
 	retry := normal.planV2Compact(run, last, !(lowFirst || schemaFirst))
-	if errors.Is(cause, errPlanReply) && len(retry.Messages) == 2 && run.Offered != nil {
+	if errors.Is(cause, errPlanReply) && len(retry.Messages) >= 2 && run.Offered != nil {
 		retry = planV2ReplyCorrection(retry, run)
 	}
 	return retry
@@ -240,12 +243,13 @@ func (s modelRequest) planV2RetryGrammar(run *planV2Run) string {
 func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelRequest {
 	normal := s
 	normal.outputTier = 0
-	if len(s.Messages) != 2 || run.Offered == nil {
+	if len(s.Messages) < 2 || run.Offered == nil {
 		return normal
 	}
+	lastIdx := len(s.Messages) - 1
 	var body string
 	var data planV2ContextData
-	if json.Unmarshal(s.Messages[1].Content, &body) != nil || json.Unmarshal([]byte(body), &data) != nil {
+	if json.Unmarshal(s.Messages[lastIdx].Content, &body) != nil || json.Unmarshal([]byte(body), &data) != nil {
 		return normal
 	}
 	retry := s
@@ -285,10 +289,9 @@ func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelR
 	if last {
 		view.Trace.webOffered = false
 	}
-	retry.Messages = []modelMessage{
-		retry.planV2System(retry.planV2RetryGrammar(&view)),
-		stringMessage("user", strings.TrimSuffix(compact.String(), "\n")),
-	}
+	retry.Messages = append([]modelMessage(nil), s.Messages...)
+	retry.Messages[0] = retry.planV2System(retry.planV2RetryGrammar(&view))
+	retry.Messages[lastIdx] = stringMessage("user", strings.TrimSuffix(compact.String(), "\n"))
 	// The old uncompressed prompt is not the fallback eligibility test.
 	// Only a configured, compatible route that fits the compact view wins.
 	if run.ordinaryRoutes != nil {
@@ -302,7 +305,7 @@ func (s modelRequest) planV2Compact(run *planV2Run, last, alternate bool) modelR
 	if !ok {
 		return normal
 	}
-	retry.MaxTokens = min(next.outputFor(retry.outputTier), next.window-planV2InputTokens(retry.Messages))
+	retry.MaxTokens = min(next.outputFor(retry.outputTier), next.window-planV2InputTokensWithImages(retry.Messages, retry.visionFrameCount()))
 	if retry.MaxTokens < 128 {
 		return normal
 	}

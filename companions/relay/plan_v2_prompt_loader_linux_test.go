@@ -72,7 +72,7 @@ func TestPlanV2PromptLiveStepAndFrozenRetries(t *testing.T) {
 		n := calls
 		calls++
 		var body modelRequest
-		if n >= 5 || r.URL.String() != localModelEndpoint || json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Messages) != 2 {
+		if n >= 5 || r.URL.String() != localModelEndpoint || json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Messages) < 2 {
 			t.Fatal("invalid local model request")
 		}
 		var system string
@@ -80,10 +80,11 @@ func TestPlanV2PromptLiveStepAndFrozenRetries(t *testing.T) {
 			t.Fatal("missing system message")
 		}
 		want := []string{defaultPromptSystem, first, first, second, second}[n]
+		lastMsg := body.Messages[len(body.Messages)-1]
 		if strings.Count(system, want) != 1 || !strings.Contains(system, planV2Instruction) ||
 			strings.Index(system, want) > strings.Index(system, planV2Instruction) ||
 			strings.Contains(system, "vision_region") != (n == 3) ||
-			strings.Contains(string(body.Messages[1].Content), want) {
+			strings.Contains(string(lastMsg.Content), want) {
 			t.Fatalf("wrong authority, guidance or vision grammar at call %d", n+1)
 		}
 		if body.Model != []string{"main", "main", "backup", "main", "main"}[n] ||

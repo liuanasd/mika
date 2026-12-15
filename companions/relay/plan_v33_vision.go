@@ -16,6 +16,12 @@ import (
 const visionBase64Limit = 160 << 10
 const visionRequestLimit = (96 << 10) + visionBase64Limit
 
+// errVisionImageLimit signals that an upstream model rejected a multi-image
+// payload (e.g. HTTP 400/413 too many images / payload too large), allowing
+// proposeV2 to step down the attached image window (5 -> 3 -> 2 -> 1) without
+// ever dropping multi-turn text history.
+var errVisionImageLimit = errors.Join(errPlanCapability, errors.New("upstream multi-image limit"))
+
 // Opaque on any accidental whole-input serialization. Only visionWire
 // below can put this ephemeral request field in a provider payload.
 type transientJPEG string
@@ -191,13 +197,52 @@ func visionWire(envelope []byte, frame transientJPEG) (io.Reader, error) {
 	return io.MultiReader(bytes.NewReader(envelope[:i]), strings.NewReader(string(frame)), bytes.NewReader(envelope[i:])), nil
 }
 
+// visionWireMulti streams 1..N sanitized JPEG frames directly into the matching
+// data-URI markers in envelope without copying base64 payloads into extra heap buffers.
+func visionWireMulti(envelope []byte, frames []transientJPEG) (io.Reader, int64, error) {
+	const marker = `"url":"data:image/jpeg;base64,"`
+	if len(frames) == 0 || bytes.Count(envelope, []byte(marker)) != len(frames) {
+		return nil, 0, errPlanCapability
+	}
+	readers := make([]io.Reader, 0, len(frames)*2+1)
+	totalLen := int64(len(envelope))
+	rest := envelope
+	markerBytes := []byte(marker)
+	for _, f := range frames {
+		if !validVisionJPEG(f) {
+			return nil, 0, errPlanCapability
+		}
+		idx := bytes.Index(rest, markerBytes)
+		if idx < 0 {
+			return nil, 0, errPlanCapability
+		}
+		split := idx + len(marker) - 1
+		readers = append(readers, bytes.NewReader(rest[:split]), strings.NewReader(string(f)))
+		totalLen += int64(len(f))
+		rest = rest[split:]
+	}
+	readers = append(readers, bytes.NewReader(rest))
+	return io.MultiReader(readers...), totalLen, nil
+}
+
 // Scope the image to just this physical call, not model context, tools,
 // projected history, proofs or fallback routes. Reserve visual token space.
 func (s modelRequest) withVision(p planV2Capabilities, frame transientJPEG) modelRequest {
-	p.window -= 1536
+	p.window -= 1024
 	s.routes = &planV2Routes{primary: p}
 	s.Model = p.name
 	s.visionFrame = frame
+	s.visionAttachments = nil
+	return s
+}
+
+// withVisionMulti attaches up to N ordered sanitized screenshots to specific
+// user message indices in s.Messages while reserving per-image token space.
+func (s modelRequest) withVisionMulti(p planV2Capabilities, attachments map[int]transientJPEG) modelRequest {
+	s.routes = &planV2Routes{primary: p}
+	s.Model = p.name
+	s.visionFrame = ""
+	s.visionAttachments = attachments
 	return s
 }
 

@@ -224,6 +224,9 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		}
 	}
 	run.Pending = planV2Pending{}
+	if state != stateHuman {
+		c.visionCache().Delete(t.TaskID)
+	}
 	if err := savePlanV2(ctx, tx, run); err != nil {
 		return err
 	}
@@ -354,13 +357,33 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		t.Unresolved--
 	}
 	c.receiveBurst(in, run)
+	if !in.negative() {
+		if r.Result == "NO_CHANGE" || (t.Unchanged && p.Action != "wait" && p.Action != "observe" && p.Action != "open_app") {
+			t.ConsecutiveNoEffect++
+		} else if r.Result == "APPLIED" && !t.Unchanged {
+			t.ConsecutiveNoEffect = 0
+		}
+	}
 	t.Steps = append(t.Steps, planV2TraceStep{
 		ReasonSource:        reasonSource,
 		Reason:              reason,
 		ExternalSeedRelease: p.ExternalSeedRelease,
 		Number:              run.Step, ActionType: p.Action, AppPackage: t.AppPackage, BeforeAnchor: p.Before,
 		PageAnchor: t.PageAnchor, TargetResource: p.Resource, Result: r.Result, EvidenceID: p.ID,
+		UserSummary: p.UserSummary, ThoughtSummary: p.ThoughtSummary, ActionSummary: p.ActionSummary,
+		ProgressNote: p.ProgressNote, TapX: p.TapX, TapY: p.TapY, HasTapXY: p.HasTapXY, HadImage: p.HadImage,
 	})
+	// Keep persisted trace_json compact on long 8-hour runs by trimming prose
+	// summaries on steps older than the most recent 20 while preserving all receipts.
+	if len(t.Steps) > 24 {
+		cutoffIdx := len(t.Steps) - 20
+		for i := 0; i < cutoffIdx; i++ {
+			t.Steps[i].UserSummary = ""
+			t.Steps[i].ThoughtSummary = ""
+			t.Steps[i].ActionSummary = ""
+			t.Steps[i].ProgressNote = ""
+		}
+	}
 	if in.grouped() && state == planV2Unknown {
 		t.Steps[len(t.Steps)-1].Result = "UNKNOWN"
 	}
@@ -463,6 +486,19 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		run.Trace.Metrics.Replanned++
 	}
 	p.Action = out.Type
+	p.UserSummary = summarizeUserFrameForHistory(in)
+	p.ThoughtSummary = out.summary
+	p.ActionSummary = summarizeActionForHistory(out.planV2Action, in)
+	p.ProgressNote = out.progressNote
+	p.HadImage = in.Level == "L2"
+	if out.progressNote != "" {
+		run.Trace.ProgressNote = out.progressNote
+	}
+	if txCoord, tyCoord, ok := actionTapCoords(out.planV2Action, in); ok && out.Type == "tap" {
+		p.TapX, p.TapY, p.HasTapXY = txCoord, tyCoord, true
+	} else {
+		p.TapX, p.TapY, p.HasTapXY = 0, 0, false
+	}
 	if in.grouped() {
 		p.FolderGoal = out.SubgoalID
 	}
@@ -659,6 +695,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			controlError(w, 404, "TASK_NOT_FOUND")
 			return
 		}
+		c.visionCache().Delete(in.TaskID)
 		now := c.now()
 		if _, err = tx.ExecContext(ctx, `DELETE FROM control_plan_v2_cancel WHERE until_at<?`, now.Unix()); err == nil {
 			_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_plan_v2_cancel(stop_digest,until_at) VALUES(?,?)`,

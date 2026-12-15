@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func (c *controlPlane) planV2Advice(ctx context.Context, t planV2Trace) string {
@@ -32,9 +35,26 @@ func (s modelRequest) planV2TemporaryAlternate() modelRequest {
 	next, switched := s.planV2Alternate()
 	if switched && s.emptyRetry && s.outputTier > 0 {
 		p := next.routes.backup
-		next.MaxTokens = min(p.outputFor(next.outputTier), p.window-planV2InputTokens(next.Messages))
+		next.MaxTokens = min(p.outputFor(next.outputTier), p.window-planV2InputTokensWithImages(next.Messages, next.visionFrameCount()))
 	}
 	return next
+}
+
+// hasSensitiveObservation detects S1/S2 sensitive content so we never store
+// sensitive pages into the in-memory vision ring buffer.
+func hasSensitiveObservation(in *planV2Input) bool {
+	if in == nil {
+		return true
+	}
+	if planV2Protected.MatchString(in.Package) {
+		return true
+	}
+	for _, n := range in.Controls {
+		if planV2LiveProtected.MatchString(n.Text + " " + n.Hint + " " + n.Resource) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
@@ -48,8 +68,9 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		run.Hint, run.Pending.ExternalSeedRelease = seed.Text, seed.Release
 	}
 	allowedAttempts := 0
+	maxTotalAttempts := planV2MaxCalls + 4
 	guard := &stepKnowledgeFence{db: c.store.db, current: func(bounded context.Context, tx *sql.Tx) bool {
-		if allowedAttempts >= planV2MaxCalls || !c.currentPlanV2(bounded, tx, r, id, in, run) ||
+		if allowedAttempts >= maxTotalAttempts || !c.currentPlanV2(bounded, tx, r, id, in, run) ||
 			(run.Hint != "" && c.planV2LiveAdvice(bounded, tx, run) != run.Hint) {
 			return false
 		}
@@ -63,6 +84,9 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		vision = routes.visionProfiles()
 		if len(vision) == 0 {
 			signalOCR(ctx)
+		} else if validVisionJPEG(in.Image) && !hasSensitiveObservation(in) {
+			// Store sanitized L2 frame in the in-memory-only 5-frame ring buffer (never SQLite/logs).
+			c.visionCache().Put(in.TaskID, in.Step, in.Image, false)
 		}
 	}
 	for _, h := range run.Trace.TrainerHits {
@@ -92,6 +116,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		run.Trace.webOffered = false
 		_, retryUntil = researchDeadlines(time.Now(), cutoff)
 	}
+	// Reflection-on-Demand: zero extra LLM cost on normal steps; triggers ONLY
+	// on 2x consecutive Unchanged/NO_EFFECT, page oscillation (A->B->A->B), or
+	// repeated taps within normalized distance < 60 in the last 6 steps.
+	reflTrigger := detectReflectionTrigger(&run.Trace)
+	if reflTrigger.Triggered && !planV2Dashboard(in.Package) {
+		if advice := c.runOnDemandReflector(ctx, cutoff, spec, in, run, reflTrigger); advice != "" {
+			run.Trace.reflectionAdvice = advice
+		}
+	}
 	if err := planV2BuildContext(&spec, in, run); err != nil {
 		return empty, err
 	}
@@ -105,16 +138,18 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	// spend a second reservation. All calls share the same frozen profiles,
 	// live authority check, frame, action ID, meter and wall-clock deadline.
 	meter := run.Trace.Metrics
-	var replyCorrection, refCorrection, refCorrected bool
+	var replyCorrection, refCorrection, refCorrected, loopRejected bool
+	imageBudgets := []int{5, 3, 2, 1}
+	imageBudgetIdx := 0
 	for round := 0; ; round++ {
 		// A web lookup needs one subsequent planning call on the same frame.
-		if run.Trace.webOffered && (round+1 >= planV2MaxCalls || allowedAttempts+1 >= planV2MaxCalls) {
+		if run.Trace.webOffered && (round+1 >= planV2MaxCalls || allowedAttempts+1 >= maxTotalAttempts) {
 			run.Trace.webOffered = false
 			if e := planV2BuildContext(&spec, in, run); e != nil {
 				return empty, e
 			}
 		}
-		callUntil := spec.planV2CallDeadline(cutoff, round)
+		callUntil := spec.planV2CallDeadline(cutoff, min(round, planV2MaxCalls-1))
 		calls := 0
 		if meter != nil {
 			calls = len(meter.Calls)
@@ -141,10 +176,48 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		var groundedFrame *planV2Input
 		if usingImage {
 			groundedFrame = run.Offered
-			physical = spec.withVision(vision[0], in.Image)
-			physical.Messages = slices.Clone(spec.Messages)
-			physical.Messages[0] = physical.planV2System(planV2GrammarWithSyntax(groundedFrame, run.Trace, planV36VisionSyntax, spec.compact > 0, true))
-			vision = vision[1:]
+			prof := vision[0]
+			budget := imageBudgets[imageBudgetIdx]
+			cached := c.visionCache().Recent(in.TaskID, visionCacheMaxPerTask, in.Step-1)
+			sysMsg := spec.planV2System(planV2GrammarWithSyntax(groundedFrame, run.Trace, planV36VisionSyntax, spec.compact > 0, true))
+			currentUser := spec.Messages[len(spec.Messages)-1]
+			historyLimit := len(run.Trace.Steps)
+			if historyLimit > 20 {
+				historyLimit = 20
+			}
+			var msgs []modelMessage
+			var attachments map[int]transientJPEG
+			for {
+				msgs, attachments = buildMultiTurnMessages(sysMsg, currentUser, run.Trace.Steps, historyLimit, in.Step, in.Image, cached, budget)
+				inTok := planV2InputTokensWithImages(msgs, len(attachments))
+				if prof.window-inTok >= 128 {
+					break
+				}
+				if historyLimit > 8 {
+					historyLimit = max(8, historyLimit-2)
+					continue
+				}
+				if budget > 1 {
+					budget--
+					continue
+				}
+				if historyLimit > 4 {
+					historyLimit -= 2
+					continue
+				}
+				break
+			}
+			physical = spec.withVisionMulti(prof, attachments)
+			physical.Messages = msgs
+			physical.MaxTokens = min(spec.MaxTokens, prof.outputFor(physical.outputTier), prof.window-planV2InputTokensWithImages(msgs, len(attachments)))
+			if physical.MaxTokens < 128 {
+				physical.MaxTokens = min(prof.output, 512)
+			}
+		}
+		if len(physical.Messages) >= 2 {
+			log.Printf("plan_v2_multiturn task_id=%s step=%d model=%s messages=%d images=%d image_budget=%d input_tokens=%d max_tokens=%d",
+				in.TaskID, in.Step, physical.Model, len(physical.Messages), physical.visionFrameCount(), imageBudgets[imageBudgetIdx],
+				planV2InputTokensWithImages(physical.Messages, physical.visionFrameCount()), physical.MaxTokens)
 		}
 		response, err := c.upstream.chatPhoneStep(ctx, physical, callUntil)
 		// An HTTP 200 with visible content is not evidence of a usable
@@ -156,6 +229,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			}
 		}
 		physical.visionFrame = ""
+		physical.visionAttachments = nil
 		if meter != nil && len(meter.Calls) > calls {
 			if replyCorrection {
 				meter.ReplyCorrections++
@@ -165,7 +239,20 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			}
 		}
 		replyCorrection, refCorrection = false, false
-		canRetry := round+1 < planV2MaxCalls && allowedAttempts < planV2MaxCalls && ctx.Err() == nil
+		canRetry := round+1 < planV2MaxCalls && allowedAttempts < maxTotalAttempts && ctx.Err() == nil
+		// Upstream multi-image cap fallback: automatically step down 5 -> 3 -> 2 -> 1
+		// images while preserving the FULL multi-turn text conversation history!
+		if usingImage && errors.Is(err, errVisionImageLimit) && imageBudgetIdx+1 < len(imageBudgets) &&
+			allowedAttempts < maxTotalAttempts && ctx.Err() == nil && time.Until(cutoff) > minRetryWindow {
+			imageBudgetIdx++
+			log.Printf("plan_v2_multiturn_fallback task_id=%s step=%d next_image_budget=%d reason=upstream_image_limit",
+				in.TaskID, in.Step, imageBudgets[imageBudgetIdx])
+			round-- // Do not burn a planner round on pure image-window step-down.
+			continue
+		}
+		if usingImage && err != nil {
+			vision = vision[1:]
+		}
 		// A withdrawn release cannot authorize a stale response. Rebuild
 		// cold once, without replaying suggestions or prior model content.
 		if run.Pending.ExternalSeedRelease != "" && (err == nil || errors.Is(err, errKnowledgeDecisionDenied)) &&
@@ -371,6 +458,35 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			}
 			return empty, planV2Error{422, "MODEL_OBSERVE_DISALLOWED"}
 		}
+		// Server-side hard loop rejection: when Reflection-on-Demand fired,
+		// reject any attempt by the planner to emit the exact same loop tap/action again.
+		if isLoop, loopReason := isRepeatedLoopAction(a, run.Offered, &run.Trace, reflTrigger); isLoop {
+			markDecision("loop_action_rejected")
+			log.Printf("plan_v2_loop_rejected task_id=%s step=%d action=%s reason=%s", in.TaskID, in.Step, a.Type, loopReason)
+			if canRetry && !loopRejected && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+				loopRejected = true
+				banNote := fmt.Sprintf("服务端已强制拒绝重复死循环动作（%s）。严禁再次点击同一区域或重复无效动作！请立即改用 swipe(direction=\"up\") 大幅下滑翻页、点击其他完全不同的条目，或点击返回/关闭按钮。", loopReason)
+				if run.Trace.reflectionAdvice != "" {
+					run.Trace.reflectionAdvice = run.Trace.reflectionAdvice + " " + banNote
+				} else {
+					run.Trace.reflectionAdvice = banNote
+				}
+				if e := planV2BuildContext(&spec, in, run); e != nil {
+					return empty, e
+				}
+				continue
+			}
+			// Safe server-side breakout fallback: if swipe is offered and planner still refuses
+			// to stop tapping the exact dead coordinate, force an upward swipe to break the loop.
+			if slices.Contains(in.Capabilities, "swipe") && !planV2Dashboard(in.Package) {
+				return planV2Action{
+					Type:         "swipe",
+					Direction:    "up",
+					summary:      "检测到重复点击同一位置，自动改为向上滑动翻页寻找新内容。",
+					progressNote: run.Trace.ProgressNote,
+				}, nil
+			}
+		}
 		if !slices.Contains(in.Capabilities, a.Type) {
 			markDecision("capability_rejected")
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
@@ -491,7 +607,7 @@ func planV2ReplyCorrection(spec modelRequest, run *planV2Run) modelRequest {
 // Correct the ref protocol only. No model output or untrusted UI data is
 // echoed into the system role, logged or stored in the task ledger.
 func planV2RefCorrection(spec modelRequest, run *planV2Run) (modelRequest, bool) {
-	if len(spec.Messages) != 2 || run.Offered == nil || len(run.Offered.Controls) == 0 {
+	if len(spec.Messages) < 2 || run.Offered == nil || len(run.Offered.Controls) == 0 {
 		return spec, false
 	}
 	const fix = "\nCorrection: no action ran. The prior target was unavailable for the proposed action. Re-evaluate this screen. For a targeted move, choose an entry listed under that exact action in valid_target_refs and copy it verbatim. If no such control advances the goal, choose another offered action instead of retrying the invalid click or scroll."
@@ -546,6 +662,22 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 						return errGeneralAction
 					}
 				}
+			}
+			return nil
+		}
+		if k == "progress_note" {
+			// Optional Notetaker structured progress summary; redact secrets and cap length.
+			var note string
+			var item json.RawMessage
+			if err := dec.Decode(&item); err != nil {
+				return err
+			}
+			if json.Unmarshal(item, &note) == nil {
+				clean := redactPlanV2Summary(note)
+				if utf8.RuneCountInString(clean) > 320 {
+					clean = string([]rune(clean)[:319]) + "…"
+				}
+				a.progressNote = clean
 			}
 			return nil
 		}

@@ -136,9 +136,10 @@ type planV2TouchStroke struct {
 
 type planV2Action struct {
 	// Ephemeral public display copy; not part of the executable envelope.
-	grounded   bool // only set after unique L2 coordinate-to-box binding; never on the wire
-	summary    string
-	alternates [2]string
+	grounded     bool // only set after unique L2 coordinate-to-box binding; never on the wire
+	summary      string
+	progressNote string // optional Notetaker summary persisted on Relay, never echoed to device
+	alternates   [2]string
 	Type       string              `json:"action_type"`
 	Ref        string              `json:"target_ref,omitempty"`
 	Package    string              `json:"package_name,omitempty"`
@@ -195,6 +196,9 @@ type planV2Trace struct {
 	skillNotes       []string            // request-local advisory notes from skill_web_search / skill_multi_ai_explore
 	skillWebUsed     bool                // request-local guard against repeated free web search in same step
 	skillMultiAIUsed bool                // request-local guard against repeated multi-AI explore in same step
+	reflectionAdvice string              // request-local on-demand Reflector breakout strategy
+	ProgressNote     string              `json:",omitempty"` // Notetaker persistent progress slot across pages
+	ConsecutiveNoEffect int              `json:",omitempty"` // consecutive Unchanged/NO_EFFECT count for on-demand Reflector
 
 	// The authenticated wire step and ledger keys never wrap. Only the
 	// existing checkpoint columns use bounded session-local counters.
@@ -240,6 +244,15 @@ type planV2TraceStep struct {
 	Number                                                                               int
 	ActionType, AppPackage, BeforeAnchor, PageAnchor, TargetResource, Result, EvidenceID string
 	ExternalSeedRelease                                                                  string `json:",omitempty"`
+	// Multi-turn sanitized conversation memory (never stores raw pixels or S1/S2 secrets).
+	UserSummary    string `json:",omitempty"`
+	ThoughtSummary string `json:",omitempty"`
+	ActionSummary  string `json:",omitempty"`
+	ProgressNote   string `json:",omitempty"`
+	TapX           int    `json:",omitempty"`
+	TapY           int    `json:",omitempty"`
+	HasTapXY       bool   `json:",omitempty"`
+	HadImage       bool   `json:",omitempty"`
 }
 
 var (
@@ -584,7 +597,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		return
 	}
 	var out planV2Output
-	if c.upstream != nil && in.Level != "" {
+	if c.upstream != nil {
 		out.VisionAvailable = len(c.upstream.gateway.snapshot().visionProfiles()) > 0
 	}
 	if run.Session != nil {

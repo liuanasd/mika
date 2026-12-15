@@ -185,7 +185,7 @@ internal class V2PlanEngine(
     private var resumeHeld = false
     private var expanded = false
     private var progressAfterSearch = ""
-    private var visionAvailable = app.cloud.state.value.device?.visionAvailable == true
+    private var visionAvailable = app.cloud.state.value.device?.visionAvailable ?: true
     private var lastVisual: PlanFrame? = null
     private var waitingOnPage = 0
     private var holdReason = ""
@@ -301,6 +301,7 @@ internal class V2PlanEngine(
     private var timeline = emptyList<PlanTimelineStep>()
     private var label = "准备执行"
     private var modelSummaryStep = 0
+    private var latestModelThought = ""
     private var summary = ""
         set(value) {
             field = value
@@ -338,6 +339,7 @@ internal class V2PlanEngine(
         summary = publicText.ifBlank { "正在核对当前进度" }
         if (update.modelSummary && publicText.isNotBlank() && timeline.lastOrNull()?.step == step) {
             modelSummaryStep = step
+            latestModelThought = publicText
         }
         if (update.webSearchStatus.isNotEmpty()) progressAfterSearch = update.webSearchStatus
         revise { it.copy(stageLabel = label, thoughtSummary = summary, webSearchStatus = progressAfterSearch) }
@@ -444,8 +446,9 @@ internal class V2PlanEngine(
                 else -> "L1_READY"
             }
             devPerception?.route(index, trigger, native.visualGate, native.items.size, waitingOnPage)
-            Log.i("MikaPerception", "task_id=$taskId step=$index route=$trigger gate=${native.visualGate.name}" +
-                " controls=" + native.items.size + " waits=" + waitingOnPage)
+            DevTraceLog.init(app)
+            DevTraceLog.i("MikaPerception", "task_id=$taskId step=$index route=$trigger gate=${native.visualGate.name}" +
+                " visionAvail=$visionAvailable force=$force controls=" + native.items.size + " waits=" + waitingOnPage)
         }
         val revisionAtRead = revision
         val observation = if (proof.isNotEmpty()) V33Observation(source)
@@ -467,7 +470,7 @@ internal class V2PlanEngine(
                 image -> V33DevPerception.Level.L2
                 else -> V33DevPerception.Level.L3
             })
-            if (app.packageName.endsWith(".dev")) Log.i("MikaPerception",
+            if (app.packageName.endsWith(".dev")) DevTraceLog.i("MikaPerception",
                 "task_id=$taskId step=$index level=" + (when {
                     frame.region == null -> "L1"
                     image -> "L2"
@@ -667,6 +670,7 @@ internal class V2PlanEngine(
                     attempted = true
                     stage = "PLAN"
                     tool = "none"
+                    latestModelThought = ""
                     val started = SystemClock.elapsedRealtime()
                     val (observed, response, regionOffered) = try {
                         plan(live, sourceFrame, index)
@@ -707,7 +711,12 @@ internal class V2PlanEngine(
                         kotlinx.serialization.json.JsonObject(response + ("text" to kotlinx.serialization.json.JsonPrimitive(resolved!!)))
                     } else response
                     val action = PlanProposal(decodedResponse, taskId, observed, index, regionOffered)
-                    visionAvailable = response["vision_available"] == JsonPrimitive(true)
+                    DevTraceLog.i("MikaPlanV2", "task_id=$taskId step=$index proposed=${action.type}" +
+                        " ref=${action.targetRef} xy=${action.x},${action.y} dir=${action.direction}" +
+                        " visAvail=${response["vision_available"]}")
+                    if ("vision_available" in response) {
+                        visionAvailable = response["vision_available"] == JsonPrimitive(true)
+                    }
                     require(used.add(action.id))
                     val revised = recovery.accept(response, index, steering, received)
                     if (revised || steering) {
@@ -956,11 +965,43 @@ internal class V2PlanEngine(
             planHash(parts.joinToString("") { it.toString().let { part -> "${part.length}:$part" } }.toByteArray())
         } else null
         val antiBanOn = SafetyPreferences.current().antiBanEnabled
-        val preWait = antiBan.preActionDelayMs(antiBanOn, a.type, target?.text.orEmpty())
+        val visualDelivery = if (a.type == "tap") {
+            if (target != null) {
+                val hit = AntiBanController.isDeliveryControl(target.text)
+                VisualDeliveryMatch(hit, if (hit) target.text else "", if (hit) "target_ref" else "none")
+            } else {
+                AntiBanController.matchDeliveryByPointOrThought(frame.items, a.x, a.y, latestModelThought)
+            }
+        } else {
+            VisualDeliveryMatch(false)
+        }
+        val effectiveEffectKey = if (effectKey != null) {
+            effectKey
+        } else if (visualDelivery.isDelivery) {
+            val pageCtx = pageContextDigest(frame)
+            val parts = listOf(PlanApplications.folded(goal), frame.pkg, pageCtx, "visual_delivery", visualDelivery.matchedLabel)
+            planHash(parts.joinToString("") { part -> "${part.length}:$part" }.toByteArray())
+        } else null
+        if (app.packageName.endsWith(".dev")) {
+            DevTraceLog.i(
+                "MikaPlanV2",
+                "antiban_check task_id=$taskId step=$step action=${a.type} hasTarget=${target != null} xy=${a.x},${a.y}" +
+                    " delivery=${visualDelivery.isDelivery} source=${visualDelivery.source} label=${visualDelivery.matchedLabel.take(24)} antiBan=$antiBanOn",
+            )
+        }
+        val deliveryWait = if (visualDelivery.isDelivery) {
+            antiBan.preActionDelayMs(antiBanOn, a.type, visualDelivery.matchedLabel.ifBlank { "立即沟通" })
+        } else 0L
+        val browsePaceWait = if (!visualDelivery.isDelivery && a.type in setOf("tap", "double_tap", "long_press", "swipe", "scroll", "drag", "back")) {
+            antiBan.browsePaceDelayMs(antiBanOn)
+        } else 0L
+        val preWait = (if (deliveryWait > 0L) deliveryWait else browsePaceWait)
             .coerceAtMost((deadline - SystemClock.elapsedRealtime() - 4_500L).coerceAtLeast(0L))
         if (preWait > 0L) {
-            if (a.type == "tap" && target != null && AntiBanController.isDeliveryControl(target.text)) {
+            if (visualDelivery.isDelivery) {
                 progress("防封保护：模拟真人浏览页面（${(preWait + 500) / 1000} 秒）…")
+            } else if (app.packageName.endsWith(".dev")) {
+                DevTraceLog.i("MikaPlanV2", "antiban_pace task_id=$taskId step=$step action=${a.type} paceMs=$preWait")
             }
             delay(preWait)
             currentCoroutineContext().ensureActive()
@@ -1024,16 +1065,16 @@ internal class V2PlanEngine(
                 burst.beforeHandoff(frame, goal, a, revision)
                 screen.act(frame, a, deadline, reserve = {
                     requireCurrent()
-                    if (effectKey != null) {
-                        planRequire(effects.add(effectKey), "DUPLICATE_EFFECT", "这项操作已执行，未重复提交。")
-                        journal.reserve(scope, taskId, effectKey)
+                    if (effectiveEffectKey != null) {
+                        planRequire(effects.add(effectiveEffectKey), "DUPLICATE_EFFECT", "这项操作已执行，未重复提交。")
+                        journal.reserve(scope, taskId, effectiveEffectKey)
                         reserved = true
                     }
                 }, handoff = {
                     requireCurrent()
                     planRequire(!a.inBurst || experienceActive(), "STALE_FRAME", "已关闭经验复用，重新识别当前页面。")
                     if (origin != null && (handed || origin?.generation != ScreenAccessibility.windowGeneration())) origin = null
-                    if (effectKey != null) {
+                    if (effectiveEffectKey != null) {
                         issued = true
                         touched = true
                     }
@@ -1081,9 +1122,9 @@ internal class V2PlanEngine(
                 launchFailure = e.javaClass.simpleName
                 false
             } finally {
-                if (!handed && reserved && effectKey != null) {
-                    journal.unreserve(scope, taskId, effectKey)
-                    effects.remove(effectKey)
+                if (!handed && reserved && effectiveEffectKey != null) {
+                    journal.unreserve(scope, taskId, effectiveEffectKey)
+                    effects.remove(effectiveEffectKey)
                 }
             }
             ack = acknowledged
@@ -1171,9 +1212,11 @@ internal class V2PlanEngine(
             AntiBanController.detectRiskControl(observed.items)?.let { hit ->
                 throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
             }
-            if (a.type == "tap" && target != null && AntiBanController.isDeliveryControl(target.text) &&
-                noChange.isEmpty()) {
+            if (visualDelivery.isDelivery && noChange.isEmpty()) {
                 val (cooldownMs, notice) = antiBan.onDeliveryCompleted(SafetyPreferences.current().antiBanEnabled)
+                if (app.packageName.endsWith(".dev")) {
+                    DevTraceLog.i("MikaPlanV2", "antiban_delivery_cooldown task_id=$taskId step=$step source=${visualDelivery.source} cooldownMs=$cooldownMs total=${antiBan.deliveredCount}")
+                }
                 if (cooldownMs > 0L) {
                     progress(notice)
                     delay(cooldownMs)

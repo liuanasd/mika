@@ -121,6 +121,7 @@ type modelRequest struct {
 	researchCall        *planV2Call // bounded, request-local research accounting; no prompt or pixels
 	plannerPrompt       string      // operator-only advisory pinned at the planning decision
 	visionFrame         transientJPEG
+	visionAttachments   map[int]transientJPEG // message index -> ephemeral sanitized JPEG; never marshaled
 	planStep            int
 	compact, outputTier uint8 // server-only, not a client or provider override
 	emptyRetry          bool
@@ -307,8 +308,10 @@ func (u *stepUpstream) chatAdmit(ctx context.Context, spec modelRequest, recover
 		return normalized, err
 	}
 	var requestBody io.Reader = bytes.NewReader(body)
-	if spec.visionFrame != "" {
-		requestBody, err = visionWire(body, spec.visionFrame)
+	var contentLen int64
+	orderedFrames := spec.orderedVisionFrames()
+	if len(orderedFrames) > 0 {
+		requestBody, contentLen, err = visionWireMulti(body, orderedFrames)
 		if err != nil {
 			return normalized, err
 		}
@@ -317,8 +320,8 @@ func (u *stepUpstream) chatAdmit(ctx context.Context, spec modelRequest, recover
 	if err != nil {
 		return normalized, err
 	}
-	if spec.visionFrame != "" {
-		req.ContentLength = int64(len(body) + len(spec.visionFrame))
+	if len(orderedFrames) > 0 {
+		req.ContentLength = contentLen
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+u.key)
@@ -379,8 +382,12 @@ func (u *stepUpstream) chatAdmit(ctx context.Context, spec modelRequest, recover
 	}
 	if spec.planV2 && status != http.StatusOK {
 		err = planV2ProviderError(response)
-		if spec.visionFrame != "" && (status == 400 || status == 415 || status == 422) && !errors.Is(err, errPlanAccess) && !errors.Is(err, errPlanQuota) && !errors.Is(err, errPreEvidenceRefused) && !errors.Is(err, errUpstreamRateLimit) {
-			err = errPlanCapability
+		if len(orderedFrames) > 0 && (status == 400 || status == 413 || status == 415 || status == 422) && !errors.Is(err, errPlanAccess) && !errors.Is(err, errPlanQuota) && !errors.Is(err, errPreEvidenceRefused) && !errors.Is(err, errUpstreamRateLimit) {
+			if len(orderedFrames) > 1 && (status == 400 || status == 413 || status == 422) {
+				err = errVisionImageLimit
+			} else {
+				err = errPlanCapability
+			}
 		}
 		if errors.Is(err, errUpstreamRateLimit) && status != http.StatusTooManyRequests && retryAfter == "" {
 			u.noteRetryAfter("")

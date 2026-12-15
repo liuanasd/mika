@@ -9,6 +9,7 @@ import android.view.Display
 import android.view.ViewConfiguration
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.TouchRoutePolicy
+import com.wangzan101.mika.settings.SafetyPreferences
 import com.wangzan101.mika.shell.IMikaShell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,6 +21,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 /**
  * Dual-channel gesture & multi-touch executor for cloud plans.
@@ -66,18 +68,27 @@ internal object V33PlanGesture {
         durationMs: Long,
     ): Boolean {
         if (!isShellAlive(shell) || points.isEmpty()) return false
-        val total = durationMs.coerceIn(TouchRoutePolicy.MIN_GAME_PRESS_MS, 4_000L)
+        val total = durationMs.coerceIn(AntiBanController.TAP_DWELL_MIN_MS, 4_000L)
         val timedPoints = if (points.size == 1) {
-            listOf(Triple(points[0].first, points[0].second, 0L), Triple(points[0].first, points[0].second, total))
+            listOf(TimedTouchPoint(points[0].first, points[0].second, 0L), TimedTouchPoint(points[0].first, points[0].second, total))
         } else {
             val n = points.size
             points.mapIndexed { i, p ->
-                Triple(p.first, p.second, total * i / (n - 1))
+                TimedTouchPoint(p.first, p.second, total * i / (n - 1))
             }
         }
-        val xs = IntArray(timedPoints.size) { timedPoints[it].first }
-        val ys = IntArray(timedPoints.size) { timedPoints[it].second }
-        val ts = LongArray(timedPoints.size) { timedPoints[it].third }
+        return injectShellTimedStroke(shell, displayId, timedPoints)
+    }
+
+    internal suspend fun injectShellTimedStroke(
+        shell: IMikaShell?,
+        displayId: Int,
+        timedPoints: List<TimedTouchPoint>,
+    ): Boolean {
+        if (!isShellAlive(shell) || timedPoints.isEmpty()) return false
+        val xs = IntArray(timedPoints.size) { timedPoints[it].x }
+        val ys = IntArray(timedPoints.size) { timedPoints[it].y }
+        val ts = LongArray(timedPoints.size) { timedPoints[it].tMs }
         return withContext(Dispatchers.IO) {
             runCatching {
                 val helper = requireNotNull(shell)
@@ -85,6 +96,62 @@ internal object V33PlanGesture {
                 else helper.injectStroke(displayId, xs, ys, ts)
             }.getOrDefault(false)
         }
+    }
+
+    /**
+     * Dispatches a humanized timed Bézier curve through AccessibilityService.
+     * Uses piecewise StrokeDescription segments (continueStroke on API 26+) so A11y
+     * also follows the true ease-in-out speed profile instead of uniform linear travel.
+     */
+    private suspend fun dispatchA11yTimedCurve(
+        service: AccessibilityService,
+        displayId: Int,
+        timedPoints: List<TimedTouchPoint>,
+    ): Boolean {
+        if (timedPoints.size < 2) return false
+        val rippleAt = timedPoints.first().let { it.x to it.y }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && timedPoints.size >= 4) {
+            // Split into 3 velocity phases (ease-in, cruise, ease-out) chained seamlessly with continueStroke.
+            val n = timedPoints.size - 1
+            val i1 = (n / 3).coerceAtLeast(1)
+            val i2 = (2 * n / 3).coerceAtLeast(i1 + 1)
+            val segs = listOf(
+                timedPoints.subList(0, i1 + 1),
+                timedPoints.subList(i1, i2 + 1),
+                timedPoints.subList(i2, timedPoints.size),
+            )
+            var current: GestureDescription.StrokeDescription? = null
+            var ok = true
+            for ((idx, seg) in segs.withIndex()) {
+                val path = buildStrokePath(seg.map { it.x to it.y })
+                val dur = (seg.last().tMs - seg.first().tMs).coerceAtLeast(16L)
+                val willContinue = idx < segs.lastIndex
+                current = if (current == null) {
+                    GestureDescription.StrokeDescription(path, 0L, dur, willContinue)
+                } else {
+                    current.continueStroke(path, 0L, dur, willContinue)
+                }
+                val dispatched = dispatchA11yStrokes(
+                    service,
+                    displayId,
+                    listOf(current),
+                    rippleAt = if (idx == 0) rippleAt else null,
+                )
+                if (!dispatched) {
+                    ok = false
+                    break
+                }
+            }
+            return ok
+        }
+        val path = buildStrokePath(timedPoints.map { it.x to it.y })
+        val totalDur = timedPoints.last().tMs.coerceAtLeast(100L)
+        return dispatchA11yStrokes(
+            service,
+            displayId,
+            listOf(GestureDescription.StrokeDescription(path, 0L, totalDur)),
+            rippleAt,
+        )
     }
 
     private suspend fun dispatchA11yStrokes(
@@ -188,6 +255,8 @@ internal object V33PlanGesture {
     ): Boolean {
         val landscape = displayBounds.width() > displayBounds.height()
         val shellAlive = isShellAlive(shell)
+        val antiBanOn = SafetyPreferences.current().antiBanEnabled
+        val minPressFloor = if (landscape || gameOrCanvas) TouchRoutePolicy.MIN_GAME_PRESS_MS else AntiBanController.TAP_DWELL_MIN_MS
         val preferShell = shellAlive && TouchRoutePolicy.shouldPreferShellTouch(
             displayId = displayId,
             shellAlive = true,
@@ -197,52 +266,64 @@ internal object V33PlanGesture {
             hasGameOrCanvasSurface = gameOrCanvas,
         )
         currentCoroutineContext().ensureActive()
-        fun logGesture(kind: String, usedRoute: String, coords: String) {
-            if (com.wangzan101.mika.BuildConfig.APPLICATION_ID.endsWith(".dev")) {
-                android.util.Log.i(
-                    "MikaPlanV2",
-                    "gesture action=$kind route=$usedRoute display=$displayId coords=$coords",
-                )
-            }
+        fun logGesture(kind: String, usedRoute: String, detail: String) {
+            DevTraceLog.i(
+                "MikaPlanV2",
+                "gesture action=$kind route=$usedRoute display=$displayId antiBan=$antiBanOn $detail",
+            )
         }
         return when (overrideType) {
             "tap" -> {
-                val (x, y) = resolvePoint(proposal, displayBounds, targetBox)
-                val press = TouchRoutePolicy.effectivePressMs(TouchRoutePolicy.MIN_GAME_PRESS_MS, landscape, gameOrCanvas)
+                val (rawX, rawY) = resolvePoint(proposal, displayBounds, targetBox)
+                val (x, y) = AntiBanController.gaussianPointAround(rawX, rawY, displayBounds, targetBox, antiBanOn)
+                val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
+                val detail = "coords=($x,$y) raw=($rawX,$rawY) jitter=(${x - rawX},${y - rawY}) dwell=${press}ms"
                 handoff()
                 if (preferShell && injectShellSingleStroke(shell, displayId, listOf(x to y), press)) {
                     route("shell_tap")
-                    logGesture("tap", "shell_tap", "($x,$y)")
+                    logGesture("tap", "shell_tap", detail)
                     if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)
                     true
                 } else {
                     route("a11y_tap")
-                    logGesture("tap", "a11y_tap", "($x,$y)")
+                    logGesture("tap", "a11y_tap", detail)
                     dispatchA11yStrokes(service, displayId,
                         listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(x to y)), 0L, press)), x to y)
                 }
             }
             "double_tap" -> {
-                val (x, y) = resolvePoint(proposal, displayBounds, targetBox)
-                val press = TouchRoutePolicy.effectivePressMs(TouchRoutePolicy.MIN_GAME_PRESS_MS, landscape, gameOrCanvas)
+                val (rawX, rawY) = resolvePoint(proposal, displayBounds, targetBox)
+                val (x, y) = AntiBanController.gaussianPointAround(rawX, rawY, displayBounds, targetBox, antiBanOn)
+                val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
+                val gapMs = if (antiBanOn) Random.Default.nextLong(65L, 111L) else DOUBLE_TAP_GAP_MS
                 handoff()
-                val ok = issueDoubleTapPoints(service, displayId, x, y, press, preferShell, shell, route)
-                logGesture("double_tap", if (preferShell) "shell_double_tap" else "a11y_double_tap", "($x,$y)")
+                val ok = issueDoubleTapPoints(service, displayId, x, y, press, gapMs, antiBanOn, displayBounds, preferShell, shell, route)
+                logGesture(
+                    "double_tap",
+                    if (preferShell) "shell_double_tap" else "a11y_double_tap",
+                    "coords=($x,$y) jitter=(${x - rawX},${y - rawY}) dwell=${press}ms gap=${gapMs}ms",
+                )
                 ok
             }
             "long_press" -> {
-                val (x, y) = resolvePoint(proposal, displayBounds, targetBox)
-                val duration = (proposal.durationMs?.toLong() ?: (ViewConfiguration.getLongPressTimeout().toLong() + 150L))
+                val (rawX, rawY) = resolvePoint(proposal, displayBounds, targetBox)
+                val (x, y) = AntiBanController.gaussianPointAround(rawX, rawY, displayBounds, targetBox, antiBanOn)
+                val baseDuration = (proposal.durationMs?.toLong() ?: (ViewConfiguration.getLongPressTimeout().toLong() + 150L))
                     .coerceIn(250L, 3_000L)
+                val duration = if (antiBanOn) {
+                    val jitter = (baseDuration * 0.08).toLong().coerceAtLeast(15L)
+                    Random.Default.nextLong((baseDuration - jitter).coerceAtLeast(250L), (baseDuration + jitter).coerceAtMost(3_000L) + 1)
+                } else baseDuration
+                val detail = "coords=($x,$y) jitter=(${x - rawX},${y - rawY}) dwell=${duration}ms"
                 handoff()
                 if (preferShell && injectShellSingleStroke(shell, displayId, listOf(x to y), duration)) {
                     route("shell_long_press")
-                    logGesture("long_press", "shell_long_press", "($x,$y,${duration}ms)")
+                    logGesture("long_press", "shell_long_press", detail)
                     if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)
                     true
                 } else {
                     route("a11y_long_press")
-                    logGesture("long_press", "a11y_long_press", "($x,$y,${duration}ms)")
+                    logGesture("long_press", "a11y_long_press", detail)
                     dispatchA11yStrokes(service, displayId,
                         listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(x to y)), 0L, duration)), x to y)
                 }
@@ -303,23 +384,24 @@ internal object V33PlanGesture {
                         intArrayOf(displayBounds.centerX(), startY, displayBounds.centerX(), endY)
                     }
                 }
-                val duration = (proposal.durationMs?.toLong() ?: 360L).coerceIn(120L, 2_000L)
-                val steps = 8
-                val pts = (0..steps).map { i ->
-                    val t = i.toFloat() / steps
-                    (sx + ((ex - sx) * t).roundToInt()) to (sy + ((ey - sy) * t).roundToInt())
-                }
+                val timedPts = AntiBanController.humanizedBezierStroke(
+                    sx = sx, sy = sy, ex = ex, ey = ey,
+                    displayBounds = displayBounds,
+                    enabled = antiBanOn,
+                    requestedDurationMs = proposal.durationMs?.toLong(),
+                )
+                val dur = timedPts.last().tMs
+                val detail = "coords=(${timedPts.first().x},${timedPts.first().y})->(${timedPts.last().x},${timedPts.last().y}) bezierPts=${timedPts.size} dur=${dur}ms easeInOut=$antiBanOn"
                 handoff()
-                if (preferShell && injectShellSingleStroke(shell, displayId, pts, duration)) {
+                if (preferShell && injectShellTimedStroke(shell, displayId, timedPts)) {
                     route("shell_" + proposal.type)
-                    logGesture(proposal.type, "shell_" + proposal.type, "($sx,$sy)->($ex,$ey)")
-                    if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(sx, sy)
+                    logGesture(proposal.type, "shell_" + proposal.type, detail)
+                    if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(timedPts.first().x, timedPts.first().y)
                     true
                 } else {
                     route("a11y_" + proposal.type)
-                    logGesture(proposal.type, "a11y_" + proposal.type, "($sx,$sy)->($ex,$ey)")
-                    dispatchA11yStrokes(service, displayId,
-                        listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(sx to sy, ex to ey)), 0L, duration)), sx to sy)
+                    logGesture(proposal.type, "a11y_" + proposal.type, detail)
+                    dispatchA11yTimedCurve(service, displayId, timedPts)
                 }
             }
             "drag" -> {
@@ -327,23 +409,24 @@ internal object V33PlanGesture {
                 val y1 = mapNormY(proposal.y ?: 700, displayBounds)
                 val x2 = mapNormX(proposal.x2 ?: 500, displayBounds)
                 val y2 = mapNormY(proposal.y2 ?: 300, displayBounds)
-                val duration = (proposal.durationMs?.toLong() ?: 420L).coerceIn(100L, 4_000L)
-                val steps = 8
-                val pts = (0..steps).map { i ->
-                    val t = i.toFloat() / steps
-                    (x1 + ((x2 - x1) * t).roundToInt()) to (y1 + ((y2 - y1) * t).roundToInt())
-                }
+                val timedPts = AntiBanController.humanizedBezierStroke(
+                    sx = x1, sy = y1, ex = x2, ey = y2,
+                    displayBounds = displayBounds,
+                    enabled = antiBanOn,
+                    requestedDurationMs = proposal.durationMs?.toLong(),
+                )
+                val dur = timedPts.last().tMs
+                val detail = "coords=(${timedPts.first().x},${timedPts.first().y})->(${timedPts.last().x},${timedPts.last().y}) bezierPts=${timedPts.size} dur=${dur}ms easeInOut=$antiBanOn"
                 handoff()
-                if (preferShell && injectShellSingleStroke(shell, displayId, pts, duration)) {
+                if (preferShell && injectShellTimedStroke(shell, displayId, timedPts)) {
                     route("shell_drag")
-                    logGesture("drag", "shell_drag", "($x1,$y1)->($x2,$y2,${duration}ms)")
-                    if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x1, y1)
+                    logGesture("drag", "shell_drag", detail)
+                    if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(timedPts.first().x, timedPts.first().y)
                     true
                 } else {
                     route("a11y_drag")
-                    logGesture("drag", "a11y_drag", "($x1,$y1)->($x2,$y2,${duration}ms)")
-                    dispatchA11yStrokes(service, displayId,
-                        listOf(GestureDescription.StrokeDescription(buildStrokePath(listOf(x1 to y1, x2 to y2)), 0L, duration)), x1 to y1)
+                    logGesture("drag", "a11y_drag", detail)
+                    dispatchA11yTimedCurve(service, displayId, timedPts)
                 }
             }
             "multi_touch" -> {
@@ -394,22 +477,29 @@ internal object V33PlanGesture {
         x: Int,
         y: Int,
         pressMs: Long,
+        gapMs: Long,
+        antiBanOn: Boolean,
+        displayBounds: Rect,
         preferShell: Boolean,
         shell: IMikaShell?,
         route: (String) -> Unit,
     ): Boolean {
+        val (x2, y2) = if (antiBanOn) {
+            (x + AntiBanController.gaussianDelta(1.5, 3)).coerceIn(displayBounds.left + 2, (displayBounds.right - 2).coerceAtLeast(displayBounds.left + 2)) to
+                (y + AntiBanController.gaussianDelta(1.5, 3)).coerceIn(displayBounds.top + 2, (displayBounds.bottom - 2).coerceAtLeast(displayBounds.top + 2))
+        } else x to y
         if (preferShell && injectShellSingleStroke(shell, displayId, listOf(x to y), pressMs)) {
-            delay(DOUBLE_TAP_GAP_MS)
-            val second = injectShellSingleStroke(shell, displayId, listOf(x to y), pressMs)
+            delay(gapMs)
+            val second = injectShellSingleStroke(shell, displayId, listOf(x2 to y2), pressMs)
             route("shell_double_tap")
             if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)
             return second
         }
         route("a11y_double_tap")
         val p1 = buildStrokePath(listOf(x to y))
-        val p2 = buildStrokePath(listOf(x to y))
+        val p2 = buildStrokePath(listOf(x2 to y2))
         val s1 = GestureDescription.StrokeDescription(p1, 0L, pressMs)
-        val s2 = GestureDescription.StrokeDescription(p2, pressMs + DOUBLE_TAP_GAP_MS, pressMs)
+        val s2 = GestureDescription.StrokeDescription(p2, pressMs + gapMs, pressMs)
         return dispatchA11yStrokes(service, displayId, listOf(s1, s2), x to y)
     }
 }

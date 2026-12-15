@@ -1,22 +1,49 @@
 package com.wangzan101.mika.cloud
 
 import android.graphics.Rect
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Human-like pacing and risk-control protection for long-running sessions
+ * Timed touch sample generated for humanized Bézier ease-in-out swipes/drags.
+ */
+internal data class TimedTouchPoint(
+    val x: Int,
+    val y: Int,
+    val tMs: Long,
+)
+
+/**
+ * Result of matching a pure-vision coordinate tap against frame controls and model intent.
+ */
+internal data class VisualDeliveryMatch(
+    val isDelivery: Boolean,
+    val matchedLabel: String = "",
+    val source: String = "none",
+)
+
+/**
+ * Human-like pacing, gesture humanization, and risk-control protection for long-running sessions
  * (e.g. BOSS Zhipin C++ intern delivery).
  *
  * Rules:
  * 1. Always hard-stop on CAPTCHA / slider / anti-bot / rate-limit prompts (never bypass).
  * 2. When anti-ban is enabled:
- *    - Zero artificial wait on ordinary browsing, dismissing popups, back navigation, or exploratory taps.
- *    - Add natural JD reading dwell before outbound delivery/send taps (3.5s–7.5s).
+ *    - Apply Gaussian micro-jitter & randomized press dwell (55–115ms) across ALL tap/double_tap/long_press.
+ *    - Apply quadratic Bézier curved path + ease-in-out velocity profile (280–520ms) across ALL swipe/drag.
+ *    - Add lightweight natural browsing rhythm (0.5–1.3s) between ordinary browsing steps.
+ *    - Add natural JD reading dwell before outbound delivery/send taps (3.5s–7.5s) — including pure-vision taps
+ *      detected via bounds_1000 reverse-lookup or thought_summary intent.
  *    - Add post-delivery cooldown (12s–24s) after each delivery ("立即沟通" / "投递").
  *    - Take a batch break (45s–85s) every 8 deliveries, and enforce an hourly soft cap (35/hr).
- *    - Apply safe micro-jitter inside target bounds rather than clicking pixel-identical centers.
  */
 internal class AntiBanController(
     private val rng: Random = Random.Default,
@@ -28,8 +55,8 @@ internal class AntiBanController(
     val deliveredCount: Int get() = totalDeliveries
 
     /**
-     * Pre-action dwell in ms; 0 when anti-ban is disabled or for ordinary browsing/navigation.
-     * Anti-ban pacing applies strictly to outbound delivery/send/sensitive actions.
+     * Pre-action dwell in ms for outbound delivery/send/sensitive actions (3.5–7.5s).
+     * Returns 0 when anti-ban is disabled or for non-delivery controls.
      */
     fun preActionDelayMs(enabled: Boolean, actionType: String, targetText: String): Long {
         if (!enabled) return 0L
@@ -38,6 +65,15 @@ internal class AntiBanController(
                 rng.nextLong(DELIVERY_READ_MIN_MS, DELIVERY_READ_MAX_MS + 1)
             else -> 0L
         }
+    }
+
+    /**
+     * Lightweight natural browsing rhythm (0.5–1.3s) between ordinary browsing steps
+     * when anti-ban is enabled; 0 when disabled.
+     */
+    fun browsePaceDelayMs(enabled: Boolean): Long {
+        if (!enabled) return 0L
+        return rng.nextLong(BROWSE_PACE_MIN_MS, BROWSE_PACE_MAX_MS + 1)
     }
 
     /**
@@ -71,6 +107,12 @@ internal class AntiBanController(
     }
 
     companion object {
+        const val BROWSE_PACE_MIN_MS = 500L
+        const val BROWSE_PACE_MAX_MS = 1_300L
+        const val TAP_DWELL_MIN_MS = 55L
+        const val TAP_DWELL_MAX_MS = 115L
+        const val SWIPE_DUR_MIN_MS = 280L
+        const val SWIPE_DUR_MAX_MS = 520L
         const val NORMAL_STEP_MIN_MS = 1_200L
         const val NORMAL_STEP_MAX_MS = 2_800L
         const val DELIVERY_READ_MIN_MS = 3_500L
@@ -94,6 +136,16 @@ internal class AntiBanController(
             RegexOption.IGNORE_CASE,
         )
 
+        private val negativeDeliveryThoughtPattern = Regex(
+            """(?:不|不要|严禁|禁止|避免|无需|跳过|暂不|不去|切勿).{0,8}(?:立即沟通|马上沟通|打招呼|投递|发送简历|申请职位|沟通)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val positiveDeliveryThoughtPattern = Regex(
+            """(?:点击|按下|触发|执行|准备|去点).{0,10}(?:立即沟通|马上沟通|打招呼|投递简历|立即投递|发送简历|申请职位|立即申请|立刻沟通)""",
+            RegexOption.IGNORE_CASE,
+        )
+
         /**
          * Hard anti-bot / CAPTCHA / account-risk detection.
          * Never bypassed even if S1/S2/S3 toggles are enabled.
@@ -109,6 +161,59 @@ internal class AntiBanController(
             return deliveryPattern.containsMatchIn(s)
         }
 
+        fun isDeliveryIntent(thoughtSummary: String): Boolean {
+            val s = thoughtSummary.trim()
+            if (s.isEmpty() || alreadyCommunicatedPattern.containsMatchIn(s)) return false
+            if (negativeDeliveryThoughtPattern.containsMatchIn(s)) return false
+            return positiveDeliveryThoughtPattern.containsMatchIn(s)
+        }
+
+        /**
+         * Reverse-looks up visible controls whose normalized `bounds_1000` contain `(normX, normY)`
+         * (with a small 15-unit edge tolerance, smallest-area control first) AND inspects
+         * `thoughtSummary` so pure-vision coordinate taps never bypass anti-ban delivery pacing.
+         */
+        fun matchDeliveryByPointOrThought(
+            items: List<PlanControl>,
+            normX: Int?,
+            normY: Int?,
+            thoughtSummary: String,
+        ): VisualDeliveryMatch {
+            if (normX != null && normY != null && items.isNotEmpty()) {
+                val tolerance = 15
+                val hits = items.asSequence()
+                    .filter { it.bounds1000.size == 4 }
+                    .filter { item ->
+                        val b = item.bounds1000
+                        normX in (b[0] - tolerance)..(b[2] + tolerance) &&
+                            normY in (b[1] - tolerance)..(b[3] + tolerance)
+                    }
+                    .sortedBy { item ->
+                        val b = item.bounds1000
+                        (b[2] - b[0]).coerceAtLeast(1) * (b[3] - b[1]).coerceAtLeast(1)
+                    }
+                    .toList()
+                for (hit in hits) {
+                    val label = hit.text.ifBlank { hit.hint }.trim()
+                    if (isDeliveryControl(label)) {
+                        return VisualDeliveryMatch(
+                            isDelivery = true,
+                            matchedLabel = label,
+                            source = "bounds_hit",
+                        )
+                    }
+                }
+            }
+            if (isDeliveryIntent(thoughtSummary)) {
+                return VisualDeliveryMatch(
+                    isDelivery = true,
+                    matchedLabel = "立即沟通",
+                    source = "thought_intent",
+                )
+            }
+            return VisualDeliveryMatch(isDelivery = false)
+        }
+
         fun isRiskControlPrompt(text: String): Boolean =
             text.isNotBlank() && riskControlBanner.containsMatchIn(text)
 
@@ -116,9 +221,21 @@ internal class AntiBanController(
             items.firstOrNull { isRiskControlPrompt(it.text) || isRiskControlPrompt(it.hint) }
                 ?.let { it.text.ifBlank { it.hint }.take(40) }
 
+        /** Box-Muller standard Gaussian sample N(0, 1). */
+        internal fun nextGaussian(rng: Random = Random.Default): Double {
+            val u1 = rng.nextDouble().coerceIn(1e-9, 1.0 - 1e-9)
+            val u2 = rng.nextDouble()
+            return sqrt(-2.0 * ln(u1)) * cos(2.0 * PI * u2)
+        }
+
+        internal fun gaussianDelta(sigma: Double, maxAbs: Int, rng: Random = Random.Default): Int {
+            if (maxAbs <= 0 || sigma <= 0.0) return 0
+            return (nextGaussian(rng) * sigma).roundToInt().coerceIn(-maxAbs, maxAbs)
+        }
+
         /**
-         * Returns a slightly jittered (x, y) strictly inside the safe inner region of [bounds]
-         * when [enabled] is true, or exact center when disabled.
+         * Returns a Gaussian-distributed jittered (x, y) strictly inside the safe inner region
+         * of [bounds] (dense near center, sparse near edges) when [enabled] is true.
          */
         fun jitterPoint(bounds: Rect, enabled: Boolean, rng: Random = Random.Default): Pair<Int, Int> {
             val cx = bounds.centerX()
@@ -126,9 +243,134 @@ internal class AntiBanController(
             if (!enabled || bounds.width() < 16 || bounds.height() < 16) return cx to cy
             val dxMax = min(14, max(2, bounds.width() / 5))
             val dyMax = min(14, max(2, bounds.height() / 5))
-            val x = (cx + rng.nextInt(-dxMax, dxMax + 1)).coerceIn(bounds.left + 3, bounds.right - 3)
-            val y = (cy + rng.nextInt(-dyMax, dyMax + 1)).coerceIn(bounds.top + 3, bounds.bottom - 3)
+            val dx = gaussianDelta(dxMax / 2.2, dxMax, rng)
+            val dy = gaussianDelta(dyMax / 2.2, dyMax, rng)
+            val x = (cx + dx).coerceIn(bounds.left + 3, bounds.right - 3)
+            val y = (cy + dy).coerceIn(bounds.top + 3, bounds.bottom - 3)
             return x to y
+        }
+
+        /**
+         * Applies Gaussian micro-jitter around an arbitrary tap coordinate `(x, y)` (including
+         * pure-vision coordinates without a target control box), strictly clamped inside
+         * `targetBox` (if available) and `displayBounds`.
+         */
+        fun gaussianPointAround(
+            x: Int,
+            y: Int,
+            displayBounds: Rect,
+            targetBox: Rect?,
+            enabled: Boolean,
+            rng: Random = Random.Default,
+        ): Pair<Int, Int> {
+            val minX = (displayBounds.left + 2).coerceAtMost((displayBounds.right - 2).coerceAtLeast(displayBounds.left))
+            val maxX = (displayBounds.right - 2).coerceAtLeast(minX)
+            val minY = (displayBounds.top + 2).coerceAtMost((displayBounds.bottom - 2).coerceAtLeast(displayBounds.top))
+            val maxY = (displayBounds.bottom - 2).coerceAtLeast(minY)
+            if (!enabled) {
+                return x.coerceIn(minX, maxX) to y.coerceIn(minY, maxY)
+            }
+            val safeBox = targetBox?.takeIf { it.width() >= 16 && it.height() >= 16 }
+            val dxMax = if (safeBox != null) min(14, max(2, safeBox.width() / 5)) else 10
+            val dyMax = if (safeBox != null) min(14, max(2, safeBox.height() / 5)) else 10
+            val dx = gaussianDelta(dxMax / 2.2, dxMax, rng)
+            val dy = gaussianDelta(dyMax / 2.2, dyMax, rng)
+            val lowX = if (safeBox != null) max(minX, safeBox.left + 3) else minX
+            val highX = if (safeBox != null) min(maxX, safeBox.right - 3).coerceAtLeast(lowX) else maxX
+            val lowY = if (safeBox != null) max(minY, safeBox.top + 3) else minY
+            val highY = if (safeBox != null) min(maxY, safeBox.bottom - 3).coerceAtLeast(lowY) else maxY
+            return (x + dx).coerceIn(lowX, highX) to (y + dy).coerceIn(lowY, highY)
+        }
+
+        /**
+         * Randomized human finger press duration in `[55..115]ms` (respecting optional floor
+         * such as `65ms` for games/landscape).
+         */
+        fun randomTapDwellMs(
+            enabled: Boolean,
+            minFloorMs: Long = TAP_DWELL_MIN_MS,
+            rng: Random = Random.Default,
+        ): Long {
+            val lo = max(TAP_DWELL_MIN_MS, minFloorMs).coerceAtMost(TAP_DWELL_MAX_MS)
+            if (!enabled) return lo
+            return rng.nextLong(lo, TAP_DWELL_MAX_MS + 1)
+        }
+
+        /**
+         * Generates a humanized quadratic Bézier curved swipe/drag trajectory with smooth
+         * ease-in-out (`3s² - 2s³`) velocity modulation and randomized total duration (280–520ms).
+         * When [enabled] is false, returns a clean linear trajectory.
+         */
+        fun humanizedBezierStroke(
+            sx: Int,
+            sy: Int,
+            ex: Int,
+            ey: Int,
+            displayBounds: Rect,
+            enabled: Boolean,
+            requestedDurationMs: Long? = null,
+            steps: Int = 12,
+            rng: Random = Random.Default,
+        ): List<TimedTouchPoint> {
+            val count = steps.coerceIn(4, 24)
+            val minX = displayBounds.left + 2
+            val maxX = (displayBounds.right - 2).coerceAtLeast(minX)
+            val minY = displayBounds.top + 2
+            val maxY = (displayBounds.bottom - 2).coerceAtLeast(minY)
+            if (!enabled) {
+                val dur = (requestedDurationMs ?: 360L).coerceIn(100L, 4_000L)
+                return (0..count).map { i ->
+                    val t = i.toDouble() / count
+                    TimedTouchPoint(
+                        x = (sx + (ex - sx) * t).roundToInt().coerceIn(minX, maxX),
+                        y = (sy + (ey - sy) * t).roundToInt().coerceIn(minY, maxY),
+                        tMs = (dur * t).roundToLong(),
+                    )
+                }
+            }
+
+            val totalDur = when {
+                requestedDurationMs != null && requestedDurationMs > SWIPE_DUR_MAX_MS -> {
+                    val jitter = (requestedDurationMs * 0.12).roundToLong().coerceAtLeast(20L)
+                    rng.nextLong(
+                        (requestedDurationMs - jitter).coerceAtLeast(SWIPE_DUR_MIN_MS),
+                        (requestedDurationMs + jitter).coerceAtMost(4_000L) + 1,
+                    )
+                }
+                else -> rng.nextLong(SWIPE_DUR_MIN_MS, SWIPE_DUR_MAX_MS + 1)
+            }
+
+            // Slight Gaussian micro-offset on start & end points.
+            val p0x = (sx + gaussianDelta(3.5, 8, rng)).coerceIn(minX, maxX).toDouble()
+            val p0y = (sy + gaussianDelta(3.5, 8, rng)).coerceIn(minY, maxY).toDouble()
+            val p2x = (ex + gaussianDelta(3.5, 8, rng)).coerceIn(minX, maxX).toDouble()
+            val p2y = (ey + gaussianDelta(3.5, 8, rng)).coerceIn(minY, maxY).toDouble()
+
+            val dx = p2x - p0x
+            val dy = p2y - p0y
+            val dist = hypot(dx, dy).coerceAtLeast(1.0)
+            // Perpendicular unit vector for natural thumb/finger arc curvature (3%..9% of length).
+            val perpX = -dy / dist
+            val perpY = dx / dist
+            val sign = if (rng.nextBoolean()) 1.0 else -1.0
+            val arcMag = (dist * rng.nextDouble(0.03, 0.09)).coerceIn(8.0, 56.0) * sign
+            val midBias = rng.nextDouble(0.42, 0.58)
+            val p1x = (p0x + dx * midBias + perpX * arcMag).coerceIn(minX.toDouble(), maxX.toDouble())
+            val p1y = (p0y + dy * midBias + perpY * arcMag).coerceIn(minY.toDouble(), maxY.toDouble())
+
+            return (0..count).map { i ->
+                val s = i.toDouble() / count
+                // Smooth cubic Hermite ease-in-out: slow start, fast middle, slow finish.
+                val u = s * s * (3.0 - 2.0 * s)
+                val oneMinusU = 1.0 - u
+                val bx = oneMinusU * oneMinusU * p0x + 2.0 * oneMinusU * u * p1x + u * u * p2x
+                val by = oneMinusU * oneMinusU * p0y + 2.0 * oneMinusU * u * p1y + u * u * p2y
+                TimedTouchPoint(
+                    x = bx.roundToInt().coerceIn(minX, maxX),
+                    y = by.roundToInt().coerceIn(minY, maxY),
+                    tMs = (totalDur * s).roundToLong(),
+                )
+            }
         }
     }
 }

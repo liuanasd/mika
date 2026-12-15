@@ -34,6 +34,8 @@ type controlPlane struct {
 	limitsMu         sync.Mutex
 	limits           map[string]limitEntry
 	stopLimits       map[string]limitEntry // independent capacity for authenticated cancellation
+	visionMu         sync.Mutex
+	vision           *planV2VisionCache
 	stepIngress      chan struct{}
 	runIngress       telemetryLane
 	feedbackIngress  telemetryLane

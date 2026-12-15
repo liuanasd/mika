@@ -62,6 +62,15 @@ type planV2Pending struct {
 	LocalOnly                                              bool   `json:",omitempty"` // pre-upgrade in-flight proposals only
 	ID, Action, Resource, Role, Before, Proof, OpenPackage string
 	IssuedAt                                               int64
+	// Sanitized multi-turn step history & Notetaker metadata carried into planV2TraceStep upon receipt.
+	UserSummary    string `json:",omitempty"`
+	ThoughtSummary string `json:",omitempty"`
+	ActionSummary  string `json:",omitempty"`
+	ProgressNote   string `json:",omitempty"`
+	TapX           int    `json:",omitempty"`
+	TapY           int    `json:",omitempty"`
+	HasTapXY       bool   `json:",omitempty"`
+	HadImage       bool   `json:",omitempty"`
 }
 
 func (p planV2Pending) requiresPreflight() bool {
