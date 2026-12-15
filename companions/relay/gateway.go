@@ -193,7 +193,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveStatusBanner(w, r, origin)
 		return
 	}
-	if r.URL.Path == "/api/v1/trainer" || strings.HasPrefix(r.URL.Path, "/api/v1/trainer/") {
+	if r.URL.Path == "/api/v1/trainer" || strings.HasPrefix(r.URL.Path, "/api/v1/trainer/") ||
+		r.URL.Path == "/trainer/spot-check" {
 		// A proxy or a non-local peer must never reach even the Trainer
 		// authentication challenge. SSH port forwards terminate on loopback.
 		if !trainerLocalRequest(r) {

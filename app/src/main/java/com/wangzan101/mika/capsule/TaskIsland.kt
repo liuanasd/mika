@@ -148,7 +148,7 @@ internal fun TaskIsland(
                                 CurrentLine(plan, line, fromModel, motion, controls, onModelSummaryDrawn, onExpand)
                                 if (previous != null) {
                                     Text(previous, color = IslandInk.faint.copy(alpha = .88f),
-                                        fontSize = 13.sp, lineHeight = 19.sp, maxLines = 2,
+                                        fontSize = 13.sp, lineHeight = 19.sp, maxLines = 6,
                                         overflow = TextOverflow.Ellipsis)
                                 }
                             }
@@ -288,13 +288,33 @@ private fun CurrentLine(
             drawContent()
             if (size.width > 0f && size.height > 0f && bounds.visible()) onDrawn(plan)
         }
-    Text(line,
-        Modifier.fillMaxWidth().then(disclosure)
-            .islandSweep(motion, Color.White, text = true).then(receipt),
-        fontSize = if (expanded) 16.sp else 13.sp, lineHeight = if (expanded) 23.sp else 19.sp,
-        fontWeight = if (expanded) FontWeight.Medium else FontWeight.Normal, color = Color(0xffdae7fb),
-        maxLines = if (expanded) 3 else 1, overflow = TextOverflow.Ellipsis,
-    )
+    if (expanded) {
+        val cotScroll = rememberScrollState()
+        Box(
+            Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(cotScroll),
+        ) {
+            Text(
+                line,
+                Modifier.fillMaxWidth().islandSweep(motion, Color.White, text = true).then(receipt),
+                fontSize = 15.sp,
+                lineHeight = 22.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color(0xffdae7fb),
+            )
+        }
+    } else {
+        Text(
+            line,
+            Modifier.fillMaxWidth().then(disclosure)
+                .islandSweep(motion, Color.White, text = true).then(receipt),
+            fontSize = 13.sp,
+            lineHeight = 19.sp,
+            fontWeight = FontWeight.Normal,
+            color = Color(0xffdae7fb),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable

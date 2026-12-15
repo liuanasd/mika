@@ -116,11 +116,18 @@ internal class PlanFrame(
 
     val caps = buildList {
         add("open_app")
-        if (items.isNotEmpty()) {
-            if (items.any { it.clickable || it.editable }) add("tap")
+        val onDashboard = pkg == "com.wangzan101.mika.dev" || pkg == "com.wangzan101.mika"
+        if (items.isNotEmpty() || region != null) {
+            if (items.isNotEmpty() || region != null) add("tap")
+            if (!onDashboard) {
+                add("double_tap")
+                add("long_press")
+                add("drag")
+                add("multi_touch")
+                add("home")
+            }
             if (items.any { it.editable }) add("input_text")
             if (region != null) {
-                add("long_press")
                 add("swipe")
             } else if (items.any { it.scrollable }) add("scroll")
             add("back")
@@ -710,7 +717,8 @@ internal class V2PlanScreen(
         }
         val latest = window()
         val sameWindow = latest.id == win.id && own(latest.root)?.packageName?.toString() == pkg
-        val raced = ScreenAccessibility.windowGeneration() != generation
+        val currentGeneration = ScreenAccessibility.windowGeneration()
+        val raced = currentGeneration != generation
         // A visual rebind still requires a fresh native read. If it races,
         // permit only the same independently proven out-of-crop chrome events
         // as capture itself, never a blanket exemption on the visual branch.
@@ -729,10 +737,19 @@ internal class V2PlanScreen(
             }
         } catch (_: V33VisualWindow.Refusal) { null }
         else null
-        planRequire(sameWindow && (!raced || read != null || reboundGeneration != null), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
+        // Benign in-window refresh (dynamic feed, animation, badge or carousel update) on the
+        // exact same foreground win.id + pkg without sensitive UI transition: adopt the latest
+        // generation instead of failing the frame with SCREEN_CHANGED.
+        val benignSameWindowRefresh = sameWindow && raced && read == null && !visualRead &&
+            win.isActive && latest.isActive &&
+            !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+            own(latest.root) != null
+        val effectiveGeneration = reboundGeneration ?: if (benignSameWindowRefresh) currentGeneration else generation
+        planRequire(sameWindow && (!raced || read != null || reboundGeneration != null || benignSameWindowRefresh),
+            "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
         checkLease()
         val mark = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-        val observation = Live(PlanFrame(pkg, target.version, mark, win.id, reboundGeneration ?: generation, items,
+        val observation = Live(PlanFrame(pkg, target.version, mark, win.id, effectiveGeneration, items,
             foreground = child, nodeCount = entries.size, visualGate = gate, loadingIndicator = loadingIndicator, boundDisplay = displayId,
             nativeTaps = nativeTaps,
             localTitleDigest = if (gate == VisualGate.ELIGIBLE) {
@@ -986,6 +1003,7 @@ internal class V2PlanScreen(
         ready: (PlanFrame) -> Boolean = { true },
     ): PlanFrame = withContext(Dispatchers.IO) {
         var previous: PlanFrame? = null
+        var latestValid: PlanFrame? = null
         // Re-observe a slow launch, never re-issue it. An unexpected package is not read.
         val rounds = if (launched == null) 22 else 42
         var last: PlanHalt? = null
@@ -996,6 +1014,7 @@ internal class V2PlanScreen(
                 // If Android silently declined the launch, the last observations must describe
                 // the actual previous app rather than fabricate a successful transition.
                 val frame = withNodes { inspect(launched.takeIf { attempt < rounds - 4 }, detour = detour).frame }
+                latestValid = frame
                 if ((!repeatFrame || previous?.same(frame) == true) && (ready(frame) || attempt == rounds - 1))
                     return@withContext frame
                 previous = frame
@@ -1012,6 +1031,14 @@ internal class V2PlanScreen(
             }
             delay(165)
         }
+        // Poll budget reached: if the screen is dynamic (carousel/feed/popup animation) and we
+        // already captured a valid live frame, hand the freshest frame to cloud for replanning
+        // rather than killing the task with SCREEN_CHANGED / UNSTABLE_SCREEN.
+        val finalFresh = runCatching {
+            withNodes { inspect(launched = null, detour = detour).frame }
+        }.getOrNull()
+        if (finalFresh != null) return@withContext finalFresh
+        if (latestValid != null && last?.reason != "WINDOW_TRANSITION") return@withContext latestValid!!
         if (last?.reason == "WINDOW_TRANSITION")
             throw PlanHalt("WINDOW_TRANSITION", "窗口持续切换，等待你接管。", "HELD")
         throw last ?: PlanHalt("UNSTABLE_SCREEN", "页面尚未稳定，未执行旧步骤。")
@@ -1119,6 +1146,35 @@ internal class V2PlanScreen(
         planRequire(!proposal.inBurst, "NO_ACTION_SUPPORT", "未找到可确定执行的导航控件。")
         val fresh = next
         val exact = fresh.taps[ref] ?: return accepted
+        val displayMetrics = secondary?.metrics() ?: service.resources.displayMetrics
+        val bounds = Rect().also(exact.node::getBoundsInScreen)
+        val (tx, ty) = AntiBanController.jitterPoint(bounds, SafetyPreferences.current().antiBanEnabled)
+        val shellHelper = app.phone.hub.shell.value
+        val gameOrCanvas = fresh.frame.items.size <= 3 || fresh.frame.region != null
+        val landscape = displayMetrics.widthPixels > displayMetrics.heightPixels
+        val pressMs = com.wangzan101.mika.cap.phone.a11y.TouchRoutePolicy.effectivePressMs(
+            com.wangzan101.mika.cap.phone.a11y.TouchRoutePolicy.MIN_GAME_PRESS_MS, landscape, gameOrCanvas)
+        val preferShell = com.wangzan101.mika.cap.phone.a11y.TouchRoutePolicy.shouldPreferShellTouch(
+            displayId = fresh.frame.boundDisplay,
+            shellAlive = V33PlanGesture.isShellAlive(shellHelper),
+            carefulApp = false,
+            screenWidth = displayMetrics.widthPixels,
+            screenHeight = displayMetrics.heightPixels,
+            hasGameOrCanvasSurface = gameOrCanvas,
+        )
+        if (preferShell && bounds.width() >= 4 && bounds.height() >= 4 &&
+            tx in 0 until displayMetrics.widthPixels && ty in 0 until displayMetrics.heightPixels &&
+            fresh.blockedBounds.none { it.contains(tx, ty) }) {
+            checkLease()
+            if (ScreenAccessibility.windowGeneration() == fresh.frame.generation && SystemClock.elapsedRealtime() < deadline) {
+                handoff()
+                if (V33PlanGesture.injectShellSingleStroke(shellHelper, fresh.frame.boundDisplay, listOf(tx to ty), pressMs)) {
+                    route("shell_gesture")
+                    if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(tx, ty)
+                    return true
+                }
+            }
+        }
         val touch = withContext(Dispatchers.Main.immediate) {
             currentCoroutineContext().ensureActive()
             val gesture = gestureFor(fresh, exact) ?: return@withContext false
@@ -1319,7 +1375,7 @@ internal class V2PlanScreen(
             if (rebound && BuildConfig.APPLICATION_ID.endsWith(".dev"))
                 android.util.Log.i("MikaPlanV2", "stale_rebind=OK")
             planRequire(!frameDrift || rebound, "STALE_FRAME", "规划时页面已变化，本次动作未执行。")
-            if (frame.region != null && proposal.type in setOf("tap", "long_press", "swipe")) {
+            if (frame.region != null && proposal.type in setOf("tap", "double_tap", "long_press", "swipe")) {
                 val source = frame.foreground ?: targets.singleOrNull { it.pkg == frame.pkg }
                 return@withNodes observe(frame, force = true, wantImage = false, rebind = true).use { currentFrame ->
                     currentCoroutineContext().ensureActive()
@@ -1328,17 +1384,21 @@ internal class V2PlanScreen(
                     planRequire(native.same(bound.frame), "STALE_FRAME", "执行前页面已变化。")
                     withContext(Dispatchers.Main.immediate) {
                         V33PlanGesture.issue(service, currentFrame.frame, proposal, goal,
-                            preflight = { area, x, y -> visualPreflight(bound, currentFrame, proposal, expires, area, x, y) },
+                            preflight = { area, x, y ->
+                                if (proposal.targetRef.isNotBlank()) visualPreflight(bound, currentFrame, proposal, expires, area, x, y)
+                                else requireVisualCurrent(currentFrame)
+                            },
                             handoff = {
                                 handoff()
-                                if (proposal.type == "tap") remember(source, frame.target(proposal.targetRef).text)
+                                if (proposal.type == "tap" && proposal.targetRef.isNotBlank())
+                                    remember(source, frame.target(proposal.targetRef).text)
                                 else remember(null)
-                            }, route = route)
+                            }, route = route, shell = app.phone.hub.shell.value)
                     }
                 }
             }
             if (frame.region != null) {
-                // Targetless back/open_app actions still belong to this same visual page.
+                // Targetless back/home/open_app/drag/multi_touch actions still belong to this same visual page.
                 observe(frame, force = true, wantImage = false, rebind = true).use { requireVisualCurrent(it) }
             }
             val node = live.nodes[dispatchRef]
@@ -1346,14 +1406,14 @@ internal class V2PlanScreen(
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, proposal.text)
             } else null
             val action = when (proposal.type) {
-                "tap" -> null
+                "tap", "double_tap", "long_press", "drag", "multi_touch", "home" -> null
                 "input_text" -> AccessibilityNodeInfo.ACTION_SET_TEXT
                 "scroll" -> if (proposal.direction == "down") AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                     else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 else -> null
             }
-            if (proposal.type == "tap")
-                planRequire(live.taps.containsKey(dispatchRef), "NO_ACTION_SUPPORT", "当前控件不能点击。")
+            if (proposal.type == "tap" && proposal.targetRef.isNotBlank() && !live.taps.containsKey(dispatchRef) && node == null)
+                planRequire(false, "NO_ACTION_SUPPORT", "当前控件不可见。")
             if (action != null) {
                 planRequire(node != null && node.windowId == frame.window && node.isVisibleToUser && node.isEnabled &&
                     (SafetyPreferences.current().allowS1 || !node.isPassword) && node.packageName?.toString() == frame.pkg &&
@@ -1394,6 +1454,25 @@ internal class V2PlanScreen(
             planRequire(ScreenAccessibility.windowGeneration() == live.frame.generation &&
                 SystemClock.elapsedRealtime() < expires, "EXPIRED_FRAME", "执行前窗口已变化。")
             secondary?.action()
+            val dm = secondary?.metrics() ?: service.resources.displayMetrics
+            val fullBounds = frame.region ?: Rect(0, 0, dm.widthPixels, dm.heightPixels)
+            val gameOrCanvas = live.frame.items.size <= 3 || frame.region != null
+            if (proposal.type in setOf("double_tap", "long_press", "drag", "multi_touch") ||
+                (proposal.type == "tap" && (proposal.targetRef.isBlank() || !live.taps.containsKey(dispatchRef)))) {
+                val targetBox = node?.let { Rect().also(it::getBoundsInScreen) }
+                remember(null)
+                return@withNodes V33PlanGesture.issueDirect(
+                    service = service,
+                    displayId = live.frame.boundDisplay,
+                    displayBounds = fullBounds,
+                    proposal = proposal,
+                    gameOrCanvas = gameOrCanvas,
+                    handoff = handoff,
+                    route = route,
+                    shell = app.phone.hub.shell.value,
+                    targetBox = targetBox,
+                )
+            }
             if (proposal.type == "tap") {
                 val source = live.frame.foreground ?: targets.singleOrNull { it.pkg == live.frame.pkg }
                 // A fresh ref can be absent in the old frame (or name a different row).
@@ -1410,6 +1489,10 @@ internal class V2PlanScreen(
             when {
                 action != null -> requireNotNull(node).performAction(action, input).also { accepted ->
                     if (accepted && proposal.type == "scroll" && displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(requireNotNull(node))
+                }
+                proposal.type == "home" -> {
+                    route("home")
+                    service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                 }
                 proposal.type == "back" && frame.boundDisplay != Display.DEFAULT_DISPLAY -> secondary?.back(frame.window, frame.boundDisplay) == true
                 proposal.type == "back" -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)

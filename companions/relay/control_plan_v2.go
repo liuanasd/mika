@@ -123,17 +123,34 @@ type planV2Input struct {
 	Burst *burstObservation `json:"burst,omitempty"`
 }
 
+type planV2TouchPoint struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+type planV2TouchStroke struct {
+	Points     []planV2TouchPoint `json:"points"`
+	StartMs    int                `json:"start_ms,omitempty"`
+	DurationMs int                `json:"duration_ms"`
+}
+
 type planV2Action struct {
 	// Ephemeral public display copy; not part of the executable envelope.
 	grounded   bool // only set after unique L2 coordinate-to-box binding; never on the wire
 	summary    string
 	alternates [2]string
-	Type       string `json:"action_type"`
-	Ref        string `json:"target_ref,omitempty"`
-	Package    string `json:"package_name,omitempty"`
-	Text       string `json:"text,omitempty"`
-	Direction  string `json:"direction,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	Type       string              `json:"action_type"`
+	Ref        string              `json:"target_ref,omitempty"`
+	Package    string              `json:"package_name,omitempty"`
+	Text       string              `json:"text,omitempty"`
+	Direction  string              `json:"direction,omitempty"`
+	Reason     string              `json:"reason,omitempty"`
+	X          *int                `json:"x,omitempty"`
+	Y          *int                `json:"y,omitempty"`
+	X2         *int                `json:"x2,omitempty"`
+	Y2         *int                `json:"y2,omitempty"`
+	DurationMs int                 `json:"duration_ms,omitempty"`
+	Strokes    []planV2TouchStroke `json:"strokes,omitempty"`
 	// v4.4 C08-2: validated normalized box, forwarded so the device can
 	// inverse-map it against its own cropRect instead of trusting pixels.
 	VisionRegion *VisionRegionV1 `json:"vision_region,omitempty"`
@@ -175,6 +192,9 @@ type planV2Trace struct {
 	webOffered       bool                // request-local; never restore tool availability from disk
 	reusedWeb        bool                // exact same-revision public lookup, not a new fetch
 	webConfig        planV2WebConfig
+	skillNotes       []string            // request-local advisory notes from skill_web_search / skill_multi_ai_explore
+	skillWebUsed     bool                // request-local guard against repeated free web search in same step
+	skillMultiAIUsed bool                // request-local guard against repeated multi-AI explore in same step
 
 	// The authenticated wire step and ledger keys never wrap. Only the
 	// existing checkpoint columns use bounded session-local counters.
@@ -229,7 +249,7 @@ var (
 	planV2Ref         = regexp.MustCompile(`^e[0-9]{1,4}$`)
 	planV2RowRef      = regexp.MustCompile(`^r(/(0|[1-9][0-9]?|[1-3][0-9]{2}|4[0-7][0-9]))*$`)
 	planV2Role        = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,96}$`)
-	planV2ActionTypes = []string{"open_app", "tap", "scroll", "long_press", "swipe", "input_text", "back", "wait", "observe", "finish", "fail"}
+	planV2ActionTypes = []string{"open_app", "tap", "double_tap", "scroll", "long_press", "swipe", "drag", "multi_touch", "input_text", "back", "home", "wait", "observe", "finish", "fail"}
 	// Defense in depth, not the primary firewall. The client must suppress
 	// sensitive surfaces and content *before* submitting any observation.
 	planV2Secret    = regexp.MustCompile(`(?i)-----BEGIN |[0-9][0-9 -]{11,}[0-9]|(?:密码|口令|验证码|助记词|私钥|password|otp|card number|token|api[-_ ]?key)\s*[:=：]\s*\S`)

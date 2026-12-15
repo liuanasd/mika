@@ -23,7 +23,7 @@ func TestCheckPlanV2ActionAllowsTapOnEditableNode(t *testing.T) {
 	in2 := &planV2Input{
 		Package: "com.android.chrome",
 		Controls: []planV2Node{
-			{Ref: "e2", Role: "TextView", Clickable: false, Editable: false},
+			{Ref: "e2", Role: "TextView", Surface: "disabled", Clickable: false, Editable: false},
 		},
 	}
 	in2.Level = "L1"

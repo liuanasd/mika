@@ -3,8 +3,6 @@ package com.wangzan101.mika.capsule
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -84,7 +82,7 @@ internal fun SecondaryPreviewPanel(motion: State<Float>?) {
     val preview = binding
     val reduced = MikaTheme.reduceMotion
     val container = Modifier.fillMaxWidth()
-    Column(if (reduced) container else container.animateContentSize(spring(.91f, 780f))) {
+    Column(container) {
         if (preview != null) {
             DisposableEffect(preview) { onDispose { preview.close() } }
             val shape = RoundedCornerShape(14.dp)

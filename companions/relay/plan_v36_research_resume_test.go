@@ -79,7 +79,7 @@ func TestC09ResearchResumeHTTP(t *testing.T) {
 				if (mode == "off" || mode == "new-revision") && bytes.Contains(raw, []byte("UNTRUSTED_WEB_DATA")) {
 					t.Error("disabled or old-revision web hints reached executor")
 				}
-				return c09Reply(`{"action_type":"observe"}`, "main"), nil
+				return c09Reply(`{"action_type":"wait"}`, "main"), nil
 			})
 			f.g.control.upstream = up
 			got := c09Step(t, f, in)

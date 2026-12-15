@@ -50,6 +50,24 @@ CREATE TABLE IF NOT EXISTS control_learning_jobs (
  created_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS learning_job_window ON control_learning_jobs(window_from_ts,window_to_ts);
+CREATE TABLE IF NOT EXISTS control_trainer_experiences (
+ exp_id TEXT PRIMARY KEY,
+ exp_type TEXT NOT NULL CHECK(exp_type IN ('tip','shortcut')),
+ package_name TEXT NOT NULL,
+ app_version TEXT NOT NULL,
+ intent TEXT NOT NULL,
+ trigger_feature TEXT NOT NULL,
+ content TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending_review' CHECK(status IN ('pending_review','active','trusted','banned','demoted')),
+ confidence INTEGER NOT NULL DEFAULT 60,
+ hits INTEGER NOT NULL DEFAULT 0,
+ successes INTEGER NOT NULL DEFAULT 0,
+ failures INTEGER NOT NULL DEFAULT 0,
+ ai_score INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS trainer_exp_recall ON control_trainer_experiences(package_name, intent, status, confidence DESC);
 ` + trainerCapSchema
 
 type trainerAsset struct {

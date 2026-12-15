@@ -18,10 +18,10 @@ func c09Start(t *testing.T, goal string) (cancelWireFixture, planV2Input) {
 	t.Helper()
 	f := newCancelWireFixture(t)
 	in := planV2Input{TaskID: "task_" + strings.Repeat("b", 32), Step: 1, FrameID: strings.Repeat("a", 32), GoalRevision: 1,
-		Package: "com.wangzan101.mika.dev", Version: "89", Goal: goal, Capabilities: []string{"observe", "fail"},
+		Package: "com.wangzan101.mika.dev", Version: "89", Goal: goal, Capabilities: []string{"wait", "observe", "fail"},
 		Apps: []planV2App{{Package: "org.example.demo", Version: "1", Label: "Demo", Signer: digest("fixture")}}}
 	var prior planV2Output
-	if err := json.Unmarshal([]byte(f.post("agent/step", "v2", false, &in, 200)), &prior); err != nil || prior.Type != "observe" || prior.CheckpointID == "" {
+	if err := json.Unmarshal([]byte(f.post("agent/step", "v2", false, &in, 200)), &prior); err != nil || prior.Type != "wait" || prior.CheckpointID == "" {
 		t.Fatal("invalid initial reservation", err)
 	}
 	in.Step++
@@ -55,7 +55,7 @@ func c09Step(t *testing.T, f cancelWireFixture, in planV2Input) planV2Output {
 	w := httptest.NewRecorder()
 	f.g.ServeHTTP(w, r)
 	var got planV2Output
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Type != "observe" || got.Step != in.Step || got.TaskID != in.TaskID || got.CheckpointID == "" {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || (got.Type != "observe" && got.Type != "wait") || got.Step != in.Step || got.TaskID != in.TaskID || got.CheckpointID == "" {
 		t.Fatalf("unexpected step %d: %d %s", in.Step, w.Code, w.Body.String())
 	}
 	return got
@@ -130,7 +130,7 @@ func TestC09PhysicalPlannerReviewerHTTP(t *testing.T) {
 				if bytes.Contains(body, []byte("image_url")) != (len(models) == 1) || bytes.Contains(body, []byte("PRIVATE INSTRUCTION")) {
 					t.Fatal("image replay or raw snippet")
 				}
-				answer := `{"action_type":"observe"}`
+				answer := `{"action_type":"wait"}`
 				if len(models) == 1 {
 					if bytes.Contains(body, []byte("web_search:")) == disabled {
 						t.Error("search offer disagrees with policy")

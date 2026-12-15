@@ -28,8 +28,12 @@ var trainerHints = map[string]string{
 	"backtrack":        "如入口无效，回到最近分叉点并排除已试路径。",
 	"public_help":      "遇陌生入口可查公开技术帮助，再对照当前界面。",
 	"dismiss_optional": "区分可选提示与必要操作；非必要弹窗优先稍后处理。",
-	"compare_facts":    "切换应用前保留已核实事实，按相同单位和口径对照。",
-	"dedup_list":       "列表逐项处理时先核对已沟通或已完成标记，避免重复点击同一条目。",
+	"compare_facts":      "切换应用前保留已核实事实，按相同单位和口径对照。",
+	"dedup_list":         "列表逐项处理时先核对已沟通或已完成标记，避免重复点击同一条目。",
+	"tip_tap_offset":     "避坑提示：该页同类入口曾出现点击无反应，若失效请微调坐标偏移或改点父容器/文字区，勿原地反复点击。",
+	"tip_popup_close":    "避坑提示：该应用易出现临时弹窗或页面跳变，优先点击右上角关闭/X 或左上角返回，勿被弹窗打断主线。",
+	"tip_scroll_rebound": "避坑提示：该列表滚动易卡住或触底，无变化时加大滑动距离或改用拖动，触底后反向或切换顶部分类排查。",
+	"shortcut_fast_path": "快捷路径：历史脱敏轨迹显示可沿已验证结构入口与筛选栏直接推进，减少无效往返。",
 }
 
 func trainerIntent(goal string) string {
@@ -297,7 +301,12 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 		}
 		t.TrainerHits = append(t.TrainerHits, h)
 	}
+	expHints := recallTrainerExperiences(ctx, tx, app.Package, intent)
 	if len(t.TrainerHits) == 0 {
+		if len(expHints) > 0 {
+			record("hit")
+			return strings.Join(expHints, " ")
+		}
 		record("compatible_card_missing")
 		return ""
 	}
@@ -305,9 +314,15 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 	if s == "" {
 		record("live_check_failed")
 		t.TrainerHits = nil
+		if len(expHints) > 0 {
+			return strings.Join(expHints, " ")
+		}
 	} else {
 		record("hit")
 		c.trialReference(ctx, tx, run)
+		if len(expHints) > 0 {
+			s = s + " " + strings.Join(expHints, " ")
+		}
 	}
 	return s
 }

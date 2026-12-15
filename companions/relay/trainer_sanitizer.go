@@ -27,15 +27,20 @@ type cleanTrainingStep struct {
 }
 
 type sanitizedTrainingTrace struct {
-	TotalSteps     int
-	StrippedSteps  int
-	CleanSteps     []cleanTrainingStep
-	UsedScroll     bool
-	UsedSearchNav  bool
-	UsedBacktrack  bool
-	MultiStep      bool
-	CompletedClean bool
-	HadReplan      bool
+	TotalSteps        int
+	StrippedSteps     int
+	CleanSteps        []cleanTrainingStep
+	UsedScroll        bool
+	UsedSearchNav     bool
+	UsedBacktrack     bool
+	MultiStep         bool
+	CompletedClean    bool
+	HadReplan         bool
+	HadNoEffectTap    bool
+	HadPopupDetour    bool
+	HadRetrySuccess   bool
+	PitfallResource   string
+	ShortcutResources []string
 }
 
 func isSensitiveTrainingReason(reason string) bool {
@@ -89,27 +94,58 @@ func separateSensitiveForTraining(tr *planV2Trace) sanitizedTrainingTrace {
 
 		// 2. Keep only clean structural navigation steps with scrubbed resource anchors.
 		switch st.ActionType {
-		case "open_app", "tap", "scroll", "swipe", "back", "finish", "observe", "wait":
+		case "open_app", "tap", "double_tap", "long_press", "scroll", "swipe", "drag", "multi_touch", "back", "home", "finish", "observe", "wait":
 		default:
 			out.StrippedSteps++
+			continue
+		}
+		cleanRes := sanitizeResourceForTraining(st.AppPackage, st.TargetResource)
+		if st.Result == "NO_CHANGE" {
+			// Detect pitfall signals (no-effect tap or popup detour) from desensitized metadata only.
+			if st.ActionType == "tap" || st.ActionType == "double_tap" || st.ActionType == "long_press" {
+				out.HadNoEffectTap = true
+				if out.PitfallResource == "" && cleanRes != "" {
+					out.PitfallResource = cleanRes
+				}
+			}
+			if st.Reason == "NOT_ISSUED" || st.Reason == "PAGE_CHANGED" || st.Reason == "SCREEN_CHANGED" {
+				out.HadPopupDetour = true
+			}
 			continue
 		}
 		if st.Result != "APPLIED" && st.Result != "VERIFIED" {
 			continue
 		}
+		if out.HadNoEffectTap || out.HadPopupDetour {
+			out.HadRetrySuccess = true
+		}
 
-		cleanRes := sanitizeResourceForTraining(st.AppPackage, st.TargetResource)
 		out.CleanSteps = append(out.CleanSteps, cleanTrainingStep{
 			ActionType:     st.ActionType,
 			AppPackage:     st.AppPackage,
 			TargetResource: cleanRes,
 			Result:         st.Result,
 		})
+		if cleanRes != "" && len(out.ShortcutResources) < 4 {
+			dup := false
+			for _, prev := range out.ShortcutResources {
+				if prev == cleanRes {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out.ShortcutResources = append(out.ShortcutResources, cleanRes)
+			}
+		}
 		switch st.ActionType {
-		case "scroll", "swipe":
+		case "scroll", "swipe", "drag":
 			out.UsedScroll = true
-		case "back":
+		case "back", "home":
 			out.UsedBacktrack = true
+			if len(out.CleanSteps) >= 2 {
+				out.HadPopupDetour = true
+			}
 		case "tap":
 			lower := strings.ToLower(cleanRes)
 			if strings.Contains(lower, "search") || strings.Contains(lower, "query") || strings.Contains(lower, "filter") {

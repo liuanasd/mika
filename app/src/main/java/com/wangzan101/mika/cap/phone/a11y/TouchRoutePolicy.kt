@@ -31,9 +31,11 @@ internal object TouchRoutePolicy {
         screenHeight: Int,
         hasGameOrCanvasSurface: Boolean,
     ): Boolean {
-        if (displayId <= 0 || !shellAlive) return false
+        if (displayId < 0 || !shellAlive) return false
         val landscape = screenWidth > screenHeight && screenWidth > 0 && screenHeight > 0
-        return carefulApp || landscape || hasGameOrCanvasSurface
+        // Prefer scrcpy-style real-finger InputManager injection on virtual displays,
+        // games/canvas surfaces, landscape screens, or careful apps; hot-fallback to a11y otherwise.
+        return displayId > 0 || carefulApp || landscape || hasGameOrCanvasSurface
     }
 
     fun effectivePressMs(

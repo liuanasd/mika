@@ -125,6 +125,18 @@ func (c *controlPlane) serveTrainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := strings.TrimPrefix(r.URL.Path, "/api/v1/trainer/")
+	if r.URL.Path == "/trainer/spot-check" {
+		kind = "spot-check"
+	}
+	if kind == "spot-check" {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			w.Header().Set("Allow", "GET, POST")
+			controlError(w, 405, "METHOD_NOT_ALLOWED")
+			return
+		}
+		c.serveTrainerSpotCheck(w, r, access)
+		return
+	}
 	var method string
 	switch kind {
 	case "trajectories", "metrics":

@@ -20,16 +20,16 @@ data class PlanProgress(
 internal const val VISION_REGION_HEADER = "X-Mika-Vision-Region"
 private const val MAX_PACKET_BYTES = 32_768L
 private const val MAX_STREAM_BYTES = 96_000
-private val publicLabel = Regex("[一-鿿]{2,12}")
-private val publicSummary = Regex("[一-鿿，。！？、：… ]{1,120}")
+private val publicLabel = Regex("[一-鿿A-Za-z0-9]{2,16}")
+private val publicSummary = Regex("[^\\p{Cc}\\p{Cf}]{1,360}")
 private val publicStatus = Regex("CONTINUE|COMPLETED|NEED_USER|FAILED")
-private val publicAction = Regex("open_app|tap|long_press|swipe|input_text|scroll|back|wait|observe|finish|fail")
+private val publicAction = Regex("open_app|tap|double_tap|long_press|swipe|drag|multi_touch|input_text|scroll|back|home|wait|observe|finish|fail")
 
 private fun JsonObject.publicString(key: String, pattern: Regex) =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(pattern::matches)
 
-// The relay owns these three progress events (plan_v36_research.go). Do not
-// admit numbers or punctuation into the general model-summary alphabet.
+// Progress events may carry server-owned phase updates (including deep research
+// and multi-AI collaboration) or model-authored natural Chinese chain-of-thought.
 internal fun JsonObject.planProgress(index: Int): PlanProgress? {
     val stage = publicString("stage_label", publicLabel) ?: return null
     val summary = if (stage == "深度探索") {

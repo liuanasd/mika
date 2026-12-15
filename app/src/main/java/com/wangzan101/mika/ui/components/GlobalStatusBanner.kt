@@ -26,6 +26,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -191,12 +192,13 @@ fun GlobalStatusBanner(
         targetState = state,
         transitionSpec = {
             val enter = slideInVertically(
-                animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
-            ) { -it } + fadeIn(tween(180))
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 900f),
+            ) { -it } + fadeIn(tween(160))
             val exit = slideOutVertically(
-                animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
-            ) { -it } + fadeOut(tween(150))
-            (enter togetherWith exit).using(SizeTransform(clip = false))
+                animationSpec = spring(dampingRatio = 0.92f, stiffness = 900f),
+            ) { -it } + fadeOut(tween(130))
+            // Snap size change once instead of animating overlay window bounds per frame.
+            (enter togetherWith exit).using(SizeTransform(clip = false) { _, _ -> snap() })
         },
         contentAlignment = Alignment.TopCenter,
         modifier = modifier.onGloballyPositioned { coords ->

@@ -11,9 +11,11 @@ import (
 )
 
 const (
-	autoTrainerInitialDelay = 5 * time.Second
-	autoTrainerInterval     = 15 * time.Minute
-	autoTrainerDebounce     = 3 * time.Second
+	autoTrainerInitialDelay  = 5 * time.Second
+	autoTrainerInterval      = 15 * time.Minute
+	autoTrainerDebounce      = 3 * time.Second
+	dailyInspectCheckPeriod  = 1 * time.Hour
+	dailyInspectLowPeakHour  = 3 // 03:00 local/server low-peak window
 )
 
 type autoTrainerStats struct {
@@ -25,6 +27,8 @@ type autoTrainerStats struct {
 	Groups                 int `json:"groups"`
 	CreatedAssets          int `json:"created_assets"`
 	PromotedAssets         int `json:"promoted_assets"`
+	CreatedTips            int `json:"created_tips"`
+	CreatedShortcuts       int `json:"created_shortcuts"`
 }
 
 func (c *controlPlane) notifyAutoTrainer() {
@@ -45,6 +49,9 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 	defer initial.Stop()
 	ticker := time.NewTicker(autoTrainerInterval)
 	defer ticker.Stop()
+	dailyTicker := time.NewTicker(dailyInspectCheckPeriod)
+	defer dailyTicker.Stop()
+	lastDailyDay := ""
 
 	run := func(trigger string) {
 		cycleCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -56,9 +63,9 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 			}
 			return
 		}
-		if stats.CreatedAssets > 0 || stats.PromotedAssets > 0 || trigger == "startup" {
-			log.Printf("private_auto_trainer trigger=%s runs=%d verified=%d steps_total=%d stripped_sensitive=%d kept_clean=%d groups=%d created=%d promoted=%d",
-				trigger, stats.RunsScanned, stats.VerifiedRuns, stats.StepsTotal, stats.StepsStrippedSensitive, stats.StepsKeptClean, stats.Groups, stats.CreatedAssets, stats.PromotedAssets)
+		if stats.CreatedAssets > 0 || stats.PromotedAssets > 0 || stats.CreatedTips > 0 || stats.CreatedShortcuts > 0 || trigger == "startup" {
+			log.Printf("private_auto_trainer trigger=%s runs=%d verified=%d steps_total=%d stripped_sensitive=%d kept_clean=%d groups=%d created=%d promoted=%d tips=%d shortcuts=%d",
+				trigger, stats.RunsScanned, stats.VerifiedRuns, stats.StepsTotal, stats.StepsStrippedSensitive, stats.StepsKeptClean, stats.Groups, stats.CreatedAssets, stats.PromotedAssets, stats.CreatedTips, stats.CreatedShortcuts)
 		}
 	}
 
@@ -70,6 +77,15 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 			run("startup")
 		case <-ticker.C:
 			run("periodic")
+		case <-dailyTicker.C:
+			now := c.now()
+			today := now.Format("20060102")
+			if now.Hour() == dailyInspectLowPeakHour && lastDailyDay != today {
+				lastDailyDay = today
+				inspCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				_, _ = c.runDailyTrainerInspection(inspCtx)
+				cancel()
+			}
 		case <-c.trainerWake:
 			debounce := time.NewTimer(autoTrainerDebounce)
 			select {
@@ -93,13 +109,18 @@ type autoTrainerGroupKey struct {
 }
 
 type autoTrainerGroupAgg struct {
-	cleanRunCount int
-	verifiedCount int
-	usedSearchNav int
-	usedScroll    int
-	usedBacktrack int
-	multiStep     int
-	hadReplan     int
+	cleanRunCount   int
+	verifiedCount   int
+	usedSearchNav   int
+	usedScroll      int
+	usedBacktrack   int
+	multiStep       int
+	hadReplan       int
+	hadNoEffectTap  int
+	hadPopupDetour  int
+	hadRetrySuccess int
+	pitfallResource string
+	shortcutAnchors []string
 }
 
 func autoAssetID(kind string, k autoTrainerGroupKey) string {
@@ -297,6 +318,21 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		if san.HadReplan {
 			agg.hadReplan++
 		}
+		if san.HadNoEffectTap {
+			agg.hadNoEffectTap++
+			if agg.pitfallResource == "" && san.PitfallResource != "" {
+				agg.pitfallResource = san.PitfallResource
+			}
+		}
+		if san.HadPopupDetour {
+			agg.hadPopupDetour++
+		}
+		if san.HadRetrySuccess {
+			agg.hadRetrySuccess++
+		}
+		if len(agg.shortcutAnchors) == 0 && len(san.ShortcutResources) > 0 {
+			agg.shortcutAnchors = san.ShortcutResources
+		}
 	}
 	stats.Groups = len(groups)
 	if len(groups) == 0 {
@@ -312,6 +348,44 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 			desiredStatus = "active"
 		}
 		desiredConf := min(95, 60+5*(agg.cleanRunCount-1))
+		// Mobile-Agent-E Tier 1 distillation:
+		// 1) Positive Shortcut card from clean verified/multi-step traces.
+		if agg.verifiedCount > 0 || agg.cleanRunCount >= 2 {
+			shortcutTrigger := k.intent + ":path"
+			shortcutText := trainerHints[hint]
+			if len(agg.shortcutAnchors) > 0 {
+				shortcutText += "（常用结构入口：" + fmt.Sprintf("%v", agg.shortcutAnchors) + "）"
+			}
+			expStatus := "pending_review"
+			if agg.verifiedCount >= 2 || agg.cleanRunCount >= 2 {
+				expStatus = "active"
+			}
+			if created, e := upsertTrainerExperience(ctx, tx, "shortcut", k.pkg, k.appVersion, k.intent, shortcutTrigger, shortcutText, expStatus, desiredConf, now); e != nil {
+				return stats, e
+			} else if created {
+				stats.CreatedShortcuts++
+			}
+		}
+		// 2) Negative pitfall-avoidance Tip card from failed-tap / popup-detour / retry-success traces.
+		if agg.hadNoEffectTap > 0 || agg.hadPopupDetour > 0 || agg.hadRetrySuccess > 0 {
+			tipTrigger := k.intent + ":pitfall"
+			tipText := trainerHints["tip_popup_close"]
+			if agg.hadNoEffectTap > 0 {
+				tipText = trainerHints["tip_tap_offset"]
+				if agg.pitfallResource != "" {
+					tipTrigger = k.intent + ":no_effect:" + agg.pitfallResource
+				}
+			}
+			tipStatus := "pending_review"
+			if agg.hadRetrySuccess > 0 {
+				tipStatus = "active"
+			}
+			if created, e := upsertTrainerExperience(ctx, tx, "tip", k.pkg, k.appVersion, k.intent, tipTrigger, tipText, tipStatus, max(68, desiredConf), now); e != nil {
+				return stats, e
+			} else if created {
+				stats.CreatedTips++
+			}
+		}
 		for _, kind := range []string{"knowledge", "strategies"} {
 			assetID := autoAssetID(kind, k)
 			assetRoute := ""

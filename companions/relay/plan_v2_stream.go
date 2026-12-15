@@ -200,8 +200,9 @@ func (p planV2ReplyWriter) result(result any, state, action string) {
 	case stateRunning:
 		status, message = "CONTINUE", ""
 		label = map[string]string{
-			"open_app": "打开应用", "tap": "点击控件", "scroll": "滚动页面", "long_press": "长按控件", "swipe": "滑动页面",
-			"input_text": "输入内容", "back": "返回上页", "wait": "等待页面",
+			"open_app": "打开应用", "tap": "点击控件", "double_tap": "双击目标", "scroll": "滚动页面",
+			"long_press": "长按目标", "swipe": "滑动页面", "drag": "拖动操作", "multi_touch": "多指手势",
+			"input_text": "输入内容", "back": "返回上页", "home": "返回桌面", "wait": "等待页面",
 			"observe": "查看页面", "finish": "确认结果", "fail": "未能完成",
 		}[action]
 		if out, ok := result.(planV2Output); ok && out.Type == "fail" && out.Reason == "NO_PROGRESS" {

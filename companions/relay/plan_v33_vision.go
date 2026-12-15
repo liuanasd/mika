@@ -64,7 +64,7 @@ func (in *planV2Input) validateV33() string {
 		return "INVALID_PERCEPTION"
 	}
 	if !in.visual() {
-		if in.Level != "" && in.Level != "L1" || in.Image != "" || slices.Contains(in.Capabilities, "long_press") || slices.Contains(in.Capabilities, "swipe") {
+		if in.Level != "" && in.Level != "L1" || in.Image != "" {
 			return "INVALID_PERCEPTION"
 		}
 		for _, n := range in.Controls {
@@ -76,7 +76,7 @@ func (in *planV2Input) validateV33() string {
 	}
 	for _, cap := range in.Capabilities {
 		switch cap {
-		case "open_app", "tap", "long_press", "swipe", "back", "finish", "wait", "observe", "fail":
+		case "open_app", "tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "back", "home", "finish", "wait", "observe", "fail":
 		default:
 			return "INVALID_PERCEPTION"
 		}
@@ -103,15 +103,13 @@ func (in *planV2Input) validateV33() string {
 	return ""
 }
 
-const planV36VisionSyntax = "Return one bare JSON object with action_type, listed arguments and thought_summary. Only on tap, long_press and swipe emit x,y integers relative to this sanitized image (top left 0,0; right/bottom 1000,1000). bounds_1000=[left,top,right,bottom]. For finish only, copy target_ref from valid_target_refs.finish (live text evidence)."
+const planV36VisionSyntax = "Return one bare JSON object with action_type, listed arguments and thought_summary. For tap, double_tap, long_press and swipe emit normalized integer x,y (0..1000, top-left 0,0, bottom-right 1000,1000). For drag emit x1,y1,x2,y2 (0..1000) and optional duration_ms. For multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}]. For finish only, copy target_ref from valid_target_refs.finish (live text evidence)."
 
 const planVisionRegionSyntax = `Return one bare JSON object with action_type, listed arguments and thought_summary.
-vision_region_v1: only for tap or long_press on a clearly visible target, use
-"vision_region":{"display_id":0,"x_min":150,"y_min":130,"x_max":250,"y_max":190,"confidence":0.9} (format example only).
-All four coordinates are integers normalized to [0,1000] on this sanitized image crop, top-left (0,0), bottom-right (1000,1000), never pixels.
-Require x_min < x_max, y_min < y_max and confidence in [0.35,1]. The entire box must fit inside one offered bounds_1000=[left,top,right,bottom] with an unambiguous center.
-Never combine a box with x, y or target_ref. If uncertain, observe or fail, never guess.
-Swipe uses only normalized integer x,y and direction. For finish only, copy target_ref from valid_target_refs.finish (live text evidence).`
+vision_region_v1: for tap or long_press on a clearly visible target, use
+"vision_region":{"display_id":0,"x_min":150,"y_min":130,"x_max":250,"y_max":190,"confidence":0.9} OR normalized integer x,y in [0,1000] (never pixels; top-left 0,0, bottom-right 1000,1000) directly for any visible icon/game button/canvas area.
+For double_tap emit x,y; for drag emit x1,y1,x2,y2 and optional duration_ms; for multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}].
+Swipe uses normalized integer x,y and direction. For finish only, copy target_ref from valid_target_refs.finish (live text evidence).`
 
 func (in *planV2Input) ocrOnly() planV2Input {
 	out := *in
@@ -120,7 +118,9 @@ func (in *planV2Input) ocrOnly() planV2Input {
 	return out
 }
 
-func visualGesture(typ string) bool { return typ == "tap" || typ == "long_press" || typ == "swipe" }
+func visualGesture(typ string) bool {
+	return typ == "tap" || typ == "double_tap" || typ == "long_press" || typ == "swipe" || typ == "drag" || typ == "multi_touch"
+}
 
 // Raw point coordinates never cross the device boundary. A negotiated box
 // must also resolve to one exact ref, revalidated locally before dispatch.

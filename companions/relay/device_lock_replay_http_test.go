@@ -26,7 +26,7 @@ func newCancelWireFixture(t *testing.T) cancelWireFixture {
 	up := newStepUpstream("offline-lock-cancel-fixture")
 	up.client.Transport = v33ReplyTransport(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
-			`{"choices":[{"message":{"content":"{\"action_type\":\"observe\"}"},"finish_reason":"stop"}]}`))}, nil
+			`{"choices":[{"message":{"content":"{\"action_type\":\"wait\"}"},"finish_reason":"stop"}]}`))}, nil
 	})
 	g.control.upstream = up
 	return cancelWireFixture{t, g, token, id, device.fp, "89"}
@@ -73,9 +73,9 @@ func (f cancelWireFixture) startAt(protocol, tag string, epoch int64) string {
 		in.TaskID, in.FrameID, in.Step = task, strings.Repeat(tag, 32), 1
 		in.Package, in.Version = "com.wangzan101.mika.dev", "1"
 		in.Level, in.Image, in.Controls = "", "", nil
-		in.Capabilities = []string{"tap", "observe", "fail"}
-		if got := f.post("agent/step", protocol, true, &in, 200); !strings.Contains(got, `"action_type":"observe"`) {
-			f.t.Fatal("missing V2 observation")
+		in.Capabilities = []string{"tap", "wait", "observe", "fail"}
+		if got := f.post("agent/step", protocol, true, &in, 200); !strings.Contains(got, `"action_type":"wait"`) {
+			f.t.Fatal("missing V2 wait step")
 		}
 	}
 	f.check(task, stateRunning, epoch, 0)

@@ -30,15 +30,17 @@ internal fun Modifier.islandFrameRate(open: Boolean, ambient: Boolean, voice: Bo
             ambient && !reduced -> PacingWorkload.AMBIENT
             else -> PacingWorkload.IDLE
         })
-        if (open != scroll.open && !reduced) vote.interaction(260L)
+        if (open != scroll.open && !reduced) vote.interaction(ISLAND_INTERACTION_BOOST_MS)
         scroll.open = open
     }
     return nestedScroll(scroll)
 }
 
+internal const val ISLAND_INTERACTION_BOOST_MS = 500L
+
 private class IslandScroll(private val vote: WindowVote, var open: Boolean) : NestedScrollConnection {
     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-        if (available != Offset.Zero) vote.interaction(260L)
+        if (available != Offset.Zero) vote.interaction(ISLAND_INTERACTION_BOOST_MS)
         return Offset.Zero
     }
 }

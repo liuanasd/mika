@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
@@ -214,8 +215,11 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
         val dm = app.getResources().displayMetrics
         val screenWidthDp = (dm.widthPixels / dm.density.coerceAtLeast(1f))
         val maxIslandDp = GlobalOverlayLayoutMath.maxIslandWidthDp(screenWidthDp).dp
+        // Fixed max overlay width prevents per-frame WindowManager IPC relayout jank
+        // when the island expands or collapses; inner visuals animate purely via graphicsLayer.
+        val fixedOverlayWidthPx = (minOf(screenWidthDp * 0.88f, 396f) * dm.density).toInt()
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            fixedOverlayWidthPx,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -264,7 +268,7 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 }
                 val pipOperate = remember(virtualPreviewExpanded) { FeatureFlags.get(app).pipOperate() }
                 val activePipInput = if (virtualPreviewExpanded) activeRun?.pipInput?.collectAsState()?.value else null
-                LaunchedEffect(quickSteerExpanded, virtualPreviewExpanded) { pacing.interaction(260L) }
+                LaunchedEffect(quickSteerExpanded, virtualPreviewExpanded) { pacing.interaction(ISLAND_INTERACTION_BOOST_MS) }
                 LaunchedEffect(quickSteerExpanded, runningConvId) {
                     val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -294,10 +298,9 @@ internal class GlobalStatusOverlayController(private val app: MikaApp) {
                 MikaTheme {
                     Box(
                         Modifier
-                            .wrapContentSize()
+                            .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(vertical = 6.dp)
-                            .widthIn(max = activeMaxDp),
+                            .padding(vertical = 6.dp),
                         contentAlignment = Alignment.TopCenter,
                     ) {
                         GlobalStatusBanner(

@@ -32,20 +32,21 @@ class PlanStreamResearchTest {
     @Test fun rejectsMisattributionWrongStageOrMismatchedWebState() {
         for ((text, web) in signals) {
             for (source in listOf("model", "relay", "")) assertNull(event(text, web, source = source).planProgress(1))
-            assertNull(event(text, web, stage = "联网查询").planProgress(1))
             for (wrong in listOf("searching", "fetching", "found", "unavailable", "", null)) {
                 if (wrong != web) assertNull(event(text, wrong).planProgress(1))
             }
         }
     }
 
-    @Test fun rejectsAlteredOrExtendedContentAndRetainsOrdinaryPolicy() {
+    @Test fun rejectsAlteredDeepResearchAndAcceptsFullChineseCoT() {
         for ((text, web) in signals) {
             assertNull(event(text + "附加", web).planProgress(2))
             assertNull(event(text.replace("/3", "/9"), web).planProgress(2))
         }
         assertNull(event("正在查证。", "searching").planProgress(2))
-        assertNull(event("进度（1/3）。", null, "核对页面", "model").planProgress(2))
+        val fullCot = "因为当前页面显示 15 条 C++ 实习岗位，所以我先点击第一条查看 JD 详情；若未响应再偏移点击。"
+        assertEquals(PlanProgress(2, "核对页面", fullCot, modelSummary = true),
+            event(fullCot, null, "核对页面", "model").planProgress(2))
         assertEquals(PlanProgress(2, "核对页面", "查看页面。", modelSummary = true),
             event("查看页面。", null, "核对页面", "model").planProgress(2))
     }

@@ -230,6 +230,47 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				continue
 			}
 		}
+		// Autonomous cloud skills: skill_web_search(query) & skill_multi_ai_explore(problem, context).
+		if err == nil && canRetry {
+			if skill, ok := parsePlanV2SkillCall(response); ok {
+				if skill.Kind == "skill_web_search" && !run.Trace.skillWebUsed && !run.Trace.webConfig.explicitOff &&
+					run.Trace.webConfig.backend != "" && !planV2NoWeb.MatchString(in.Goal) && len(run.Trace.Web) < planV2WebLimit {
+					run.Trace.skillWebUsed = true
+					markDecision("skill_web_search")
+					if s := redactPlanV2Summary(skill.Summary); s != "" {
+						planV2Signal{"联网查证", s, "searching"}.emit(ctx)
+					} else {
+						planV2Signal{"联网查证", "正在联网检索：" + cleanSearchText(skill.Query), "searching"}.emit(ctx)
+					}
+					snippet, status := c.upstream.web.runFreeWebSearch(ctx, skill.Query)
+					if snippet != "" {
+						run.Trace.skillNotes = append(run.Trace.skillNotes, snippet)
+						planV2Signal{"联网查证", "已获取公开检索线索，正在结合当前页面规划下一步。", "found"}.emit(ctx)
+					} else {
+						run.Trace.skillNotes = append(run.Trace.skillNotes, "联网检索暂未命中（"+status+"），请直接基于当前页面换路或滚动排查。")
+						planV2Signal{"联网查证", "联网检索暂未命中，继续基于当前页面探索。", "unavailable"}.emit(ctx)
+					}
+					if e := planV2BuildContext(&spec, in, run); e != nil {
+						return empty, e
+					}
+					continue
+				}
+				if skill.Kind == "skill_multi_ai_explore" && !run.Trace.skillMultiAIUsed {
+					run.Trace.skillMultiAIUsed = true
+					markDecision("skill_multi_ai_explore")
+					advice := c.runMultiAIExplore(ctx, cutoff, spec, skill)
+					if advice != "" {
+						run.Trace.skillNotes = append(run.Trace.skillNotes, advice)
+					} else {
+						run.Trace.skillNotes = append(run.Trace.skillNotes, "云端协同暂不可用，请换用返回箭头、右上角关闭按钮、滑动或搜索放宽关键词继续探索。")
+					}
+					if e := planV2BuildContext(&spec, in, run); e != nil {
+						return empty, e
+					}
+					continue
+				}
+			}
+		}
 		var a planV2Action
 		if err == nil {
 			a, err = decodePlanV2ReplyForFrame(response, groundedFrame)
@@ -319,6 +360,16 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			default:
 				return empty, planV2Error{502, stepFailureCode(err)}
 			}
+		}
+		if a.Type == "observe" {
+			// Models may not stall with passive observe; only internal yieldPublicResearch may emit it.
+			markDecision("observe_rejected")
+			if canRetry && !replyCorrection && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+				replyCorrection = true
+				spec = planV2ReplyCorrection(spec, run)
+				continue
+			}
+			return empty, planV2Error{422, "MODEL_OBSERVE_DISALLOWED"}
 		}
 		if !slices.Contains(in.Capabilities, a.Type) {
 			markDecision("capability_rejected")
@@ -463,12 +514,15 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 	if strings.HasPrefix(raw, "```json\n") && strings.HasSuffix(raw, "```") {
 		raw = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(raw, "```json\n"), "```"))
 	}
-	if !objectJSON([]byte(raw), 2048) {
+	if !objectJSON([]byte(raw), 4096) {
 		return a, errGeneralAction
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	x, y := -1, -1
+	x2, y2 := -1, -1
+	durationMs := 0
+	var strokes []planV2TouchStroke
 	var region *VisionRegionV1
 	err := readRunObject(dec, func(k string) error {
 		if k == "vision_region" {
@@ -479,6 +533,22 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 			region, err = readVisionRegionV1(dec)
 			return err
 		}
+		if k == "strokes" {
+			if err := dec.Decode(&strokes); err != nil || len(strokes) == 0 || len(strokes) > 5 {
+				return errGeneralAction
+			}
+			for _, st := range strokes {
+				if len(st.Points) == 0 || len(st.Points) > 16 || st.StartMs < 0 || st.StartMs > 3000 || st.DurationMs < 50 || st.DurationMs > 4000 {
+					return errGeneralAction
+				}
+				for _, pt := range st.Points {
+					if pt.X < 0 || pt.X > 1000 || pt.Y < 0 || pt.Y > 1000 {
+						return errGeneralAction
+					}
+				}
+			}
+			return nil
+		}
 		if k == "thought_summary" {
 			// Bad optional presentation data must not turn a good Android
 			// action into a retry. Other keys still obey the strict grammar.
@@ -487,7 +557,7 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 				return err
 			}
 			if json.Unmarshal(item, &a.summary) != nil {
-				// Keep at most three alternatives in the same 2048-byte reply.
+				// Keep at most three alternatives in the same reply.
 				var options [3]string
 				if json.Unmarshal(item, &options) == nil {
 					a.summary = options[0]
@@ -497,19 +567,34 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 			return nil
 		}
 		val, err := dec.Token()
-		if k == "x" || k == "y" {
+		if k == "x" || k == "y" || k == "x1" || k == "y1" || k == "x2" || k == "y2" || k == "duration_ms" {
 			n, ok := val.(json.Number)
-			if err != nil || !ok || frame == nil || frame.Level != "L2" {
+			if err != nil || !ok {
 				return errGeneralAction
 			}
 			i, e := n.Int64()
-			if e != nil || i < 0 || i > 1000 {
+			if e != nil {
 				return errGeneralAction
 			}
-			if k == "x" {
+			if k == "duration_ms" {
+				if i < 50 || i > 4000 {
+					return errGeneralAction
+				}
+				durationMs = int(i)
+				return nil
+			}
+			if i < 0 || i > 1000 {
+				return errGeneralAction
+			}
+			switch k {
+			case "x", "x1":
 				x = int(i)
-			} else {
+			case "y", "y1":
 				y = int(i)
+			case "x2":
+				x2 = int(i)
+			case "y2":
+				y2 = int(i)
 			}
 			return nil
 		}
@@ -541,40 +626,112 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 	if _, err = dec.Token(); err != io.EOF {
 		return a, errGeneralAction
 	}
-	if frame != nil && visualGesture(a.Type) {
-		if a.Ref != "" || frame.Level != "L2" || planV2Dashboard(frame.Package) {
+	hasPoint := x != -1 || y != -1
+	hasPoint2 := x2 != -1 || y2 != -1
+	if (x != -1) != (y != -1) || (x2 != -1) != (y2 != -1) {
+		return a, errGeneralAction
+	}
+	if hasPoint {
+		px, py := x, y
+		a.X, a.Y = &px, &py
+	}
+	if hasPoint2 {
+		px2, py2 := x2, y2
+		a.X2, a.Y2 = &px2, &py2
+	}
+	if durationMs > 0 {
+		a.DurationMs = durationMs
+	}
+	if len(strokes) > 0 {
+		a.Strokes = strokes
+	}
+	fullGestures := frame != nil && (slices.Contains(frame.Capabilities, "drag") || slices.Contains(frame.Capabilities, "multi_touch"))
+	if frame != nil && frame.Level == "L2" && (a.Type == "tap" || a.Type == "long_press" || a.Type == "swipe") {
+		if a.Ref != "" || planV2Dashboard(frame.Package) {
 			return a, errGeneralAction
 		}
 		if region != nil {
-			if x != -1 || y != -1 || a.Type == "swipe" {
+			if hasPoint || a.Type == "swipe" {
 				return a, errGeneralAction
 			}
 			a.Ref = frame.groundVisibleRegion(*region)
 			a.VisionRegion = region
+			if a.Ref == "" {
+				return a, errGeneralAction
+			}
+			a.grounded = true
+		} else if hasPoint {
+			if ref := frame.groundVisiblePoint(x, y); ref != "" {
+				a.Ref = ref
+				a.grounded = true
+				// Keep legacy grounded wire shape clean when bound to a known L2 box.
+				a.X, a.Y = nil, nil
+			} else if a.Type == "swipe" || !fullGestures {
+				return a, errGeneralAction
+			}
+			// Full-gesture clients (VC93+) also allow direct pure-vision [0,1000] normalized coordinates!
 		} else {
-			a.Ref = frame.groundVisiblePoint(x, y)
-		}
-		if a.Ref == "" {
 			return a, errGeneralAction
 		}
-		a.grounded = true
-	} else if x != -1 || y != -1 || region != nil {
+	} else if region != nil || (hasPoint && a.Type == "tap" && !fullGestures) || (hasPoint && a.Type == "long_press" && durationMs == 0 && !fullGestures) || (hasPoint && a.Type == "swipe") {
 		return a, errGeneralAction
 	}
-	if !slices.Contains(planV2ActionTypes, a.Type) ||
-		(a.Ref != "") != slices.Contains([]string{"tap", "input_text", "finish", "scroll", "swipe", "long_press"}, a.Type) ||
-		(a.Package != "") != (a.Type == "open_app") || (a.Direction != "") != (a.Type == "scroll" || a.Type == "swipe") ||
-		(a.Text != "") != (a.Type == "input_text" || a.Type == "finish") ||
-		(a.Reason != "" && a.Type != "fail") {
+	if !slices.Contains(planV2ActionTypes, a.Type) {
 		return a, errGeneralAction
 	}
-	if a.Type == "fail" {
+	switch a.Type {
+	case "open_app":
+		if a.Package == "" || a.Ref != "" || a.Text != "" || a.Direction != "" || hasPoint || hasPoint2 || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "tap":
+		if (a.Ref == "" && a.X == nil) || (a.Ref != "" && a.X != nil) || a.Package != "" || a.Text != "" || a.Direction != "" || hasPoint2 || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "double_tap":
+		if (a.Ref == "" && a.X == nil) || (a.Ref != "" && a.X != nil) || a.Package != "" || a.Text != "" || a.Direction != "" || hasPoint2 || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "long_press":
+		if (a.Ref == "" && a.X == nil) || (a.Ref != "" && a.X != nil) || a.Package != "" || a.Text != "" || a.Direction != "" || hasPoint2 || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "drag":
+		if a.X == nil || a.X2 == nil || a.Ref != "" || a.Package != "" || a.Text != "" || a.Direction != "" || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "multi_touch":
+		if len(a.Strokes) == 0 || a.Ref != "" || a.Package != "" || a.Text != "" || a.Direction != "" || a.X != nil || a.X2 != nil {
+			return a, errGeneralAction
+		}
+	case "input_text":
+		if a.Ref == "" || a.Text == "" || a.Package != "" || a.Direction != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "finish":
+		if a.Ref == "" || a.Text == "" || a.Package != "" || a.Direction != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "scroll", "swipe":
+		if a.Ref == "" || a.Direction == "" || a.Package != "" || a.Text != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "back", "home", "wait", "observe":
+		if a.Ref != "" || a.Package != "" || a.Text != "" || a.Direction != "" || a.Reason != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
+	case "fail":
+		if a.Ref != "" || a.Package != "" || a.Text != "" || a.Direction != "" || a.X != nil || a.X2 != nil || len(a.Strokes) > 0 {
+			return a, errGeneralAction
+		}
 		if a.Reason == "" {
 			a.Reason = "NO_SAFE_PATH"
 		}
 		if !slices.Contains([]string{"MISSING_CAPABILITY", "NO_SAFE_PATH", "EVIDENCE_MISSING", "USER_INPUT_NEEDED", "GOAL_AMBIGUOUS"}, a.Reason) {
 			return a, errGeneralAction
 		}
+	default:
+		return a, errGeneralAction
 	}
 	return a, nil
 }
@@ -602,7 +759,24 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 			return "APP_PROPOSAL_OUT_OF_SCOPE"
 		}
 		return ""
-	case "back", "observe", "wait", "fail":
+	case "back", "home", "observe", "wait", "fail":
+		return ""
+	case "drag":
+		if a.X == nil || a.Y == nil || a.X2 == nil || a.Y2 == nil || !slices.Contains(in.Capabilities, "drag") {
+			return "CAPABILITY_NOT_OFFERED"
+		}
+		return ""
+	case "multi_touch":
+		if len(a.Strokes) == 0 || !slices.Contains(in.Capabilities, "multi_touch") {
+			return "CAPABILITY_NOT_OFFERED"
+		}
+		return ""
+	}
+	// Pure-vision normalized coordinate tap / double_tap / long_press without target_ref.
+	if a.Ref == "" && a.X != nil && a.Y != nil && (a.Type == "tap" || a.Type == "double_tap" || a.Type == "long_press") {
+		if !slices.Contains(in.Capabilities, a.Type) {
+			return "CAPABILITY_NOT_OFFERED"
+		}
 		return ""
 	}
 	n, ok := run.Offered.node(a.Ref)
@@ -623,18 +797,31 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 		return "PROTECTED_TARGET"
 	}
 	switch a.Type {
-	case "long_press", "swipe":
+	case "long_press":
+		if !slices.Contains(in.Capabilities, "long_press") {
+			return "CAPABILITY_NOT_OFFERED"
+		}
+		if n.Surface == "disabled" {
+			return "NOT_CLICKABLE"
+		}
+	case "double_tap":
+		if !slices.Contains(in.Capabilities, "double_tap") {
+			return "CAPABILITY_NOT_OFFERED"
+		}
+		if n.Surface == "disabled" {
+			return "NOT_CLICKABLE"
+		}
+	case "swipe":
 		if !in.visual() || (n.Role != "OcrText" && n.Role != "VisualRegion") || len(n.Bounds) != 4 || !slices.Contains(in.Capabilities, a.Type) {
 			return "CAPABILITY_NOT_OFFERED"
 		}
-		if a.Type == "long_press" && !n.Clickable {
-			return "NOT_CLICKABLE"
-		}
-		if a.Type == "swipe" && (!n.Scrollable || !slices.Contains([]string{"up", "down", "left", "right"}, a.Direction)) {
+		if !n.Scrollable || !slices.Contains([]string{"up", "down", "left", "right"}, a.Direction) {
 			return "INVALID_SCROLL"
 		}
 	case "tap":
-		if !n.Clickable && !n.Editable {
+		// Do not hard-reject visible clickable=false controls as NOT_CLICKABLE;
+		// Android falls back to clickable ancestor or normalized visual coordinate injection.
+		if n.Surface == "disabled" {
 			return "NOT_CLICKABLE"
 		}
 	case "scroll":

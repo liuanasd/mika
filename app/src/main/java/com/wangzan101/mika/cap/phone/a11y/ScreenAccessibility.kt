@@ -232,6 +232,10 @@ open class ScreenAccessibility : AccessibilityService() {
         return dispatch(displayId, (0 until count).map { i -> GestureDescription.StrokeDescription(at, i * (holdMs + gapMs), holdMs.coerceAtLeast(1)) })
     }
 
+    /** 多指并发手势穿透通道（支持多组独立 startTime/duration 路径及副屏 displayId）。 */
+    suspend fun dispatchStrokes(displayId: Int, strokes: List<GestureDescription.StrokeDescription>): Boolean =
+        dispatch(displayId, strokes)
+
     private suspend fun dispatch(displayId: Int, strokes: List<GestureDescription.StrokeDescription>): Boolean {
         val service = instance.value ?: return false
         val standalone = GuardedMainDisplay.standaloneEpoch() ?: return false

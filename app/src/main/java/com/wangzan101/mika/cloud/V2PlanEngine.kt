@@ -33,6 +33,12 @@ private fun JsonObject.string(name: String): String {
 
 private data class PlannedStep(val frame: PlanFrame, val reply: JsonObject, val regionOffered: Boolean)
 
+internal data class PlanTouchPoint(val x: Int, val y: Int)
+internal data class PlanTouchStroke(val points: List<PlanTouchPoint>, val startMs: Int = 0, val durationMs: Int)
+
+private fun JsonObject.optInt(name: String): Int? =
+    (this[name] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull()
+
 internal class PlanProposal(
     reply: JsonObject, task: String, frame: PlanFrame, step: Int, regionOffered: Boolean = false,
 ) {
@@ -45,25 +51,49 @@ internal class PlanProposal(
     val direction = reply.string("direction")
     val packageName = reply.string("package_name")
     val reason = reply.string("reason")
+    val x = reply.optInt("x")
+    val y = reply.optInt("y")
+    val x2 = reply.optInt("x2")
+    val y2 = reply.optInt("y2")
+    val durationMs = reply.optInt("duration_ms")
+    val strokes: List<PlanTouchStroke> = (reply["strokes"] as? JsonArray)?.map { el ->
+        val obj = el as JsonObject
+        val pts = (obj["points"] as JsonArray).map { pe ->
+            val po = pe as JsonObject
+            PlanTouchPoint(requireNotNull(po.optInt("x")), requireNotNull(po.optInt("y")))
+        }
+        PlanTouchStroke(
+            points = pts,
+            startMs = obj.optInt("start_ms") ?: 0,
+            durationMs = requireNotNull(obj.optInt("duration_ms")),
+        )
+    }.orEmpty()
     val visionRegion = VisionRegion.decode(reply, regionOffered, frame.boundDisplay.takeIf { frame.region != null })
     init {
         require(reply.keys.all { it in setOf("task_id", "step", "frame_id", "action_id", "action_type",
             "target_ref", "package_name", "text", "direction", "ttl_ms", "learning_allowed",
             "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode", "burst",
-            "vision_available", "vision_region") })
+            "vision_available", "vision_region", "x", "y", "x2", "y2", "duration_ms", "strokes") })
         require(!inBurst || frame.region == null)
         require("vision_available" !in reply || reply["vision_available"] == JsonPrimitive(true) ||
             reply["vision_available"] == JsonPrimitive(false))
         require(reply.string("task_id") == task && reply["step"] == JsonPrimitive(step) &&
             reply.string("frame_id") == frame.id && reply["ttl_ms"] == JsonPrimitive(60_000) &&
             Regex("act_[0-9a-f]{32}").matches(id) && type in frame.caps)
-        require((targetRef.isNotBlank()) == (type in setOf("tap", "long_press", "swipe", "input_text", "scroll", "finish")))
+        val hasPoint = x != null && y != null && x in 0..1000 && y in 0..1000
+        val hasPoint2 = x2 != null && y2 != null && x2 in 0..1000 && y2 in 0..1000
+        require(when (type) {
+            "tap", "double_tap", "long_press" -> (targetRef.isNotBlank()) xor hasPoint
+            "drag" -> targetRef.isEmpty() && hasPoint && hasPoint2
+            "multi_touch" -> targetRef.isEmpty() && strokes.isNotEmpty()
+            "swipe", "input_text", "scroll", "finish" -> targetRef.isNotBlank()
+            else -> targetRef.isEmpty()
+        })
         require((packageName.isNotBlank()) == (type == "open_app"))
         require((text.isNotBlank()) == (type == "input_text" || type == "finish"))
         require(when (type) {
             "scroll" -> direction in setOf("up", "down")
             "swipe" -> frame.region != null && direction in setOf("up", "down", "left", "right")
-            "long_press" -> frame.region != null && direction.isEmpty()
             else -> direction.isEmpty()
         })
         require(type == "fail" || reason.isEmpty())
@@ -178,6 +208,14 @@ internal class V2PlanEngine(
     private var step = 0
     private val privacyBack = ProtectedBack()
     private val antiBan = AntiBanController()
+    private var consecutiveTransientErrors = 0
+
+    companion object {
+        internal val TRANSIENT_SCREEN_REASONS = setOf(
+            "SCREEN_CHANGED", "STALE_FRAME", "UNSTABLE_SCREEN", "EXPIRED_FRAME",
+        )
+        internal const val MAX_TRANSIENT_SCREEN_RETRIES = 6
+    }
 
     private fun pageContextDigest(frame: PlanFrame): String {
         val labels = frame.items.asSequence()
@@ -722,8 +760,28 @@ internal class V2PlanEngine(
                             " result=" + pendingReceipt?.result + " revision=" + revision)
                         pendingReceipt?.let { presentReceipt(it.result, it.reason) }
                         recovery.progressed()
+                        consecutiveTransientErrors = 0
                         step++
                     } catch (e: PlanHalt) {
+                        if (!issued && !touched && e.reason in TRANSIENT_SCREEN_REASONS) {
+                            consecutiveTransientErrors++
+                            Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool transient_replan=${e.reason} count=$consecutiveTransientErrors")
+                            if (consecutiveTransientErrors <= MAX_TRANSIENT_SCREEN_RETRIES) {
+                                val r = PlanReceipt(action.id, "NO_CHANGE", if (called) "NO_EFFECT" else "NOT_ISSUED", target?.resource.orEmpty())
+                                pendingReceipt = r
+                                presentReceipt(r.result, r.reason)
+                                frame = null
+                                step++
+                                progress("页面刚刚变化，正在重新识屏规划…")
+                                delay(320L)
+                                continue
+                            }
+                            val held = PlanReceipt(action.id, "HELD", e.reason, target?.resource.orEmpty())
+                            pendingReceipt = held
+                            presentReceipt(held.result, held.reason)
+                            step++
+                            return reportHalt(live, held, "页面持续变动未能稳定，请确认当前界面后点击继续。")
+                        }
                         val verdict = if (issued && touched) "UNKNOWN" else e.verdict
                         Log.i("MikaPlanV2", "task_id=" + taskId + " step=" + step + " action=" + tool +
                             " stage=" + stage + " result=" + verdict + " reason=" + e.reason + " unresolved=" + issued)
@@ -734,6 +792,17 @@ internal class V2PlanEngine(
                         return reportHalt(live, r, e.userMessage)
                     }
                 } catch (e: PlanHalt) {
+                    if (e.reason in TRANSIENT_SCREEN_REASONS && !issued && !touched) {
+                        consecutiveTransientErrors++
+                        Log.i("MikaPlanV2", "task_id=$taskId step=$step outer_transient_replan=${e.reason} count=$consecutiveTransientErrors")
+                        if (consecutiveTransientErrors <= MAX_TRANSIENT_SCREEN_RETRIES) {
+                            frame = null
+                            progress("页面正在刷新，重新获取当前画面…")
+                            delay(320L)
+                            continue
+                        }
+                        return status("PAUSED_FOR_HUMAN", "页面持续变动未能稳定，请确认当前界面后点击继续。")
+                    }
                     if (e.verdict == "HELD") {
                         if (app.packageName.endsWith(".dev"))
                             Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_hold rule=${e.reason} class=" +
@@ -846,23 +915,27 @@ internal class V2PlanEngine(
                     "APP_NOT_REQUESTED", "没有授权打开该应用，或已在该应用中。")
                 false
             }
-            "tap", "long_press", "swipe", "input_text" -> {
-                val item = requireNotNull(target)
-                if (frame.region != null) {
-                    PlanPrivacy.guardVisual(goal, item, a.type)
+            "tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "input_text" -> {
+                if (target == null) {
+                    // Direct normalized coordinate gesture (pure-vision tap/double_tap/long_press/drag/multi_touch).
+                    planRequire(a.type in setOf("tap", "double_tap", "long_press", "drag", "multi_touch"),
+                        "NO_ACTION_SUPPORT", "此操作缺少有效目标。")
+                    false
+                } else if (frame.region != null) {
+                    PlanPrivacy.guardVisual(goal, target, a.type)
                 } else {
-                    planRequire(a.type == "tap" || a.type == "input_text", "NO_ACTION_SUPPORT", "此动作需实时识别目标。")
-                    planRequire(if (a.type == "tap") (item.clickable || item.editable) else item.editable, "NO_ACTION_SUPPORT",
-                        "目标控件不支持所需操作。")
-                    val effect = PlanPrivacy.guard(goal, item, if (a.type == "input_text") a.text else null)
-                    effect && !(a.type == "tap" && PlanPrivacy.navigationTap(item))
+                    if (a.type == "input_text") {
+                        planRequire(target.editable, "NO_ACTION_SUPPORT", "目标控件不支持输入。")
+                    }
+                    val effect = PlanPrivacy.guard(goal, target, if (a.type == "input_text") a.text else null)
+                    effect && !(a.type in setOf("tap", "double_tap") && PlanPrivacy.navigationTap(target))
                 }
             }
             "scroll" -> {
                 planRequire(target?.scrollable == true, "NO_ACTION_SUPPORT", "此区域不能滚动。")
                 false
             }
-            "back" -> {
+            "back", "home" -> {
                 planRequire(frame.pkg != app.packageName, "STALE_ENTRY", "当前已在 Mika 首页。")
                 false
             }
@@ -891,10 +964,14 @@ internal class V2PlanEngine(
         progress(when (a.type) {
             "open_app" -> "正在打开本次目标应用"
             "tap" -> "正在核对目标控件"
-            "long_press" -> "正在核对长按目标"
+            "double_tap" -> "正在执行双击操作"
+            "long_press" -> "正在执行长按操作"
             "swipe" -> "正在核对滑动区域"
+            "drag" -> "正在执行拖动操作"
+            "multi_touch" -> "正在执行多指并发手势"
             "input_text" -> "正在核对填写内容"
             "scroll" -> "正在浏览页面"
+            "home" -> "正在返回桌面"
             else -> "正在返回上一页"
         })
         requireCurrent()
@@ -965,21 +1042,21 @@ internal class V2PlanEngine(
             } catch (e: PlanHalt) {
                 if (launching) launchFailure = e.reason
                 outcome = e.reason
-                if ((handed && !(a.type == "tap" && e.reason == "WINDOW_TRANSITION")) || e.reason !in setOf("STALE_FRAME", "SCREEN_CHANGED", "EXPIRED_FRAME",
+                if ((handed && !(a.type == "tap" && e.reason == "WINDOW_TRANSITION")) || e.reason !in setOf("STALE_FRAME", "SCREEN_CHANGED", "UNSTABLE_SCREEN", "EXPIRED_FRAME",
                         "WINDOW_TRANSITION", "WINDOW_UNCERTAIN", "NO_WINDOW", "NO_PACKAGE",
                         "NO_SAFE_SURFACE", "NO_ACTION_SUPPORT")) throw e
                 // A consumed preflight is NOT a native call. Ask for a new decision using a
                 // fresh frame; the stale action id is spent and may never be executed.
                 if (e.reason == "WINDOW_TRANSITION") delay(700)
-                if (handed) return screen.stable().also {
+                if (handed) return screen.stable(repeatFrame = false).also {
                     after = it
                     noChange = if (it.same(frame)) "NO_EFFECT" else ""
                     issued = false
                 }
-                noChange = if (a.type in setOf("tap", "long_press", "swipe", "input_text"))
+                noChange = if (a.type in setOf("tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "input_text"))
                     "NOT_ISSUED" else "PAGE_CHANGED"
                 stage = "REFRESH_UNISSUED"
-                return screen.stable().also { after = it }
+                return screen.stable(repeatFrame = false).also { after = it }
             } catch (e: Exception) {
                 if (!launching || !handed) throw e
                 launchFailure = e.javaClass.simpleName

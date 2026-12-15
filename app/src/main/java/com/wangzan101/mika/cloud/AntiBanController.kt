@@ -12,8 +12,8 @@ import kotlin.random.Random
  * Rules:
  * 1. Always hard-stop on CAPTCHA / slider / anti-bot / rate-limit prompts (never bypass).
  * 2. When anti-ban is enabled:
- *    - Add randomized natural dwell before normal actions (1.2s–2.8s).
- *    - Add natural JD reading dwell before outbound delivery taps (3.5s–7.5s).
+ *    - Zero artificial wait on ordinary browsing, dismissing popups, back navigation, or exploratory taps.
+ *    - Add natural JD reading dwell before outbound delivery/send taps (3.5s–7.5s).
  *    - Add post-delivery cooldown (12s–24s) after each delivery ("立即沟通" / "投递").
  *    - Take a batch break (45s–85s) every 8 deliveries, and enforce an hourly soft cap (35/hr).
  *    - Apply safe micro-jitter inside target bounds rather than clicking pixel-identical centers.
@@ -27,14 +27,15 @@ internal class AntiBanController(
 
     val deliveredCount: Int get() = totalDeliveries
 
-    /** Pre-action dwell in ms; 0 when anti-ban is disabled. */
+    /**
+     * Pre-action dwell in ms; 0 when anti-ban is disabled or for ordinary browsing/navigation.
+     * Anti-ban pacing applies strictly to outbound delivery/send/sensitive actions.
+     */
     fun preActionDelayMs(enabled: Boolean, actionType: String, targetText: String): Long {
         if (!enabled) return 0L
         return when {
             actionType == "tap" && isDeliveryControl(targetText) ->
                 rng.nextLong(DELIVERY_READ_MIN_MS, DELIVERY_READ_MAX_MS + 1)
-            actionType in setOf("tap", "scroll", "swipe", "input_text", "back") ->
-                rng.nextLong(NORMAL_STEP_MIN_MS, NORMAL_STEP_MAX_MS + 1)
             else -> 0L
         }
     }

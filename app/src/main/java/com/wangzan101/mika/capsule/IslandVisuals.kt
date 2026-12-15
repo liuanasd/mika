@@ -1,10 +1,8 @@
 package com.wangzan101.mika.capsule
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.CornerRadius
 import com.wangzan101.mika.ui.components.ambientPhase
@@ -54,22 +52,27 @@ internal object IslandInk {
 @Composable
 internal fun islandMotion(running: Boolean): State<Float>? = ambientPhase(running)
 
-/** Animated size keeps its current velocity when the user changes direction.
- * Blur belongs to our layer only, never to the app below the island. */
+/** GPU-composited spring transition inside a fixed overlay Surface.
+ * Avoids per-frame WindowManager IPC relayout (animateContentSize) and per-frame BlurEffect allocation. */
 @Composable
 internal fun Modifier.islandSpring(open: Boolean, ambient: Boolean = false, voice: Boolean = false): Modifier {
     val surface = islandFrameRate(open, ambient, voice)
     if (MikaTheme.reduceMotion) return surface
-    val phase = animateFloatAsState(if (open) 1f else 0f,
-        spring(dampingRatio = .91f, stiffness = 780f), label = "island-shape")
+    val phase = animateFloatAsState(
+        targetValue = if (open) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 900f),
+        label = "island-shape",
+    )
     return surface.graphicsLayer {
         val crossing = (1f - abs(phase.value * 2f - 1f)).coerceIn(0f, 1f)
-        alpha = 1f - .09f * crossing
-        if (android.os.Build.VERSION.SDK_INT >= 31) {
-            val blur = 1.1.dp.toPx() * crossing
-            renderEffect = if (blur > .25f) BlurEffect(blur, blur, TileMode.Decal) else null
-        }
-    }.animateContentSize(spring(dampingRatio = .94f, stiffness = 830f), alignment = Alignment.TopCenter)
+        transformOrigin = TransformOrigin(0.5f, 0f)
+        val scale = 1f - 0.035f * crossing
+        scaleX = scale
+        scaleY = scale
+        translationY = -3.dp.toPx() * crossing
+        alpha = 1f - 0.06f * crossing
+        clip = true
+    }
 }
 
 /** Translucent matte layers, without sampling, copying or blurring private windows. */

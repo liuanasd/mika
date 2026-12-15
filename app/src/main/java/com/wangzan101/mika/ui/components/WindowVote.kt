@@ -73,7 +73,7 @@ internal class WindowVote(private val apply: (PacingWorkload) -> Unit) : Choreog
 
     fun interaction(durationMs: Long = 540L) {
         if (!pulse.visible) return
-        pulse.interact(SystemClock.uptimeMillis(), durationMs)
+        pulse.interact(SystemClock.uptimeMillis(), maxOf(durationMs, 500L))
         refresh()
     }
 

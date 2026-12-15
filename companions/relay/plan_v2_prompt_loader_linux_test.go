@@ -90,7 +90,7 @@ func TestPlanV2PromptLiveStepAndFrozenRetries(t *testing.T) {
 			n == 2 && !strings.Contains(system, "No action ran.") {
 			t.Fatalf("missing compact alternate at call %d: %s", n+1, body.Model)
 		}
-		reply := `{"choices":[{"message":{"content":"{\"action_type\":\"observe\"}"},"finish_reason":"stop"}]}`
+		reply := `{"choices":[{"message":{"content":"{\"action_type\":\"wait\"}"},"finish_reason":"stop"}]}`
 		if n == 1 {
 			// Publish and load a good replacement while the first model is
 			// still answering. Its alternate must retain the earlier note.
@@ -118,7 +118,7 @@ func TestPlanV2PromptLiveStepAndFrozenRetries(t *testing.T) {
 		in.Apps = []planV2App{{Package: in.Package, Version: in.Version, Label: "Demo", Signer: digest("fixture")}}
 		if step < 3 {
 			in.Level, in.Image = "", ""
-			in.Capabilities = []string{"tap", "observe", "fail"}
+			in.Capabilities = []string{"tap", "wait", "observe", "fail"}
 			in.Controls = []planV2Node{{Ref: "e1", Role: "Button", Text: fmt.Sprintf("Help %d", step), Clickable: true}}
 		}
 		if step == 1 {

@@ -133,7 +133,7 @@ func TestPlanV2WrongEpochDoesNotProjectUncommittedCancellation(t *testing.T) {
 	up := newStepUpstream("offline-lock-epoch-fixture")
 	up.client.Transport = v33ReplyTransport(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
-			`{"choices":[{"message":{"content":"{\"action_type\":\"observe\"}"},"finish_reason":"stop"}]}`))}, nil
+			`{"choices":[{"message":{"content":"{\"action_type\":\"wait\"}"},"finish_reason":"stop"}]}`))}, nil
 	})
 	g.control.upstream = up
 	request := func(method, path string, body any) (int, map[string]any, string) {
@@ -167,9 +167,9 @@ func TestPlanV2WrongEpochDoesNotProjectUncommittedCancellation(t *testing.T) {
 	in.Package = "com.wangzan101.mika.dev"
 	in.Version = "1"
 	in.Level, in.Image, in.Controls = "", "", nil
-	in.Capabilities = []string{"tap", "observe", "fail"}
+	in.Capabilities = []string{"tap", "wait", "observe", "fail"}
 	code, initially, _ := request(http.MethodPost, "/api/v1/agent/step", &in)
-	if code != 200 || initially["action_type"] != "observe" {
+	if code != 200 || initially["action_type"] != "wait" {
 		t.Fatalf("create actual V2 task: status=%d output=%v", code, initially)
 	}
 	code, lock, _ := request(http.MethodGet, "/api/v1/auth/device", nil)
