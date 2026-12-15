@@ -86,10 +86,36 @@ internal object PlanApplications {
         val strongest = named.filterNot { (_, label) ->
             named.any { (_, larger) -> folded(larger) != folded(label) && folded(larger).contains(folded(label)) }
         }
-        val proposals = strongest.ifEmpty { V2EntryDiscovery.shortlist(pm, goal, available) }
+        val aliased = if (strongest.isEmpty()) AppAliasCache.match(app, goal, available) else emptyList()
+        val proposals = (strongest + aliased).distinctBy { it.first }
+            .ifEmpty { V2EntryDiscovery.shortlist(pm, goal, available) }
         return proposals.asSequence().filterNot { PlanPrivacy.prohibits(goal, it.first) }
             .mapNotNull { (pkg, label) -> runCatching { bind(app, pkg, label) }.getOrNull() }.take(8).toList()
     }
+
+    /** Sanitized lightweight catalog of installed launchable apps for server-side 3-tier fuzzy matching. */
+    fun catalog(app: MikaApp, limit: Int = 80): List<Pair<String, String>> {
+        val pm = app.packageManager
+        val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return pm.queryIntentActivities(launch, 0).mapNotNull { result ->
+            val info = result.activityInfo ?: return@mapNotNull null
+            if (!info.enabled || !info.exported || !info.applicationInfo.enabled) return@mapNotNull null
+            val label = result.loadLabel(pm)?.toString()?.trim() ?: return@mapNotNull null
+            if (eligible(app, info.packageName, label)) info.packageName to label else null
+        }.distinctBy { it.first }.sortedBy { it.second }.take(limit.coerceIn(1, 100))
+    }
+
+    /** Dynamically verify & bind any eligible installed app selected by Relay without requiring client-side static whitelist. */
+    fun bindDynamic(app: MikaApp, pkg: String): PlanApp? = runCatching {
+        val pm = app.packageManager
+        val launcher = pm.getLaunchIntentForPackage(pkg)?.component ?: return@runCatching null
+        if (launcher.packageName != pkg) return@runCatching null
+        val activity = pm.getActivityInfo(launcher, 0)
+        val label = activity.loadLabel(pm).toString().trim()
+            .ifBlank { activity.applicationInfo.loadLabel(pm).toString().trim() }
+        if (label.isBlank() || !eligible(app, pkg, label)) return@runCatching null
+        bind(app, pkg, label)
+    }.getOrNull()
 
     fun sensitivePackage(app: MikaApp, pkg: String) =
         !SafetyPreferences.current().allowAllSensitive &&
@@ -284,6 +310,14 @@ internal object PlanPrivacy {
             }
         }
         return guard(goal, item, input)
+    }
+
+    /** Reverse-lookup the smallest control box enclosing pure-vision normalized [0..1000] point (x, y). */
+    fun hitControlAt(items: List<PlanControl>, x: Int?, y: Int?): PlanControl? {
+        if (x == null || y == null || x !in 0..1000 || y !in 0..1000) return null
+        return items.asSequence()
+            .filter { it.bounds1000.size == 4 && x in it.bounds1000[0]..it.bounds1000[2] && y in it.bounds1000[1]..it.bounds1000[3] }
+            .minByOrNull { ((it.bounds1000[2] - it.bounds1000[0]).coerceAtLeast(1)) * ((it.bounds1000[3] - it.bounds1000[1]).coerceAtLeast(1)) }
     }
 
     fun discoveryText(goal: String) = denied.replace(PlanApplications.folded(quotes.replace(goal, "")), "")

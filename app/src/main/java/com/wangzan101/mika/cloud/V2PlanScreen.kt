@@ -1369,15 +1369,18 @@ internal class V2PlanScreen(
                     reserve: () -> Unit, handoff: () -> Unit, route: (String) -> Unit) =
         withContext(Dispatchers.IO) { withNodes {
             planRequire(frame.boundDisplay == displayId, "STALE_FRAME", "任务已切换屏幕，未使用原屏幕的操作。")
-            val intent = if (proposal.type == "open_app") {
+            val resolvedOpenDest = if (proposal.type == "open_app") {
                 val dest = targets.singleOrNull { it.pkg == proposal.packageName }
-                    ?: throw PlanHalt("APP_NOT_REQUESTED", "已阻止打开任务以外的应用。", "REJECTED")
-                if (PlanPrivacy.prohibits(goal, dest.label) || PlanPrivacy.prohibits(goal, dest.pkg))
+                    ?: PlanApplications.bindDynamic(app, proposal.packageName)
+                    ?: throw PlanHalt("APP_NOT_REQUESTED", "已阻止打开未安装或不可用的应用。", "REJECTED")
+                if (!SafetyPreferences.current().allowS3 &&
+                    (PlanPrivacy.prohibits(goal, dest.label) || PlanPrivacy.prohibits(goal, dest.pkg)))
                     throw PlanHalt("USER_PROHIBITION", "已阻止打开你明确禁止的应用。", "HELD")
                 planRequire(PlanApplications.bind(app, dest.pkg, dest.label) == dest,
                     "APP_CHANGED", "目标应用已变化，未执行。")
-                dest.launchIntent()
+                dest
             } else null
+            val intent = resolvedOpenDest?.launchIntent()
             currentCoroutineContext().ensureActive()
             val native = frame.nativeSource ?: frame
             val live = inspect(visualRead = frame.region != null)
@@ -1416,7 +1419,7 @@ internal class V2PlanScreen(
             currentCoroutineContext().ensureActive()
             checkLease()
             if (intent != null) {
-                val dest = targets.single { it.pkg == proposal.packageName }
+                val dest = requireNotNull(resolvedOpenDest)
                 if (secondary?.launch(dest, live.frame, proposal, expires) {
                         currentCoroutineContext().ensureActive()
                         checkLease()
@@ -1426,7 +1429,7 @@ internal class V2PlanScreen(
                 return@withNodes withContext(Dispatchers.Main.immediate) {
                     checkLease()
                     handoff()
-                    remember(targets.single { it.pkg == proposal.packageName })
+                    remember(dest)
                     // On Android 16, prefer the actual app activity when it is still visible.
                     if (!app.foreground.launchFromVisibleActivity(intent)) service.startActivity(intent)
                     true

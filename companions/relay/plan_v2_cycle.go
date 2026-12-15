@@ -13,23 +13,33 @@ func (c *controlPlane) planV2NavigationMAC(t *planV2Trace, in *planV2Input, a pl
 	var target planV2Node
 	ordinal := 0
 	switch a.Type {
-	case "tap", "scroll", "long_press", "swipe":
-		n, ok := in.node(a.Ref)
-		if !ok {
+	case "tap", "double_tap", "scroll", "long_press", "swipe", "drag", "multi_touch":
+		if n, ok := in.node(a.Ref); ok {
+			for _, item := range in.Controls {
+				if item.Ref == a.Ref {
+					break
+				}
+				if item.Resource == n.Resource && item.Role == n.Role && item.RowRef == n.RowRef &&
+					item.Text == n.Text && item.Hint == n.Hint {
+					ordinal++
+				}
+			}
+			target = n
+			target.Ref = ""
+		} else if a.X != nil && a.Y != nil {
+			// Pure-vision quantized grid cell (40x40 in [0..1000]) so cycle detection
+			// works reliably on L2 visual coordinates instead of wiping NavHistory.
+			qx, qy := *a.X/40, *a.Y/40
+			if a.X2 != nil && a.Y2 != nil {
+				return c.planV2MAC("navigation-v1-vis", t.TaskID, t.Revision, t.PageMAC, a.Type, qx, qy, *a.X2/40, *a.Y2/40)
+			}
+			return c.planV2MAC("navigation-v1-vis", t.TaskID, t.Revision, t.PageMAC, a.Type, qx, qy, a.Direction)
+		} else if a.Direction != "" {
+			return c.planV2MAC("navigation-v1-dir", t.TaskID, t.Revision, t.PageMAC, a.Type, a.Direction)
+		} else {
 			return ""
 		}
-		for _, item := range in.Controls {
-			if item.Ref == a.Ref {
-				break
-			}
-			if item.Resource == n.Resource && item.Role == n.Role && item.RowRef == n.RowRef &&
-				item.Text == n.Text && item.Hint == n.Hint {
-				ordinal++
-			}
-		}
-		target = n
-		target.Ref = ""
-	case "open_app", "back":
+	case "open_app", "back", "home":
 	default:
 		// Never substitute a hold for a finish, an edit or new observation.
 		return ""

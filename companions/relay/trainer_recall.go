@@ -164,8 +164,16 @@ func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV
 		hints = append(hints, trainerHints[h.Hint])
 	}
 	if t.TrainerExpIntent != "" && t.EntryPackage != "" {
-		expHints := recallTrainerExperiences(ctx, tx, t.EntryPackage, t.TrainerExpIntent)
+		expHints, expIDs := recallTrainerExperiencesWithIDs(ctx, tx, t.EntryPackage, t.TrainerExpIntent)
 		hints = append(hints, expHints...)
+		if len(expIDs) > 0 {
+			t.RecalledExpIDs = expIDs
+		}
+		demoHints, demoIDs := recallMemoryDemos(ctx, tx, t.EntryPackage, t.TrainerExpIntent)
+		hints = append(hints, demoHints...)
+		if len(demoIDs) > 0 {
+			t.RecalledDemoIDs = demoIDs
+		}
 	}
 	return strings.Join(hints, " ")
 }
@@ -309,12 +317,15 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 		t.TrainerHits = append(t.TrainerHits, h)
 	}
 	t.TrainerExpIntent = ""
-	expHints := recallTrainerExperiences(ctx, tx, app.Package, intent)
-	if len(expHints) > 0 {
+	expHints, expIDs := recallTrainerExperiencesWithIDs(ctx, tx, app.Package, intent)
+	demoHints, demoIDs := recallMemoryDemos(ctx, tx, app.Package, intent)
+	if len(expHints) > 0 || len(demoHints) > 0 {
 		t.TrainerExpIntent = intent
+		t.RecalledExpIDs = expIDs
+		t.RecalledDemoIDs = demoIDs
 	}
 	if len(t.TrainerHits) == 0 {
-		if len(expHints) > 0 {
+		if len(expHints) > 0 || len(demoHints) > 0 {
 			record("hit")
 			return c.trainerLiveHint(ctx, tx, t)
 		}
@@ -325,7 +336,7 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 	if s == "" {
 		record("live_check_failed")
 		t.TrainerHits = nil
-		if len(expHints) > 0 {
+		if len(expHints) > 0 || len(demoHints) > 0 {
 			return c.trainerLiveHint(ctx, tx, t)
 		}
 	} else {

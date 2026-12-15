@@ -120,6 +120,9 @@ type planV2Input struct {
 	Epoch        int64          `json:"learning_epoch"`
 	Reuse        bool           `json:"reuse_allowed"`
 
+	InstalledApps []planV2CatalogApp `json:"installed_apps,omitempty"`
+	UserDemoSteps []planV2DemoStep   `json:"user_demo_steps,omitempty"`
+
 	Burst *burstObservation `json:"burst,omitempty"`
 }
 
@@ -163,8 +166,12 @@ type planV2Output struct {
 	FolderRoot      string     `json:"folder_root,omitempty"`
 	VisionAvailable bool       `json:"vision_available,omitempty"`
 	Burst           *burstWire `json:"burst,omitempty"`
-	CheckpointID    string     `json:"checkpoint_id,omitempty"`
-	GoalRevision    int        `json:"goal_revision_id,omitempty"`
+	CheckpointID    string               `json:"checkpoint_id,omitempty"`
+	GoalRevision    int                  `json:"goal_revision_id,omitempty"`
+	ExploreMode     bool                 `json:"explore_mode,omitempty"`
+	HumanPrompt     string               `json:"human_prompt,omitempty"`
+	StageLabel      string               `json:"stage_label,omitempty"`
+	RuntimeConfig   *planV2RuntimeConfig `json:"runtime_config,omitempty"`
 
 	TaskID   string           `json:"task_id"`
 	Step     int              `json:"step"`
@@ -198,8 +205,16 @@ type planV2Trace struct {
 	skillWebUsed     bool                // request-local guard against repeated free web search in same step
 	skillMultiAIUsed bool                // request-local guard against repeated multi-AI explore in same step
 	reflectionAdvice string              // request-local on-demand Reflector breakout strategy
-	ProgressNote     string              `json:",omitempty"` // Notetaker persistent progress slot across pages
-	ConsecutiveNoEffect int              `json:",omitempty"` // consecutive Unchanged/NO_EFFECT count for on-demand Reflector
+	ProgressNote           string              `json:",omitempty"` // Notetaker persistent progress slot across pages
+	ConsecutiveNoEffect    int                 `json:",omitempty"` // consecutive Unchanged/NO_EFFECT count for on-demand Reflector
+	ConsecutiveReflections int                 `json:",omitempty"` // consecutive reflections without progress -> hard stall hold
+	ConsecutiveWaits       int                 `json:",omitempty"` // hard cap on consecutive wait actions
+	Explore                *planV2ExploreState `json:",omitempty"` // safe read-only exploration budget (>= 10 steps)
+	RecalledExpIDs         []string            `json:",omitempty"` // L3 control_trainer_experiences IDs recalled in this run
+	RecalledDemoIDs        []string            `json:",omitempty"` // L2 control_memory_demos IDs recalled in this run
+	RecentTurnSummaries    []string            `json:",omitempty"` // last 3 ultra-compact sanitized turn lines (survives Relay restart)
+	PendingAlias           *planV2PendingAlias `json:",omitempty"` // fuzzy app alias pending crystallization on open_app APPLIED
+	UserDemos              []planV2DemoStep    `json:",omitempty"` // sanitized 1-3 step user demonstrations captured during hold
 
 	// The authenticated wire step and ledger keys never wrap. Only the
 	// existing checkpoint columns use bounded session-local counters.
@@ -321,6 +336,32 @@ func (in *planV2Input) node(ref string) (planV2Node, bool) {
 		}
 	}
 	return planV2Node{}, false
+}
+
+// nodeAtPoint reverse-maps a pure-vision normalized [0..1000] coordinate (x, y)
+// to the smallest enclosing control box in in.Controls for P0-1 safety & explore checks.
+func (in *planV2Input) nodeAtPoint(x, y int) (planV2Node, bool) {
+	if in == nil || x < 0 || x > 1000 || y < 0 || y > 1000 {
+		return planV2Node{}, false
+	}
+	bestArea := int(^uint(0) >> 1)
+	var best planV2Node
+	found := false
+	for _, n := range in.Controls {
+		if len(n.Bounds) != 4 {
+			continue
+		}
+		x1, y1, x2, y2 := n.Bounds[0], n.Bounds[1], n.Bounds[2], n.Bounds[3]
+		if x >= x1 && x <= x2 && y >= y1 && y <= y2 {
+			area := max(1, (x2-x1)*(y2-y1))
+			if area < bestArea {
+				bestArea = area
+				best = n
+				found = true
+			}
+		}
+	}
+	return best, found
 }
 
 func (in *planV2Input) negative() bool {
@@ -613,6 +654,11 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	out.ActionID = run.Pending.ID
 	out.Learning = run.Trace.LearningAllowed
 	out.Reuse = run.Trace.ReuseAllowed
+	cfg := defaultPlanV2RuntimeConfig()
+	out.RuntimeConfig = &cfg
+	if run.Trace.Explore != nil && run.Trace.Explore.Active {
+		out.ExploreMode = true
+	}
 	if in.Step == 1 && (out.Learning || out.Reuse) {
 		out.Receipts = planV2Receipts(ctx, c.store.db, run.Trace)
 	}

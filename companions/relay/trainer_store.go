@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS control_trainer_experiences (
  updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS trainer_exp_recall ON control_trainer_experiences(package_name, intent, status, confidence DESC);
-` + trainerCapSchema
+` + trainerCapSchema + appAliasSchema + memoryLayersSchema
 
 type trainerAsset struct {
 	ID         string `json:"asset_id"`

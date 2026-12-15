@@ -92,28 +92,34 @@ func upsertTrainerExperience(
 // recallTrainerExperiences returns at most 2 active/trusted Tip + Shortcut hints
 // for (package_name, intent) to feed directly into the live planner prompt.
 func recallTrainerExperiences(ctx context.Context, tx *sql.Tx, pkg, intent string) []string {
+	hints, _ := recallTrainerExperiencesWithIDs(ctx, tx, pkg, intent)
+	return hints
+}
+
+func recallTrainerExperiencesWithIDs(ctx context.Context, tx *sql.Tx, pkg, intent string) ([]string, []string) {
 	if tx == nil || pkg == "" || intent == "" {
-		return nil
+		return nil, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT exp_type, content FROM control_trainer_experiences
+	rows, err := tx.QueryContext(ctx, `SELECT exp_id, exp_type, content FROM control_trainer_experiences
  WHERE package_name=? AND intent=? AND status IN ('trusted','active') AND confidence>=50
  ORDER BY (status='trusted') DESC, confidence DESC, updated_at DESC LIMIT 2`, pkg, intent)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer rows.Close()
-	var out []string
+	var out, ids []string
 	for rows.Next() {
-		var typ, content string
-		if rows.Scan(&typ, &content) == nil && content != "" {
+		var id, typ, content string
+		if rows.Scan(&id, &typ, &content) == nil && content != "" {
 			prefix := "[经验快捷路径] "
 			if typ == "tip" {
 				prefix = "[避坑提示] "
 			}
 			out = append(out, prefix+content)
+			ids = append(ids, id)
 		}
 	}
-	return out
+	return out, ids
 }
 
 type dailyInspectStats struct {
@@ -127,10 +133,12 @@ type dailyInspectStats struct {
 // (zero raw user text, zero PII) via the configured gateway model, falling back to
 // deterministic structural scoring when no model gateway is active.
 func (c *controlPlane) scoreExperienceWithAI(ctx context.Context, exp trainerExperience) (int, bool) {
-	// Deterministic baseline score based on structural hygiene & evidence confidence.
-	baseScore := min(95, max(45, exp.Confidence))
-	if exp.Confidence >= 60 && exp.PackageName != "" && exp.Intent != "" && exp.Content != "" && !planV2Secret.MatchString(exp.Content) {
-		baseScore = min(95, max(78, exp.Confidence+15))
+	// Deterministic baseline score: when no AI gateway is active, only high-evidence
+	// cards (confidence >= 72) auto-pass; low-evidence cards stay pending/demoted rather
+	// than being unconditionally rubber-stamped to active (fixes P0-4).
+	baseScore := min(70, max(45, exp.Confidence))
+	if exp.Confidence >= 72 && exp.PackageName != "" && exp.Intent != "" && exp.Content != "" && !planV2Secret.MatchString(exp.Content) {
+		baseScore = min(90, max(76, exp.Confidence+6))
 	}
 	if c == nil || c.upstream == nil || c.upstream.gateway == nil {
 		return baseScore, false

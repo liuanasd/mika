@@ -344,20 +344,22 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		hint := chooseAutoHint(k, agg)
 		route := chooseAutoRoute(agg)
 		desiredStatus := "canary"
-		if agg.verifiedCount >= 2 || agg.cleanRunCount >= 2 {
+		// Anti-pollution gate (P0-4): NEVER auto-promote failed/stalled runs to active.
+		// Only >= 2 independently verified clean runs may auto-promote.
+		if agg.verifiedCount >= 2 {
 			desiredStatus = "active"
 		}
-		desiredConf := min(95, 60+5*(agg.cleanRunCount-1))
+		desiredConf := min(95, 58+16*min(1, agg.verifiedCount)+5*max(0, agg.verifiedCount-1)+2*min(3, agg.cleanRunCount))
 		// Mobile-Agent-E Tier 1 distillation:
-		// 1) Positive Shortcut card from clean verified/multi-step traces.
-		if agg.verifiedCount > 0 || agg.cleanRunCount >= 2 {
+		// 1) Positive Shortcut card ONLY from verified clean completions (never failed-only runs).
+		if agg.verifiedCount > 0 {
 			shortcutTrigger := k.intent + ":path"
 			shortcutText := trainerHints[hint]
 			if len(agg.shortcutAnchors) > 0 {
 				shortcutText += "（常用结构入口：" + fmt.Sprintf("%v", agg.shortcutAnchors) + "）"
 			}
 			expStatus := "pending_review"
-			if agg.verifiedCount >= 2 || agg.cleanRunCount >= 2 {
+			if agg.verifiedCount >= 2 {
 				expStatus = "active"
 			}
 			if created, e := upsertTrainerExperience(ctx, tx, "shortcut", k.pkg, k.appVersion, k.intent, shortcutTrigger, shortcutText, expStatus, desiredConf, now); e != nil {
@@ -367,6 +369,7 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 			}
 		}
 		// 2) Negative pitfall-avoidance Tip card from failed-tap / popup-detour / retry-success traces.
+		// Require verified completion before promoting directly to active; unverified pitfalls stay pending_review.
 		if agg.hadNoEffectTap > 0 || agg.hadPopupDetour > 0 || agg.hadRetrySuccess > 0 {
 			tipTrigger := k.intent + ":pitfall"
 			tipText := trainerHints["tip_popup_close"]
@@ -377,10 +380,10 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 				}
 			}
 			tipStatus := "pending_review"
-			if agg.hadRetrySuccess > 0 {
+			if agg.verifiedCount > 0 && agg.hadRetrySuccess > 0 {
 				tipStatus = "active"
 			}
-			if created, e := upsertTrainerExperience(ctx, tx, "tip", k.pkg, k.appVersion, k.intent, tipTrigger, tipText, tipStatus, max(68, desiredConf), now); e != nil {
+			if created, e := upsertTrainerExperience(ctx, tx, "tip", k.pkg, k.appVersion, k.intent, tipTrigger, tipText, tipStatus, max(62, desiredConf), now); e != nil {
 				return stats, e
 			} else if created {
 				stats.CreatedTips++

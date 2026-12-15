@@ -117,6 +117,8 @@ func planV2HoldMayResume(reason string, p planV2Pending) bool {
 	switch reason {
 	case "NO_PROGRESS":
 		return p.CycleStop && p.Action == "fail" && !p.Checked
+	case "STALL_NEED_HUMAN", "NEED_HUMAN", "EXPLORE_BUDGET_EXHAUSTED", "LOW_CONFIDENCE_NEED_HUMAN", "EXPLORE_WRITE_GUARD":
+		return true
 	case "NO_SAFE_SURFACE", "PROTECTED_SCREEN", "STOP_PRIVATE_SURFACE", "PROTECTED_TARGET", "FINANCIAL_ACTION", "WINDOW_TRANSITION",
 		"HUMAN_REQUIRED", "NATIVE_HOLD", "NO_PATH", "AUTHENTICATION", "CAPTCHA", "SENSITIVE_PAGE", "RISK_CONTROL":
 		return true

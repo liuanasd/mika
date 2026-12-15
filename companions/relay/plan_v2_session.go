@@ -367,6 +367,19 @@ func (c *controlPlane) advancePlanV2Session(ctx context.Context, tx *sql.Tx, in 
 		t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
 		t.disableAnonymousExperience()
 	}
+	if in.ResumeHeld {
+		// Resuming after human hint or 1-2 step demonstration resets stall counters
+		// and attaches sanitized demonstration steps into L1 context & L2 pipeline.
+		t.ConsecutiveNoEffect = 0
+		t.ConsecutiveReflections = 0
+		t.ConsecutiveWaits = 0
+		if t.Explore != nil && t.Explore.Active {
+			t.Explore.Used = 0
+		}
+		if clean := sanitizeUserDemoSteps(in.UserDemoSteps); len(clean) > 0 {
+			t.UserDemos = clean
+		}
+	}
 	if in.Receipt == nil && run.Step > 0 {
 		if err := c.observePlanV2Foreground(in, t); err != nil {
 			return err

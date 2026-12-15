@@ -9,7 +9,8 @@ import (
 const (
 	visionCacheMaxPerTask = 5
 	visionCacheMaxBytes   = 8 << 20 // 8 MiB global cap to stay well under VPS 64 MiB MemoryMax
-	visionCacheTTL        = 15 * time.Minute
+	visionCacheMaxTasks   = 64
+	visionCacheTTL        = 35 * time.Minute // exceeds 30m defaultHumanHoldTimeout so resume keeps context
 )
 
 type cachedVisionFrame struct {
@@ -26,6 +27,11 @@ type cachedTurnMemory struct {
 	ActionSummary  string
 	ProgressNote   string
 	HadImage       bool
+	Bytes          int
+}
+
+func turnMemoryBytes(t cachedTurnMemory) int {
+	return len(t.UserSummary) + len(t.ThoughtSummary) + len(t.ActionSummary) + len(t.ProgressNote) + 64
 }
 
 type taskVisionRing struct {
@@ -87,6 +93,9 @@ func (vc *planV2VisionCache) sweepExpiredLocked(now time.Time) {
 			for _, f := range ring.Frames {
 				vc.totalBytes -= f.Bytes
 			}
+			for _, tm := range ring.Turns {
+				vc.totalBytes -= tm.Bytes
+			}
 			delete(vc.tasks, id)
 		}
 	}
@@ -128,9 +137,31 @@ func (vc *planV2VisionCache) evictToCapLocked(keepTaskID string, keepStep int) {
 		}
 		vc.totalBytes -= victim.Frames[evictIdx].Bytes
 		victim.Frames = append(victim.Frames[:evictIdx], victim.Frames[evictIdx+1:]...)
-		if len(victim.Frames) == 0 {
+		if len(victim.Frames) == 0 && len(victim.Turns) == 0 {
 			delete(vc.tasks, victim.TaskID)
 		}
+	}
+	// Also bound total tracked tasks so abandoned text-only rings never grow unbounded.
+	for len(vc.tasks) > visionCacheMaxTasks {
+		var oldest *taskVisionRing
+		for id, ring := range vc.tasks {
+			if id == keepTaskID {
+				continue
+			}
+			if oldest == nil || ring.UpdatedAt.Before(oldest.UpdatedAt) {
+				oldest = ring
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		for _, f := range oldest.Frames {
+			vc.totalBytes -= f.Bytes
+		}
+		for _, tm := range oldest.Turns {
+			vc.totalBytes -= tm.Bytes
+		}
+		delete(vc.tasks, oldest.TaskID)
 	}
 	if vc.totalBytes < 0 {
 		vc.totalBytes = 0
@@ -231,17 +262,24 @@ func (vc *planV2VisionCache) PutTurn(taskID string, turn cachedTurnMemory) {
 		vc.tasks[taskID] = ring
 	}
 	ring.UpdatedAt = now
+	turn.Bytes = turnMemoryBytes(turn)
 	for i := range ring.Turns {
 		if ring.Turns[i].Step == turn.Step {
+			vc.totalBytes -= ring.Turns[i].Bytes
 			ring.Turns[i] = turn
+			vc.totalBytes += turn.Bytes
+			vc.evictToCapLocked(taskID, turn.Step)
 			return
 		}
 	}
 	ring.Turns = append(ring.Turns, turn)
+	vc.totalBytes += turn.Bytes
 	sort.Slice(ring.Turns, func(i, j int) bool { return ring.Turns[i].Step < ring.Turns[j].Step })
-	if len(ring.Turns) > 24 {
-		ring.Turns = ring.Turns[len(ring.Turns)-24:]
+	for len(ring.Turns) > 24 {
+		vc.totalBytes -= ring.Turns[0].Bytes
+		ring.Turns = ring.Turns[1:]
 	}
+	vc.evictToCapLocked(taskID, turn.Step)
 }
 
 // Turns returns a copy of in-memory multi-turn history entries for taskID.
@@ -274,6 +312,9 @@ func (vc *planV2VisionCache) Delete(taskID string) {
 	if ring, ok := vc.tasks[taskID]; ok {
 		for _, f := range ring.Frames {
 			vc.totalBytes -= f.Bytes
+		}
+		for _, tm := range ring.Turns {
+			vc.totalBytes -= tm.Bytes
 		}
 		delete(vc.tasks, taskID)
 		if vc.totalBytes < 0 {

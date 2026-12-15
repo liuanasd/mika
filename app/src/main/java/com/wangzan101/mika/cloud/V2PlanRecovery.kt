@@ -46,6 +46,7 @@ internal class V2PlanRecovery(
     var note = ""
         private set
     private var retry = 0
+    @Volatile var maxRetries = 24
 
     fun enqueue(text: String) {
         if (text.isBlank()) return
@@ -93,7 +94,7 @@ internal class V2PlanRecovery(
 
     suspend fun backoff(e: Exception, update: () -> Unit) {
         currentCoroutineContext().ensureActive()
-        if (!recoverable(e) || retry >= 8) throw e
+        if (!recoverable(e) || retry >= maxRetries.coerceIn(4, 60)) throw e
         update()
         delay(650L shl (retry++).coerceAtMost(4))
     }

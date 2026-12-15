@@ -106,6 +106,11 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 	}
 	slices.Sort(nodes)
 	current := c.planV2MAC("page-v2", in.TaskID, in.Package, in.Version, nodes)
+	if len(in.Controls) == 0 && in.Level == "L2" && in.Image != "" {
+		// Pure-vision Canvas/game/WebView frames have empty control trees; hash
+		// the JPEG bytes so distinct screens are not falsely flagged Unchanged=true.
+		current = c.planV2MAC("page-v2-visual", in.TaskID, in.Package, in.Version, digest(string(in.Image)))
+	}
 	history := t.PageHistory
 	// Replacing an interrupted reservation's observation is not another visit.
 	if in.CheckpointID != "" && in.Step > 1 && in.Receipt == nil && !in.ResumeHeld && len(history) > 0 {

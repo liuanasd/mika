@@ -75,7 +75,7 @@ type planV2Pending struct {
 
 func (p planV2Pending) requiresPreflight() bool {
 	switch p.Action {
-	case "open_app", "tap", "input_text", "scroll", "back", "long_press", "swipe", folderAction:
+	case "open_app", "tap", "double_tap", "input_text", "scroll", "back", "home", "long_press", "swipe", "drag", "multi_touch", folderAction:
 		return true
 	}
 	return false
@@ -150,7 +150,7 @@ func (c *controlPlane) startPlanV2(ctx context.Context, tx *sql.Tx, r *http.Requ
 	// Never reuse an active task as the next one, and never guess a successful
 	// result when a device went away between issue and native acknowledgment.
 	if _, err := tx.ExecContext(ctx, `UPDATE control_tasks SET status=CASE WHEN EXISTS(
-  SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id AND json_extract(p.pending_json,'$.Action') IN ('tap','input_text','long_press','saf_mkdir_v1') AND json_extract(p.pending_json,'$.Checked')=1)
+  SELECT 1 FROM control_plan_v2 p WHERE p.task_id=control_tasks.id AND json_extract(p.pending_json,'$.Action') IN ('tap','double_tap','input_text','long_press','drag','multi_touch','saf_mkdir_v1') AND json_extract(p.pending_json,'$.Checked')=1)
   THEN 'UNKNOWN' ELSE 'FAILED' END,terminal_source='relay_claim_expiry',terminal_at=?
   WHERE device_id=? AND tenant_id=? AND status='RUNNING'
   AND EXISTS(SELECT 1 FROM control_plan_v2 p LEFT JOIN control_plan_v2_checkpoint d ON d.task_id=p.task_id
@@ -324,11 +324,11 @@ func (p planV2Pending) acceptsNoChange(r *planV2Receipt) bool {
 	}
 	switch r.Reason {
 	case "NOT_ISSUED":
-		return p.Action == "tap" || p.Action == "input_text" || p.Action == "long_press" || p.Action == "swipe"
+		return slices.Contains([]string{"tap", "double_tap", "input_text", "long_press", "swipe", "drag", "multi_touch", "scroll", "back", "home"}, p.Action)
 	case "LAUNCH_DENIED", "LAUNCH_TIMEOUT":
 		return p.Action == "open_app"
 	case "NO_EFFECT", "PAGE_CHANGED":
-		return slices.Contains([]string{"open_app", "tap", "scroll", "back", "long_press", "swipe"}, p.Action)
+		return slices.Contains([]string{"open_app", "tap", "double_tap", "scroll", "back", "home", "long_press", "swipe", "drag", "multi_touch"}, p.Action)
 	default:
 		return false
 	}

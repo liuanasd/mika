@@ -77,10 +77,14 @@ func TestVC96VisionRingBufferCapEvictionTTLAndSensitiveExclusion(t *testing.T) {
 		t.Fatalf("expected task_a evicted immediately, got %d frames", len(got))
 	}
 
-	// 15-minute TTL eviction.
+	// 35-minute TTL exceeds 30m PAUSED_FOR_HUMAN: still present at 16m, evicted past 35m.
 	now = now.Add(16 * time.Minute)
+	if tasks, frames, _ := cache.Stats(); tasks != 1 || frames != 1 {
+		t.Fatalf("expected cache to survive 16m human hold, got tasks=%d frames=%d", tasks, frames)
+	}
+	now = now.Add(20 * time.Minute)
 	if tasks, frames, totalBytes := cache.Stats(); tasks != 0 || frames != 0 || totalBytes != 0 {
-		t.Fatalf("expected TTL eviction to clear cache, got tasks=%d frames=%d bytes=%d", tasks, frames, totalBytes)
+		t.Fatalf("expected TTL eviction past 35m to clear cache, got tasks=%d frames=%d bytes=%d", tasks, frames, totalBytes)
 	}
 }
 

@@ -104,6 +104,11 @@ open class ScreenAccessibility : AccessibilityService() {
             _instance.compareAndSet(null, this)
         }
         if (instance.value !== this) return
+        // Passive zero-friction user demonstration recorder (only active during PAUSED_FOR_HUMAN).
+        runCatching {
+            val dm = resources.displayMetrics
+            com.wangzan101.mika.cloud.UserDemoRecorder.onEvent(event, packageName, dm.widthPixels, dm.heightPixels)
+        }
         // 只数主屏上的用户交互,不留文字等内容;回锁义务据此判断用户有没有接着用手机
         if (event.eventType in MAIN_INTERACTIONS && displayOf(event) == Display.DEFAULT_DISPLAY) {
             mainInteractions.incrementAndGet()

@@ -123,6 +123,7 @@ func planV2Reason(r *planV2Receipt) (code, provenance string) {
 			"WINDOW_TRANSITION", "NO_ACTION_SUPPORT", "NO_WINDOW", "NO_PACKAGE", "APP_CHANGED", "APP_NOT_REQUESTED",
 			"APP_UNAVAILABLE", "APP_IDENTITY_UNKNOWN", "SESSION_CHANGED", "STALE_TASK", "UNKNOWN_TARGET", "STALE_ENTRY",
 			"EVIDENCE_MISSING", "NO_PATH", "UNSUPPORTED", "PLAN_INTERRUPTED",
+			"STALL_NEED_HUMAN", "NEED_HUMAN", "EXPLORE_BUDGET_EXHAUSTED", "LOW_CONFIDENCE_NEED_HUMAN", "EXPLORE_WRITE_GUARD",
 		}
 	default:
 		return "", ""
@@ -228,6 +229,9 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		c.visionCache().Delete(t.TaskID)
 	}
 	if err := savePlanV2(ctx, tx, run); err != nil {
+		return err
+	}
+	if err := c.recordMemoryOutcomes(ctx, tx, t, state); err != nil {
 		return err
 	}
 	return c.trainerRecord(ctx, tx, t, source)
@@ -352,16 +356,29 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	// An unconfirmed launch or navigation cannot be a successful result,
 	// but neither is it an unresolved native write. A missing receipt after
 	// one-shot preflight of a tap/edit is different: never blindly repeat it.
-	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "input_text" && p.Action != "long_press" && p.Action != folderAction) || (r.Result == "NO_CHANGE" && reason == "NOT_ISSUED")) {
+	if state == planV2Unknown && (!p.Checked || (p.Action != "tap" && p.Action != "double_tap" && p.Action != "input_text" && p.Action != "long_press" && p.Action != "drag" && p.Action != "multi_touch" && p.Action != folderAction) || (r.Result == "NO_CHANGE" && reason == "NOT_ISSUED")) {
 		state, code = stateFailed, "NATIVE_RECEIPT_MISSING"
 		t.Unresolved--
 	}
 	c.receiveBurst(in, run)
+	if p.Action == "wait" {
+		t.ConsecutiveWaits++
+	} else {
+		t.ConsecutiveWaits = 0
+	}
+	if t.Explore != nil && t.Explore.Active && p.Action != "wait" && p.Action != "observe" && !in.negative() {
+		t.Explore.Used++
+	}
+	if p.Action == "open_app" && r.Result == "APPLIED" && t.PendingAlias != nil && t.PendingAlias.Package == p.OpenPackage {
+		_ = c.crystallizeAppAlias(ctx, tx, t.PendingAlias.Alias, t.PendingAlias.Package, t.PendingAlias.Source)
+		t.PendingAlias = nil
+	}
 	if !in.negative() {
 		if r.Result == "NO_CHANGE" || (t.Unchanged && p.Action != "wait" && p.Action != "observe" && p.Action != "open_app") {
 			t.ConsecutiveNoEffect++
 		} else if r.Result == "APPLIED" && !t.Unchanged {
 			t.ConsecutiveNoEffect = 0
+			t.ConsecutiveReflections = 0
 		}
 	}
 	t.Steps = append(t.Steps, planV2TraceStep{
@@ -501,6 +518,24 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	})
 	if out.progressNote != "" {
 		run.Trace.ProgressNote = out.progressNote
+	}
+	if run.Trace.Explore != nil && run.Trace.Explore.Active {
+		out.ExploreMode = true
+	}
+	if out.Type == "fail" && out.summary != "" {
+		switch out.Reason {
+		case "STALL_NEED_HUMAN", "NEED_HUMAN", "EXPLORE_BUDGET_EXHAUSTED", "LOW_CONFIDENCE_NEED_HUMAN", "EXPLORE_WRITE_GUARD":
+			out.HumanPrompt = out.summary
+			out.StageLabel = "等待你提示或示范"
+		}
+	}
+	// Persist up to 3 ultra-compact sanitized turn lines in trace_json so resuming after
+	// Relay restart or >30m hold retains continuity even if in-memory cache was cleared.
+	if compact := strings.TrimSpace(scrubUpload(out.Type + ":" + out.Direction + ":" + out.Package)); compact != "" {
+		run.Trace.RecentTurnSummaries = append(run.Trace.RecentTurnSummaries, compact)
+		if len(run.Trace.RecentTurnSummaries) > 3 {
+			run.Trace.RecentTurnSummaries = run.Trace.RecentTurnSummaries[len(run.Trace.RecentTurnSummaries)-3:]
+		}
 	}
 	if txCoord, tyCoord, ok := actionTapCoords(out.planV2Action, in); ok && out.Type == "tap" {
 		p.TapX, p.TapY, p.HasTapXY = txCoord, tyCoord, true
@@ -733,7 +768,7 @@ func (c *controlPlane) planV2State(w http.ResponseWriter, r *http.Request, id co
 			}
 			cancelGen = in.ExpectedLockEpoch + 1
 		}
-		if run.Pending.Action == "tap" || run.Pending.Action == "input_text" || run.Pending.Action == "long_press" || (run.Pending.Action == folderAction && run.Pending.Checked) {
+		if run.Pending.Action == "tap" || run.Pending.Action == "double_tap" || run.Pending.Action == "input_text" || run.Pending.Action == "long_press" || run.Pending.Action == "drag" || run.Pending.Action == "multi_touch" || (run.Pending.Action == folderAction && run.Pending.Checked) {
 			run.Trace.Unresolved++
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE control_steps SET finished=1 WHERE task_id=? AND finished=0`, in.TaskID); err == nil {

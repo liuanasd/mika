@@ -168,6 +168,8 @@ type planV2ContextData struct {
 	Notice           string                 `json:"navigation_feedback,omitempty"`
 	ProgressNote     string                 `json:"progress_note,omitempty"`
 	ReflectionAdvice string                 `json:"reflection_advice,omitempty"`
+	ExploreStatus    string                 `json:"explore_status,omitempty"`
+	UserDemoHint     string                 `json:"user_demo_hint,omitempty"`
 	Goal             string                 `json:"goal"`
 	Restrictions     []string               `json:"negative_constraints"`
 	Apps             []planV2ContextApp     `json:"apps"`
@@ -220,6 +222,13 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) p
 	if t.reflectionAdvice != "" {
 		data.ReflectionAdvice = t.reflectionAdvice
 	}
+	if t.Explore != nil && t.Explore.Active {
+		left := max(0, t.Explore.Budget-t.Explore.Used)
+		data.ExploreStatus = fmt.Sprintf("安全只读探索中（剩余探索步数 %d/%d）：请优先滚动、翻页、切换标签或搜索定位目标入口；禁止触发支付、删除、提交、发送或授权等写操作，找到目标或预算将耗尽时可说明情况。", left, t.Explore.Budget)
+	}
+	if len(t.UserDemos) > 0 {
+		data.UserDemoHint = formatUserDemoSummary(t.UserDemos)
+	}
 	for _, app := range in.Apps {
 		data.Apps = append(data.Apps, planV2ContextApp{Package: app.Package, Label: app.Label})
 	}
@@ -257,9 +266,9 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) p
 		}
 		data.Controls = append(data.Controls, control)
 		for _, action := range modelCaps {
-			if fullGestures && in.Level == "L2" && action != "finish" && action != "input_text" {
-				// On L2 visual frames, controls already carry target_ref & bounds_1000;
-				// omit duplicating 50+ refs across tap/double_tap/long_press/scroll to preserve token budget for 5 images.
+			if fullGestures && action != "finish" && action != "input_text" {
+				// Controls already carry target_ref & bounds_1000 on both L1 and L2;
+				// omit duplicating 50+ refs across tap/double_tap/long_press/scroll to stop token bloat (P1-2).
 				continue
 			}
 			if (action == "long_press" && n.Surface != "disabled") || (action == "swipe" && n.Scrollable && in.visual()) ||

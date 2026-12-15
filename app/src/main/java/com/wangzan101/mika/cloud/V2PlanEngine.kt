@@ -68,12 +68,14 @@ internal class PlanProposal(
             durationMs = requireNotNull(obj.optInt("duration_ms")),
         )
     }.orEmpty()
+    val exploreMode = reply["explore_mode"] == JsonPrimitive(true)
+    val humanPrompt = reply.string("human_prompt")
+    val stageLabel = reply.string("stage_label")
+    val runtimeConfig = reply["runtime_config"] as? JsonObject
     val visionRegion = VisionRegion.decode(reply, regionOffered, frame.boundDisplay.takeIf { frame.region != null })
     init {
-        require(reply.keys.all { it in setOf("task_id", "step", "frame_id", "action_id", "action_type",
-            "target_ref", "package_name", "text", "direction", "ttl_ms", "learning_allowed",
-            "reuse_allowed", "knowledge_receipts", "reason", "checkpoint_id", "goal_revision_id", "checkpoint_mode", "burst",
-            "vision_available", "vision_region", "x", "y", "x2", "y2", "duration_ms", "strokes") })
+        // Forward-compatible server-driven protocol: allow new server fields without breaking
+        // installed clients while still strictly validating required execution envelope fields.
         require(!inBurst || frame.region == null)
         require("vision_available" !in reply || reply["vision_available"] == JsonPrimitive(true) ||
             reply["vision_available"] == JsonPrimitive(false))
@@ -186,6 +188,9 @@ internal class V2PlanEngine(
     private var expanded = false
     private var progressAfterSearch = ""
     private var visionAvailable = app.cloud.state.value.device?.visionAvailable ?: true
+    private var preferL2Vision = true
+    private var appCatalogLimit = 80
+    private var pendingUserDemos: List<UserDemoRecorder.DemoStep> = emptyList()
     private var lastVisual: PlanFrame? = null
     private var waitingOnPage = 0
     private var holdReason = ""
@@ -402,7 +407,26 @@ internal class V2PlanEngine(
         if (recovery.checkpoint.isNotEmpty()) {
             put("checkpoint_id", recovery.checkpoint)
             if (frame != null && recovery.note.isNotEmpty()) put("revision_note", recovery.note)
-            if (frame != null && resumeHeld) put("resume_held", true)
+            if (frame != null && resumeHeld) {
+                put("resume_held", true)
+                if (pendingUserDemos.isEmpty()) {
+                    pendingUserDemos = UserDemoRecorder.consume(taskId)
+                }
+                if (pendingUserDemos.isNotEmpty()) {
+                    put("user_demo_steps", UserDemoRecorder.toJsonArray(pendingUserDemos))
+                }
+            }
+        }
+        if (index == 1 && frame != null) {
+            val catalog = PlanApplications.catalog(app, appCatalogLimit)
+            if (catalog.isNotEmpty()) {
+                put("installed_apps", JsonArray(catalog.map { (pkg, label) ->
+                    buildJsonObject {
+                        put("package_name", pkg)
+                        put("label", label)
+                    }
+                }))
+            }
         }
         val family = if (experience) V2RomFamily.current else null
         if (index == 1 && frame != null && app.packageName.endsWith(".dev")) {
@@ -434,7 +458,7 @@ internal class V2PlanEngine(
         // Vision-first architecture: whenever gateway vision is available and we are inside a
         // target app (not Mika dashboard) on a non-S1/S2 page, attach the live L2 screenshot
         // on EVERY step alongside native controls so the VLM sees the full UI natively.
-        val force = visionAvailable && source.pkg != app.packageName && source.visualEligible
+        val force = preferL2Vision && visionAvailable && source.pkg != app.packageName && source.visualEligible
         if (app.packageName.endsWith(".dev")) {
             val native = source.nativeSource ?: source
             val trigger = when {
@@ -717,6 +741,16 @@ internal class V2PlanEngine(
                     if ("vision_available" in response) {
                         visionAvailable = response["vision_available"] == JsonPrimitive(true)
                     }
+                    action.runtimeConfig?.let { cfg ->
+                        cfg.optInt("max_local_retries")?.let { recovery.maxRetries = it }
+                        if ("prefer_l2_vision" in cfg) {
+                            preferL2Vision = cfg["prefer_l2_vision"] == JsonPrimitive(true)
+                        }
+                        cfg.optInt("app_catalog_limit")?.let { appCatalogLimit = it.coerceIn(10, 100) }
+                        if ("demo_capture_enabled" in cfg) {
+                            UserDemoRecorder.setEnabled(cfg["demo_capture_enabled"] == JsonPrimitive(true))
+                        }
+                    }
                     require(used.add(action.id))
                     val revised = recovery.accept(response, index, steering, received)
                     if (revised || steering) {
@@ -741,6 +775,8 @@ internal class V2PlanEngine(
                         traceCheckpoint("REVISED")
                     } else traceCheckpoint("BOUND")
                     resumeHeld = false
+                    pendingUserDemos = emptyList()
+                    UserDemoRecorder.stop(taskId)
                     human = false
                     tool = action.type
                     pendingReceipt = null
@@ -816,6 +852,7 @@ internal class V2PlanEngine(
                         return status("PAUSED_FOR_HUMAN", "页面持续变动未能稳定，请确认当前界面后点击继续。")
                     }
                     if (e.verdict == "HELD") {
+                        UserDemoRecorder.start(taskId)
                         if (app.packageName.endsWith(".dev"))
                             Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_hold rule=${e.reason} class=" +
                                 e.privacy.ifEmpty { "S1S2_OR_UNCLASSIFIED" })
@@ -874,14 +911,29 @@ internal class V2PlanEngine(
                 // Only local action labels, never a screen value or a model-generated target.
                 val tried = timeline.takeLast(7).dropLast(1).map { it.action }.filter { it.isNotBlank() }
                     .distinct().joinToString("、").ifBlank { "切换页面" }
-                throw PlanHalt("NO_PROGRESS", "已尝试" + tried +
-                    "，仍在相同页面往返。请补充方向，或接管一步后点继续。", "HELD")
+                val prompt = a.humanPrompt.ifBlank {
+                    "已尝试$tried，仍在相同页面往返。请补充方向，或操作 1~2 步后点继续。"
+                }
+                throw PlanHalt("NO_PROGRESS", prompt, "HELD")
             }
-            val why = when (a.reason) {
-                "MISSING_CAPABILITY" -> "当前手机无法提供所需操作能力。"
-                "EVIDENCE_MISSING" -> "没有足够的页面证据核实结果。"
-                "USER_INPUT_NEEDED", "GOAL_AMBIGUOUS" -> "请明确目标应用、操作对象及要达到的结果。"
-                else -> "没有找到可安全完成目标的路径。"
+            if (a.reason in setOf("STALL_NEED_HUMAN", "NEED_HUMAN", "EXPLORE_BUDGET_EXHAUSTED",
+                    "LOW_CONFIDENCE_NEED_HUMAN", "EXPLORE_WRITE_GUARD")) {
+                val prompt = a.humanPrompt.ifBlank {
+                    when (a.reason) {
+                        "EXPLORE_BUDGET_EXHAUSTED" -> "已在陌生界面安全探索多步，请文字提示或示范 1~2 步后点继续。"
+                        "EXPLORE_WRITE_GUARD" -> "探索模式遇到可能涉及写入/发送/删除的操作，请确认或接管后点继续。"
+                        else -> "当前步骤受阻，请文字提示或操作 1~2 步后点继续。"
+                    }
+                }
+                throw PlanHalt(a.reason, prompt, "HELD")
+            }
+            val why = a.humanPrompt.ifBlank {
+                when (a.reason) {
+                    "MISSING_CAPABILITY" -> "当前手机无法提供所需操作能力。"
+                    "EVIDENCE_MISSING" -> "没有足够的页面证据核实结果。"
+                    "USER_INPUT_NEEDED", "GOAL_AMBIGUOUS" -> "请明确目标应用、操作对象及要达到的结果。"
+                    else -> "没有找到可安全完成目标的路径。"
+                }
             }
             throw PlanHalt("NO_PATH", why, if (a.reason in setOf("USER_INPUT_NEEDED", "GOAL_AMBIGUOUS")) "HELD" else "FAILED")
         }
@@ -914,32 +966,42 @@ internal class V2PlanEngine(
         val target = a.targetRef.takeIf { it.isNotEmpty() }?.let { ref ->
             frame.items.firstOrNull { it.ref == ref }
         }
+        // P0-1 fix: for pure-vision coordinate gestures (target == null), reverse-lookup
+        // the enclosing control box at (x, y) so S1/S2/S3 & write-reconciliation are NEVER bypassed.
+        val resolvedTarget = target ?: PlanPrivacy.hitControlAt(frame.items, a.x, a.y)
         AntiBanController.detectRiskControl(frame.items)?.let { hit ->
             throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
         }
         val isEffect = when (a.type) {
             "open_app" -> {
-                val entry = apps.singleOrNull { it.pkg == a.packageName }
+                var entry = apps.singleOrNull { it.pkg == a.packageName }
+                if (entry == null) {
+                    val dynamic = PlanApplications.bindDynamic(app, a.packageName)
+                    if (dynamic != null) {
+                        apps = (apps + dynamic).distinctBy { it.pkg }
+                        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
+                        entry = dynamic
+                    }
+                }
                 if (entry != null && !SafetyPreferences.current().allowS3 &&
                     (PlanPrivacy.prohibits(goal, entry.label) || PlanPrivacy.prohibits(goal, entry.pkg)))
                     throw PlanHalt("USER_PROHIBITION", "已阻止打开你明确禁止的应用。", "HELD")
-                if (apps.none { it.pkg == a.packageName } || a.packageName == frame.pkg) {
+                if (entry == null || a.packageName == frame.pkg) {
                     noChange = "NOT_ISSUED"
                     return screen.stable(repeatFrame = false)
                 }
                 false
             }
             "tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "input_text", "scroll" -> {
-                if (target == null) {
-                    // Direct normalized coordinate gesture (pure-vision tap/double_tap/long_press/swipe/drag/multi_touch/scroll).
-                    if (a.type == "input_text" && (a.x == null || a.y == null)) {
-                        noChange = "NOT_ISSUED"
-                        return screen.stable(repeatFrame = false)
-                    }
-                    false
+                if (a.type == "input_text" && target == null && (a.x == null || a.y == null)) {
+                    noChange = "NOT_ISSUED"
+                    return screen.stable(repeatFrame = false)
+                }
+                if (resolvedTarget != null) {
+                    val effect = PlanPrivacy.guardVisual(goal, resolvedTarget, a.type, if (a.type == "input_text") a.text else null)
+                    effect && !(a.type in setOf("tap", "double_tap") && PlanPrivacy.navigationTap(resolvedTarget))
                 } else {
-                    val effect = PlanPrivacy.guardVisual(goal, target, a.type, if (a.type == "input_text") a.text else null)
-                    effect && !(a.type in setOf("tap", "double_tap") && PlanPrivacy.navigationTap(target))
+                    false
                 }
             }
             "back", "home" -> {
@@ -954,9 +1016,9 @@ internal class V2PlanEngine(
                 return screen.stable(repeatFrame = false)
             }
         }
-        val reversibleToggle = a.type == "tap" && target?.reversibleControl == true
-        val effectKey = if (isEffect && !reversibleToggle) {
-            val item = requireNotNull(target)
+        val reversibleToggle = a.type == "tap" && resolvedTarget?.reversibleControl == true
+        val effectKey = if (isEffect && !reversibleToggle && resolvedTarget != null) {
+            val item = resolvedTarget
             // Scope per-page content digest so repeated actions (e.g. "立即沟通") on DIFFERENT jobs
             // succeed while duplicate clicks on the SAME job page are still strictly blocked.
             val pageCtx = pageContextDigest(frame)

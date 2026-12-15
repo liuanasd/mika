@@ -59,6 +59,27 @@ func hasSensitiveObservation(in *planV2Input) bool {
 
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
 	var empty planV2Action
+	// Capability 1: Server-side 3-tier fuzzy App matching (seed -> SQLite alias cache -> lightweight LLM).
+	if in.Step == 1 && len(in.InstalledApps) > 0 && run.Trace.PendingAlias == nil {
+		catalog := sanitizeCatalogApps(in.InstalledApps, in.allowSensitiveExecution())
+		hasDirect := false
+		goalNorm := normAliasToken(in.Goal)
+		for _, a := range in.Apps {
+			ln := normAliasToken(a.Label)
+			if strings.Contains(in.Goal, a.Package) || (len([]rune(ln)) >= 2 && strings.Contains(goalNorm, ln)) {
+				hasDirect = true
+				break
+			}
+		}
+		if !hasDirect && len(catalog) > 0 {
+			if matched, alias, src, ok := c.resolveFuzzyApp(ctx, in.Goal, catalog, true); ok {
+				run.Trace.PendingAlias = &planV2PendingAlias{Alias: alias, Package: matched.Package, Source: src}
+				if _, already := in.app(matched.Package); !already {
+					in.Apps = append([]planV2App{{Package: matched.Package, Label: matched.Label, Version: "1", Signer: strings.Repeat("1", 64)}}, in.Apps...)
+				}
+			}
+		}
+	}
 	run.Hint = c.trainerRecall(ctx, in, run)
 	if run.Hint == "" {
 		run.Hint = c.planV2Advice(ctx, run.Trace)
@@ -66,6 +87,22 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	if run.Trace.ExternalSeedEligible {
 		seed := c.planV2ExternalSeed(ctx, run.Trace)
 		run.Hint, run.Pending.ExternalSeedRelease = seed.Text, seed.Release
+	}
+	// Capability 3: Safe read-only exploration mode with >= 10 step budget in unfamiliar scenes.
+	if in.Step == 1 && run.Trace.Explore == nil {
+		hasMem := run.Hint != "" || len(run.Trace.RecalledExpIDs) > 0 || len(run.Trace.RecalledDemoIDs) > 0
+		if enter, budget, reason := shouldEnterExploreMode(in.Goal, hasMem); enter {
+			run.Trace.Explore = &planV2ExploreState{Active: true, Budget: budget, Used: 0, Reason: reason}
+		}
+	}
+	if run.Trace.Explore != nil && run.Trace.Explore.Active && run.Trace.Explore.Used >= run.Trace.Explore.Budget &&
+		slices.Contains(in.Capabilities, "fail") {
+		run.Pending.CycleStop = true
+		return planV2Action{
+			Type:    "fail",
+			Reason:  "EXPLORE_BUDGET_EXHAUSTED",
+			summary: fmt.Sprintf("已在陌生场景安全探索 %d 步，尚未找到目标入口，请文字提示或示范 1~2 步后点击继续。", run.Trace.Explore.Used),
+		}, nil
 	}
 	allowedAttempts := 0
 	maxTotalAttempts := planV2MaxCalls + 4
@@ -146,6 +183,32 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		reflTrigger = detectReflectionTrigger(&run.Trace)
 	}
 	if reflTrigger.Triggered && !planV2Dashboard(in.Package) {
+		run.Trace.ConsecutiveReflections++
+		// P0-3 + Capability 2: Hard stall circuit breaker.
+		// On durable multi-step runs (e.g. 8h delivery), try ONE automatic back-skip before escalating
+		// so a single stuck item doesn't interrupt the owner; escalate to PAUSED_FOR_HUMAN on sustained stall.
+		sustainedStall := run.Trace.ConsecutiveNoEffect >= 5 || run.Trace.ConsecutiveReflections >= 3 ||
+			(run.Trace.ConsecutiveReflections >= 2 && run.Trace.ConsecutiveNoEffect >= 4)
+		if sustainedStall {
+			lastWasBack := len(run.Trace.Steps) > 0 && run.Trace.Steps[len(run.Trace.Steps)-1].ActionType == "back"
+			if run.Session != nil && in.Step >= 6 && !lastWasBack && run.Trace.ConsecutiveNoEffect < 6 &&
+				slices.Contains(in.Capabilities, "back") {
+				return planV2Action{
+					Type:         "back",
+					summary:      "当前条目连续无进展，自动返回上一页跳过并继续处理下一条。",
+					progressNote: run.Trace.ProgressNote,
+				}, nil
+			}
+			if slices.Contains(in.Capabilities, "fail") {
+				run.Pending.CycleStop = true
+				return planV2Action{
+					Type:         "fail",
+					Reason:       "STALL_NEED_HUMAN",
+					summary:      "连续多步页面无推进或重复受阻，请给我一句文字提示，或亲自操作 1~2 步后点击继续。",
+					progressNote: run.Trace.ProgressNote,
+				}, nil
+			}
+		}
 		if advice := c.runOnDemandReflector(ctx, cutoff, spec, in, run, reflTrigger); advice != "" {
 			run.Trace.reflectionAdvice = advice
 		}
@@ -473,6 +536,25 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				return empty, planV2Error{502, stepFailureCode(err)}
 			}
 		}
+		if a.Type == "wait" && run.Trace.ConsecutiveWaits >= 3 {
+			// P0-3 hard cap: enforce Wait <= 3 in code, not just prompt.
+			markDecision("wait_limit_rejected")
+			if canRetry && !loopRejected && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
+				loopRejected = true
+				run.Trace.reflectionAdvice = "已连续 wait 达 3 次上限，禁止继续 wait！请立即点击关闭/返回、滑动页面或换用其他入口。"
+				if e := planV2BuildContext(&spec, in, run); e != nil {
+					return empty, e
+				}
+				continue
+			}
+			if slices.Contains(in.Capabilities, "back") && !planV2Dashboard(in.Package) {
+				return planV2Action{
+					Type:         "back",
+					summary:      "页面连续等待 3 次仍无变化，尝试返回上一页重新进入。",
+					progressNote: run.Trace.ProgressNote,
+				}, nil
+			}
+		}
 		if a.Type == "observe" {
 			// Models may not stall with passive observe; only internal yieldPublicResearch may emit it.
 			markDecision("observe_rejected")
@@ -515,6 +597,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if !slices.Contains(in.Capabilities, a.Type) {
 			markDecision("capability_rejected")
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
+		}
+		if blocked, msg := exploreFenceBlocks(in, &run.Trace, a); blocked && slices.Contains(in.Capabilities, "fail") {
+			run.Pending.CycleStop = true
+			return planV2Action{
+				Type:         "fail",
+				Reason:       "EXPLORE_WRITE_GUARD",
+				summary:      msg,
+				progressNote: run.Trace.ProgressNote,
+			}, nil
 		}
 		code := c.checkPlanV2Action(in, run, a)
 		badRef := code == "UNKNOWN_TARGET_REF" || code == "NOT_CLICKABLE" || code == "INVALID_SCROLL"
@@ -931,6 +1022,14 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 	switch a.Type {
 	case "open_app":
 		app, ok := run.Offered.app(a.Package)
+		if !ok {
+			for _, cat := range sanitizeCatalogApps(in.InstalledApps, in.allowSensitiveExecution()) {
+				if cat.Package == a.Package {
+					app, ok = planV2App{Package: cat.Package, Label: cat.Label}, true
+					break
+				}
+			}
+		}
 		if !ok || a.Package == in.Package || (!in.allowSensitiveExecution() && planV2Protected.MatchString(app.Label)) {
 			return "APP_PROPOSAL_OUT_OF_SCOPE"
 		}
@@ -950,7 +1049,16 @@ func (c *controlPlane) checkPlanV2Action(in *planV2Input, run *planV2Run, a plan
 	}
 	fullGestures := slices.Contains(in.Capabilities, "drag") || slices.Contains(in.Capabilities, "multi_touch")
 	// Pure-vision / targetless coordinate gestures without target_ref.
+	// P0-1 fix: ALWAYS reverse-lookup enclosing control box at (x, y) to enforce S1/S2
+	// protection when those switches are OFF (never bypass via target_ref=="").
 	if a.Ref == "" {
+		if a.X != nil && a.Y != nil && !in.allowSensitiveExecution() {
+			if hit, ok := in.nodeAtPoint(*a.X, *a.Y); ok {
+				if planV2Protected.MatchString(hit.Text + " " + hit.Hint + " " + hit.Resource) {
+					return "PROTECTED_TARGET"
+				}
+			}
+		}
 		switch a.Type {
 		case "tap", "double_tap", "long_press":
 			if a.X != nil && a.Y != nil && slices.Contains(in.Capabilities, a.Type) {

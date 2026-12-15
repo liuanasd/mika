@@ -94,7 +94,7 @@ func controlRoute(path string) bool {
 	case "/api/v1/workflows", otaMirrorPath:
 		return true
 	}
-	for _, prefix := range []string{"/api/v1/auth/", "/api/v1/admin/", "/api/v1/agent/", "/api/v1/app/", "/api/v1/telemetry/", "/api/v1/memory/"} {
+	for _, prefix := range []string{"/api/v1/auth/", "/api/v1/admin/", "/api/v1/agent/", "/api/v1/app/", "/api/v1/apps/", "/api/v1/telemetry/", "/api/v1/memory/"} {
 		if strings.HasPrefix(path, prefix) {
 			return true
 		}
@@ -113,7 +113,7 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 	case "/api/v1/auth/device", "/api/v1/workflows", "/api/v1/tasks/status", "/api/v1/app/latest", otaMirrorPath, "/api/v1/admin/candidates":
 		method = http.MethodGet
 	case "/api/v1/auth/challenge", "/api/v1/auth/register", "/api/v1/telemetry/runs", "/api/v1/tasks/dispatch", "/api/v1/tasks/claim", "/api/v1/tasks/state", "/api/v1/agent/step",
-		"/api/v1/telemetry/feedback", "/api/v1/admin/devices", "/api/v1/admin/workflows", "/api/v1/admin/promote",
+		"/api/v1/apps/resolve", "/api/v1/telemetry/feedback", "/api/v1/admin/devices", "/api/v1/admin/workflows", "/api/v1/admin/promote",
 		"/api/v1/admin/parents", "/api/v1/admin/dispatch-pause":
 	case "/api/v1/memory/l3":
 		// Dual method: GET read / POST write. Auth still required below.
@@ -246,6 +246,8 @@ func (c *controlPlane) serve(w http.ResponseWriter, r *http.Request, client stri
 		c.createParentTaskHTTP(w, r)
 	case "/api/v1/admin/dispatch-pause":
 		c.setDispatchPauseHTTP(w, r)
+	case "/api/v1/apps/resolve":
+		c.serveResolveApp(w, r, identity)
 	case "/api/v1/memory/l3":
 		if r.Method == http.MethodGet {
 			c.getL3MemoryHTTP(w, r, identity)
@@ -367,6 +369,7 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 		projection["privacy_back_limit"] = tuningInt("MIKA_PRIVACY_BACK_LIMIT", 3, 0, 10)
 		projection["rebind_enabled"] = tuningBool("MIKA_REBIND_ENABLED", true)
 		projection["rebind_limit"] = tuningInt("MIKA_REBIND_LIMIT", 1, 1, 4)
+		projection["runtime_config"] = defaultPlanV2RuntimeConfig()
 	}
 	if c.knowledgeCapable(r, identity) {
 		projection["knowledge_capability"] = true
@@ -435,7 +438,7 @@ SELECT COALESCE(a.id,''), COALESCE(a.status,''),
       WHEN EXISTS(SELECT 1 FROM control_plan_v2 p WHERE p.task_id=a.id
        AND (json_array_length(p.trace_json,'$.FolderV1.Objects')>0
          OR (json_extract(p.pending_json,'$.Checked')=1
-          AND json_extract(p.pending_json,'$.Action') IN ('open_app','tap','input_text','scroll','back','long_press','swipe','saf_mkdir_v1'))))
+          AND json_extract(p.pending_json,'$.Action') IN ('open_app','tap','double_tap','input_text','scroll','back','home','long_press','swipe','drag','multi_touch','saf_mkdir_v1'))))
       THEN 'UNKNOWN' ELSE 'NOT_ISSUED' END
 FROM (SELECT 1) singleton LEFT JOIN active a ON 1=1`, id.id, id.tenant).
 		Scan(&task, &status, &epoch, &sideEffect)

@@ -1,0 +1,307 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// Layered Long-Term Memory (L1 / L2 / L3) strictly within VPS SQLite WAL & 64 MiB MemoryMax:
+//   - L1 Working Memory: in-memory planV2VisionCache (<= 8 MiB) + control_plan_v2_facts/stages
+//   - L2 Golden Trajectories & User Demonstrations: control_memory_demos (bounded <= 12 steps / 2 KiB)
+//   - L3 Distilled Deterministic Rules: control_trainer_experiences + control_app_aliases
+//
+// Anti-Pollution Invariants:
+//   1. Write gate: ONLY VERIFIED_DONE clean runs or user_demo sequences that drove a verified run
+//      may write active L2 demos or count toward L3 promotion. Failed/stalled runs NEVER promote active!
+//   2. Privacy gate: ALL trajectories pass through separateSensitiveForTraining before touching L2/L3.
+//   3. Real-time failure down-weighting: Every recalled L2 demo & L3 experience updates hits/successes/failures
+//      at task completion; cards with failures >= 2 and success_rate < 50% are immediately demoted.
+
+const memoryLayersSchema = `
+CREATE TABLE IF NOT EXISTS control_memory_demos (
+ demo_id TEXT PRIMARY KEY,
+ source TEXT NOT NULL CHECK(source IN ('golden_run','user_demo')),
+ package_name TEXT NOT NULL,
+ app_version TEXT NOT NULL,
+ intent TEXT NOT NULL,
+ goal_pattern TEXT NOT NULL,
+ steps_json TEXT NOT NULL CHECK(json_valid(steps_json)),
+ status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending_review','active','trusted','demoted','banned')),
+ confidence INTEGER NOT NULL DEFAULT 75,
+ hits INTEGER NOT NULL DEFAULT 0,
+ successes INTEGER NOT NULL DEFAULT 0,
+ failures INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_demos_recall
+ ON control_memory_demos(package_name, intent, status, confidence DESC, updated_at DESC);
+`
+
+// planV2DemoStep represents one desensitized structural navigation step
+// captured either from a verified golden run or a 1-2 step user demonstration.
+type planV2DemoStep struct {
+	ActionType     string `json:"action_type"`
+	AppPackage     string `json:"app_package,omitempty"`
+	TargetResource string `json:"target_resource,omitempty"`
+	Role           string `json:"role,omitempty"`
+	Label          string `json:"label,omitempty"`
+	X              int    `json:"x,omitempty"`
+	Y              int    `json:"y,omitempty"`
+}
+
+func sanitizeUserDemoSteps(raw []planV2DemoStep) []planV2DemoStep {
+	if len(raw) == 0 {
+		return nil
+	}
+	limit := min(len(raw), 3)
+	out := make([]planV2DemoStep, 0, limit)
+	for _, st := range raw {
+		if len(out) >= limit {
+			break
+		}
+		switch st.ActionType {
+		case "tap", "scroll", "swipe", "back", "open_app", "long_press", "double_tap":
+		default:
+			continue
+		}
+		if st.AppPackage != "" && (trainingSensitivePkg.MatchString(st.AppPackage) || !packagePattern.MatchString(st.AppPackage)) {
+			continue
+		}
+		if planV2LiveProtected.MatchString(st.Label + " " + st.TargetResource) {
+			continue
+		}
+		label := strings.TrimSpace(st.Label)
+		if len([]rune(label)) > 32 {
+			label = string([]rune(label)[:32])
+		}
+		if !planV2Public(label, 32) {
+			label = ""
+		}
+		res := sanitizeResourceForTraining(st.AppPackage, st.TargetResource)
+		x, y := st.X, st.Y
+		if x < 0 || x > 1000 || y < 0 || y > 1000 {
+			x, y = 0, 0
+		}
+		out = append(out, planV2DemoStep{
+			ActionType:     st.ActionType,
+			AppPackage:     st.AppPackage,
+			TargetResource: res,
+			Role:           strings.TrimSpace(st.Role),
+			Label:          label,
+			X:              x,
+			Y:              y,
+		})
+	}
+	return out
+}
+
+func formatUserDemoSummary(demos []planV2DemoStep) string {
+	if len(demos) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(demos))
+	for i, d := range demos {
+		desc := d.ActionType
+		if d.Label != "" {
+			desc += "(" + d.Label + ")"
+		} else if d.TargetResource != "" {
+			desc += "(" + d.TargetResource + ")"
+		} else if d.X > 0 || d.Y > 0 {
+			desc += fmt.Sprintf("(%d,%d)", d.X, d.Y)
+		}
+		parts = append(parts, fmt.Sprintf("示范%d:%s", i+1, desc))
+	}
+	return "用户刚刚亲自示范了以下操作：" + strings.Join(parts, " → ") + "。请沿此路径继续完成目标。"
+}
+
+func demoIDFor(source, pkg, intent, stepsJSON string) string {
+	h := sha256.Sum256([]byte("mika-l2-demo|" + source + "|" + pkg + "|" + intent + "|" + stepsJSON))
+	return "demo_" + hex.EncodeToString(h[:])[:14]
+}
+
+// recallMemoryDemos queries L2 golden trajectories / user demonstrations for (pkg, intent),
+// returning up to 2 compact path summaries and their demo_ids for outcome tracking.
+func recallMemoryDemos(ctx context.Context, tx *sql.Tx, pkg, intent string) ([]string, []string) {
+	if tx == nil || pkg == "" || intent == "" {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT demo_id, source, steps_json FROM control_memory_demos
+ WHERE package_name=? AND intent=? AND status IN ('trusted','active') AND confidence>=55
+ ORDER BY (status='trusted') DESC, (source='user_demo') DESC, confidence DESC, updated_at DESC LIMIT 2`, pkg, intent)
+	if err != nil {
+		return nil, nil
+	}
+	defer rows.Close()
+	var hints, ids []string
+	for rows.Next() {
+		var id, src, raw string
+		if rows.Scan(&id, &src, &raw) != nil {
+			continue
+		}
+		var steps []planV2DemoStep
+		if json.Unmarshal([]byte(raw), &steps) != nil || len(steps) == 0 {
+			continue
+		}
+		seq := make([]string, 0, len(steps))
+		for _, s := range steps {
+			if s.Label != "" {
+				seq = append(seq, s.ActionType+":"+s.Label)
+			} else if s.TargetResource != "" {
+				seq = append(seq, s.ActionType+":"+s.TargetResource)
+			} else {
+				seq = append(seq, s.ActionType)
+			}
+		}
+		prefix := "[L2黄金路径] "
+		if src == "user_demo" {
+			prefix = "[L2用户示范] "
+		}
+		hints = append(hints, prefix+strings.Join(seq, " → "))
+		ids = append(ids, id)
+	}
+	return hints, ids
+}
+
+// saveVerifiedGoldenDemo enforces the strict L2 anti-pollution write gate:
+// ONLY clean VERIFIED_DONE trajectories (zero unresolved stalls) or user demos
+// that led to verified completion may enter control_memory_demos.
+func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t *planV2Trace) error {
+	if tx == nil || t == nil || t.State != stateVerified || t.EntryPackage == "" || planV2Dashboard(t.EntryPackage) {
+		return nil
+	}
+	if trainingSensitivePkg.MatchString(t.EntryPackage) {
+		return nil
+	}
+	intent := t.TrainerExpIntent
+	if intent == "" && t.TrainerContext != nil {
+		intent = t.TrainerContext.Intent
+	}
+	if intent == "" {
+		intent = "navigation"
+	}
+	now := c.now().Unix()
+
+	// 1. Persist verified user demonstration with elevated trust.
+	if len(t.UserDemos) > 0 {
+		clean := sanitizeUserDemoSteps(t.UserDemos)
+		if len(clean) > 0 {
+			b, err := json.Marshal(clean)
+			if err == nil && len(b) <= 2048 {
+				id := demoIDFor("user_demo", t.EntryPackage, intent, string(b))
+				_, err = tx.ExecContext(ctx, `INSERT INTO control_memory_demos
+ (demo_id,source,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
+ VALUES(?,'user_demo',?,?,?,?,?,'active',88,?,?)
+ ON CONFLICT(demo_id) DO UPDATE SET
+  confidence=CASE WHEN status='banned' THEN confidence ELSE MIN(98, confidence+4) END,
+  status=CASE WHEN status IN ('banned','trusted') THEN status ELSE 'active' END,
+  updated_at=excluded.updated_at`,
+					id, t.EntryPackage, t.EntryVersion, intent, intent+":user_demo", string(b), now, now)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// 2. Persist clean golden trajectory only if zero sustained stall and >= 2 clean structural steps.
+	if t.ConsecutiveNoEffect > 0 || t.HadHold {
+		return nil
+	}
+	san := separateSensitiveForTraining(t)
+	if !san.CompletedClean || len(san.CleanSteps) < 2 {
+		return nil
+	}
+	limit := min(len(san.CleanSteps), 12)
+	steps := make([]planV2DemoStep, 0, limit)
+	for _, st := range san.CleanSteps[:limit] {
+		steps = append(steps, planV2DemoStep{
+			ActionType:     st.ActionType,
+			AppPackage:     st.AppPackage,
+			TargetResource: st.TargetResource,
+		})
+	}
+	b, err := json.Marshal(steps)
+	if err != nil || len(b) > 2048 {
+		return nil
+	}
+	id := demoIDFor("golden_run", t.EntryPackage, intent, string(b))
+	_, err = tx.ExecContext(ctx, `INSERT INTO control_memory_demos
+ (demo_id,source,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
+ VALUES(?,'golden_run',?,?,?,?,?,'active',78,?,?)
+ ON CONFLICT(demo_id) DO UPDATE SET
+  confidence=CASE WHEN status='banned' THEN confidence ELSE MIN(96, confidence+3) END,
+  updated_at=excluded.updated_at`,
+		id, t.EntryPackage, t.EntryVersion, intent, intent+":golden", string(b), now, now)
+	return err
+}
+
+// recordMemoryOutcomes closes the real-time feedback loop for BOTH L2 demos and L3 experiences:
+//   - Increments hits + successes/failures on terminal completion
+//   - Adjusts confidence (+3 on VERIFIED_DONE, -12 on FAILED/NO_PROGRESS)
+//   - Immediately demotes active cards with failures >= 2 and success rate < 50%
+//   - Writes verified clean trajectories into L2 golden memory
+func (c *controlPlane) recordMemoryOutcomes(ctx context.Context, tx *sql.Tx, t *planV2Trace, state string) error {
+	if tx == nil || t == nil || state == stateHuman || state == stateCancelled {
+		return nil
+	}
+	succeeded := state == stateVerified
+	failed := state == stateFailed && t.FailureCode != "STEP_LIMIT"
+	now := c.now().Unix()
+
+	// Update L3 experiences (fixes P0-4 dead-code demotion bug!)
+	for _, expID := range t.RecalledExpIDs {
+		if expID == "" {
+			continue
+		}
+		if succeeded {
+			if _, err := tx.ExecContext(ctx, `UPDATE control_trainer_experiences
+ SET hits=hits+1, successes=successes+1, confidence=MIN(98, confidence+3), updated_at=?
+ WHERE exp_id=? AND status IN ('active','trusted')`, now, expID); err != nil {
+				return err
+			}
+		} else if failed {
+			if _, err := tx.ExecContext(ctx, `UPDATE control_trainer_experiences
+ SET hits=hits+1, failures=failures+1,
+     confidence=MAX(0, confidence-12),
+     status=CASE WHEN status='active' AND (failures+1)>=2 AND (successes*2)<(hits+1) THEN 'demoted' ELSE status END,
+     updated_at=?
+ WHERE exp_id=? AND status IN ('active','trusted')`, now, expID); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Update L2 demos
+	for _, demoID := range t.RecalledDemoIDs {
+		if demoID == "" {
+			continue
+		}
+		if succeeded {
+			if _, err := tx.ExecContext(ctx, `UPDATE control_memory_demos
+ SET hits=hits+1, successes=successes+1, confidence=MIN(98, confidence+3), updated_at=?
+ WHERE demo_id=? AND status IN ('active','trusted')`, now, demoID); err != nil {
+				return err
+			}
+		} else if failed {
+			if _, err := tx.ExecContext(ctx, `UPDATE control_memory_demos
+ SET hits=hits+1, failures=failures+1,
+     confidence=MAX(0, confidence-12),
+     status=CASE WHEN status='active' AND (failures+1)>=2 AND (successes*2)<(hits+1) THEN 'demoted' ELSE status END,
+     updated_at=?
+ WHERE demo_id=? AND status IN ('active','trusted')`, now, demoID); err != nil {
+				return err
+			}
+		}
+	}
+
+	if succeeded {
+		return c.saveVerifiedGoldenDemo(ctx, tx, t)
+	}
+	return nil
+}
