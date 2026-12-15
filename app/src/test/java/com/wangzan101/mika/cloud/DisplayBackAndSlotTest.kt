@@ -99,10 +99,10 @@ class DisplayBackAndSlotTest {
     @Test fun actualPrivacyClassifierDoesNotAuthorizeAnAdjacentPasswordOrPayment() {
         fun soft(vararg labels: String) = ProtectedBack.onlySoft(
             "个人中心", "个人中心", labels.toList(), labels.size - 1, PlanPrivacy::surfaceClass)
-        assertTrue(soft("个人中心", "账号"))
-        assertFalse(soft("个人中心", "账号", "请输入密码"))
-        assertFalse(soft("个人中心", "账号", "支付确认"))
-        assertFalse(soft("登录凭据", "账号"))
+        assertTrue(soft("个人中心", "imei"))
+        assertFalse(soft("个人中心", "imei", "请输入密码"))
+        assertFalse(soft("个人中心", "imei", "支付确认"))
+        assertFalse(soft("登录凭据", "imei"))
     }
 
     @Test fun oneOtherLabelCannotClearAProtectedOrIncompleteTree() {

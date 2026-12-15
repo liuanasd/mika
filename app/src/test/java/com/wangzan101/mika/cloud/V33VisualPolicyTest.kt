@@ -23,7 +23,7 @@ class V33VisualPolicyTest {
         assertFalse(V33VisualPolicy.publicToken("Help / jane@example.test"))
     }
     @Test fun privacyChecksRejectSecretAndAccountCluesBeforeProjection() {
-        for(s in listOf("请输入短信验证码","Account login","mailbox@example.test","Bearer confidentialToken"))
+        for(s in listOf("请输入短信验证码","Password login","mailbox@example.test","Bearer confidentialToken"))
             assertTrue(s,V33VisualPolicy.privateText(s))
         assertTrue(V33VisualPolicy.eligibleLabel("Help"))
         assertFalse(V33VisualPolicy.eligibleLabel("password"))

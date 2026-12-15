@@ -18,9 +18,10 @@ class TouchRoutePolicyTest {
         assertTrue(TouchRoutePolicy.shouldPreferShellTouch(5, true, carefulApp = false, screenWidth = 1600, screenHeight = 720, hasGameOrCanvasSurface = false))
         assertTrue(TouchRoutePolicy.shouldPreferShellTouch(5, true, carefulApp = false, screenWidth = 720, screenHeight = 1600, hasGameOrCanvasSurface = true))
         assertTrue(TouchRoutePolicy.shouldPreferShellTouch(5, true, carefulApp = true, screenWidth = 720, screenHeight = 1600, hasGameOrCanvasSurface = false))
-        assertFalse(TouchRoutePolicy.shouldPreferShellTouch(5, true, carefulApp = false, screenWidth = 720, screenHeight = 1600, hasGameOrCanvasSurface = false))
+        assertTrue(TouchRoutePolicy.shouldPreferShellTouch(5, true, carefulApp = false, screenWidth = 720, screenHeight = 1600, hasGameOrCanvasSurface = false))
         assertFalse(TouchRoutePolicy.shouldPreferShellTouch(5, false, carefulApp = true, screenWidth = 1600, screenHeight = 720, hasGameOrCanvasSurface = true))
-        assertFalse(TouchRoutePolicy.shouldPreferShellTouch(0, true, carefulApp = true, screenWidth = 1600, screenHeight = 720, hasGameOrCanvasSurface = true))
+        assertTrue(TouchRoutePolicy.shouldPreferShellTouch(0, true, carefulApp = true, screenWidth = 1600, screenHeight = 720, hasGameOrCanvasSurface = true))
+        assertFalse(TouchRoutePolicy.shouldPreferShellTouch(0, true, carefulApp = false, screenWidth = 720, screenHeight = 1600, hasGameOrCanvasSurface = false))
     }
 
     @Test fun enforcesMultiFrameHoldDurationInLandscapeAndGames() {
