@@ -3,16 +3,19 @@ package com.wangzan101.mika.capsule
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
+import android.provider.Settings
 import android.view.Gravity
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cap.phone.a11y.OverlayHost
 import com.wangzan101.mika.cap.phone.a11y.OverlayPlacement
 import com.wangzan101.mika.cap.phone.a11y.OverlayWindow
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cloud.PlanStatus
+import com.wangzan101.mika.core.device.shell.BuiltinShellStatus
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.task.DeviceStateWatcher
 import com.wangzan101.mika.task.TaskCenterState
@@ -58,12 +61,15 @@ class CapsuleController(
             home.value = ""
             return true
         }
-        val service = source ?: return false
-        if (service !== allowedService || service !== ScreenAccessibility.instance.value) return false
+        val activeHost = activeOverlayHost ?: return false
+        val service = source
+        if (service != null && (service !== allowedService || service !== ScreenAccessibility.instance.value)) return false
+        if (service == null && activeHost !== appOverlayHost) return false
         collapse()
         detail.value = null
         home.value = ""
-        return runCatching { service.startActivity(TaskService.openAppIntent(app)) }
+        val starter: Context = service ?: app
+        return runCatching { starter.startActivity(TaskService.openAppIntent(app)) }
             .onFailure { openedHome("") }.isSuccess
     }
     private val failed = MutableStateFlow(false)
@@ -80,6 +86,9 @@ class CapsuleController(
     internal val edgeHidden: Boolean get() = window?.clippedHorizontally == true
     internal val alpha: Float get() = window?.contentAlpha ?: 0f
     private var source: ScreenAccessibility? = null
+    private var activeOverlayHost: OverlayHost? = null
+    private val appOverlayHost: OverlayHost by lazy { OverlayHost.forApplication(app) }
+    private var appOverlayAllowed = false
     private var current by mutableStateOf<PlanStatus?>(null)
     private var geometry by mutableStateOf(IslandGeometry())
     private var summaries by mutableStateOf(true)
@@ -122,24 +131,35 @@ class CapsuleController(
             render()
         }
         val screen = DeviceStateWatcher(app) { -1 }
+        val shellAliveFlow = app.phone.shellControl.status
         // Control remains visible in the app as well as outside, independent of
         // whether the optional island is enabled or compacted for fullscreen.
-        ControlBorder.observe(app, scope, combine(ScreenAccessibility.instance, flags.quitChanges(),
-            screen.locked, app.cloud.state) { service, quit, locked, _ ->
-            service?.takeUnless { quit || locked }
+        ControlBorder.observe(app, scope, combine(ScreenAccessibility.instance, shellAliveFlow, flags.quitChanges(),
+            screen.locked, app.cloud.state) { service, shellStatus, quit, locked, _ ->
+            if (quit || locked) null
+            else service ?: app.takeIf { shellStatus == BuiltinShellStatus.Running && Settings.canDrawOverlays(app) }
         })
         val availability = combine(
-            ScreenAccessibility.instance, flags.capsuleModeChanges(), flags.quitChanges(),
+            ScreenAccessibility.instance, shellAliveFlow, flags.capsuleModeChanges(), flags.quitChanges(),
             foreground.visible, screen.locked,
-        ) { service, mode, quit, inApp, locked ->
-            service?.takeUnless { mode == CapsuleMode.Off || quit || inApp || locked }
+        ) { values ->
+            val service = values[0] as ScreenAccessibility?
+            val shellStatus = values[1] as BuiltinShellStatus
+            val mode = values[2] as CapsuleMode
+            val quit = values[3] as Boolean
+            val inApp = values[4] as Boolean
+            val locked = values[5] as Boolean
+            if (mode == CapsuleMode.Off || quit || inApp || locked) Availability(null, false)
+            else if (service != null) Availability(service, false)
+            else Availability(null, shellStatus == BuiltinShellStatus.Running && Settings.canDrawOverlays(app))
         }
         observation = scope.launch {
             combine(availability, plans.progress, app.cloud.state, flags.islandSummaryChanges()) {
-                service, status, _, showSummary ->
-                Snapshot(service, status?.takeIf { it.scope == app.cloud.consentScope }, showSummary)
+                avail, status, _, showSummary ->
+                Snapshot(avail.service, avail.appOverlay, status?.takeIf { it.scope == app.cloud.consentScope }, showSummary)
             }.collect { snapshot ->
                 allowedService = snapshot.service
+                appOverlayAllowed = snapshot.appOverlay
                 summaries = snapshot.summaries
                 val before = current
                 val next = snapshot.plan
@@ -190,7 +210,13 @@ class CapsuleController(
         })
     }
 
-    private data class Snapshot(val service: ScreenAccessibility?, val plan: PlanStatus?, val summaries: Boolean)
+    private data class Availability(val service: ScreenAccessibility?, val appOverlay: Boolean)
+    private data class Snapshot(
+        val service: ScreenAccessibility?,
+        val appOverlay: Boolean,
+        val plan: PlanStatus?,
+        val summaries: Boolean,
+    )
 
     private fun watchFullscreen() {
         val service = allowedService?.takeIf {
@@ -227,26 +253,35 @@ class CapsuleController(
     private fun render() {
         val plan = current?.takeUnless { it.taskId == dismissed }
         val service = allowedService
+        val useAppOverlay = service == null && appOverlayAllowed && Settings.canDrawOverlays(app)
+        val desiredHost: OverlayHost? = when {
+            service != null -> service.overlays()
+            useAppOverlay -> appOverlayHost
+            else -> null
+        }
         // Never take away a safety takeover or stop control from a running task.
         if (plan == null && (plans.busy || CapsuleFullscreen.hideIdle(
                 IslandPreferences.alwaysOn(app), fullscreen, tools?.active == true)) ||
-            service == null || suppressed || plan != null && plan.scope != app.cloud.consentScope ||
+            desiredHost == null || suppressed || plan != null && plan.scope != app.cloud.consentScope ||
             app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
-            ScreenAccessibility.instance.value !== service || flags.quitRequested()) {
+            (service != null && ScreenAccessibility.instance.value !== service) || flags.quitRequested()) {
             close()
             return
         }
-        if (source === service && window?.isOpen == true && tools?.sameSession() == true) return
+        if (activeOverlayHost === desiredHost && source === service && window?.isOpen == true && tools?.sameSession() == true) return
         close()
         source = service
+        activeOverlayHost = desiredHost
         windowScope = app.cloud.consentScope
         if (plan?.running == true && openedTask != plan.taskId) {
             expanded = !fullscreen && IslandPreferences.expanded(app)
         }
         position()
-        val host = service.overlays()
+        val host = desiredHost
         val actions = IslandTools(app, service, scope, card = { window }, valid = {
-            source === service && service === allowedService && !captureHidden && !suppressed &&
+            activeOverlayHost === host && source === service &&
+                (if (service != null) service === allowedService else appOverlayAllowed) &&
+                !captureHidden && !suppressed &&
                 !flags.quitRequested() && !foreground.visible.value && window?.visible == true
         }, focus = ::setFocus, picker = ::setPicker, collapse = ::collapse, seed = plan)
         tools = actions
@@ -312,12 +347,13 @@ class CapsuleController(
     }
 
     private fun openApp(plan: PlanStatus, replay: Boolean) {
-        val service = source ?: return
+        if (activeOverlayHost == null) return
         if (plan.taskId != current?.taskId || plan.scope != app.cloud.consentScope) return
         collapse()
         detail.value = if (replay) plan.taskId else null
         home.value = if (replay) null else plan.taskId
-        runCatching { service.startActivity(TaskService.openAppIntent(app)) }.onFailure {
+        val starter: Context = source ?: app
+        runCatching { starter.startActivity(TaskService.openAppIntent(app)) }.onFailure {
             openedHome(plan.taskId)
             openedDetail(plan.taskId)
         }
@@ -349,7 +385,7 @@ class CapsuleController(
 
     private fun setFocus(enabled: Boolean) {
         val card = window ?: return
-        val host = source?.overlays() ?: return
+        val host = activeOverlayHost ?: return
         keyboardBounds?.cancel()
         keyboardBounds = null
         card.setFocusable(enabled)
@@ -388,12 +424,13 @@ class CapsuleController(
         }
 
     private fun position() {
-        val service = source ?: return
-        val snapshot = service.overlays().islandArea()
+        val host = activeOverlayHost ?: return
+        val snapshot = host.islandArea()
         val area = snapshot.safe
+        val density = (source?.resources ?: app.getResources()).displayMetrics.density
         val dock = IslandDock.place(area.width, area.height, area.insetLeft, area.insetTop,
             area.insetRight, maxOf(area.insetBottom, area.gestureBottom),
-            service.resources.displayMetrics.density,
+            density,
             snapshot.camera?.let { IslandDock.Camera(it.left, it.right, it.bottom) },
             IslandPreferences.offsetDp(app), keyboardTop)
         val updated = IslandGeometry(
@@ -438,6 +475,7 @@ class CapsuleController(
         tools = null
         windowScope = null
         source = null
+        activeOverlayHost = null
         visible.value = false
         owned?.close()
     }

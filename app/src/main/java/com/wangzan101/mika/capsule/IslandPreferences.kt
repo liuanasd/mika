@@ -31,7 +31,7 @@ internal object IslandPreferences {
     fun autoHideFullscreen(context: Context) = prefs(context).getBoolean(HIDE_FULLSCREEN, true)
     fun voiceEnabled(context: Context) = prefs(context).getBoolean(VOICE, true)
 
-    fun secondary(context: Context) = prefs(context).getBoolean(SECONDARY, false)
+    fun secondary(context: Context) = prefs(context).getBoolean(SECONDARY, true)
     fun setSecondary(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean(SECONDARY, value).apply()
         if (!value) com.wangzan101.mika.cloud.SecondarySession.requestPrimary()
@@ -49,7 +49,7 @@ internal object IslandPreferences {
     fun observe(context: Context, onChange: () -> Unit): AutoCloseable {
         val pref = prefs(context)
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key in setOf(ALWAYS, HIDE_FULLSCREEN, VOICE, EXPANDED, OFFSET)) onChange()
+            if (key in setOf(ALWAYS, HIDE_FULLSCREEN, VOICE, EXPANDED, OFFSET, SECONDARY)) onChange()
         }
         pref.registerOnSharedPreferenceChangeListener(listener)
         return AutoCloseable { pref.unregisterOnSharedPreferenceChangeListener(listener) }

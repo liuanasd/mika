@@ -78,10 +78,14 @@ internal class ShellPureVisionScreen(
     private val goal: String,
     private val current: () -> Boolean,
     private val captureAudit: (String) -> Unit = {},
+    private val secondary: SecondarySession? = null,
     private val taskId: String = "",
 ) : PlanScreenDriver {
 
     private val genSeq = AtomicLong(1L)
+
+    private fun activeDisplayId(): Int =
+        secondary?.takeIf { it.running }?.displayId ?: Display.DEFAULT_DISPLAY
 
     private fun liveShell(): IMikaShell {
         val sh = app.phone.hub.shell.value
@@ -90,7 +94,10 @@ internal class ShellPureVisionScreen(
         return requireNotNull(sh)
     }
 
-    private fun displayBounds(): Rect {
+    private fun displayBounds(displayId: Int = Display.DEFAULT_DISPLAY): Rect {
+        if (displayId > Display.DEFAULT_DISPLAY) {
+            secondary?.currentBounds()?.let { return it }
+        }
         return runCatching {
             val wm = app.getSystemService(WindowManager::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
@@ -105,12 +112,14 @@ internal class ShellPureVisionScreen(
         }
     }
 
-    private fun foregroundPackage(shell: IMikaShell): Pair<Int, String> {
-        val task = runCatching { shell.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+    private fun foregroundPackage(shell: IMikaShell, displayId: Int): Pair<Int, String> {
+        val task = runCatching { shell.topTaskId(displayId) }.getOrDefault(-1)
         val pkg = if (task > 0) {
             runCatching { shell.packageOfTask(task) }.getOrNull().orEmpty()
+        } else if (displayId > Display.DEFAULT_DISPLAY) {
+            secondary?.currentPackage().orEmpty()
         } else ""
-        return task to pkg.ifBlank { app.packageName }
+        return task to pkg.ifBlank { if (displayId > Display.DEFAULT_DISPLAY) secondary?.currentPackage().orEmpty() else app.packageName }
     }
 
     private fun resolveAppMeta(pkg: String): Pair<String, PlanApp?> {
@@ -136,10 +145,12 @@ internal class ShellPureVisionScreen(
         while (true) {
             currentCoroutineContext().ensureActive()
             planRequire(current(), "SESSION_CHANGED", "任务已停止或已过期。")
-            val (task, pkg) = foregroundPackage(shell)
-            val bounds = displayBounds()
+            val targetDisplay = activeDisplayId()
+            val (task, pkg) = foregroundPackage(shell, targetDisplay)
+            val bounds = displayBounds(targetDisplay)
             val (version, fgApp) = resolveAppMeta(pkg)
-            val onDashboard = pkg == app.packageName || pkg == "com.wangzan101.mika" || pkg == "com.wangzan101.mika.dev"
+            val onDashboard = targetDisplay == Display.DEFAULT_DISPLAY &&
+                (pkg == app.packageName || pkg == "com.wangzan101.mika" || pkg == "com.wangzan101.mika.dev")
             val s1Blocked = !SafetyPreferences.current().allowS1 && isSensitivePackage(pkg)
             val gate = when {
                 onDashboard -> VisualGate.DASHBOARD
@@ -150,7 +161,7 @@ internal class ShellPureVisionScreen(
             val frame = PlanFrame(
                 pkg = pkg,
                 version = version,
-                stamp = "shell:$pkg:$task:$gen",
+                stamp = "shell:$targetDisplay:$pkg:$task:$gen",
                 window = task.coerceAtLeast(0),
                 generation = gen,
                 items = emptyList(),
@@ -158,21 +169,21 @@ internal class ShellPureVisionScreen(
                 nodeCount = 0,
                 visualGate = gate,
                 region = if (gate == VisualGate.ELIGIBLE) bounds else null,
-                boundDisplay = Display.DEFAULT_DISPLAY,
+                boundDisplay = targetDisplay,
             )
             lastFrame = frame
             val reachedTarget = launched == null || pkg == launched
             if (reachedTarget && ready(frame)) {
                 DevTraceLog.i(
                     "MikaPerception",
-                    "engine=shell_pure_vision task_id=$taskId pkg=$pkg task=$task gate=${gate.name} bounds=${bounds.width()}x${bounds.height()}",
+                    "engine=shell_pure_vision task_id=$taskId display=$targetDisplay pkg=$pkg task=$task gate=${gate.name} bounds=${bounds.width()}x${bounds.height()}",
                 )
                 return@withContext frame
             }
             if (SystemClock.elapsedRealtime() >= deadline) {
                 DevTraceLog.i(
                     "MikaPerception",
-                    "engine=shell_pure_vision task_id=$taskId settled_timeout pkg=$pkg launched=$launched gate=${gate.name}",
+                    "engine=shell_pure_vision task_id=$taskId settled_timeout display=$targetDisplay pkg=$pkg launched=$launched gate=${gate.name}",
                 )
                 return@withContext lastFrame
             }
@@ -190,24 +201,31 @@ internal class ShellPureVisionScreen(
         refreshAllowed: (() -> Boolean)?,
         settleAfterAction: Boolean,
     ): V33Observation {
-        if (!wantImage || !frame.visualEligible || frame.pkg == app.packageName) {
+        if (!wantImage || !frame.visualEligible || (frame.boundDisplay == Display.DEFAULT_DISPLAY && frame.pkg == app.packageName)) {
             return V33Observation(frame)
         }
         val shell = liveShell()
-        if (settleAfterAction) delay(280L)
-        val jpeg = captureShellJpeg(shell, maxBytes = L2_MAX_BYTES)
+        if (settleAfterAction) delay(320L)
+        val onSecondary = frame.boundDisplay > Display.DEFAULT_DISPLAY && secondary?.running == true &&
+            secondary.displayId == frame.boundDisplay
+        val jpeg = if (onSecondary) {
+            secondary!!.captureCurrentJpeg(maxBytes = L2_MAX_BYTES, preferFresh = settleAfterAction)
+        } else {
+            captureShellJpeg(shell, maxBytes = L2_MAX_BYTES)
+        }
+        val sourceDetail = if (onSecondary) "vd_imagereader" else "shell_screencap"
         if (jpeg == null) {
             captureAudit("CAPTURE_UNAVAILABLE")
             DevTraceLog.i(
                 "MikaPerception",
-                "capture_result engine=shell_pure_vision status=UNAVAILABLE hasImg=false pkg=${frame.pkg}",
+                "capture_result engine=shell_pure_vision status=UNAVAILABLE detail=$sourceDetail display=${frame.boundDisplay} hasImg=false pkg=${frame.pkg}",
             )
             return V33Observation(frame)
         }
         captureAudit("OK")
         DevTraceLog.i(
             "MikaPerception",
-            "capture_result engine=shell_pure_vision status=OK detail=shell_screencap hasImg=true imgBytes=${jpeg.size} pkg=${frame.pkg}",
+            "capture_result engine=shell_pure_vision status=OK detail=$sourceDetail display=${frame.boundDisplay} hasImg=true imgBytes=${jpeg.size} pkg=${frame.pkg}",
         )
         return V33Observation(frame, rawJpeg = jpeg)
     }
@@ -230,7 +248,16 @@ internal class ShellPureVisionScreen(
         route: (String) -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
         val shell = liveShell()
-        val bounds = frame.region ?: displayBounds()
+        val targetDisplay = frame.boundDisplay
+        val onSecondary = targetDisplay > Display.DEFAULT_DISPLAY && secondary?.running == true
+        if (onSecondary) {
+            // Hard display-isolation check (C07-1): secondary actions never leak onto Display 0.
+            if (!SecondaryGuard.verifyActionDisplay(secondary!!.displayId, targetDisplay)) {
+                throw PlanHalt("DISPLAY_ISOLATION_VIOLATION", "副屏动作目标屏幕不一致，已拦截，未注入主屏。", "HELD")
+            }
+            secondary.action()
+        }
+        val bounds = frame.region ?: displayBounds(targetDisplay)
         val antiBanOn = SafetyPreferences.current().antiBanEnabled
         val landscape = bounds.width() > bounds.height()
         val minPressFloor = if (landscape) TouchRoutePolicy.MIN_GAME_PRESS_MS else AntiBanController.TAP_DWELL_MIN_MS
@@ -239,26 +266,45 @@ internal class ShellPureVisionScreen(
             "open_app" -> {
                 reserve()
                 handoff()
+                val targetApp = targets.firstOrNull { it.pkg == proposal.packageName }
+                val launchedSecondary = targetApp != null && secondary != null &&
+                    secondary.launchOnShell(targetApp)
+                if (launchedSecondary) {
+                    route("shell_vd_open_app")
+                    DevTraceLog.i(
+                        "MikaPlanV2",
+                        "gesture engine=shell_pure_vision action=open_app route=shell_vd_open_app display=${secondary!!.displayId} pkg=${proposal.packageName} ok=true",
+                    )
+                    return@withContext true
+                }
                 val rc = runCatching { shell.startAppOnMain(proposal.packageName, false) }.getOrDefault(3)
                 val ok = rc == 0 || launchViaPackageManager(proposal.packageName)
                 route("shell_open_app")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=open_app pkg=${proposal.packageName} rc=$rc ok=$ok")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=open_app display=0 pkg=${proposal.packageName} rc=$rc ok=$ok")
                 ok
             }
             "back" -> {
                 reserve()
                 handoff()
-                val ok = runCatching { shell.injectMainKey(KeyEvent.KEYCODE_BACK) }.getOrDefault(false)
-                route("shell_back")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=back ok=$ok")
+                val ok = if (onSecondary) {
+                    runCatching { shell.injectKey(targetDisplay, KeyEvent.KEYCODE_BACK) }.getOrDefault(false)
+                } else {
+                    runCatching { shell.injectMainKey(KeyEvent.KEYCODE_BACK) }.getOrDefault(false)
+                }
+                route(if (onSecondary) "shell_vd_back" else "shell_back")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=back display=$targetDisplay ok=$ok")
                 ok
             }
             "home" -> {
                 reserve()
                 handoff()
-                val ok = runCatching { shell.injectMainKey(KeyEvent.KEYCODE_HOME) }.getOrDefault(false)
-                route("shell_home")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=home ok=$ok")
+                val ok = if (onSecondary) {
+                    runCatching { shell.injectKey(targetDisplay, KeyEvent.KEYCODE_HOME) }.getOrDefault(false)
+                } else {
+                    runCatching { shell.injectMainKey(KeyEvent.KEYCODE_HOME) }.getOrDefault(false)
+                }
+                route(if (onSecondary) "shell_vd_home" else "shell_home")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=home display=$targetDisplay ok=$ok")
                 ok
             }
             "wait", "observe" -> {
@@ -272,11 +318,11 @@ internal class ShellPureVisionScreen(
                 val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
                 reserve()
                 handoff()
-                val ok = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x to y), press)
-                route("shell_tap")
+                val ok = V33PlanGesture.injectShellSingleStroke(shell, targetDisplay, listOf(x to y), press)
+                route(if (onSecondary) "shell_vd_tap" else "shell_tap")
                 DevTraceLog.i(
                     "MikaPlanV2",
-                    "gesture engine=shell_pure_vision action=tap route=shell_tap display=0 antiBan=$antiBanOn coords=($x,$y) raw=($rawX,$rawY) jitter=(${x - rawX},${y - rawY}) dwell=${press}ms ok=$ok",
+                    "gesture engine=shell_pure_vision action=tap route=${if (onSecondary) "shell_vd_tap" else "shell_tap"} display=$targetDisplay antiBan=$antiBanOn coords=($x,$y) raw=($rawX,$rawY) jitter=(${x - rawX},${y - rawY}) dwell=${press}ms ok=$ok",
                 )
                 ok
             }
@@ -288,11 +334,11 @@ internal class ShellPureVisionScreen(
                 val gap = if (antiBanOn) Random.Default.nextLong(65L, 115L) else V33PlanGesture.DOUBLE_TAP_GAP_MS
                 reserve()
                 handoff()
-                val ok1 = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x1 to y1), press)
+                val ok1 = V33PlanGesture.injectShellSingleStroke(shell, targetDisplay, listOf(x1 to y1), press)
                 delay(gap)
-                val ok2 = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x2 to y2), press)
-                route("shell_double_tap")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=double_tap route=shell_double_tap coords=($x1,$y1) ok=${ok1 && ok2}")
+                val ok2 = V33PlanGesture.injectShellSingleStroke(shell, targetDisplay, listOf(x2 to y2), press)
+                route(if (onSecondary) "shell_vd_double_tap" else "shell_double_tap")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=double_tap display=$targetDisplay coords=($x1,$y1) ok=${ok1 && ok2}")
                 ok1 && ok2
             }
             "long_press" -> {
@@ -301,9 +347,9 @@ internal class ShellPureVisionScreen(
                 val dur = (proposal.durationMs?.toLong() ?: 650L).coerceIn(250L, 3_000L)
                 reserve()
                 handoff()
-                val ok = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x to y), dur)
-                route("shell_long_press")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=long_press route=shell_long_press coords=($x,$y) dur=${dur}ms ok=$ok")
+                val ok = V33PlanGesture.injectShellSingleStroke(shell, targetDisplay, listOf(x to y), dur)
+                route(if (onSecondary) "shell_vd_long_press" else "shell_long_press")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=long_press display=$targetDisplay coords=($x,$y) dur=${dur}ms ok=$ok")
                 ok
             }
             "swipe", "scroll" -> {
@@ -316,13 +362,13 @@ internal class ShellPureVisionScreen(
                 )
                 reserve()
                 handoff()
-                val ok = V33PlanGesture.injectShellTimedStroke(shell, Display.DEFAULT_DISPLAY, timed)
-                route("shell_swipe")
+                val ok = V33PlanGesture.injectShellTimedStroke(shell, targetDisplay, timed)
+                route(if (onSecondary) "shell_vd_swipe" else "shell_swipe")
                 val first = timed.first()
                 val last = timed.last()
                 DevTraceLog.i(
                     "MikaPlanV2",
-                    "gesture engine=shell_pure_vision action=swipe route=shell_swipe display=0 antiBan=$antiBanOn coords=(${first.x},${first.y})->(${last.x},${last.y}) bezierPts=${timed.size} dur=${last.tMs}ms easeInOut=$antiBanOn ok=$ok",
+                    "gesture engine=shell_pure_vision action=swipe route=${if (onSecondary) "shell_vd_swipe" else "shell_swipe"} display=$targetDisplay antiBan=$antiBanOn coords=(${first.x},${first.y})->(${last.x},${last.y}) bezierPts=${timed.size} dur=${last.tMs}ms easeInOut=$antiBanOn ok=$ok",
                 )
                 ok
             }
@@ -338,9 +384,9 @@ internal class ShellPureVisionScreen(
                 )
                 reserve()
                 handoff()
-                val ok = V33PlanGesture.injectShellTimedStroke(shell, Display.DEFAULT_DISPLAY, timed)
-                route("shell_drag")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=drag route=shell_drag ok=$ok")
+                val ok = V33PlanGesture.injectShellTimedStroke(shell, targetDisplay, timed)
+                route(if (onSecondary) "shell_vd_drag" else "shell_drag")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=drag display=$targetDisplay ok=$ok")
                 ok
             }
             "input_text" -> {
@@ -352,7 +398,7 @@ internal class ShellPureVisionScreen(
                         V33PlanGesture.mapNormY(proposal.y, bounds),
                         bounds, null, antiBanOn,
                     )
-                    V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(tx to ty),
+                    V33PlanGesture.injectShellSingleStroke(shell, targetDisplay, listOf(tx to ty),
                         AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor))
                     delay(360L)
                 }
@@ -361,14 +407,18 @@ internal class ShellPureVisionScreen(
                 if (clipRc == 0) {
                     try {
                         delay(120L)
-                        pasted = runCatching { shell.injectMainKey(KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
+                        pasted = if (onSecondary) {
+                            runCatching { shell.injectKey(targetDisplay, KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
+                        } else {
+                            runCatching { shell.injectMainKey(KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
+                        }
                     } finally {
                         delay(180L)
                         runCatching { shell.restoreClip() }
                     }
                 }
-                route("shell_input_text")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=input_text clipRc=$clipRc pasted=$pasted")
+                route(if (onSecondary) "shell_vd_input_text" else "shell_input_text")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=input_text display=$targetDisplay clipRc=$clipRc pasted=$pasted")
                 pasted
             }
             else -> {

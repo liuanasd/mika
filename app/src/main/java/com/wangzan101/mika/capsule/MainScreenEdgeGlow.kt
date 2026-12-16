@@ -122,21 +122,21 @@ internal object ControlBorder {
         return !previous.isAttachedToWindow
     }
 
-    fun observe(app: MikaApp, scope: CoroutineScope, available: Flow<ScreenAccessibility?>) {
+    fun observe(app: MikaApp, scope: CoroutineScope, available: Flow<Context?>) {
         val plans = app.cloud.plans
         scope.launch {
             combine(available, plans.progress, plans.selection, MotionBudget.limited, glowRegistry.secondary) {
-                    service, status, selection, limited, secondary ->
+                    hostCtx, status, selection, limited, secondary ->
                 val current = status?.takeIf { selection.mode.permitsDevice && secondary == null &&
                     it.scope == app.cloud.consentScope && !app.phone.smsLogin.privateLoginActive && !app.appAccess.sensitiveUi }
-                Triple(service, current, limited)
-            }.collect { (service, status, limited) ->
-                runCatching { render(service, status, limited) }.onFailure { hide() }
+                Triple(hostCtx, current, limited)
+            }.collect { (hostCtx, status, limited) ->
+                runCatching { render(hostCtx, status, limited) }.onFailure { hide() }
             }
         }
     }
 
-    private fun render(service: ScreenAccessibility?, status: PlanStatus?, limited: Boolean) {
+    private fun render(hostCtx: Context?, status: PlanStatus?, limited: Boolean) {
         val style = when {
             status == null -> null
             status.running -> Rim.Running
@@ -144,21 +144,21 @@ internal object ControlBorder {
             status.state == "VERIFIED_DONE" && !status.unresolved && status.taskId == owner -> Rim.Done
             else -> null
         }
-        if (service == null || status == null || style == null || retired == status.taskId ||
+        if (hostCtx == null || status == null || style == null || retired == status.taskId ||
             primaryBlocked() || endedSide.get() === status) {
             hide()
             return
         }
         if (completed == status.taskId) return
-        if (view?.context !== service || owner != status.taskId) {
+        if (view?.context !== hostCtx || owner != status.taskId) {
             hide()
             owner = status.taskId
-            attach(service)
+            attach(hostCtx)
         }
         val root = view ?: return
         // Honor the registry: only the display that owns the task may light its rim.
         if (!glowRegistry.isGlowActive(Display.DEFAULT_DISPLAY)) glowRegistry.setGlow(Display.DEFAULT_DISPLAY, true)
-        root.update(style, limited || animationsOff(service))
+        root.update(style, limited || animationsOff(hostCtx))
         if (style == Rim.Done) {
             completed = status.taskId
             main.postDelayed({ if (view === root) hide() }, RefreshPolicy.DONE_MS)
@@ -185,11 +185,13 @@ internal object ControlBorder {
         }.onFailure { hide() }
     }
 
-    private fun attach(service: ScreenAccessibility) {
-        val manager = service.getSystemService(WindowManager::class.java) ?: return
-        val root = RimView(service)
+    private fun attach(hostCtx: Context) {
+        val manager = hostCtx.getSystemService(WindowManager::class.java) ?: return
+        val isA11y = hostCtx is ScreenAccessibility
+        val windowType = if (isA11y) LayoutParams.TYPE_ACCESSIBILITY_OVERLAY else LayoutParams.TYPE_APPLICATION_OVERLAY
+        val root = RimView(hostCtx)
         val params = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
-            LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, REQUIRED or LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            windowType, REQUIRED or LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT).apply {
             title = TITLE
             gravity = Gravity.TOP or Gravity.START
@@ -203,14 +205,16 @@ internal object ControlBorder {
         generation++
         root.vote = root.bindWindowPacing(manager, params)
         manager.addView(root, params)
-        // View.getAccessibilityWindowId isn't a public SDK API. Take only the
-        // ID from this exact app-created View's own local node after attach.
-        root.post {
-            if (view !== root) return@post
-            root.verifyIdentity()
-            if (!matchesWindow(root.verifiedId)) {
-                retired = owner
-                hide()
+        if (isA11y) {
+            // View.getAccessibilityWindowId isn't a public SDK API. Take only the
+            // ID from this exact app-created View's own local node after attach.
+            root.post {
+                if (view !== root) return@post
+                root.verifyIdentity()
+                if (!matchesWindow(root.verifiedId)) {
+                    retired = owner
+                    hide()
+                }
             }
         }
     }

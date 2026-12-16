@@ -74,10 +74,10 @@ private class PreviewBinding : SurfaceHolder.Callback {
 internal fun SecondaryPreviewPanel(motion: State<Float>?) {
     val active by SecondarySession.active.collectAsState()
     if (!active) return
-    val displayId by ControlBorder.edgeGlowRegistry().activeDisplay.collectAsState()
-    // Render inside the secure preview only. A second window on the VD would
-    // contaminate its single-window proof; folding must not keep a renderer alive.
-    val rim = displayId?.takeIf { it > 0 } ?: return
+    val secondaryDisplay by SecondarySession.activeDisplayId.collectAsState()
+    val glowDisplay by ControlBorder.edgeGlowRegistry().activeDisplay.collectAsState()
+    // Drive preview from SecondarySession.activeDisplayId (works in Zero-A11y Shell mode too).
+    val rim = (secondaryDisplay ?: glowDisplay)?.takeIf { it > 0 } ?: return
     var binding by remember(rim) { mutableStateOf<PreviewBinding?>(null) }
     val preview = binding
     val reduced = MikaTheme.reduceMotion
@@ -86,9 +86,10 @@ internal fun SecondaryPreviewPanel(motion: State<Float>?) {
         if (preview != null) {
             DisposableEffect(preview) { onDispose { preview.close() } }
             val shape = RoundedCornerShape(14.dp)
-            Box(Modifier.fillMaxWidth().height(180.dp).clip(shape).drawWithContent {
+            Box(Modifier.fillMaxWidth().height(248.dp).clip(shape).drawWithContent {
                 drawContent()
-                if (!ControlBorder.edgeGlowRegistry().isGlowActive(rim)) return@drawWithContent
+                val glowOn = active || ControlBorder.edgeGlowRegistry().isGlowActive(rim)
+                if (!glowOn) return@drawWithContent
                 val x = (if (reduced) .5f else motion?.value ?: .5f) * size.width
                 val line = Brush.linearGradient(listOf(IslandInk.cyan.copy(.38f), Color.White.copy(.76f),
                     IslandInk.cyan.copy(.38f)), Offset(x - size.width, 0f), Offset(x + size.width, size.height))
@@ -109,9 +110,9 @@ internal fun SecondaryPreviewPanel(motion: State<Float>?) {
             }
         }
         Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (preview != null) "仅显示已核验页面" else "副屏运行中", Modifier.weight(1f),
+            Text(if (preview != null) "副屏实时画面（不打扰主屏）" else "副屏后台运行中", Modifier.weight(1f),
                 color = IslandInk.faint, fontSize = 12.sp)
-            Text(if (preview != null) "收起" else "实时看副屏",
+            Text(if (preview != null) "收起画面" else "实时看副屏",
                 Modifier.clickable {
                     if (preview == null) binding = PreviewBinding()
                     else { preview.close(); binding = null }

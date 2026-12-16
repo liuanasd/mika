@@ -104,9 +104,11 @@ func (in *planV2Input) validateV33() string {
 		}
 	}
 	isTerminalReceipt := in.Receipt != nil && (in.Receipt.Result == "VERIFIED" || in.Receipt.Result == "FAILED" || in.Receipt.Result == "HELD" || in.Receipt.Result == "UNKNOWN")
+	pureVisionL2 := in.Level == "L2" && fullGestures && validVisionJPEG(in.Image)
 	if planV2Dashboard(in.Package) || in.Burst != nil || len(in.Controls) > 80 ||
-		(in.Level == "L3" && ((len(in.Controls) == 0 && !isTerminalReceipt) || in.Image != "")) ||
-		(in.Level == "L2" && !validVisionJPEG(in.Image)) {
+		(len(in.Controls) == 0 && !pureVisionL2 && !isTerminalReceipt) ||
+		(in.Level == "L2" && !validVisionJPEG(in.Image)) ||
+		(in.Level == "L3" && in.Image != "") {
 		return "INVALID_PERCEPTION"
 	}
 	regions := 0

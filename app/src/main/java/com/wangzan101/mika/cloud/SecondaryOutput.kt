@@ -12,6 +12,10 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
 import com.wangzan101.mika.capsule.SecondaryPreviewLifecycle
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * A non-secure, own-content-only VD will never mirror the default display or present
@@ -50,6 +54,13 @@ internal class SecondaryOutput(
     private var foldedAt = SystemClock.elapsedRealtime()
     private var foldedMapped = 0L
     private var foldedPosts = 0L
+    // On-demand single-frame JPEG cache for Zero-A11y pure-vision VirtualDisplay capture (<= 80 KiB).
+    // Scrubbed & cleared on every clear()/stop()/close().
+    private var latestJpeg: ByteArray? = null
+    private var latestJpegAtMs: Long = 0L
+    private val captureWaiter = AtomicReference<CompletableDeferred<ByteArray?>?>(null)
+    private val captureMaxBytes = AtomicInteger(VisualJpeg.MAX_BYTES)
+    private val previewFramesSinceClear = AtomicInteger(0)
 
     /** Called under the monitor only for the presentation Surface, never the input reader.
      * A vote is not a throttle. Unsupported displays still use the event-driven budget. */
@@ -129,6 +140,11 @@ internal class SecondaryOutput(
     @Synchronized fun clear() {
         preview.invalidate()
         opened = System.nanoTime()
+        previewFramesSinceClear.set(0)
+        latestJpeg?.fill(0)
+        latestJpeg = null
+        latestJpegAtMs = 0L
+        captureWaiter.getAndSet(null)?.complete(null)
         val s = view
         if (s != null) vote(s, SecondaryPolicy.previewHz(false, false, false))
         if (presented && s != null && s.isValid) runCatching {
@@ -136,6 +152,36 @@ internal class SecondaryOutput(
             try { canvas.drawColor(Color.BLACK) } finally { s.unlockCanvasAndPost(canvas) }
         }
         presented = false
+    }
+
+    /**
+     * Captures the latest VirtualDisplay frame directly from the ImageReader into a
+     * sanitized baseline JPEG (<= [maxBytes], no EXIF/ICC metadata, no screencap subprocess).
+     * Waits up to [waitFreshMs] for a freshly rendered buffer; if the screen is stationary,
+     * returns the most recent rendered buffer already received for this active task.
+     */
+    suspend fun captureJpeg(
+        maxBytes: Int = VisualJpeg.MAX_BYTES,
+        waitFreshMs: Long = 450L,
+        preferFresh: Boolean = true,
+    ): ByteArray? {
+        if (closed || stopped) return null
+        val bounded = maxBytes.coerceIn(16 * 1024, VisualJpeg.MAX_BYTES)
+        captureMaxBytes.set(bounded)
+        if (!preferFresh) {
+            synchronized(this) {
+                val cached = latestJpeg
+                if (cached != null && SystemClock.elapsedRealtime() - latestJpegAtMs <= 1_500L) {
+                    return cached.copyOf()
+                }
+            }
+        }
+        val deferred = CompletableDeferred<ByteArray?>()
+        captureWaiter.getAndSet(deferred)?.cancel()
+        val fresh = withTimeoutOrNull(waitFreshMs) { deferred.await() }
+        if (fresh != null) return fresh
+        captureWaiter.compareAndSet(deferred, null)
+        return synchronized(this) { latestJpeg?.copyOf() }
     }
 
     @Synchronized fun stop() {
@@ -150,6 +196,15 @@ internal class SecondaryOutput(
 
     fun action() { lastInput = SystemClock.elapsedRealtime() }
 
+    private fun encodeHardwareFrame(hw: Bitmap, maxBytes: Int): ByteArray? {
+        val soft = runCatching { hw.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
+        return try {
+            VisualJpeg.encodeBounded(soft, maxBytes)
+        } finally {
+            if (!soft.isRecycled) soft.recycle()
+        }
+    }
+
     private fun receive(source: ImageReader) {
         try {
             val latest = synchronized(this) {
@@ -157,26 +212,53 @@ internal class SecondaryOutput(
                 source.acquireLatestImage()
             }
             latest?.use { image ->
-                val ticket = synchronized(this) { preview.frame } ?: return
-                val input = lastInput
-                val active = input > 0 && SystemClock.elapsedRealtime() - input in 0L..850L
-                val hz = SecondaryPolicy.previewHz(true, active, constrained())
-                if (!cadence.due(SystemClock.elapsedRealtimeNanos(), hz)) return
-                val before = verify()
+                val receivedNs = System.nanoTime()
+                val waiter = captureWaiter.get()
+                val needSnapshot = waiter != null || synchronized(this) { latestJpeg == null }
+                val ticket = synchronized(this) { preview.frame }
+                if (!needSnapshot && ticket == null) return
+
+                var drawPreview = false
+                var hz = 0
+                if (ticket != null) {
+                    val input = lastInput
+                    val active = input > 0 && SystemClock.elapsedRealtime() - input in 0L..850L
+                    hz = SecondaryPolicy.previewHz(true, active, constrained())
+                    drawPreview = cadence.due(SystemClock.elapsedRealtimeNanos(), hz)
+                }
+                if (!needSnapshot && !drawPreview) return
+
+                val before = if (drawPreview) verify() else null
                 val frame = synchronized(this) {
-                    // Verification can block on Binder. Recheck the lease before touching
-                    // the hardware buffer, even when the old tree was safe.
-                    if (preview.frame !== ticket || view?.isValid != true) return
-                    if (before?.admissible() != true || image.timestamp < opened) { clear(); return }
-                    mapped++
+                    if (stopped || closed) return
+                    if (drawPreview && (preview.frame !== ticket || view?.isValid != true || before?.admissible() != true)) {
+                        drawPreview = false
+                        if (ticket != null && before?.admissible() != true) clear()
+                    }
+                    if (!needSnapshot && !drawPreview) return
+                    if (drawPreview) mapped++
                     image.hardwareBuffer?.use { Bitmap.wrapHardwareBuffer(it, null) } ?: return
                 }
                 try {
+                    if (needSnapshot && !stopped && !closed) {
+                        val jpeg = encodeHardwareFrame(frame, captureMaxBytes.get())
+                        if (jpeg != null) {
+                            synchronized(this) {
+                                if (!stopped && !closed) {
+                                    latestJpeg?.fill(0)
+                                    latestJpeg = jpeg
+                                    latestJpegAtMs = SystemClock.elapsedRealtime()
+                                }
+                            }
+                            captureWaiter.getAndSet(null)?.complete(jpeg.copyOf())
+                        }
+                    }
+                    if (!drawPreview) return
                     val after = verify()
                     synchronized(this) {
                         val s = view ?: return
                         if (preview.frame !== ticket || !s.isValid) return
-                        if (!SecondaryPolicy.show(before, after, opened, image.timestamp, System.nanoTime())) {
+                        if (!SecondaryPolicy.show(before, after, opened, receivedNs, System.nanoTime())) {
                             clear()
                             return
                         }
@@ -191,10 +273,14 @@ internal class SecondaryOutput(
                             presented = true
                         } finally { s.unlockCanvasAndPost(canvas) }
                         posted++
+                        previewFramesSinceClear.incrementAndGet()
                     }
                 } finally { frame.recycle() }
             }
-        } catch (_: Exception) { clear() }
+        } catch (_: Exception) {
+            captureWaiter.getAndSet(null)?.complete(null)
+            clear()
+        }
     }
 
     @Synchronized override fun close() {

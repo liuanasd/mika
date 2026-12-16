@@ -32,7 +32,7 @@ import kotlinx.coroutines.withContext
  * No screenshots, transcripts, questions or answers go into task history. */
 internal class IslandTools(
     private val app: MikaApp,
-    private val service: ScreenAccessibility,
+    private val service: ScreenAccessibility?,
     private val scope: CoroutineScope,
     private val card: () -> OverlayWindow?,
     private val valid: () -> Boolean,
@@ -43,7 +43,7 @@ internal class IslandTools(
 ) {
     private val owner = app.cloud.consentScope
     private val identity = app.cloud.screenIdentity()
-    private val connection = service.cloudConnection
+    private val connection = service?.cloudConnection
     val plans get() = app.cloud.plans
     val ready get() = plans.nextTaskReady
     var voiceEnabled by mutableStateOf(IslandPreferences.voiceEnabled(app))
@@ -89,12 +89,15 @@ internal class IslandTools(
         if (!voiceEnabled) cancelVoice()
     }
 
-    fun sameSession() = owner == app.cloud.consentScope && identity === app.cloud.screenIdentity() &&
-        connection === service.cloudConnection
+    private fun shellAlive(): Boolean =
+        com.wangzan101.mika.cloud.V33PlanGesture.isShellAlive(app.phone.hub.shell.value)
+
+    fun sameSession(): Boolean = owner == app.cloud.consentScope && identity === app.cloud.screenIdentity() &&
+        if (service != null) connection === service.cloudConnection else shellAlive()
 
     fun validFor(status: PlanStatus?): Boolean = when {
         asking && questionSelection?.canStart(plans.selection.value) != true -> false
-        owner == null || identity == null || connection == null || !sameSession() -> false
+        owner == null || identity == null || (service != null && connection == null) || !sameSession() -> false
         seed == null -> !plans.busy && status?.running != true && status?.held != true && status?.state != "STOPPING"
         else -> seed.taskId == status?.taskId && status.scope == owner &&
             status.goalRevision == seed.goalRevision && status.paused && status.canResume
@@ -103,10 +106,10 @@ internal class IslandTools(
     private fun live() = valid() && validFor(plans.progress.value) &&
         (!asking || !com.wangzan101.mika.cloud.SecondarySession.active.value) &&
         !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
-        ScreenAccessibility.instance.value === service
+        (service == null || ScreenAccessibility.instance.value === service)
 
     private fun prepare(): Boolean {
-        if (!valid() || owner == null || identity == null || connection == null || !sameSession() ||
+        if (!valid() || owner == null || identity == null || (service != null && connection == null) || !sameSession() ||
             app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive) return false
         val state = plans.progress.value
         if (seed != null && state?.taskId == seed.taskId && state.goalRevision == seed.goalRevision &&
@@ -132,18 +135,25 @@ internal class IslandTools(
     // Bind exactly one underlying app window at the touch, not whatever is
     // foreground after the keyboard retracts. No title, controls or text here.
     @Suppress("DEPRECATION")
-    private fun applicationWindow(): Int? = runCatching {
-        val windows = service.windowsOn(Display.DEFAULT_DISPLAY)
-        try {
-            windows.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.id
-        } finally {
-            if (Build.VERSION.SDK_INT < 33) windows.forEach { it.recycle() }
-        }
-    }.getOrNull()
+    private fun applicationWindow(): Int? {
+        val svc = service ?: return 0
+        return runCatching {
+            val windows = svc.windowsOn(Display.DEFAULT_DISPLAY)
+            try {
+                windows.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.id
+            } finally {
+                if (Build.VERSION.SDK_INT < 33) windows.forEach { it.recycle() }
+            }
+        }.getOrNull()
+    }
 
-    private fun sameWindow(id: Int) = live() && applicationWindow() == id
+    private fun sameWindow(id: Int) = live() && (service == null || applicationWindow() == id)
 
     fun beginQuestion(region: Boolean) {
+        if (service == null) {
+            notice = "零无障碍副屏模式暂不支持框选问屏，可直接点文字或语音沟通。"
+            return
+        }
         if (com.wangzan101.mika.cloud.SecondarySession.active.value) {
             notice = "先切回主屏，再选择要提问的画面。"
             return
@@ -222,6 +232,7 @@ internal class IslandTools(
     }
 
     private fun capture(id: Int, box: Rect?) {
+        val svc = service ?: return
         val overlay = card() ?: return
         val epoch = questionEpoch
         waiting = true
@@ -234,7 +245,7 @@ internal class IslandTools(
                 if (!leased() || !sameWindow(id)) { if (leased()) fail("WINDOW_CHANGED"); return@launch }
                 behindCard(overlay) {
                     if (leased()) owned = V33Visual.capture(
-                        service, expectedWindow = id, crop = box, wantImage = true, leaseValid = ::leased,
+                        svc, expectedWindow = id, crop = box, wantImage = true, leaseValid = ::leased,
                     )
                 }
                 if (!leased()) return@launch
@@ -259,6 +270,7 @@ internal class IslandTools(
     }
 
     fun submitQuestion(question: String): Boolean {
+        val svc = service ?: return false
         val selection = questionSelection ?: return false
         val result = preview ?: return false
         val id = sourceWindow ?: return false
@@ -278,9 +290,9 @@ internal class IslandTools(
                 var current = false
                 val response = behindCard(overlay) {
                     if (!leased() || !sameWindow(id)) return@behindCard null
-                    val checked = V33Visual.refreshPreview(service, result, ::leased) ?: return@behindCard null
+                    val checked = V33Visual.refreshPreview(svc, result, ::leased) ?: return@behindCard null
                     try {
-                        current = leased() && V33Visual.current(service, checked, ::leased)
+                        current = leased() && V33Visual.current(svc, checked, ::leased)
                         if (!current) null else app.cloud.askScreen(question, checked, selection)
                     } finally {
                         checked.close()
@@ -318,8 +330,9 @@ internal class IslandTools(
         dictating = insert != null
         listening = true
         focus(false)
+        val svc = service
         fun eligible() = voiceEpoch == epoch && listening && voiceEnabled && selection === plans.selection.value && sameWindow(id) &&
-            runCatching { V33Visual.safeForVoice(service) }.getOrDefault(false)
+            (svc == null || runCatching { V33Visual.safeForVoice(svc) }.getOrDefault(false))
         fun refuse(message: String) {
             if (epoch != voiceEpoch) return
             cancelVoice()

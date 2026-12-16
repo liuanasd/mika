@@ -192,8 +192,8 @@ internal fun MikaPermissionsCenter(
                             IslandPreferences.setAlwaysOn(app, it)
                         }
                         DividerLine()
-                        SettingSwitch("虚拟副屏 · 实验功能",
-                            "默认关闭。仅使用已授权的本机无线调试助手或 Shizuku。仅兼容可独立聚焦的应用；不支持时回主屏。",
+                        SettingSwitch("后台虚拟副屏（推荐）",
+                            "默认开启。在独立虚拟副屏静默执行，不抢主屏焦点、不弹主屏键盘；可在灵动岛实时查看或一键切主屏，不兼容应用自动回退主屏。",
                             secondary, enabled = secondary || mode != CapsuleMode.Off && Build.VERSION.SDK_INT >= 34) {
                             secondary = it
                             IslandPreferences.setSecondary(app, it)

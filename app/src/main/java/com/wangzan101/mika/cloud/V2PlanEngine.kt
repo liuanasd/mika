@@ -72,7 +72,7 @@ internal class PlanProposal(
     val humanPrompt = reply.string("human_prompt")
     val stageLabel = reply.string("stage_label")
     val runtimeConfig = reply["runtime_config"] as? JsonObject
-    val visionRegion = VisionRegion.decode(reply, regionOffered, frame.boundDisplay.takeIf { frame.region != null })
+    val visionRegion = VisionRegion.decode(reply, regionOffered, 0.takeIf { frame.region != null })
     init {
         // Forward-compatible server-driven protocol: allow new server fields without breaking
         // installed clients while still strictly validating required execution envelope fields.
@@ -175,10 +175,10 @@ internal class V2PlanEngine(
 ) {
     private var goal = original
     private val devPerception = V33DevPerception.start(app)
-    internal val secondary = source?.let { SecondarySession(app, it, taskId, valid) }
+    internal val secondary = SecondarySession(app, source, taskId, valid)
     private fun createScreen(): PlanScreenDriver = source?.let { svc ->
         V2PlanScreen(app, svc, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
-    } ?: ShellPureVisionScreen(app, apps, goal, valid, ::captureAudit, taskId)
+    } ?: ShellPureVisionScreen(app, apps, goal, valid, ::captureAudit, secondary, taskId)
     private var screen: PlanScreenDriver = createScreen()
     private val recovery = V2PlanRecovery(taskId, SystemClock.elapsedRealtime())
     private val expires get() = recovery.expires
@@ -396,7 +396,9 @@ internal class V2PlanEngine(
         require(jpeg == null || frame?.region != null)
         require(jpeg != null || frame?.items.orEmpty().none { it.role == V36Glyphs.ROLE || it.glyph != null })
         if (frame != null) {
-            putPlanPerception(jpeg, frame.boundDisplay.takeIf { frame.region != null })
+            // Cloud VLM always addresses the active captured viewport as logical display 0;
+            // device-side dispatch binds execution strictly to frame.boundDisplay (VD or main).
+            putPlanPerception(jpeg, 0.takeIf { frame.region != null })
         }
         val experience = frame != null && experienceActive()
         if (!experience || frame?.region != null) burst.clear()

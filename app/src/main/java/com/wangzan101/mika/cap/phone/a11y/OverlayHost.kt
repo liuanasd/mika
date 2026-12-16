@@ -27,6 +27,7 @@ import com.wangzan101.mika.capsule.CapsuleAppBounds
 import com.wangzan101.mika.capsule.CapsuleFullscreen
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import android.widget.FrameLayout
@@ -125,7 +126,19 @@ class HoldGesture(private val slopPx: Float) {
  * 窗口只有内容那么大,内容以外的地方照常交给下面的 App。
  * 服务断开时由 [ScreenAccessibility] 调 [closeAll],窗口跟着拆掉。只在主线程用。
  */
-class OverlayHost internal constructor(private val service: ScreenAccessibility) {
+class OverlayHost internal constructor(
+    private val context: Context,
+    private val service: ScreenAccessibility? = context as? ScreenAccessibility,
+    internal val windowType: Int = if (service != null)
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+    else
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+) {
+    internal constructor(service: ScreenAccessibility) : this(
+        context = service,
+        service = service,
+        windowType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+    )
     private val windows = mutableListOf<OverlayWindow>()
     private val injectedGestures = InjectedGestures { isolate ->
         forEachGestureWindow(windows.toList()) { it.isolateInjectedGestures(isolate) }
@@ -151,13 +164,13 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         content: @Composable () -> Unit,
     ): OverlayWindow? {
         val owners = OverlayOwners()
-        val frame = OverlayFrame(service).apply {
+        val frame = OverlayFrame(context).apply {
             val parentFrame = this
             setViewTreeLifecycleOwner(owners)
             setViewTreeSavedStateRegistryOwner(owners)
             setViewTreeViewModelStoreOwner(owners)
             addView(
-                ComposeView(AppLanguage.wrap(service)).apply {
+                ComposeView(AppLanguage.wrap(context)).apply {
                     setContent {
                         CompositionLocalProvider(LocalOverlayVote provides parentFrame.vote) { content() }
                     }
@@ -172,7 +185,7 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            windowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 // 胶囊贴边时把整块窗口挪出去只留半圆,要系统别把它夹回屏内
@@ -224,10 +237,10 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
     // reuses one overlay token across rotations. The service still owns the View.
     private val islandContext by lazy {
         if (Build.VERSION.SDK_INT < 30) null else runCatching {
-            val display = service.getSystemService(DisplayManager::class.java)
+            val display = context.getSystemService(DisplayManager::class.java)
                 ?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching null
-            service.createDisplayContext(display)
-                .createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
+            context.createDisplayContext(display)
+                .createWindowContext(windowType, null)
         }.getOrNull()
     }
 
@@ -265,7 +278,7 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
     private fun fallbackArea(): OverlayArea {
         val d = DisplayMetrics()
         runCatching { wm().defaultDisplay.getRealMetrics(d) }
-        val fallback = service.resources.displayMetrics
+        val fallback = context.resources.displayMetrics
         val i = attachedInsets()
         val cutout = i?.displayCutout
         return OverlayArea(
@@ -283,23 +296,30 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
      * 用户屏幕上输入法的上边(屏幕坐标);没弹出时为 null。不论输入法是对着哪个 App 弹的(包括 Mika 自己的浮层),
      * 胶囊和卡片都据此让开。窗口一变就重读,读不到窗口时当作没弹出。
      */
-    fun imeTop(): Flow<Int?> = service.windowChanges().onStart { emit(Unit) }
-        .map { readImeTop() }
-        .distinctUntilChanged()
+    fun imeTop(): Flow<Int?> {
+        val svc = service ?: return flowOf(null)
+        return svc.windowChanges().onStart { emit(Unit) }
+            .map { readImeTop() }
+            .distinctUntilChanged()
+    }
 
     /** No polling or image reads: app-window changes, rotation and inset callbacks
      * drive transitions. Fullscreen is never inferred from a package name. */
-    fun fullscreenChanges(): Flow<Boolean> = service.windowChanges().onStart { emit(Unit) }
-        .map { fullscreenNow() }.distinctUntilChanged()
+    fun fullscreenChanges(): Flow<Boolean> {
+        val svc = service ?: return flowOf(false)
+        return svc.windowChanges().onStart { emit(Unit) }
+            .map { fullscreenNow() }.distinctUntilChanged()
+    }
 
     @Suppress("DEPRECATION")
     internal fun fullscreenNow(): Boolean {
         if (Build.VERSION.SDK_INT < 30) return false
+        val svc = service ?: return runCatching { !islandArea().statusVisible }.getOrDefault(false)
         return runCatching {
             val snapshot = islandArea()
             if (snapshot.statusVisible) return false
             val area = snapshot.safe
-            val windows = service.windowsOn(Display.DEFAULT_DISPLAY)
+            val windows = svc.windowsOn(Display.DEFAULT_DISPLAY)
             try {
                 val top = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
                     it.isFocused && !it.isInPictureInPictureMode }.maxByOrNull { it.layer }
@@ -312,16 +332,19 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
     }
 
     @Suppress("DEPRECATION")
-    private fun readImeTop(): Int? = runCatching {
-        val current = service.windows
-        try {
-            current.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
-                ?.let { w -> Rect().also(w::getBoundsInScreen) }
-                ?.takeIf { !it.isEmpty }?.top
-        } finally {
-            if (Build.VERSION.SDK_INT < 33) current.forEach { it.recycle() }
-        }
-    }.getOrNull()
+    private fun readImeTop(): Int? {
+        val svc = service ?: return null
+        return runCatching {
+            val current = svc.windows
+            try {
+                current.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                    ?.let { w -> Rect().also(w::getBoundsInScreen) }
+                    ?.takeIf { !it.isEmpty }?.top
+            } finally {
+                if (Build.VERSION.SDK_INT < 33) current.forEach { it.recycle() }
+            }
+        }.getOrNull()
+    }
 
     /**
      * 自有注入手势执行期间让所有浮层不接触摸,手势落到胶囊或卡片的位置也交给下面的 App。
@@ -335,14 +358,21 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
         windows.toList().forEach(OverlayWindow::close)
     }
 
-    internal fun wm(): WindowManager = service.getSystemService(WindowManager::class.java)
+    internal fun wm(): WindowManager = context.getSystemService(WindowManager::class.java)
 
     internal fun forget(window: OverlayWindow) {
         windows.remove(window)
     }
 
-    private companion object {
-        const val TAG = "MikaOverlay"
+    companion object {
+        private const val TAG = "MikaOverlay"
+
+        /** Zero-Accessibility pure-vision overlay host backed by SYSTEM_ALERT_WINDOW. */
+        internal fun forApplication(context: Context): OverlayHost = OverlayHost(
+            context = context.applicationContext,
+            service = null,
+            windowType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        )
     }
 }
 
