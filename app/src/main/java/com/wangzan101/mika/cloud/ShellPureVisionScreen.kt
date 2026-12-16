@@ -402,23 +402,37 @@ internal class ShellPureVisionScreen(
                         AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor))
                     delay(360L)
                 }
-                val clipRc = runCatching { shell.setClipText(proposal.text) }.getOrDefault(2)
-                var pasted = false
-                if (clipRc == 0) {
-                    try {
-                        delay(120L)
-                        pasted = if (onSecondary) {
-                            runCatching { shell.injectKey(targetDisplay, KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
-                        } else {
-                            runCatching { shell.injectMainKey(KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
+                var typed = false
+                if (onSecondary && com.wangzan101.mika.cap.phone.shell.AsciiTextKeys.supports(proposal.text)) {
+                    val asciiRc = runCatching {
+                        shell.injectAsciiText(targetDisplay, frame.window, frame.pkg, proposal.text)
+                    }.getOrDefault(com.wangzan101.mika.cap.phone.shell.AsciiTextKeys.NOT_SENT)
+                    typed = asciiRc == com.wangzan101.mika.cap.phone.shell.AsciiTextKeys.DISPATCHED
+                }
+                var clipRc = -1
+                var pasted = typed
+                if (!typed) {
+                    clipRc = runCatching { shell.setClipText(proposal.text) }.getOrDefault(2)
+                    if (clipRc == 0) {
+                        try {
+                            delay(120L)
+                            pasted = if (onSecondary) {
+                                val ctrlRc = runCatching {
+                                    shell.injectCtrlKey(targetDisplay, KeyEvent.KEYCODE_V)
+                                }.getOrDefault(com.wangzan101.mika.cap.phone.shell.AsciiTextKeys.NOT_SENT)
+                                ctrlRc == com.wangzan101.mika.cap.phone.shell.AsciiTextKeys.DISPATCHED ||
+                                    runCatching { shell.injectKey(targetDisplay, KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
+                            } else {
+                                runCatching { shell.injectMainKey(KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
+                            }
+                        } finally {
+                            delay(180L)
+                            runCatching { shell.restoreClip() }
                         }
-                    } finally {
-                        delay(180L)
-                        runCatching { shell.restoreClip() }
                     }
                 }
                 route(if (onSecondary) "shell_vd_input_text" else "shell_input_text")
-                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=input_text display=$targetDisplay clipRc=$clipRc pasted=$pasted")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=input_text display=$targetDisplay typedAscii=$typed clipRc=$clipRc pasted=$pasted")
                 pasted
             }
             else -> {

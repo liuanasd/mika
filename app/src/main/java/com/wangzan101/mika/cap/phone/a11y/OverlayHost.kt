@@ -259,8 +259,11 @@ class OverlayHost internal constructor(
             val bottom = wi.getInsets(WindowInsets.Type.mandatorySystemGestures()).bottom
             // The side camera and navigation rail may swap on reverse landscape.
             // A hidden status bar must not leave a phantom empty band above the island.
+            // For TYPE_APPLICATION_OVERLAY (below StatusBar z-order), always preserve bars.top
+            // so the pill never renders underneath the system status bar before insets attach.
+            val reserveStatusBar = statusVisible || windowType == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             val area = OverlayArea(w, h, maxOf(holes.left, bars.left),
-                maxOf(holes.top, if (statusVisible) bars.top else 0),
+                maxOf(holes.top, if (reserveStatusBar) bars.top else 0),
                 maxOf(holes.right, bars.right), maxOf(holes.bottom, bars.bottom), bottom)
             val camera = wi.displayCutout?.boundingRects?.singleOrNull {
                 it.top < area.insetTop && it.bottom > 0 && it.left >= 0 && it.right <= w

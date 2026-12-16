@@ -12,8 +12,10 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
 import com.wangzan101.mika.capsule.SecondaryPreviewLifecycle
+import com.wangzan101.mika.media.copyStridedFrame
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -28,12 +30,19 @@ import java.util.concurrent.atomic.AtomicReference
 internal class SecondaryOutput(
     val width: Int, val height: Int, val dpi: Int,
     private val verify: () -> SecondaryPolicy.Proof?,
+    private val captureMode: Boolean = false,
     private val constrained: () -> Boolean,
 ) : AutoCloseable {
     // v4.4 C07-2: preview lifecycle (collapse never stops the secondary task).
     val previewLifecycle = SecondaryPreviewLifecycle()
-    private fun sink() = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2,
-        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
+    private fun sink() = if (captureMode) {
+        // Standard CPU-readable 4-buffer ImageReader (same proven pipeline as AgentDisplay):
+        // avoids Qualcomm Adreno UBWC GPU-only HardwareBuffer stalls on Android 14-16 VirtualDisplays.
+        ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4)
+    } else {
+        ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2,
+            HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
+    }
     private var reader = sink()
     val surface: Surface get() = reader.surface
     private val worker = HandlerThread("MikaIslandOutput").apply { start() }
@@ -54,12 +63,15 @@ internal class SecondaryOutput(
     private var foldedAt = SystemClock.elapsedRealtime()
     private var foldedMapped = 0L
     private var foldedPosts = 0L
-    // On-demand single-frame JPEG cache for Zero-A11y pure-vision VirtualDisplay capture (<= 80 KiB).
-    // Scrubbed & cleared on every clear()/stop()/close().
-    private var latestJpeg: ByteArray? = null
-    private var latestJpegAtMs: Long = 0L
-    private val captureWaiter = AtomicReference<CompletableDeferred<ByteArray?>?>(null)
-    private val captureMaxBytes = AtomicInteger(VisualJpeg.MAX_BYTES)
+    // Continuous single-buffer latest frame for Zero-A11y pure-vision VirtualDisplay capture.
+    // JPEG encoding happens on-demand in captureJpeg() (once per AI step), never on every 60fps render.
+    // Recycled and cleared on every clear()/stop()/close().
+    private var stridedBitmap: Bitmap? = null
+    private var scratch: ByteBuffer? = null
+    private var hasCapturedFrame: Boolean = false
+    private var latestFrameSeq: Long = 0L
+    private var lastConsumedSeq: Long = 0L
+    private val frameWaiter = AtomicReference<CompletableDeferred<Long>?>(null)
     private val previewFramesSinceClear = AtomicInteger(0)
 
     /** Called under the monitor only for the presentation Surface, never the input reader.
@@ -91,7 +103,7 @@ internal class SecondaryOutput(
         previewLifecycle.onExpandPreview()
         noteFoldedInterval()
         view?.let { vote(it, 0) }
-        clear()
+        clear(clearCapture = false)
         posted = 0
         mapped = 0
         sinceMs = SystemClock.elapsedRealtime()
@@ -100,24 +112,29 @@ internal class SecondaryOutput(
         handler.post {
             if (!synchronized(this) { preview.owns(ticket) }) return@post
             val candidate = runCatching { sink() }.getOrNull() ?: return@post
-            if (!runCatching {
-                    synchronized(this) { preview.owns(ticket) } && install(candidate.surface)
-                }.getOrDefault(false)) {
+            val installed = runCatching {
+                synchronized(this) { preview.owns(ticket) } && install(candidate.surface)
+            }.getOrDefault(false)
+            DevTraceLog.i("MikaSideDisplay", "preview_attach_result installed=$installed captureMode=$captureMode")
+            if (!installed) {
                 candidate.close()
                 return@post
             }
             // A Binder call can finish after the island has folded or reopened. Keep
             // draining that sink, but never let its completion reopen the old preview.
-            val old = reader
-            reader = candidate
-            old.close()
-            cadence.reset()
+            val old: ImageReader
             synchronized(this) {
+                old = reader
+                reader = candidate
+                cadence.reset()
                 if (!stopped && !closed) {
                     reader.setOnImageAvailableListener(::receive, handler)
                     preview.installed(ticket)
                 }
             }
+            old.close()
+            // Drain any initial buffer already queued during resizeDisplay() so static screens render immediately.
+            handler.post { receive(candidate) }
         }
     }
 
@@ -127,24 +144,32 @@ internal class SecondaryOutput(
         val current = view ?: return
         preview.detach()
         vote(current, SecondaryPolicy.previewHz(false, false, false))
-        if (com.wangzan101.mika.DevPrivacyFence.enabled)
-            android.util.Log.i("MikaSideDisplay", "preview_detached maps=$mapped posts=$posted duration_ms=" +
-                (SystemClock.elapsedRealtime() - sinceMs))
-        clear()
+        if (com.wangzan101.mika.DevPrivacyFence.enabled) {
+            val msg = "preview_detached maps=$mapped posts=$posted duration_ms=" +
+                (SystemClock.elapsedRealtime() - sinceMs)
+            android.util.Log.i("MikaSideDisplay", msg)
+            DevTraceLog.i("MikaSideDisplay", msg)
+        }
+        clear(clearCapture = false)
         view = null
         foldedAt = SystemClock.elapsedRealtime()
         foldedMapped = mapped
         foldedPosts = posted
     }
 
-    @Synchronized fun clear() {
+    @Synchronized fun clear(clearCapture: Boolean = true) {
         preview.invalidate()
         opened = System.nanoTime()
         previewFramesSinceClear.set(0)
-        latestJpeg?.fill(0)
-        latestJpeg = null
-        latestJpegAtMs = 0L
-        captureWaiter.getAndSet(null)?.complete(null)
+        if (clearCapture) {
+            stridedBitmap?.let { if (!it.isRecycled) it.recycle() }
+            stridedBitmap = null
+            scratch = null
+            hasCapturedFrame = false
+            latestFrameSeq = 0L
+            lastConsumedSeq = 0L
+            frameWaiter.getAndSet(null)?.complete(0L)
+        }
         val s = view
         if (s != null) vote(s, SecondaryPolicy.previewHz(false, false, false))
         if (presented && s != null && s.isValid) runCatching {
@@ -157,8 +182,9 @@ internal class SecondaryOutput(
     /**
      * Captures the latest VirtualDisplay frame directly from the ImageReader into a
      * sanitized baseline JPEG (<= [maxBytes], no EXIF/ICC metadata, no screencap subprocess).
-     * Waits up to [waitFreshMs] for a freshly rendered buffer; if the screen is stationary,
-     * returns the most recent rendered buffer already received for this active task.
+     * When [captureMode] is active, every rendered VirtualDisplay frame updates [stridedBitmap]
+     * without dropping post-launch / post-gesture animations; if a newer frame already arrived
+     * since the previous capture, it is encoded immediately without waiting for a timeout.
      */
     suspend fun captureJpeg(
         maxBytes: Int = VisualJpeg.MAX_BYTES,
@@ -167,21 +193,41 @@ internal class SecondaryOutput(
     ): ByteArray? {
         if (closed || stopped) return null
         val bounded = maxBytes.coerceIn(16 * 1024, VisualJpeg.MAX_BYTES)
-        captureMaxBytes.set(bounded)
-        if (!preferFresh) {
-            synchronized(this) {
-                val cached = latestJpeg
-                if (cached != null && SystemClock.elapsedRealtime() - latestJpegAtMs <= 1_500L) {
-                    return cached.copyOf()
+        val needWait = synchronized(this) {
+            !hasCapturedFrame || stridedBitmap == null || (preferFresh && latestFrameSeq <= lastConsumedSeq)
+        }
+        if (needWait) {
+            val deferred = CompletableDeferred<Long>()
+            frameWaiter.getAndSet(deferred)?.cancel()
+            // Re-check after installing waiter to avoid missing a frame that raced right before getAndSet.
+            val alreadyFresh = synchronized(this) {
+                hasCapturedFrame && stridedBitmap != null && (!preferFresh || latestFrameSeq > lastConsumedSeq)
+            }
+            if (!alreadyFresh) {
+                withTimeoutOrNull(waitFreshMs) { deferred.await() }
+            }
+            frameWaiter.compareAndSet(deferred, null)
+        }
+        val snapshot: Pair<Bitmap, Long>? = synchronized(this) {
+            val current = stridedBitmap?.takeIf { hasCapturedFrame && !it.isRecycled } ?: return@synchronized null
+            val cropW = width.coerceAtMost(current.width)
+            val cropH = height.coerceAtMost(current.height)
+            val copy = runCatching { Bitmap.createBitmap(current, 0, 0, cropW, cropH) }.getOrNull()
+                ?: return@synchronized null
+            copy to latestFrameSeq
+        }
+        val (bitmap, seq) = snapshot ?: return null
+        return try {
+            val jpeg = VisualJpeg.encodeBounded(bitmap, bounded)
+            if (jpeg != null) {
+                synchronized(this) {
+                    if (seq > lastConsumedSeq) lastConsumedSeq = seq
                 }
             }
+            jpeg
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
-        val deferred = CompletableDeferred<ByteArray?>()
-        captureWaiter.getAndSet(deferred)?.cancel()
-        val fresh = withTimeoutOrNull(waitFreshMs) { deferred.await() }
-        if (fresh != null) return fresh
-        captureWaiter.compareAndSet(deferred, null)
-        return synchronized(this) { latestJpeg?.copyOf() }
     }
 
     @Synchronized fun stop() {
@@ -190,20 +236,12 @@ internal class SecondaryOutput(
         noteFoldedInterval()
         stopped = true
         detach()
+        clear(clearCapture = true)
         // Do not acquire further buffers while a protected task is handed back to the owner.
         handler.post { if (!closed) runCatching { reader.setOnImageAvailableListener(null, null) } }
     }
 
     fun action() { lastInput = SystemClock.elapsedRealtime() }
-
-    private fun encodeHardwareFrame(hw: Bitmap, maxBytes: Int): ByteArray? {
-        val soft = runCatching { hw.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
-        return try {
-            VisualJpeg.encodeBounded(soft, maxBytes)
-        } finally {
-            if (!soft.isRecycled) soft.recycle()
-        }
-    }
 
     private fun receive(source: ImageReader) {
         try {
@@ -211,10 +249,42 @@ internal class SecondaryOutput(
                 if (stopped || closed || reader !== source) return
                 source.acquireLatestImage()
             }
-            latest?.use { image ->
+            if (latest == null) {
+                // If preview just attached on a static screen, present the cached capture frame immediately.
+                val ticket = synchronized(this) { preview.frame }
+                if (captureMode && ticket != null && posted == 0L && hasCapturedFrame) {
+                    val before = verify()
+                    if (before?.admissible() == true) {
+                        val after = verify()
+                        synchronized(this) {
+                            val s = view ?: return
+                            val bmp = stridedBitmap?.takeIf { hasCapturedFrame && !it.isRecycled } ?: return
+                            if (preview.frame !== ticket || !s.isValid || posted > 0L) return
+                            if (!SecondaryPolicy.show(before, after, opened, System.nanoTime(), System.nanoTime())) return
+                            val hz = SecondaryPolicy.previewHz(true, false, constrained())
+                            vote(s, hz)
+                            val canvas = s.lockHardwareCanvas()
+                            try {
+                                canvas.drawColor(Color.BLACK)
+                                val srcW = width.coerceAtMost(bmp.width)
+                                val srcH = height.coerceAtMost(bmp.height)
+                                val scale = minOf(canvas.width.toFloat() / srcW, canvas.height.toFloat() / srcH)
+                                val dx = (canvas.width - srcW * scale).toInt() / 2
+                                val dy = (canvas.height - srcH * scale).toInt() / 2
+                                canvas.drawBitmap(bmp, Rect(0, 0, srcW, srcH), Rect(dx, dy, canvas.width - dx, canvas.height - dy), paint)
+                                presented = true
+                            } finally { s.unlockCanvasAndPost(canvas) }
+                            posted++
+                            previewFramesSinceClear.incrementAndGet()
+                            DevTraceLog.i("MikaSideDisplay", "preview_first_frame source=cached width=$width height=$height")
+                        }
+                    }
+                }
+                return
+            }
+            latest.use { image ->
                 val receivedNs = System.nanoTime()
-                val waiter = captureWaiter.get()
-                val needSnapshot = waiter != null || synchronized(this) { latestJpeg == null }
+                val needSnapshot = captureMode || frameWaiter.get() != null
                 val ticket = synchronized(this) { preview.frame }
                 if (!needSnapshot && ticket == null) return
 
@@ -229,37 +299,87 @@ internal class SecondaryOutput(
                 if (!needSnapshot && !drawPreview) return
 
                 val before = if (drawPreview) verify() else null
+                if (captureMode) {
+                    val plane = image.planes[0]
+                    val strideWidth = plane.rowStride / plane.pixelStride
+                    var seq = 0L
+                    var shouldDraw = false
+                    synchronized(this) {
+                        if (stopped || closed) return
+                        if (drawPreview && (preview.frame !== ticket || view?.isValid != true || before?.admissible() != true)) {
+                            drawPreview = false
+                            if (ticket != null && before?.admissible() != true) clear(clearCapture = false)
+                        }
+                        var bmp = stridedBitmap
+                        if (bmp == null || bmp.isRecycled || bmp.width != strideWidth || bmp.height != height) {
+                            bmp?.let { if (!it.isRecycled) it.recycle() }
+                            bmp = Bitmap.createBitmap(strideWidth, height, Bitmap.Config.ARGB_8888)
+                            stridedBitmap = bmp
+                        }
+                        scratch = copyStridedFrame(bmp, plane.buffer, scratch)
+                        hasCapturedFrame = true
+                        latestFrameSeq++
+                        seq = latestFrameSeq
+                        if (drawPreview) {
+                            mapped++
+                            shouldDraw = true
+                        }
+                    }
+                    if (seq == 1L || seq == 2L || seq == 5L || seq % 20L == 0L) {
+                        DevTraceLog.i("MikaSideDisplay", "vd_frame seq=$seq size=${width}x${height} stride=$strideWidth")
+                    }
+                    if (seq > 0L) {
+                        frameWaiter.getAndSet(null)?.complete(seq)
+                    }
+                    if (!shouldDraw) return
+                    val after = verify()
+                    synchronized(this) {
+                        val s = view ?: return
+                        val bmp = stridedBitmap?.takeIf { hasCapturedFrame && !it.isRecycled } ?: return
+                        if (preview.frame !== ticket || !s.isValid) return
+                        if (!SecondaryPolicy.show(before, after, opened, receivedNs, System.nanoTime())) {
+                            clear(clearCapture = false)
+                            return
+                        }
+                        vote(s, hz)
+                        val canvas = s.lockHardwareCanvas()
+                        try {
+                            canvas.drawColor(Color.BLACK)
+                            val srcW = width.coerceAtMost(bmp.width)
+                            val srcH = height.coerceAtMost(bmp.height)
+                            val scale = minOf(canvas.width.toFloat() / srcW, canvas.height.toFloat() / srcH)
+                            val dx = (canvas.width - srcW * scale).toInt() / 2
+                            val dy = (canvas.height - srcH * scale).toInt() / 2
+                            canvas.drawBitmap(bmp, Rect(0, 0, srcW, srcH), Rect(dx, dy, canvas.width - dx, canvas.height - dy), paint)
+                            presented = true
+                        } finally { s.unlockCanvasAndPost(canvas) }
+                        posted++
+                        previewFramesSinceClear.incrementAndGet()
+                        if (posted == 1L) {
+                            DevTraceLog.i("MikaSideDisplay", "preview_first_frame width=$width height=$height")
+                        }
+                    }
+                    return
+                }
+
+                // Legacy A11y zero-copy GPU preview path (captureMode == false).
                 val frame = synchronized(this) {
                     if (stopped || closed) return
                     if (drawPreview && (preview.frame !== ticket || view?.isValid != true || before?.admissible() != true)) {
                         drawPreview = false
-                        if (ticket != null && before?.admissible() != true) clear()
+                        if (ticket != null && before?.admissible() != true) clear(clearCapture = false)
                     }
-                    if (!needSnapshot && !drawPreview) return
-                    if (drawPreview) mapped++
+                    if (!drawPreview) return
+                    mapped++
                     image.hardwareBuffer?.use { Bitmap.wrapHardwareBuffer(it, null) } ?: return
                 }
                 try {
-                    if (needSnapshot && !stopped && !closed) {
-                        val jpeg = encodeHardwareFrame(frame, captureMaxBytes.get())
-                        if (jpeg != null) {
-                            synchronized(this) {
-                                if (!stopped && !closed) {
-                                    latestJpeg?.fill(0)
-                                    latestJpeg = jpeg
-                                    latestJpegAtMs = SystemClock.elapsedRealtime()
-                                }
-                            }
-                            captureWaiter.getAndSet(null)?.complete(jpeg.copyOf())
-                        }
-                    }
-                    if (!drawPreview) return
                     val after = verify()
                     synchronized(this) {
                         val s = view ?: return
                         if (preview.frame !== ticket || !s.isValid) return
                         if (!SecondaryPolicy.show(before, after, opened, receivedNs, System.nanoTime())) {
-                            clear()
+                            clear(clearCapture = false)
                             return
                         }
                         vote(s, hz)
@@ -274,12 +394,16 @@ internal class SecondaryOutput(
                         } finally { s.unlockCanvasAndPost(canvas) }
                         posted++
                         previewFramesSinceClear.incrementAndGet()
+                        if (posted == 1L) {
+                            DevTraceLog.i("MikaSideDisplay", "preview_first_frame width=${frame.width} height=${frame.height}")
+                        }
                     }
                 } finally { frame.recycle() }
             }
-        } catch (_: Exception) {
-            captureWaiter.getAndSet(null)?.complete(null)
-            clear()
+        } catch (e: Exception) {
+            DevTraceLog.i("MikaSideDisplay", "receive_error=${e.javaClass.simpleName}:${e.message}")
+            frameWaiter.getAndSet(null)?.complete(0L)
+            clear(clearCapture = false)
         }
     }
 

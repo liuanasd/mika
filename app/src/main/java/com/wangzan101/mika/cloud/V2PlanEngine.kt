@@ -973,16 +973,18 @@ internal class V2PlanEngine(
             val fresh = a.targetRef.takeIf { it.isNotBlank() }?.let { ref ->
                 second.items.firstOrNull { it.ref == ref } ?: item
             }
+            val finishText = a.text.ifBlank { timeline.lastOrNull()?.thoughtSummary.orEmpty() }
+                .replace(Regex("[\\r\\n\\t]+"), " ").trim().take(300)
             val evidenceOk = if (fresh != null) {
                 !fresh.editable && (fresh.text.isNotBlank() || fresh.checked != null)
             } else {
-                frame.region != null && a.text.isNotBlank()
+                frame.region != null && finishText.isNotBlank()
             }
             planRequire(landed && evidenceOk &&
-                PlanPrivacy.safeLabel(a.text) &&
+                PlanPrivacy.safeLabel(finishText) &&
                 SystemClock.elapsedRealtime() < deadline, "EVIDENCE_MISSING",
                 "当前页面没有可复核的最终结果，未标记完成。")
-            proof = a.text
+            proof = finishText
             return second
         }
         if (a.type == "wait" || a.type == "observe") {

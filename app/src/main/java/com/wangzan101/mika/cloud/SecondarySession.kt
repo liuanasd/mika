@@ -149,7 +149,7 @@ internal class SecondarySession(
         val vdHeight = ((dm.heightPixels * scale).toInt() and 1.inv()).coerceIn(640, 1920)
         val vdDpi = (dm.densityDpi * scale).toInt().coerceIn(160, 480)
         val sink = runCatching {
-            SecondaryOutput(vdWidth, vdHeight, vdDpi, { proof() }) {
+            SecondaryOutput(vdWidth, vdHeight, vdDpi, { proof() }, captureMode = true) {
                 power?.let { it.isPowerSaveMode || it.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE } != false
             }
         }.getOrNull() ?: return@withContext false

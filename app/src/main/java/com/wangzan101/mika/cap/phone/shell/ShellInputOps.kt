@@ -66,8 +66,9 @@ internal fun ShellService.inputManager(): Any = runCatching {
 internal fun ShellService.sendKey(displayId: Int, keyCode: Int): Boolean {
     // Only the task-bound island transaction may deliver BACK there. Other displays are unchanged.
     if (keyCode == KeyEvent.KEYCODE_BACK && isIslandDisplay(displayId)) return false
-    // 与 press_key 同一张白名单:即便调用方出错,也不从这里发出音量、电源、Home 之类的整机按键
-    if (!PressKeys.isAllowed(keyCode)) {
+    // 与 press_key 同一张白名单(额外允许编辑键 KEYCODE_PASTE 以支持零无障碍粘贴输入):
+    // 音量、电源、Home 等整机按键一律拒绝
+    if (!PressKeys.isAllowed(keyCode) && keyCode != KeyEvent.KEYCODE_PASTE) {
         Log.w(TAG, "refused key $keyCode")
         return false
     }

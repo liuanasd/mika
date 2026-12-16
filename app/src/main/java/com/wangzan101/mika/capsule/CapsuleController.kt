@@ -428,11 +428,20 @@ class CapsuleController(
         val snapshot = host.islandArea()
         val area = snapshot.safe
         val density = (source?.resources ?: app.getResources()).displayMetrics.density
+        // TYPE_APPLICATION_OVERLAY (mBaseLayer 111000) renders beneath StatusBar (mBaseLayer 151000).
+        // In Zero-A11y non-fullscreen mode, dock cleanly below insetTop with gapDp=0
+        // so the Dynamic Island pill is 100% visible and touchable instead of obscured by StatusBar.
+        val dockCamera = if (
+            host.windowType == android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY &&
+            !fullscreen
+        ) {
+            null
+        } else {
+            snapshot.camera?.let { IslandDock.Camera(it.left, it.right, it.bottom) }
+        }
         val dock = IslandDock.place(area.width, area.height, area.insetLeft, area.insetTop,
             area.insetRight, maxOf(area.insetBottom, area.gestureBottom),
-            density,
-            snapshot.camera?.let { IslandDock.Camera(it.left, it.right, it.bottom) },
-            IslandPreferences.offsetDp(app), keyboardTop)
+            density, dockCamera, IslandPreferences.offsetDp(app), keyboardTop)
         val updated = IslandGeometry(
             placement = OverlayPlacement(Gravity.TOP or Gravity.CENTER_HORIZONTAL, dock.x, dock.top),
             available = dock.widthDp, cameraGap = dock.gapDp, maxHeight = dock.heightDp,

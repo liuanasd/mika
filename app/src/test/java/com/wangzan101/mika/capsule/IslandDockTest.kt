@@ -60,4 +60,14 @@ class IslandDockTest {
         assertEquals(60, dock.top)
         assertEquals(60f, dock.heightDp, 0f)
     }
+
+    @Test fun zeroA11yAppOverlayDocksBelowStatusBarWithoutCameraGap() {
+        // iQOO 11S portrait: 1440x3200 @ 640dpi (density 4f), status bar insetTop=144.
+        // TYPE_APPLICATION_OVERLAY passes camera=null so it sits strictly below StatusBar.
+        val dock = IslandDock.place(1440, 3200, 0, 144, 0, 96, 4f, null, 0, null)
+        assertFalse(dock.landscape)
+        assertEquals(0f, dock.gapDp, 0f)
+        assertTrue("Expected top >= 144 below StatusBar, got ${dock.top}", dock.top >= 144)
+        assertEquals(156, dock.top)
+    }
 }
