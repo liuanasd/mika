@@ -42,11 +42,15 @@ func TestVC109ReadOnlyGoalOverridesPositiveDeliveryWords(t *testing.T) {
 	}
 	writeGoals := []string{
 		"在BOSS直聘搜索C++实习生并点击立即沟通投递40次",
-		"帮我发消息回复招聘者",
+		"打开BOSS直聘，投递c++和linux相关的岗位，投递45次或者运行半小时，立即沟通为一次，不能重复投递同一个公司，招呼语已经写好了。",
+		"帮我发消息回复招聘者，不要重复发送给同一个人",
 	}
 	for _, g := range writeGoals {
 		if isReadOnlyGoal(g) {
 			t.Fatalf("expected isReadOnlyGoal=false for %q", g)
+		}
+		if enter, budget, reason := shouldEnterExploreMode(g, true); !enter || budget < 30 || budget > 40 || reason != "default_write_explore" {
+			t.Fatalf("expected default_write_explore (30-40) for %q, got enter=%v budget=%d reason=%s", g, enter, budget, reason)
 		}
 	}
 

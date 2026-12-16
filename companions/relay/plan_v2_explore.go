@@ -28,6 +28,9 @@ type planV2ExploreState struct {
 var (
 	exploreGoalCue = regexp.MustCompile(`(?i)探索|摸索|找一下|找找|看看在哪|哪里设置|怎么进入|帮我找|先看看|只看|只查|readonly|read-only|explore`)
 	// Explicit prohibition or read-only inspection queries that MUST win over any write keyword.
+	// Deduplication qualifiers ("不能重复投递" / "不要重复沟通" / "避免重复发送") are stripped first
+	// so affirmative delivery tasks with dedup constraints are NEVER misclassified as read-only!
+	exploreDedupQualifier    = regexp.MustCompile(`(?i)(?:不能|不要|不可|别|严禁|禁止|避免|切勿|不)\s*重复.{0,4}(?:投递|投简历|投|立即沟通|沟通|打招呼|发消息|发送|申请)`)
 	exploreProhibitOrReadCue = regexp.MustCompile(`(?i)(?:严禁|禁止|不要|别|切勿|不能|不可).{0,4}(?:投递|投简历|投|立即沟通|沟通|打招呼|发消息|发送|申请|提交|下单|回复)|只看|只浏览|只查|仅查看|查询申请记录|查看申请记录|查看投递记录|查询投递记录|查看消息|查看聊天|do\s+not\s+(?:apply|click\s+chat|send)|don't\s+(?:apply|send)|read[- ]?only`)
 	// High-risk mutating/destructive/outbound/authorization cues blocked during blind exploration.
 	exploreWriteCue = regexp.MustCompile(`(?i)支付|付款|转账|下单|结算|购买|充值|提现|删除|清空|卸载|注销|重置|格式化|恢复出厂|提交|发送|发出|发布|发表|投递|投简历|打招呼|立即沟通|授权|同意并继续|允许访问|确认订单|pay|payment|checkout|transfer|delete|remove|uninstall|reset|wipe|submit|send|publish|apply|authorize|grant`)
@@ -66,7 +69,7 @@ func shouldEnterExploreMode(goal string, hasMemory bool) (bool, int, string) {
 }
 
 func isReadOnlyGoal(goal string) bool {
-	g := strings.ToLower(goal)
+	g := strings.ToLower(exploreDedupQualifier.ReplaceAllString(goal, " "))
 	// 1. Explicit prohibition or read-only inspection queries ALWAYS take precedence
 	//    (e.g. "浏览岗位，严禁投递", "查看消息，不要发送", "查询申请记录").
 	if exploreProhibitOrReadCue.MatchString(g) {
