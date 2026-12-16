@@ -363,9 +363,14 @@ func (c *controlPlane) advancePlanV2Session(ctx context.Context, tx *sql.Tx, in 
 		}
 	}
 	if t.HadHold || in.Step > planV2MaxSteps {
-		// A renewed grant never overrides a protected hold or extends the evidence window.
+		// A renewed grant never overrides a protected hold or extends the legacy
+		// 15-step signed evidence window. Durable long-running sessions (>15 steps)
+		// keep ExperienceOn enabled unless HadHold occurred, so private_auto_trainer
+		// can sanitize and learn from real 30-min / 8-hour trajectories.
 		t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
-		t.disableAnonymousExperience()
+		if t.HadHold {
+			t.disableAnonymousExperience()
+		}
 	}
 	if in.ResumeHeld {
 		// Resuming after human hint or 1-2 step demonstration resets stall counters

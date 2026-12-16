@@ -126,4 +126,60 @@ class SafetyAndAntiBanTest {
         )
         assertFalse(navTab.isDelivery)
     }
+
+    @Test
+    fun pureVisionPageContextDigestDistinguishesDifferentScreensAndPreventsSameScreenReplay() {
+        val jobA1 = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin",
+            version = "14.0",
+            stamp = "shell:14:com.hpbr.bosszhipin:1095:10",
+            window = 1095,
+            generation = 10L,
+            items = emptyList(),
+            localTitleDigest = "sha256_job_a_pixels",
+        )
+        val jobA2 = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin",
+            version = "14.0",
+            stamp = "shell:14:com.hpbr.bosszhipin:1095:11",
+            window = 1095,
+            generation = 11L,
+            items = emptyList(),
+            localTitleDigest = "sha256_job_a_pixels",
+        )
+        val jobB = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin",
+            version = "14.0",
+            stamp = "shell:14:com.hpbr.bosszhipin:1095:12",
+            window = 1095,
+            generation = 12L,
+            items = emptyList(),
+            localTitleDigest = "sha256_job_b_pixels",
+        )
+        val noDigest1 = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin",
+            version = "14.0",
+            stamp = "shell:14:com.hpbr.bosszhipin:1095:13",
+            window = 1095,
+            generation = 13L,
+            items = emptyList(),
+        )
+        val noDigest2 = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin",
+            version = "14.0",
+            stamp = "shell:14:com.hpbr.bosszhipin:1095:14",
+            window = 1095,
+            generation = 14L,
+            items = emptyList(),
+        )
+        val dA1 = com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(jobA1)
+        val dA2 = com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(jobA2)
+        val dB = com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(jobB)
+        assertEquals(dA1, dA2) // Same screen pixels -> identical digest (strictly blocks duplicate replay)
+        assertFalse(dA1 == dB) // Different screen pixels -> distinct digest (allows delivering Job B)
+        assertFalse(
+            com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(noDigest1) ==
+                com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(noDigest2),
+        )
+    }
 }

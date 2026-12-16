@@ -225,15 +225,25 @@ internal class V2PlanEngine(
             "SCREEN_CHANGED", "STALE_FRAME", "UNSTABLE_SCREEN", "EXPIRED_FRAME",
         )
         internal const val MAX_TRANSIENT_SCREEN_RETRIES = 6
-    }
 
-    private fun pageContextDigest(frame: PlanFrame): String {
-        val labels = frame.items.asSequence()
-            .filter { !it.editable && it.text.isNotBlank() }
-            .map { it.text.trim().take(48) }
-            .take(8)
-            .joinToString("|")
-        return planHash("${frame.pkg}|${frame.localTitleDigest.orEmpty()}|$labels".toByteArray())
+        /**
+         * Computes a per-page context digest for [PlanJournal] effect deduplication.
+         * In Accessibility mode it binds to visible labels + local title digest;
+         * in Zero-Accessibility pure-vision mode (`items` empty) it binds to the
+         * screenshot pixel hash (`localTitleDigest`) with `frame.stamp` fallback,
+         * so different screens/items never collapse into one constant empty hash
+         * while identical screens still strictly prevent duplicate write replay.
+         */
+        internal fun pageContextDigest(frame: PlanFrame): String {
+            val labels = frame.items.asSequence()
+                .filter { !it.editable && it.text.isNotBlank() }
+                .map { it.text.trim().take(48) }
+                .take(8)
+                .joinToString("|")
+            val titleOrVisual = frame.localTitleDigest?.takeIf { it.isNotBlank() }
+                ?: if (labels.isEmpty()) frame.stamp else ""
+            return planHash("${frame.pkg}|$titleOrVisual|$labels".toByteArray())
+        }
     }
 
     private fun captureAudit(status: String) {

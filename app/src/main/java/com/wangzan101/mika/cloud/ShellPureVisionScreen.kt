@@ -227,7 +227,26 @@ internal class ShellPureVisionScreen(
             "MikaPerception",
             "capture_result engine=shell_pure_vision status=OK detail=$sourceDetail display=${frame.boundDisplay} hasImg=true imgBytes=${jpeg.size} pkg=${frame.pkg}",
         )
-        return V33Observation(frame, rawJpeg = jpeg)
+        val visualDigest = planHash(jpeg)
+        val stampedFrame = PlanFrame(
+            pkg = frame.pkg,
+            version = frame.version,
+            stamp = frame.stamp,
+            window = frame.window,
+            generation = frame.generation,
+            items = frame.items,
+            id = frame.id,
+            foreground = frame.foreground,
+            nodeCount = frame.nodeCount,
+            visualGate = frame.visualGate,
+            region = frame.region,
+            nativeSource = frame.nativeSource,
+            localTitleDigest = visualDigest,
+            loadingIndicator = frame.loadingIndicator,
+            boundDisplay = frame.boundDisplay,
+            nativeTaps = frame.nativeTaps,
+        )
+        return V33Observation(stampedFrame, rawJpeg = jpeg)
     }
 
     override suspend fun afterVisual(
