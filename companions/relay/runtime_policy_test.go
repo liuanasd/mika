@@ -21,8 +21,8 @@ func TestRuntimePolicyHotReloadAndClamping(t *testing.T) {
 	if def.AntiBan == nil || def.Perception == nil {
 		t.Fatalf("expected non-nil anti_ban_profile and perception_profile in default config")
 	}
-	if def.AntiBan.PostDeliveryMinMs != 25000 || def.AntiBan.BatchSize != 4 || def.AntiBan.HourlySoftCap != 25 {
-		t.Fatalf("unexpected default anti_ban_profile: %+v", *def.AntiBan)
+	if def.AntiBan.PostDeliveryMinMs != 35000 || def.AntiBan.BatchSize != 3 || def.AntiBan.HourlySoftCap != 15 || !def.AntiBan.RequireJDScrollBeforeDelivery || !def.Perception.PreferShellCapture {
+		t.Fatalf("unexpected default anti_ban_profile: %+v perception=%+v", *def.AntiBan, *def.Perception)
 	}
 
 	// 2. Write override file with out-of-range values to verify clamping + valid overrides.
@@ -213,5 +213,71 @@ func TestMemoryOutcomeIgnoresInfraFailuresAndPreservesActiveExp(t *testing.T) {
 	}
 	if status != "active" || failures != 1 {
 		t.Fatalf("expected MODEL_PROPOSAL_REJECTED not to penalize/demote exp, got status=%s failures=%d", status, failures)
+	}
+}
+
+func TestDetailScrollGateEnforcesReadBeforeDelivery(t *testing.T) {
+	cfg := defaultPlanV2RuntimeConfig()
+	in := &planV2Input{
+		TaskID:       "task_jd_gate_1",
+		Step:         4,
+		Package:      "com.hpbr.bosszhipin",
+		Capabilities: []string{"tap", "swipe", "back", "wait"},
+		Controls: []planV2Node{
+			{Ref: "e7", Resource: "com.hpbr.bosszhipin:id/btn_chat", Text: "立即沟通", Clickable: true, Bounds: []int{50, 920, 950, 990}},
+		},
+	}
+	run := &planV2Run{
+		Step:    4,
+		Offered: in,
+		Trace: planV2Trace{
+			Steps: []planV2TraceStep{
+				{Number: 1, ActionType: "open_app"},
+				{Number: 2, ActionType: "tap"},
+				{Number: 3, ActionType: "tap"},
+			},
+		},
+	}
+	prop := planV2Action{Type: "tap", Ref: "e7", summary: "点击立即沟通"}
+	rewritten, enforced := enforceJDReadBeforeDelivery(in, run, prop, cfg)
+	if !enforced || rewritten.Type != "swipe" || rewritten.Direction != "up" {
+		t.Fatalf("expected zero-scroll btn_chat to be rewritten to JD read swipe, got enforced=%v action=%+v", enforced, rewritten)
+	}
+	// After 1 swipe reading the JD, autonomous delivery is allowed without human clicking.
+	run.Trace.Steps = append(run.Trace.Steps, planV2TraceStep{Number: 4, ActionType: "swipe"})
+	next, enforced2 := enforceJDReadBeforeDelivery(in, run, prop, cfg)
+	if enforced2 || next.Type != "tap" || next.Ref != "e7" {
+		t.Fatalf("expected delivery allowed after JD scroll, got enforced=%v action=%+v", enforced2, next)
+	}
+	// Pure-vision bottom bar tap without target_ref is also caught before scrolling.
+	run.Trace.Steps = run.Trace.Steps[:3]
+	px, py := 500, 940
+	pvProp := planV2Action{Type: "tap", X: &px, Y: &py, summary: "准备点击底部立即沟通发起投递"}
+	pvRewritten, pvEnforced := enforceJDReadBeforeDelivery(in, run, pvProp, cfg)
+	if !pvEnforced || pvRewritten.Type != "swipe" {
+		t.Fatalf("expected pure-vision zero-scroll delivery tap to be rewritten to swipe, got enforced=%v action=%+v", pvEnforced, pvRewritten)
+	}
+}
+
+func TestRiskControlScreenImmediateHalt(t *testing.T) {
+	risk := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Controls: []planV2Node{
+			{Text: "安全验证"},
+			{Text: "请向右滑动完成验证"},
+		},
+	}
+	if !isRiskControlScreen(risk) {
+		t.Fatal("expected captcha/security verification screen to trigger isRiskControlScreen")
+	}
+	normal := &planV2Input{
+		Package: "com.hpbr.bosszhipin",
+		Controls: []planV2Node{
+			{Text: "C++开发实习生"},
+			{Text: "立即沟通"},
+		},
+	}
+	if isRiskControlScreen(normal) {
+		t.Fatal("did not expect normal job detail screen to trigger isRiskControlScreen")
 	}
 }

@@ -260,8 +260,14 @@ private fun BetaPermissions(accessibility: Boolean) {
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("触控注入通道")
-            Text(if (shellAlive) "真手指通道（Shell）" else "无障碍变速通道")
+            Text("执行与触控通道")
+            Text(
+                when {
+                    shellAlive && !a11yLive -> "纯视觉 Shell（零无障碍 · 推荐）"
+                    shellAlive -> "原生 Shell + 无障碍双通道"
+                    else -> "无障碍变速通道"
+                }
+            )
         }
         run {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,

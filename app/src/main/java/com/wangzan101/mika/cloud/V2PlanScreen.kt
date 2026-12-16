@@ -156,7 +156,7 @@ internal class V2PlanScreen(
     private val secondary: SecondarySession? = null,
     private val taskId: String,
     private val goalRevision: () -> Int,
-) {
+) : PlanScreenDriver {
     private val rid = Regex("""[A-Za-z][A-Za-z0-9_.]*:id/[a-zA-Z_][a-zA-Z_0-9.]{0,78}""")
     private val role = Regex("""[a-zA-Z0-9_.$-]{1,96}""")
     private val searchField = Regex("搜索|查找|筛选|search|filter|query", RegexOption.IGNORE_CASE)
@@ -780,10 +780,10 @@ internal class V2PlanScreen(
     /** Escalate once per stable observation, not once per native poll. There is
      * no visual fallback for a private/unknown foreground or an editable page.
      * Only the scrubbed, bounded OCR projection may survive a request. */
-    suspend fun observe(
-        frame: PlanFrame, force: Boolean, wantImage: Boolean, rebind: Boolean = false,
-        refreshAllowed: (() -> Boolean)? = null,
-        settleAfterAction: Boolean = false,
+    override suspend fun observe(
+        frame: PlanFrame, force: Boolean, wantImage: Boolean, rebind: Boolean,
+        refreshAllowed: (() -> Boolean)?,
+        settleAfterAction: Boolean,
     ): V33Observation {
         planRequire(frame.boundDisplay == displayId, "STALE_FRAME", "任务所在的屏幕已更改。")
         // L2/L3 operate on the primary display only. Never substitute its pixels for a
@@ -798,6 +798,40 @@ internal class V2PlanScreen(
             !force && expected.nativeReady) {
             planRequire(!rebind, "STALE_FRAME", "屏幕内容已失效。")
             return V33Observation(expected)
+        }
+        // When IMikaShell is alive on high-risk packages, capture via native shell screencap
+        // instead of AccessibilityService.takeScreenshotOfWindow to minimize A11y exposure.
+        val shellHelper = app.phone.hub.shell.value
+        if (wantImage && !rebind && AntiBanController.preferShellCapture &&
+            AntiBanController.isHighRiskPackage(expected.pkg) && V33PlanGesture.isShellAlive(shellHelper)) {
+            val jpeg = ShellPureVisionScreen.captureShellJpeg(shellHelper)
+            if (jpeg != null) {
+                val dm = app.getResources().displayMetrics
+                val bounds = Rect(0, 0, dm.widthPixels.coerceAtLeast(720), dm.heightPixels.coerceAtLeast(1280))
+                val lifted = PlanFrame(
+                    pkg = expected.pkg,
+                    version = expected.version,
+                    stamp = expected.stamp,
+                    window = expected.window,
+                    generation = expected.generation,
+                    items = expected.items,
+                    foreground = expected.foreground,
+                    nodeCount = expected.nodeCount,
+                    visualGate = expected.visualGate,
+                    region = bounds,
+                    nativeSource = expected,
+                    localTitleDigest = expected.localTitleDigest,
+                    loadingIndicator = expected.loadingIndicator,
+                    boundDisplay = expected.boundDisplay,
+                    nativeTaps = expected.nativeTaps,
+                )
+                captureAudit("OK")
+                DevTraceLog.i(
+                    "MikaPerception",
+                    "capture_result engine=hybrid_shell_capture status=OK hasImg=true imgBytes=${jpeg.size} pkg=${expected.pkg}",
+                )
+                return V33Observation(lifted, rawJpeg = jpeg)
+            }
         }
         // Before API 34 only whole-display screenshots exist. Retire the secure paint
         // window once for this task; never treat it as an invisible layer on that path.
@@ -901,8 +935,8 @@ internal class V2PlanScreen(
 
     // Re-read OCR after a visual action when the native tree is unchanged.
     // Never treat switching L1/L3 by itself as proof of a side effect.
-    suspend fun afterVisual(prior: PlanFrame, fresh: PlanFrame,
-                            settleAllowed: (() -> Boolean)? = null): PlanFrame {
+    override suspend fun afterVisual(prior: PlanFrame, fresh: PlanFrame,
+                            settleAllowed: (() -> Boolean)?): PlanFrame {
         if (prior.region == null || fresh.obscured || prior.pkg != fresh.pkg ||
             !fresh.visualEligible || prior.stamp != fresh.stamp && fresh.items.isNotEmpty()) return fresh
         // A separate read-only post-action wait, never a replay of the action or a
@@ -950,11 +984,11 @@ internal class V2PlanScreen(
 
     /** Require two matching observations. A stable pre-change frame immediately following
      * ACTION_CLICK / ACTION_SET_TEXT is not necessarily the final, asynchronous post-state. */
-    suspend fun stable(
-        launched: String? = null,
-        repeatFrame: Boolean = true,
-        detour: ProtectedBack.Probe? = null,
-        ready: (PlanFrame) -> Boolean = { true },
+    override suspend fun stable(
+        launched: String?,
+        repeatFrame: Boolean,
+        detour: ProtectedBack.Probe?,
+        ready: (PlanFrame) -> Boolean,
     ): PlanFrame = withContext(Dispatchers.IO) {
         var previous: PlanFrame? = null
         var latestValid: PlanFrame? = null
@@ -1365,7 +1399,7 @@ internal class V2PlanScreen(
         return matched
     }
 
-    suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
+    override suspend fun act(frame: PlanFrame, proposal: PlanProposal, expires: Long,
                     reserve: () -> Unit, handoff: () -> Unit, route: (String) -> Unit) =
         withContext(Dispatchers.IO) { withNodes {
             planRequire(frame.boundDisplay == displayId, "STALE_FRAME", "任务已切换屏幕，未使用原屏幕的操作。")

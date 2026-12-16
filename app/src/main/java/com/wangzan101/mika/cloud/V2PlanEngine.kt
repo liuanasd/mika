@@ -163,7 +163,7 @@ internal class PlanJournal(private val prefs: SharedPreferences) {
  * restart. The agent cannot name a control that this device didn't offer in the very same frame. */
 internal class V2PlanEngine(
     private val app: MikaApp,
-    private val source: ScreenAccessibility,
+    private val source: ScreenAccessibility?,
     private val scope: String,
     private val taskId: String,
     private val original: String,
@@ -175,8 +175,11 @@ internal class V2PlanEngine(
 ) {
     private var goal = original
     private val devPerception = V33DevPerception.start(app)
-    internal val secondary = SecondarySession(app, source, taskId, valid)
-    private var screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
+    internal val secondary = source?.let { SecondarySession(app, it, taskId, valid) }
+    private fun createScreen(): PlanScreenDriver = source?.let { svc ->
+        V2PlanScreen(app, svc, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
+    } ?: ShellPureVisionScreen(app, apps, goal, valid, ::captureAudit, taskId)
+    private var screen: PlanScreenDriver = createScreen()
     private val recovery = V2PlanRecovery(taskId, SystemClock.elapsedRealtime())
     private val expires get() = recovery.expires
     private var pendingStep = 0
@@ -258,12 +261,14 @@ internal class V2PlanEngine(
         prior: PlanFrame, origin: ProtectedBack.Focus, detour: ProtectedBack.Focus, target: PlanApp,
         excluded: String, deadline: Long, boundRevision: Int, boundStep: Int,
     ): PlanFrame? {
-        fun valid() = running() && source === ScreenAccessibility.instance.value &&
+        val svc = source ?: return null
+        val sec = secondary ?: return null
+        fun valid() = running() && svc === ScreenAccessibility.instance.value &&
             !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
             !issued && !touched && revision == boundRevision &&
             step == boundStep && pendingStep == step && recovery.note.isEmpty() && proof.isEmpty() &&
-            secondary.displayId == origin.display && SystemClock.elapsedRealtime() < deadline
-        fun focus() = secondary.backFocus(target, origin.display)
+            sec.displayId == origin.display && SystemClock.elapsedRealtime() < deadline
+        fun focus() = sec.backFocus(target, origin.display)
         try {
             val returned = withContext(Dispatchers.IO) {
                 val job = currentCoroutineContext()
@@ -275,10 +280,10 @@ internal class V2PlanEngine(
                         valid() && ScreenAccessibility.mainInteractionCount() == detour.interactions &&
                             ScreenAccessibility.windowGeneration() == detour.generation &&
                             ScreenAccessibility.lastEventUptimeMs(origin.display) == detour.lastEvent &&
-                            source.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                            svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
                     },
                     secondary = { display, window ->
-                        secondary.back(window, display) { valid() && focus() == detour }
+                        sec.back(window, display) { valid() && focus() == detour }
                     },
                     waitForChange = { delay(90) })
             } ?: return null
@@ -616,7 +621,7 @@ internal class V2PlanEngine(
                 PlanPrivacy.prohibits(goal, next.pkg)
         }
         apps = (apps + more).take(8)
-        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
+        screen = createScreen()
         expanded = true
     }
 
@@ -757,13 +762,18 @@ internal class V2PlanEngine(
                             if ("prefer_shell_touch" in perc) {
                                 V33PlanGesture.setPreferShellTouch(perc["prefer_shell_touch"] == JsonPrimitive(true))
                             }
+                            if ("prefer_shell_capture" in perc) {
+                                AntiBanController.setPreferShellCapture(perc["prefer_shell_capture"] == JsonPrimitive(true))
+                            }
                         }
                         if (index == 1) {
                             DevTraceLog.i(
                                 "MikaPlanV2",
                                 "runtime_config_applied task_id=$taskId ver=${cfg.optInt("config_version")}" +
                                     " hasAntiBan=${cfg["anti_ban_profile"] is JsonObject}" +
-                                    " shellTouch=${V33PlanGesture.preferShellTouch}",
+                                    " shellTouch=${V33PlanGesture.preferShellTouch}" +
+                                    " shellCapture=${AntiBanController.preferShellCapture}" +
+                                    " engine=${if (source == null) "shell_pure_vision" else "hybrid"}",
                             )
                         }
                     }
@@ -995,7 +1005,7 @@ internal class V2PlanEngine(
                     val dynamic = PlanApplications.bindDynamic(app, a.packageName)
                     if (dynamic != null) {
                         apps = (apps + dynamic).distinctBy { it.pkg }
-                        screen = V2PlanScreen(app, source, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
+                        screen = createScreen()
                         entry = dynamic
                     }
                 }
@@ -1070,11 +1080,18 @@ internal class V2PlanEngine(
         val deliveryWait = if (visualDelivery.isDelivery) {
             antiBan.preActionDelayMs(antiBanOn, a.type, visualDelivery.matchedLabel.ifBlank { "立即沟通" })
         } else 0L
-        val browsePaceWait = if (!visualDelivery.isDelivery && a.type in setOf("tap", "double_tap", "long_press", "swipe", "scroll", "drag", "back")) {
+        val skipBackWait = if (!visualDelivery.isDelivery && a.type == "back") {
+            antiBan.skipDetailDwellMs(antiBanOn, frame.pkg)
+        } else 0L
+        val browsePaceWait = if (!visualDelivery.isDelivery && skipBackWait == 0L &&
+            a.type in setOf("tap", "double_tap", "long_press", "swipe", "scroll", "drag", "back")) {
             antiBan.browsePaceDelayMs(antiBanOn)
         } else 0L
-        val preWait = (if (deliveryWait > 0L) deliveryWait else browsePaceWait)
-            .coerceAtMost((deadline - SystemClock.elapsedRealtime() - 4_500L).coerceAtLeast(0L))
+        val preWait = (when {
+            deliveryWait > 0L -> deliveryWait
+            skipBackWait > 0L -> skipBackWait
+            else -> browsePaceWait
+        }).coerceAtMost((deadline - SystemClock.elapsedRealtime() - 4_500L).coerceAtLeast(0L))
         if (preWait > 0L) {
             if (visualDelivery.isDelivery) {
                 progress("防封保护：模拟真人浏览页面（${(preWait + 500) / 1000} 秒）…")
@@ -1129,7 +1146,7 @@ internal class V2PlanEngine(
         val boundStep = step
         var origin = principal?.let {
             try {
-                secondary.backFocus(it, frame.boundDisplay)?.takeIf { focus ->
+                secondary?.backFocus(it, frame.boundDisplay)?.takeIf { focus ->
                     focus.window == frame.window && focus.generation == frame.generation
                 }
             } catch (e: CancellationException) { throw e } catch (_: Exception) { null }

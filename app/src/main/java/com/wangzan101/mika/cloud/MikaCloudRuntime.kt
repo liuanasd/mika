@@ -615,14 +615,21 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     app.phone.smsLogin.privateLoginActive) return@withLock "DEVICE_NOT_READY"
                 if (state.value.stopStorageUnavailable) return@withLock "E_STORAGE_UNAVAILABLE"
                 if (app.teachReady && app.teach.blocksTasks()) return@withLock "TEACHING_IN_PROGRESS"
-                val link = executionLink(origin) ?: return@withLock "E_STOP_IDENTITY_UNAVAILABLE"
+                val link = executionLink(origin)
+                val shellMode = link == null && folder == null && shellAlive()
+                if (link == null && !shellMode) return@withLock "E_STOP_IDENTITY_UNAVAILABLE"
                 if (folder != null && folder.ownerSession !== origin.epoch) return@withLock "TASK_CHANGED"
                 val revision = app.appAccess.current().revision
                 val ticket = TaskService.reserveStart() ?: return@withLock "DEVICE_BUSY"
                 var transferred = false
                 try {
-                    val error = plans.start(goal, owner, link.service, identityApi(origin), ticket, selected, folder) {
-                        synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) && linkCurrent(link) } &&
+                    val error = plans.start(goal, owner, link?.service, identityApi(origin), ticket, selected, folder) {
+                        val boundOk = if (link != null) {
+                            synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) && linkCurrent(link) }
+                        } else {
+                            synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) } && shellAlive()
+                        }
+                        boundOk &&
                             canClaim() && !app.phone.smsLogin.privateLoginActive &&
                             !(app.teachReady && app.teach.blocksTasks()) && !app.taskState.busy.value &&
                             app.appAccess.current().let { it.available && it.revision == revision }
@@ -1197,11 +1204,13 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         }
     }
 
+    private fun shellAlive(): Boolean = V33PlanGesture.isShellAlive(app.phone.hub.shell.value)
+
     private fun canClaim(): Boolean {
         val current = state.value
         if (!stopFence.ready || current.debugDirect || deviceToken == null || current.device == null ||
             current.ota?.minVersionCode?.let { it > BuildConfig.VERSION_CODE } == true) return false
-        if (ScreenAccessibility.instance.value == null || FeatureFlags.get(app).quitRequested() || MikaPause.get(app).paused()) return false
+        if ((ScreenAccessibility.instance.value == null && !shellAlive()) || FeatureFlags.get(app).quitRequested() || MikaPause.get(app).paused()) return false
         return app.getSystemService(PowerManager::class.java).isInteractive && !app.getSystemService(KeyguardManager::class.java).isDeviceLocked
     }
 

@@ -14,16 +14,19 @@ import java.io.Closeable
 internal class V33Observation(
     val frame: PlanFrame,
     private var capture: V33Visual.Result? = null,
+    private var rawJpeg: ByteArray? = null,
 ) : Closeable {
-    val hasImage: Boolean get() = capture?.image?.size?.let { it in 1..(120 * 1024) } == true
+    val hasImage: Boolean get() = (rawJpeg ?: capture?.image)?.size?.let { it in 1..(120 * 1024) } == true
     fun current(service: com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility,
                 leaseValid: () -> Boolean): Boolean =
-        capture?.let { V33Visual.current(service, it, leaseValid) } ?: false
-    fun jpeg(): String? = capture?.image?.takeIf { hasImage }?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        if (rawJpeg != null) leaseValid()
+        else capture?.let { V33Visual.current(service, it, leaseValid) } ?: false
+    fun jpeg(): String? = (rawJpeg ?: capture?.image)?.takeIf { hasImage }?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
 
     override fun close() {
         capture?.close()
         capture = null
+        rawJpeg = null
     }
 }
 

@@ -82,4 +82,17 @@ class SafetyAndAntiBanTest {
         assertTrue(batchCd in AntiBanController.BATCH_REST_MIN_MS..AntiBanController.BATCH_REST_MAX_MS)
         assertTrue(batchMsg.contains("已沟通 ${AntiBanController.BATCH_SIZE} 个岗位"))
     }
+
+    @Test
+    fun highRiskPackageDwellAndShellSensitiveGuardWork() {
+        val ctl = AntiBanController(rng = Random(7))
+        assertTrue(AntiBanController.isHighRiskPackage("com.hpbr.bosszhipin"))
+        assertFalse(AntiBanController.isHighRiskPackage("com.android.settings"))
+        val dwell = ctl.skipDetailDwellMs(true, "com.hpbr.bosszhipin")
+        assertTrue(dwell in AntiBanController.SKIP_DETAIL_DWELL_MIN_MS..AntiBanController.SKIP_DETAIL_DWELL_MAX_MS)
+        assertEquals(0L, ctl.skipDetailDwellMs(true, "com.android.settings"))
+        assertEquals(0L, ctl.skipDetailDwellMs(false, "com.hpbr.bosszhipin"))
+        assertTrue(com.wangzan101.mika.cloud.ShellPureVisionScreen.isSensitivePackage("com.eg.android.AlipayGphone"))
+        assertFalse(com.wangzan101.mika.cloud.ShellPureVisionScreen.isSensitivePackage("com.android.settings"))
+    }
 }

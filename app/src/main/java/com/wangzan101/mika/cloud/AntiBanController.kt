@@ -70,6 +70,8 @@ internal class AntiBanController(
     @Volatile private var batchRestMinMs = BATCH_REST_MIN_MS
     @Volatile private var batchRestMaxMs = BATCH_REST_MAX_MS
     @Volatile private var hourlySoftCap = HOURLY_SOFT_CAP
+    @Volatile private var skipDetailDwellMinMs = SKIP_DETAIL_DWELL_MIN_MS
+    @Volatile private var skipDetailDwellMaxMs = SKIP_DETAIL_DWELL_MAX_MS
 
     val deliveredCount: Int get() = totalDeliveries
 
@@ -98,7 +100,19 @@ internal class AntiBanController(
         numLong("batch_rest_max_ms")?.let { batchRestMaxMs = it.coerceIn(batchRestMinMs, 600_000L) }
         if (batchRestMaxMs < batchRestMinMs) batchRestMaxMs = batchRestMinMs
         numInt("hourly_soft_cap")?.let { hourlySoftCap = it.coerceIn(5, 100) }
+        numLong("skip_detail_dwell_min_ms")?.let { skipDetailDwellMinMs = it.coerceIn(1_000L, 20_000L) }
+        numLong("skip_detail_dwell_max_ms")?.let { skipDetailDwellMaxMs = it.coerceIn(skipDetailDwellMinMs, 30_000L) }
+        if (skipDetailDwellMaxMs < skipDetailDwellMinMs) skipDetailDwellMaxMs = skipDetailDwellMinMs
         applyGlobalServerProfile(profile)
+    }
+
+    /**
+     * Natural detail-page reading pause before pressing Back on high-risk apps,
+     * eliminating rapid `tap -> back -> tap -> back` bot-like browsing bursts.
+     */
+    fun skipDetailDwellMs(enabled: Boolean, pkg: String): Long {
+        if (!enabled || !isHighRiskPackage(pkg)) return 0L
+        return rng.nextLong(skipDetailDwellMinMs, skipDetailDwellMaxMs + 1)
     }
 
     /**
@@ -172,9 +186,11 @@ internal class AntiBanController(
         const val POST_DELIVERY_MIN_MS = 25_000L
         const val POST_DELIVERY_MAX_MS = 55_000L
         const val BATCH_SIZE = 4
-        const val BATCH_REST_MIN_MS = 55_000L
-        const val BATCH_REST_MAX_MS = 110_000L
-        const val HOURLY_SOFT_CAP = 25
+        const val BATCH_REST_MIN_MS = 80_000L
+        const val BATCH_REST_MAX_MS = 160_000L
+        const val HOURLY_SOFT_CAP = 15
+        const val SKIP_DETAIL_DWELL_MIN_MS = 4_500L
+        const val SKIP_DETAIL_DWELL_MAX_MS = 8_500L
         const val HOUR_MS = 3_600_000L
         const val MAX_HOURLY_WAIT_MS = 300_000L
 
@@ -182,6 +198,17 @@ internal class AntiBanController(
         @Volatile internal var dynamicSwipeDurMaxMs: Long = SWIPE_DUR_MAX_MS
         @Volatile internal var dynamicExtraRiskKeywords: List<String> = emptyList()
         @Volatile internal var dynamicExtraDeliveryLabels: List<String> = emptyList()
+        @Volatile internal var highRiskPackages: Set<String> = setOf("com.hpbr.bosszhipin")
+        @Volatile internal var preferShellCapture: Boolean = true
+
+        fun setPreferShellCapture(enabled: Boolean) {
+            preferShellCapture = enabled
+        }
+
+        fun isHighRiskPackage(pkg: String): Boolean {
+            if (pkg.isBlank()) return false
+            return highRiskPackages.any { it.equals(pkg.trim(), ignoreCase = true) }
+        }
 
         fun applyGlobalServerProfile(profile: JsonObject) {
             (profile["swipe_dur_min_ms"] as? JsonPrimitive)?.longOrNull?.let {
@@ -198,6 +225,11 @@ internal class AntiBanController(
             (profile["extra_delivery_labels"] as? JsonArray)?.let { arr ->
                 dynamicExtraDeliveryLabels = arr.mapNotNull { (it as? JsonPrimitive)?.content?.trim() }
                     .filter { it.isNotEmpty() && it.length <= 24 }.take(16)
+            }
+            (profile["high_risk_packages"] as? JsonArray)?.let { arr ->
+                val pkgs = arr.mapNotNull { (it as? JsonPrimitive)?.content?.trim() }
+                    .filter { it.isNotEmpty() && it.length <= 96 }.take(32).toSet()
+                if (pkgs.isNotEmpty()) highRiskPackages = pkgs
             }
         }
 

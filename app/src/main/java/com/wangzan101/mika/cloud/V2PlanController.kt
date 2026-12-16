@@ -127,7 +127,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
 
     /** One device lease, one task and one engine across all revisions. The user's
      * steering gesture fences the old call before the editor receives input. */
-    suspend fun start(goal: String, scope: String, source: ScreenAccessibility, api: CloudApi,
+    suspend fun start(goal: String, scope: String, source: ScreenAccessibility?, api: CloudApi,
                       ticket: String, selected: InputSelection, folder: SafFolderTree? = null,
                       bindingCurrent: () -> Boolean): String? {
         val run = Session(scope, goal, folder)
@@ -163,7 +163,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                 if (verified) app.appScope.launch(Dispatchers.Main.immediate) {
                     // A home already visible after this task can dispatch the
                     // earlier explicit queue request; another app cannot.
-                    val root = runCatching { source.rootInActiveWindow }.getOrNull()
+                    val root = runCatching { source?.rootInActiveWindow }.getOrNull()
                     val onHome = root?.packageName?.toString() == app.packageName
                     @Suppress("DEPRECATION")
                     root?.recycle()
@@ -177,7 +177,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         return null
     }
 
-    private suspend fun executeOne(run: Session, source: ScreenAccessibility, api: CloudApi,
+    private suspend fun executeOne(run: Session, source: ScreenAccessibility?, api: CloudApi,
                                    bindingCurrent: () -> Boolean): Boolean = supervisorScope {
         fun bound() = coord.selection.value.mode.permitsDevice && active.get() === run && !run.stopped.get() && !run.retired && bindingCurrent()
         fun valid() = !run.paused && bound()
@@ -189,11 +189,12 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                 return@async existing.execute(note, resuming = true)
             }
             run.folder?.let { tree ->
+                val svc = source ?: return@async PlanStatus(run.id, run.scope, 0, "FAILED", "目录批处理需要开启无障碍服务。", stageLabel = "未能完成")
                 val lock = app.getSystemService(android.app.KeyguardManager::class.java)
                 fun foreground(): Boolean {
                     if (!valid() || lock == null || lock.isKeyguardLocked || app.appAccess.sensitiveUi ||
-                        app.phone.smsLogin.privateLoginActive || ScreenAccessibility.instance.value !== source) return false
-                    val window = source.rootInActiveWindow ?: return false
+                        app.phone.smsLogin.privateLoginActive || ScreenAccessibility.instance.value !== svc) return false
+                    val window = svc.rootInActiveWindow ?: return false
                     @Suppress("DEPRECATION")
                     return try { window.packageName?.toString() == app.packageName } finally { window.recycle() }
                 }

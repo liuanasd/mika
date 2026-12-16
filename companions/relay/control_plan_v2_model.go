@@ -112,8 +112,115 @@ func isLoginGateScreen(in *planV2Input) bool {
 	return strongCTA && signals >= 2
 }
 
+// isRiskControlScreen detects anti-bot / account-abnormal / captcha / rate-limit
+// screens on high-risk apps and triggers an immediate clean stop so Mika never
+// blindly retries into a permanent account ban.
+func isRiskControlScreen(in *planV2Input) bool {
+	if in == nil || planV2Dashboard(in.Package) || len(in.Controls) == 0 {
+		return false
+	}
+	for _, n := range in.Controls {
+		txt := strings.ToLower(strings.TrimSpace(n.Text + " " + n.Hint + " " + n.Resource))
+		if txt == "" {
+			continue
+		}
+		if strings.Contains(txt, "账号异常") || strings.Contains(txt, "账号存在异常") ||
+			strings.Contains(txt, "操作过于频繁") || strings.Contains(txt, "操作太频繁") ||
+			strings.Contains(txt, "访问受限") || strings.Contains(txt, "账号已被限制") ||
+			strings.Contains(txt, "账号已被冻结") || strings.Contains(txt, "拖动滑块") ||
+			strings.Contains(txt, "向右滑动完成验证") || strings.Contains(txt, "拼图验证") ||
+			strings.Contains(txt, "人机验证") || strings.Contains(txt, "安全验证") ||
+			strings.Contains(txt, "请完成验证") || strings.Contains(txt, "异常登录") ||
+			strings.Contains(txt, "风险提示") || strings.Contains(txt, "captcha") ||
+			strings.Contains(txt, "geetest") {
+			return true
+		}
+	}
+	return false
+}
+
+// recentDetailScrolls counts consecutive scroll/swipe gestures since the last
+// page-transition action (tap/open_app/back) so Relay can enforce reading a job
+// description before allowing an outbound delivery tap on high-risk platforms.
+func recentDetailScrolls(t *planV2Trace) int {
+	if t == nil || len(t.Steps) == 0 {
+		return 0
+	}
+	count := 0
+	for i := len(t.Steps) - 1; i >= 0; i-- {
+		act := t.Steps[i].ActionType
+		if act == "swipe" || act == "scroll" {
+			count++
+			continue
+		}
+		if act == "wait" {
+			continue
+		}
+		break
+	}
+	return count
+}
+
+func isDeliveryProposal(a planV2Action, frame *planV2Input) bool {
+	if a.Type != "tap" || frame == nil {
+		return false
+	}
+	matchesLabel := func(s string) bool {
+		l := strings.ToLower(strings.TrimSpace(s))
+		if l == "" {
+			return false
+		}
+		return strings.Contains(l, "立即沟通") || strings.Contains(l, "继续沟通") ||
+			strings.Contains(l, "投递简历") || strings.Contains(l, "发送简历") ||
+			strings.Contains(l, "btn_chat") || strings.Contains(l, "apply")
+	}
+	if a.Ref != "" {
+		if n, ok := frame.node(a.Ref); ok {
+			if matchesLabel(n.Text) || matchesLabel(n.Resource) || matchesLabel(n.Hint) {
+				return true
+			}
+		}
+	}
+	// Pure-vision fallback: bottom action bar tap (y >= 880) when thought_summary
+	// indicates initiating chat/delivery.
+	if a.Y != nil && *a.Y >= 880 && matchesLabel(a.summary) {
+		return true
+	}
+	return false
+}
+
+func enforceJDReadBeforeDelivery(in *planV2Input, run *planV2Run, a planV2Action, cfg planV2RuntimeConfig) (planV2Action, bool) {
+	if in == nil || run == nil || cfg.AntiBan == nil || !cfg.AntiBan.RequireJDScrollBeforeDelivery {
+		return a, false
+	}
+	if !isHighRiskPackage(cfg, in.Package) || !isDeliveryProposal(a, run.Offered) {
+		return a, false
+	}
+	if recentDetailScrolls(&run.Trace) > 0 || !slices.Contains(in.Capabilities, "swipe") {
+		return a, false
+	}
+	sx, sy := 520, 760
+	return planV2Action{
+		Type:         "swipe",
+		Direction:    "up",
+		X:            &sx,
+		Y:            &sy,
+		summary:      "进入职位详情页后先自动下滑通读完整岗位 JD，确认匹配后再决定是否沟通。",
+		progressNote: a.progressNote,
+	}, true
+}
+
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
 	var empty planV2Action
+	if isRiskControlScreen(in) && slices.Contains(in.Capabilities, "fail") {
+		run.Pending.CycleStop = true
+		return planV2Action{
+			Type:         "fail",
+			Reason:       "NEED_HUMAN",
+			summary:      "检测到目标应用弹出风控验证或账号异常提示，已立即自动停机防二次封号，请人工确认账号状态。",
+			progressNote: run.Trace.ProgressNote,
+		}, nil
+	}
 	if isLoginGateScreen(in) && slices.Contains(in.Capabilities, "fail") {
 		run.Pending.CycleStop = true
 		return planV2Action{
@@ -706,6 +813,13 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		if code != "" {
 			return empty, planV2Error{422, code}
+		}
+		if rewritten, enforced := enforceJDReadBeforeDelivery(in, run, a, currentPlanV2RuntimeConfig()); enforced {
+			log.Printf("plan_v2_jd_scroll_enforced task_id=%s step=%d pkg=%s original_ref=%s", in.TaskID, in.Step, in.Package, a.Ref)
+			a = rewritten
+			run.Pending.Action = a.Type
+			run.Pending.Resource = ""
+			run.Pending.Role = ""
 		}
 		markDecision("validated_proposal")
 		run.noteTrainerRoute(physical, round, usingImage)

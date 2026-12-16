@@ -1,0 +1,487 @@
+package com.wangzan101.mika.cloud
+
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.Display
+import android.view.KeyEvent
+import android.view.WindowManager
+import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cap.phone.a11y.TouchRoutePolicy
+import com.wangzan101.mika.settings.SafetyPreferences
+import com.wangzan101.mika.shell.IMikaShell
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.random.Random
+
+/**
+ * Unified screen perception & execution interface implemented by both:
+ * 1. [ShellPureVisionScreen] — Open-AutoGLM / UI-TARS / scrcpy style Zero-Accessibility
+ *    pure-vision driver backed solely by [IMikaShell] (`captureMainScreen` + `injectMainStroke`).
+ * 2. [V2PlanScreen] — traditional Accessibility + L2 hybrid driver.
+ */
+internal interface PlanScreenDriver {
+    suspend fun stable(
+        launched: String? = null,
+        repeatFrame: Boolean = true,
+        detour: ProtectedBack.Probe? = null,
+        ready: (PlanFrame) -> Boolean = { true },
+    ): PlanFrame
+
+    suspend fun observe(
+        frame: PlanFrame,
+        force: Boolean,
+        wantImage: Boolean,
+        rebind: Boolean = false,
+        refreshAllowed: (() -> Boolean)? = null,
+        settleAfterAction: Boolean = false,
+    ): V33Observation
+
+    suspend fun afterVisual(
+        prior: PlanFrame,
+        fresh: PlanFrame,
+        settleAllowed: (() -> Boolean)? = null,
+    ): PlanFrame
+
+    suspend fun act(
+        frame: PlanFrame,
+        proposal: PlanProposal,
+        expires: Long,
+        reserve: () -> Unit,
+        handoff: () -> Unit,
+        route: (String) -> Unit,
+    ): Boolean
+}
+
+/**
+ * Zero-Accessibility pure-vision screen driver modeled after Open-AutoGLM, UI-TARS,
+ * and Genymobile scrcpy:
+ * - Zero `AccessibilityService` required (user can keep system Accessibility completely OFF).
+ * - Screen capture via `IMikaShell.captureMainScreen()` (native `screencap`, no A11y screenshot).
+ * - All gestures via `IMikaShell.injectMainStroke()` (`InputManager.injectInputEvent` with
+ *   humanized Gaussian jitter, Bézier ease-in-out curve, and organic pressure/size envelope,
+ *   carrying NO `MotionEvent.FLAG_IS_ACCESSIBILITY_EVENT`).
+ */
+internal class ShellPureVisionScreen(
+    private val app: MikaApp,
+    private val targets: List<PlanApp>,
+    private val goal: String,
+    private val current: () -> Boolean,
+    private val captureAudit: (String) -> Unit = {},
+    private val taskId: String = "",
+) : PlanScreenDriver {
+
+    private val genSeq = AtomicLong(1L)
+
+    private fun liveShell(): IMikaShell {
+        val sh = app.phone.hub.shell.value
+        planRequire(current() && V33PlanGesture.isShellAlive(sh),
+            "SHELL_DISCONNECTED", "内置 Shell 通道已断开，请重新激活无线调试或开启无障碍服务。")
+        return requireNotNull(sh)
+    }
+
+    private fun displayBounds(): Rect {
+        return runCatching {
+            val wm = app.getSystemService(WindowManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+                Rect(wm.currentWindowMetrics.bounds)
+            } else {
+                val dm = app.getResources().displayMetrics
+                Rect(0, 0, dm.widthPixels.coerceAtLeast(720), dm.heightPixels.coerceAtLeast(1280))
+            }
+        }.getOrElse {
+            val dm = app.getResources().displayMetrics
+            Rect(0, 0, dm.widthPixels.coerceAtLeast(720), dm.heightPixels.coerceAtLeast(1280))
+        }
+    }
+
+    private fun foregroundPackage(shell: IMikaShell): Pair<Int, String> {
+        val task = runCatching { shell.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+        val pkg = if (task > 0) {
+            runCatching { shell.packageOfTask(task) }.getOrNull().orEmpty()
+        } else ""
+        return task to pkg.ifBlank { app.packageName }
+    }
+
+    private fun resolveAppMeta(pkg: String): Pair<String, PlanApp?> {
+        val known = targets.firstOrNull { it.pkg == pkg }
+        if (known != null) return known.version to known
+        val ver = runCatching {
+            val info = app.packageManager.getPackageInfo(pkg, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toString()
+            else @Suppress("DEPRECATION") info.versionCode.toString()
+        }.getOrDefault("1")
+        return ver to null
+    }
+
+    override suspend fun stable(
+        launched: String?,
+        repeatFrame: Boolean,
+        detour: ProtectedBack.Probe?,
+        ready: (PlanFrame) -> Boolean,
+    ): PlanFrame = withContext(Dispatchers.IO) {
+        val shell = liveShell()
+        val deadline = SystemClock.elapsedRealtime() + if (launched != null) 4_500L else 1_200L
+        var lastFrame: PlanFrame? = null
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            planRequire(current(), "SESSION_CHANGED", "任务已停止或已过期。")
+            val (task, pkg) = foregroundPackage(shell)
+            val bounds = displayBounds()
+            val (version, fgApp) = resolveAppMeta(pkg)
+            val onDashboard = pkg == app.packageName || pkg == "com.wangzan101.mika" || pkg == "com.wangzan101.mika.dev"
+            val s1Blocked = !SafetyPreferences.current().allowS1 && isSensitivePackage(pkg)
+            val gate = when {
+                onDashboard -> VisualGate.DASHBOARD
+                s1Blocked -> VisualGate.PRIVATE_APP
+                else -> VisualGate.ELIGIBLE
+            }
+            val gen = genSeq.incrementAndGet()
+            val frame = PlanFrame(
+                pkg = pkg,
+                version = version,
+                stamp = "shell:$pkg:$task:$gen",
+                window = task.coerceAtLeast(0),
+                generation = gen,
+                items = emptyList(),
+                foreground = fgApp,
+                nodeCount = 0,
+                visualGate = gate,
+                region = if (gate == VisualGate.ELIGIBLE) bounds else null,
+                boundDisplay = Display.DEFAULT_DISPLAY,
+            )
+            lastFrame = frame
+            val reachedTarget = launched == null || pkg == launched
+            if (reachedTarget && ready(frame)) {
+                DevTraceLog.i(
+                    "MikaPerception",
+                    "engine=shell_pure_vision task_id=$taskId pkg=$pkg task=$task gate=${gate.name} bounds=${bounds.width()}x${bounds.height()}",
+                )
+                return@withContext frame
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                DevTraceLog.i(
+                    "MikaPerception",
+                    "engine=shell_pure_vision task_id=$taskId settled_timeout pkg=$pkg launched=$launched gate=${gate.name}",
+                )
+                return@withContext lastFrame
+            }
+            delay(220L)
+        }
+        @Suppress("UNREACHABLE_CODE")
+        requireNotNull(lastFrame)
+    }
+
+    override suspend fun observe(
+        frame: PlanFrame,
+        force: Boolean,
+        wantImage: Boolean,
+        rebind: Boolean,
+        refreshAllowed: (() -> Boolean)?,
+        settleAfterAction: Boolean,
+    ): V33Observation {
+        if (!wantImage || !frame.visualEligible || frame.pkg == app.packageName) {
+            return V33Observation(frame)
+        }
+        val shell = liveShell()
+        if (settleAfterAction) delay(280L)
+        val jpeg = captureShellJpeg(shell, maxBytes = L2_MAX_BYTES)
+        if (jpeg == null) {
+            captureAudit("CAPTURE_UNAVAILABLE")
+            DevTraceLog.i(
+                "MikaPerception",
+                "capture_result engine=shell_pure_vision status=UNAVAILABLE hasImg=false pkg=${frame.pkg}",
+            )
+            return V33Observation(frame)
+        }
+        captureAudit("OK")
+        DevTraceLog.i(
+            "MikaPerception",
+            "capture_result engine=shell_pure_vision status=OK detail=shell_screencap hasImg=true imgBytes=${jpeg.size} pkg=${frame.pkg}",
+        )
+        return V33Observation(frame, rawJpeg = jpeg)
+    }
+
+    override suspend fun afterVisual(
+        prior: PlanFrame,
+        fresh: PlanFrame,
+        settleAllowed: (() -> Boolean)?,
+    ): PlanFrame {
+        delay(220L)
+        return fresh
+    }
+
+    override suspend fun act(
+        frame: PlanFrame,
+        proposal: PlanProposal,
+        expires: Long,
+        reserve: () -> Unit,
+        handoff: () -> Unit,
+        route: (String) -> Unit,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val shell = liveShell()
+        val bounds = frame.region ?: displayBounds()
+        val antiBanOn = SafetyPreferences.current().antiBanEnabled
+        val landscape = bounds.width() > bounds.height()
+        val minPressFloor = if (landscape) TouchRoutePolicy.MIN_GAME_PRESS_MS else AntiBanController.TAP_DWELL_MIN_MS
+
+        when (proposal.type) {
+            "open_app" -> {
+                reserve()
+                handoff()
+                val rc = runCatching { shell.startAppOnMain(proposal.packageName, false) }.getOrDefault(3)
+                val ok = rc == 0 || launchViaPackageManager(proposal.packageName)
+                route("shell_open_app")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=open_app pkg=${proposal.packageName} rc=$rc ok=$ok")
+                ok
+            }
+            "back" -> {
+                reserve()
+                handoff()
+                val ok = runCatching { shell.injectMainKey(KeyEvent.KEYCODE_BACK) }.getOrDefault(false)
+                route("shell_back")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=back ok=$ok")
+                ok
+            }
+            "home" -> {
+                reserve()
+                handoff()
+                val ok = runCatching { shell.injectMainKey(KeyEvent.KEYCODE_HOME) }.getOrDefault(false)
+                route("shell_home")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=home ok=$ok")
+                ok
+            }
+            "wait", "observe" -> {
+                handoff()
+                route("shell_wait")
+                true
+            }
+            "tap" -> {
+                val (rawX, rawY) = resolvePoint(proposal, bounds)
+                val (x, y) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
+                val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
+                reserve()
+                handoff()
+                val ok = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x to y), press)
+                route("shell_tap")
+                DevTraceLog.i(
+                    "MikaPlanV2",
+                    "gesture engine=shell_pure_vision action=tap route=shell_tap display=0 antiBan=$antiBanOn coords=($x,$y) raw=($rawX,$rawY) jitter=(${x - rawX},${y - rawY}) dwell=${press}ms ok=$ok",
+                )
+                ok
+            }
+            "double_tap" -> {
+                val (rawX, rawY) = resolvePoint(proposal, bounds)
+                val (x1, y1) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
+                val (x2, y2) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
+                val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
+                val gap = if (antiBanOn) Random.Default.nextLong(65L, 115L) else V33PlanGesture.DOUBLE_TAP_GAP_MS
+                reserve()
+                handoff()
+                val ok1 = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x1 to y1), press)
+                delay(gap)
+                val ok2 = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x2 to y2), press)
+                route("shell_double_tap")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=double_tap route=shell_double_tap coords=($x1,$y1) ok=${ok1 && ok2}")
+                ok1 && ok2
+            }
+            "long_press" -> {
+                val (rawX, rawY) = resolvePoint(proposal, bounds)
+                val (x, y) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
+                val dur = (proposal.durationMs?.toLong() ?: 650L).coerceIn(250L, 3_000L)
+                reserve()
+                handoff()
+                val ok = V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(x to y), dur)
+                route("shell_long_press")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=long_press route=shell_long_press coords=($x,$y) dur=${dur}ms ok=$ok")
+                ok
+            }
+            "swipe", "scroll" -> {
+                val dir = proposal.direction.ifBlank { "up" }
+                val (sx, sy, ex, ey) = resolveSwipeEndpoints(proposal, bounds, dir)
+                val timed = AntiBanController.humanizedBezierStroke(
+                    sx, sy, ex, ey, bounds,
+                    enabled = antiBanOn,
+                    requestedDurationMs = proposal.durationMs?.toLong(),
+                )
+                reserve()
+                handoff()
+                val ok = V33PlanGesture.injectShellTimedStroke(shell, Display.DEFAULT_DISPLAY, timed)
+                route("shell_swipe")
+                val first = timed.first()
+                val last = timed.last()
+                DevTraceLog.i(
+                    "MikaPlanV2",
+                    "gesture engine=shell_pure_vision action=swipe route=shell_swipe display=0 antiBan=$antiBanOn coords=(${first.x},${first.y})->(${last.x},${last.y}) bezierPts=${timed.size} dur=${last.tMs}ms easeInOut=$antiBanOn ok=$ok",
+                )
+                ok
+            }
+            "drag" -> {
+                val sx = V33PlanGesture.mapNormX(proposal.x ?: 500, bounds)
+                val sy = V33PlanGesture.mapNormY(proposal.y ?: 500, bounds)
+                val ex = V33PlanGesture.mapNormX(proposal.x2 ?: 500, bounds)
+                val ey = V33PlanGesture.mapNormY(proposal.y2 ?: 500, bounds)
+                val timed = AntiBanController.humanizedBezierStroke(
+                    sx, sy, ex, ey, bounds,
+                    enabled = antiBanOn,
+                    requestedDurationMs = proposal.durationMs?.toLong() ?: 480L,
+                )
+                reserve()
+                handoff()
+                val ok = V33PlanGesture.injectShellTimedStroke(shell, Display.DEFAULT_DISPLAY, timed)
+                route("shell_drag")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=drag route=shell_drag ok=$ok")
+                ok
+            }
+            "input_text" -> {
+                reserve()
+                handoff()
+                if (proposal.x != null && proposal.y != null) {
+                    val (tx, ty) = AntiBanController.gaussianPointAround(
+                        V33PlanGesture.mapNormX(proposal.x, bounds),
+                        V33PlanGesture.mapNormY(proposal.y, bounds),
+                        bounds, null, antiBanOn,
+                    )
+                    V33PlanGesture.injectShellSingleStroke(shell, Display.DEFAULT_DISPLAY, listOf(tx to ty),
+                        AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor))
+                    delay(360L)
+                }
+                val clipRc = runCatching { shell.setClipText(proposal.text) }.getOrDefault(2)
+                var pasted = false
+                if (clipRc == 0) {
+                    try {
+                        delay(120L)
+                        pasted = runCatching { shell.injectMainKey(KeyEvent.KEYCODE_PASTE) }.getOrDefault(false)
+                    } finally {
+                        delay(180L)
+                        runCatching { shell.restoreClip() }
+                    }
+                }
+                route("shell_input_text")
+                DevTraceLog.i("MikaPlanV2", "gesture engine=shell_pure_vision action=input_text clipRc=$clipRc pasted=$pasted")
+                pasted
+            }
+            else -> {
+                handoff()
+                route("shell_unsupported")
+                false
+            }
+        }
+    }
+
+    private fun launchViaPackageManager(pkg: String): Boolean = runCatching {
+        val intent = app.packageManager.getLaunchIntentForPackage(pkg) ?: return false
+        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        app.startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    private fun resolvePoint(proposal: PlanProposal, bounds: Rect): Pair<Int, Int> {
+        proposal.visionRegion?.let { r ->
+            val cx = ((r.xMin + r.xMax) / 2).coerceIn(0, 1000)
+            val cy = ((r.yMin + r.yMax) / 2).coerceIn(0, 1000)
+            return V33PlanGesture.mapNormX(cx, bounds) to V33PlanGesture.mapNormY(cy, bounds)
+        }
+        val nx = (proposal.x ?: 500).coerceIn(0, 1000)
+        val ny = (proposal.y ?: 500).coerceIn(0, 1000)
+        return V33PlanGesture.mapNormX(nx, bounds) to V33PlanGesture.mapNormY(ny, bounds)
+    }
+
+    private fun resolveSwipeEndpoints(proposal: PlanProposal, bounds: Rect, dir: String): IntArray {
+        val w = bounds.width().coerceAtLeast(1)
+        val h = bounds.height().coerceAtLeast(1)
+        val cx = proposal.x?.let { V33PlanGesture.mapNormX(it, bounds) } ?: (bounds.left + w / 2)
+        val cy = proposal.y?.let { V33PlanGesture.mapNormY(it, bounds) } ?: (bounds.top + h / 2)
+        val spanY = (h * 0.42f).roundToInt()
+        val spanX = (w * 0.55f).roundToInt()
+        return when (dir) {
+            "up" -> {
+                val sy = (if (proposal.y != null) cy else bounds.top + (h * 0.74f).roundToInt()).coerceIn(bounds.top + 80, bounds.bottom - 80)
+                val ey = (sy - spanY).coerceIn(bounds.top + 80, bounds.bottom - 80)
+                intArrayOf(cx, sy, cx, ey)
+            }
+            "down" -> {
+                val sy = (if (proposal.y != null) cy else bounds.top + (h * 0.28f).roundToInt()).coerceIn(bounds.top + 80, bounds.bottom - 80)
+                val ey = (sy + spanY).coerceIn(bounds.top + 80, bounds.bottom - 80)
+                intArrayOf(cx, sy, cx, ey)
+            }
+            "left" -> {
+                val sx = (bounds.left + (w * 0.80f).roundToInt()).coerceIn(bounds.left + 40, bounds.right - 40)
+                val ex = (sx - spanX).coerceIn(bounds.left + 40, bounds.right - 40)
+                intArrayOf(sx, cy, ex, cy)
+            }
+            else -> {
+                val sx = (bounds.left + (w * 0.20f).roundToInt()).coerceIn(bounds.left + 40, bounds.right - 40)
+                val ex = (sx + spanX).coerceIn(bounds.left + 40, bounds.right - 40)
+                intArrayOf(sx, cy, ex, cy)
+            }
+        }
+    }
+
+    companion object {
+        internal const val L2_MAX_BYTES = 80 * 1024
+        private const val MAX_LONG_EDGE = 1080
+
+        private val SENSITIVE_PKG_HINTS = listOf(
+            "bank", "alipay", "eg.android.AlipayGphone", "wallet", "pay", "authenticator",
+            "keepass", "bitwarden", "1password", "lastpass",
+        )
+
+        internal fun isSensitivePackage(pkg: String): Boolean {
+            val lower = pkg.lowercase()
+            return SENSITIVE_PKG_HINTS.any { lower.contains(it.lowercase()) }
+        }
+
+        /**
+         * Captures the main physical screen via [IMikaShell.captureMainScreen],
+         * downscales to <= 1080px long edge, and compresses to JPEG <= [maxBytes],
+         * recycling all native Bitmaps immediately.
+         */
+        internal suspend fun captureShellJpeg(shell: IMikaShell?, maxBytes: Int = L2_MAX_BYTES): ByteArray? {
+            if (!V33PlanGesture.isShellAlive(shell)) return null
+            val png = withContext(Dispatchers.IO) {
+                runCatching { requireNotNull(shell).captureMainScreen() }.getOrNull()
+            } ?: return null
+            if (png.isEmpty()) return null
+            return withContext(Dispatchers.Default) {
+                compressPngToJpeg(png, maxBytes)
+            }
+        }
+
+        internal fun compressPngToJpeg(png: ByteArray, maxBytes: Int = L2_MAX_BYTES): ByteArray? {
+            val raw = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return null
+            var scaled: Bitmap? = null
+            return try {
+                val longEdge = max(raw.width, raw.height)
+                val target = if (longEdge > MAX_LONG_EDGE) {
+                    val ratio = MAX_LONG_EDGE.toFloat() / longEdge.toFloat()
+                    val nw = (raw.width * ratio).roundToInt().coerceAtLeast(1)
+                    val nh = (raw.height * ratio).roundToInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(raw, nw, nh, true).also { scaled = it }
+                } else raw
+                val out = ByteArrayOutputStream(32 * 1024)
+                for (q in intArrayOf(78, 66, 54, 42, 32)) {
+                    out.reset()
+                    target.compress(Bitmap.CompressFormat.JPEG, q, out)
+                    if (out.size() <= maxBytes) {
+                        return out.toByteArray()
+                    }
+                }
+                out.toByteArray().takeIf { it.size <= maxBytes + 16 * 1024 }
+            } finally {
+                if (scaled != null && scaled !== raw) scaled?.recycle()
+                raw.recycle()
+            }
+        }
+    }
+}

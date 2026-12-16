@@ -164,28 +164,18 @@ internal fun ShellService.sendAsciiText(displayId: Int, taskId: Int, packageName
 }
 
 internal fun ShellService.sendTap(displayId: Int, x: Int, y: Int): Boolean {
-    val px = x.toFloat()
-    val py = y.toFloat()
-    val props = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
-    val coords = MotionEvent.PointerCoords().apply { this.x = px; this.y = py; pressure = 1f; size = 1f }
-    val downAt = SystemClock.uptimeMillis()
-    val down = MotionEvent.obtain(downAt, downAt, MotionEvent.ACTION_DOWN, 1, arrayOf(props), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
-    return try {
-        if (!inject(down, displayId)) {
-            exec("input", "-d", "$displayId", "tap", "$x", "$y") == 0
-        } else {
-            SystemClock.sleep(TAP_MS)
-            val upAt = SystemClock.uptimeMillis()
-            val up = MotionEvent.obtain(downAt, upAt, MotionEvent.ACTION_UP, 1, arrayOf(props), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
-            try {
-                inject(up, displayId) || inject(up, displayId)
-            } finally {
-                up.recycle()
-            }
-        }
-    } finally {
-        down.recycle()
-    }
+    // Route single taps through the humanized bell-curve pressure/size stroke path
+    // instead of emitting constant pressure=1f, size=1f synthetic taps.
+    val rng = kotlin.random.Random.Default
+    val dwell = rng.nextLong(58L, 112L)
+    val midT = (dwell / 2L).coerceAtLeast(16L)
+    val jx = rng.nextInt(-1, 2)
+    val jy = rng.nextInt(-1, 2)
+    val xs = intArrayOf(x, (x + jx).coerceAtLeast(0), x)
+    val ys = intArrayOf(y, (y + jy).coerceAtLeast(0), y)
+    val ts = longArrayOf(0L, midT, dwell)
+    if (sendStrokeUnchecked(displayId, xs, ys, ts)) return true
+    return exec("input", "-d", "$displayId", "tap", "$x", "$y") == 0
 }
 
 internal fun ShellService.sendStroke(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean {

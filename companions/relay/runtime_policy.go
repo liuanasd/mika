@@ -28,42 +28,54 @@ type planV2AntiBanProfile struct {
 	BatchRestMinMs      int64    `json:"batch_rest_min_ms"`
 	BatchRestMaxMs      int64    `json:"batch_rest_max_ms"`
 	HourlySoftCap       int      `json:"hourly_soft_cap"`
-	SwipeDurMinMs       int64    `json:"swipe_dur_min_ms"`
-	SwipeDurMaxMs       int64    `json:"swipe_dur_max_ms"`
-	ExtraRiskKeywords   []string `json:"extra_risk_keywords,omitempty"`
-	ExtraDeliveryLabels []string `json:"extra_delivery_labels,omitempty"`
+	SwipeDurMinMs                 int64    `json:"swipe_dur_min_ms"`
+	SwipeDurMaxMs                 int64    `json:"swipe_dur_max_ms"`
+	ExtraRiskKeywords             []string `json:"extra_risk_keywords,omitempty"`
+	ExtraDeliveryLabels           []string `json:"extra_delivery_labels,omitempty"`
+	HighRiskPackages              []string `json:"high_risk_packages,omitempty"`
+	RequireJDScrollBeforeDelivery bool     `json:"require_jd_scroll_before_delivery"`
+	SkipDetailDwellMinMs          int64    `json:"skip_detail_dwell_min_ms"`
+	SkipDetailDwellMaxMs          int64    `json:"skip_detail_dwell_max_ms"`
+	CooldownLockHoursOnRisk       int      `json:"cooldown_lock_hours_on_risk"`
 }
 
 // planV2PerceptionProfile carries server-owned capture and touch-routing hints.
 type planV2PerceptionProfile struct {
-	L2MaxBytes       int  `json:"l2_max_bytes"`
-	PreferShellTouch bool `json:"prefer_shell_touch"`
+	L2MaxBytes         int  `json:"l2_max_bytes"`
+	PreferShellTouch   bool `json:"prefer_shell_touch"`
+	PreferShellCapture bool `json:"prefer_shell_capture"`
 }
 
 func defaultPlanV2AntiBanProfile() planV2AntiBanProfile {
 	return planV2AntiBanProfile{
-		BrowsePaceMinMs:   1200,
-		BrowsePaceMaxMs:   3200,
-		HesitationProbPct: 15,
-		HesitationMinMs:   3500,
-		HesitationMaxMs:   5800,
-		DeliveryReadMinMs: 5500,
-		DeliveryReadMaxMs: 11500,
-		PostDeliveryMinMs: 25000,
-		PostDeliveryMaxMs: 55000,
-		BatchSize:         4,
-		BatchRestMinMs:    55000,
-		BatchRestMaxMs:    110000,
-		HourlySoftCap:     25,
-		SwipeDurMinMs:     320,
-		SwipeDurMaxMs:     660,
+		BrowsePaceMinMs:               1200,
+		BrowsePaceMaxMs:               3200,
+		HesitationProbPct:             15,
+		HesitationMinMs:               3500,
+		HesitationMaxMs:               5800,
+		DeliveryReadMinMs:             5500,
+		DeliveryReadMaxMs:             11500,
+		PostDeliveryMinMs:             35000,
+		PostDeliveryMaxMs:             85000,
+		BatchSize:                     3,
+		BatchRestMinMs:                80000,
+		BatchRestMaxMs:                160000,
+		HourlySoftCap:                 15,
+		SwipeDurMinMs:                 320,
+		SwipeDurMaxMs:                 660,
+		HighRiskPackages:              []string{"com.hpbr.bosszhipin"},
+		RequireJDScrollBeforeDelivery: true,
+		SkipDetailDwellMinMs:          4500,
+		SkipDetailDwellMaxMs:          8500,
+		CooldownLockHoursOnRisk:       24,
 	}
 }
 
 func defaultPlanV2PerceptionProfile() planV2PerceptionProfile {
 	return planV2PerceptionProfile{
-		L2MaxBytes:       80 * 1024,
-		PreferShellTouch: true,
+		L2MaxBytes:         80 * 1024,
+		PreferShellTouch:   true,
+		PreferShellCapture: true,
 	}
 }
 
@@ -93,15 +105,21 @@ type runtimeAntiBanOverride struct {
 	BatchRestMinMs      *int64   `json:"batch_rest_min_ms"`
 	BatchRestMaxMs      *int64   `json:"batch_rest_max_ms"`
 	HourlySoftCap       *int     `json:"hourly_soft_cap"`
-	SwipeDurMinMs       *int64   `json:"swipe_dur_min_ms"`
-	SwipeDurMaxMs       *int64   `json:"swipe_dur_max_ms"`
-	ExtraRiskKeywords   []string `json:"extra_risk_keywords"`
-	ExtraDeliveryLabels []string `json:"extra_delivery_labels"`
+	SwipeDurMinMs                 *int64   `json:"swipe_dur_min_ms"`
+	SwipeDurMaxMs                 *int64   `json:"swipe_dur_max_ms"`
+	ExtraRiskKeywords             []string `json:"extra_risk_keywords"`
+	ExtraDeliveryLabels           []string `json:"extra_delivery_labels"`
+	HighRiskPackages              []string `json:"high_risk_packages"`
+	RequireJDScrollBeforeDelivery *bool    `json:"require_jd_scroll_before_delivery"`
+	SkipDetailDwellMinMs          *int64   `json:"skip_detail_dwell_min_ms"`
+	SkipDetailDwellMaxMs          *int64   `json:"skip_detail_dwell_max_ms"`
+	CooldownLockHoursOnRisk       *int     `json:"cooldown_lock_hours_on_risk"`
 }
 
 type runtimePerceptionOverride struct {
-	L2MaxBytes       *int  `json:"l2_max_bytes"`
-	PreferShellTouch *bool `json:"prefer_shell_touch"`
+	L2MaxBytes         *int  `json:"l2_max_bytes"`
+	PreferShellTouch   *bool `json:"prefer_shell_touch"`
+	PreferShellCapture *bool `json:"prefer_shell_capture"`
 }
 
 type runtimePolicyStore struct {
@@ -264,6 +282,24 @@ func applyRuntimePolicyBytes(base planV2RuntimeConfig, raw []byte) (planV2Runtim
 		}
 		ab.ExtraRiskKeywords = sanitizeKeywords(a.ExtraRiskKeywords, 24, 32)
 		ab.ExtraDeliveryLabels = sanitizeKeywords(a.ExtraDeliveryLabels, 16, 24)
+		if len(a.HighRiskPackages) > 0 {
+			ab.HighRiskPackages = sanitizeKeywords(a.HighRiskPackages, 32, 96)
+		}
+		if a.RequireJDScrollBeforeDelivery != nil {
+			ab.RequireJDScrollBeforeDelivery = *a.RequireJDScrollBeforeDelivery
+		}
+		if a.SkipDetailDwellMinMs != nil {
+			ab.SkipDetailDwellMinMs = clampInt64(*a.SkipDetailDwellMinMs, 1000, 20000)
+		}
+		if a.SkipDetailDwellMaxMs != nil {
+			ab.SkipDetailDwellMaxMs = clampInt64(*a.SkipDetailDwellMaxMs, ab.SkipDetailDwellMinMs, 30000)
+		}
+		if ab.SkipDetailDwellMaxMs < ab.SkipDetailDwellMinMs {
+			ab.SkipDetailDwellMaxMs = ab.SkipDetailDwellMinMs
+		}
+		if a.CooldownLockHoursOnRisk != nil {
+			ab.CooldownLockHoursOnRisk = clampInt(*a.CooldownLockHoursOnRisk, 1, 168)
+		}
 	}
 	cfg.AntiBan = &ab
 
@@ -277,6 +313,9 @@ func applyRuntimePolicyBytes(base planV2RuntimeConfig, raw []byte) (planV2Runtim
 		}
 		if ov.Perception.PreferShellTouch != nil {
 			perc.PreferShellTouch = *ov.Perception.PreferShellTouch
+		}
+		if ov.Perception.PreferShellCapture != nil {
+			perc.PreferShellCapture = *ov.Perception.PreferShellCapture
 		}
 	}
 	cfg.Perception = &perc
@@ -360,6 +399,9 @@ func cloneRuntimeConfig(in planV2RuntimeConfig) planV2RuntimeConfig {
 		if len(in.AntiBan.ExtraDeliveryLabels) > 0 {
 			ab.ExtraDeliveryLabels = append([]string(nil), in.AntiBan.ExtraDeliveryLabels...)
 		}
+		if len(in.AntiBan.HighRiskPackages) > 0 {
+			ab.HighRiskPackages = append([]string(nil), in.AntiBan.HighRiskPackages...)
+		}
 		out.AntiBan = &ab
 	}
 	if in.Perception != nil {
@@ -367,4 +409,16 @@ func cloneRuntimeConfig(in planV2RuntimeConfig) planV2RuntimeConfig {
 		out.Perception = &p
 	}
 	return out
+}
+
+func isHighRiskPackage(cfg planV2RuntimeConfig, pkg string) bool {
+	if pkg == "" || cfg.AntiBan == nil {
+		return false
+	}
+	for _, p := range cfg.AntiBan.HighRiskPackages {
+		if strings.EqualFold(strings.TrimSpace(p), strings.TrimSpace(pkg)) {
+			return true
+		}
+	}
+	return false
 }

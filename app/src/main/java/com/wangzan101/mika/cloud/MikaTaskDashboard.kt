@@ -99,6 +99,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val task by app.taskState.state.collectAsState()
     val busy by app.taskState.busy.collectAsState()
     val accessible by ScreenAccessibility.instance.collectAsState()
+    val shellBinder by app.phone.hub.shell.collectAsState()
+    val shellAlive = V33PlanGesture.isShellAlive(shellBinder)
+    val executionReady = accessible != null || shellAlive
     val receipts by app.cloud.receipts.collectAsState()
     val scope = rememberCoroutineScope()
     val device = state.device
@@ -171,7 +174,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val connected = !refreshing && state.accountReachable == true && device != null
     val islandState = when {
         !islandEnabled -> "已关闭"
-        accessible == null -> "待授权"
+        !executionReady -> "待授权"
         attachFailed -> "显示异常"
         else -> "已启用"
     }
@@ -240,7 +243,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     }
     fun readyFor(goal: String) = !state.stopStorageUnavailable && !state.stopIdentityUnavailable &&
         state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(goal,
-        accessible != null, busy || liveId != null || planBusy, state.ota.requiresUpgrade())
+        executionReady, busy || liveId != null || planBusy, state.ota.requiresUpgrade())
     fun startOrContinueFromReplay(wish: String) {
         val sent = wish.trim()
         if (sent.isEmpty() || pending || planBusy) return
@@ -251,10 +254,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             access = true
             return
         }
-        if (accessible == null) {
+        if (!executionReady) {
             replayId = null
             app.cloud.inputCoordinator.updateDraft(sent)
-            notice = "无障碍服务未开启或已被系统重置，请先开启无障碍后再继续。"
+            notice = "内置 Shell 通道与无障碍服务均未就绪，请先激活无线调试或开启无障碍后再继续。"
             guide = true
             return
         }
@@ -292,7 +295,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             !selected.canStart(controller.selection.value)) return
         notice = null
         if (device == null) { app.cloud.inputCoordinator.updateDraft(sent); access = true; return }
-        if (accessible == null) { app.cloud.inputCoordinator.updateDraft(sent); guide = true; return }
+        if (!executionReady) { app.cloud.inputCoordinator.updateDraft(sent); guide = true; return }
         if (!readyFor(sent)) {
             val orphanId = state.residualTask?.taskId ?: liveId
             if (orphanId != null && !controller.busy && !planBusy && state.accountReachable == true) {
@@ -380,10 +383,10 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         }
         if (!devicePlanner || selected.mode.directDevice) start(text) else converse(text)
     }
-    LaunchedEffect(islandRequested, planBusy, state.accountReachable, refreshing, accessible, consentScope,
+    LaunchedEffect(islandRequested, planBusy, state.accountReachable, refreshing, executionReady, consentScope,
         pending, guide, settings, access, busy, liveId, selected) {
         if (!islandRequested || planBusy || pending || guide || settings || access || !devicePlanner ||
-            device == null || busy || liveId != null || refreshing || state.accountReachable != true || selected.mode.directDevice && accessible == null)
+            device == null || busy || liveId != null || refreshing || state.accountReachable != true || selected.mode.directDevice && !executionReady)
             return@LaunchedEffect
         consentScope?.let { owner -> controller.takeIslandTaskOnDashboard(owner)?.let { dispatch(it) } }
     }
@@ -547,9 +550,9 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             onRepeat = { startOrContinueFromReplay(replay.goal) },
             onResume = {
                 if (replay.currentCheckpoint(controller.progress.value) && replay.scope == app.cloud.consentScope) {
-                    if (accessible == null) {
+                    if (!executionReady) {
                         replayId = null
-                        notice = "无障碍服务未开启或已被系统重置，请先开启无障碍后再继续。"
+                        notice = "内置 Shell 通道与无障碍服务均未就绪，请先激活无线调试或开启无障碍后再继续。"
                         guide = true
                     } else {
                         goHome()
@@ -755,7 +758,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     draft = draft, editing = editing, active = planBusy,
                     stoppable = plan != null && (plan.running || plan.held),
                     sending = pending, canSubmit = editing && length in 1..limit &&
-                        (planBusy || devicePlanner || device == null || accessible == null || readyFor(draft.trim())),
+                        (planBusy || devicePlanner || device == null || !executionReady || readyFor(draft.trim())),
                     onChange = { text ->
                         val marker = plan?.folderWindow
                         if (plan != null && plan.running && plan.groupedFolder && text.isNotBlank() &&

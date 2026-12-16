@@ -60,6 +60,8 @@ internal data class MikaPermissionReadiness(
 @Composable
 internal fun rememberMikaPermissionReadiness(app: MikaApp): MikaPermissionReadiness {
     val service by ScreenAccessibility.instance.collectAsState()
+    val shellBinder by app.phone.hub.shell.collectAsState()
+    val shellAlive = V33PlanGesture.isShellAlive(shellBinder)
     val prefs = remember(app) { app.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
     val key = "background_checked_" + Build.FINGERPRINT
     var status by remember(app) { mutableStateOf(AndroidPermissionGuide.inspect(app)) }
@@ -82,7 +84,7 @@ internal fun rememberMikaPermissionReadiness(app: MikaApp): MikaPermissionReadin
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    val accessibilityReady = service != null || status.accessibilityAlive
+    val accessibilityReady = service != null || status.accessibilityAlive || shellAlive
     return MikaPermissionReadiness(accessibilityReady, status.overlayGranted, background, status.ignoringBatteryOpt)
 }
 
