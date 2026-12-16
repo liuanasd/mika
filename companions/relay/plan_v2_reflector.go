@@ -279,6 +279,7 @@ func (c *controlPlane) runOnDemandReflector(
 	if advice == "" {
 		advice = fallbackReflectionAdvice(trig)
 	}
+	appendSanitizedReflectorNote(&run.Trace, advice)
 	log.Printf("plan_v2_reflector task_id=%s step=%d triggered=true reason=%s model=%s images=%d advice_len=%d",
 		in.TaskID, in.Step, trig.Reason, chosen.name, len(req.visionAttachments), utf8.RuneCountInString(advice))
 	planV2Signal{"轨迹反思", "反思破局：" + advice, ""}.emit(ctx)

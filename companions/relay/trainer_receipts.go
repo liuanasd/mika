@@ -17,7 +17,7 @@ func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2T
 		return nil
 	}
 	sanitized := separateSensitiveForTraining(t)
-	if len(sanitized.CleanSteps) == 0 {
+	if len(sanitized.CleanSteps) == 0 && !sanitized.HasLearnableFailure {
 		return nil
 	}
 	if t.State == stateVerified && (!t.Confirmed || source != "device_terminal_feedback" || len(t.Steps) == 0 ||
@@ -33,7 +33,7 @@ func (c *controlPlane) trainerRecord(ctx context.Context, tx *sql.Tx, t *planV2T
 		}
 	}
 	_, e := tx.ExecContext(ctx, "RELEASE trainer_receipt")
-	if e == nil && len(sanitized.CleanSteps) >= 2 {
+	if e == nil && (len(sanitized.CleanSteps) >= 2 || sanitized.HasLearnableFailure) {
 		c.notifyAutoTrainer()
 	}
 	return e

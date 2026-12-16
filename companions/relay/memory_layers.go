@@ -269,7 +269,13 @@ func (c *controlPlane) saveVerifiedGoldenDemoInternal(ctx context.Context, tx *s
 //   - Immediately demotes active cards with failures >= 2 and success rate < 50%
 //   - Writes verified clean trajectories into L2 golden memory
 func (c *controlPlane) recordMemoryOutcomes(ctx context.Context, tx *sql.Tx, t *planV2Trace, state string) error {
-	if tx == nil || t == nil || state == stateHuman || state == stateCancelled {
+	if tx == nil || t == nil || state == stateHuman {
+		return nil
+	}
+	if err := c.recordFailureReflectionOutcomes(ctx, tx, t, state); err != nil {
+		return err
+	}
+	if state == stateCancelled {
 		return nil
 	}
 	succeeded := state == stateVerified

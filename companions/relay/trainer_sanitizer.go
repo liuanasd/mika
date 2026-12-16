@@ -29,22 +29,30 @@ type cleanTrainingStep struct {
 }
 
 type sanitizedTrainingTrace struct {
-	TotalSteps        int
-	StrippedSteps     int
-	CleanSteps        []cleanTrainingStep
-	UsedScroll        bool
-	UsedSearchNav     bool
-	UsedBacktrack     bool
-	MultiStep         bool
-	CompletedClean    bool
-	HadReplan         bool
-	HadNoEffectTap    bool
-	HadPopupDetour    bool
-	HadRetrySuccess   bool
-	PitfallResource   string
-	ShortcutResources []string
-	VisualHotspots    []string
-	PureVisionSteps   int
+	TotalSteps          int
+	StrippedSteps       int
+	CleanSteps          []cleanTrainingStep
+	UsedScroll          bool
+	UsedSearchNav       bool
+	UsedBacktrack       bool
+	MultiStep           bool
+	CompletedClean      bool
+	HadReplan           bool
+	HadNoEffectTap      bool
+	HadPopupDetour      bool
+	HadRetrySuccess     bool
+	PitfallResource     string
+	ShortcutResources   []string
+	VisualHotspots      []string
+	PureVisionSteps     int
+	// Structured failure-reflection evidence (strictly desensitized, zero PII).
+	HasLearnableFailure bool
+	FailureClass        string
+	FailureSignature    string
+	FailedAction        string
+	FailedAnchor        string
+	RecoveryAction      string
+	CleanReflectorNotes []string
 }
 
 // effectiveTargetPackage resolves the real third-party/system target App for a trace.
@@ -128,6 +136,9 @@ func separateSensitiveForTraining(tr *planV2Trace) sanitizedTrainingTrace {
 	}
 
 	out.TotalSteps = len(tr.Steps)
+	var failedAnchorCandidate string
+	var failedActionCandidate string
+	var sawFailureStep bool
 	for _, st := range tr.Steps {
 		// 1. Always strip user text inputs, holds/rejects, private packages, sensitive reasons, and sensitive resources.
 		if st.ActionType == "input_text" ||
@@ -148,30 +159,59 @@ func separateSensitiveForTraining(tr *planV2Trace) sanitizedTrainingTrace {
 			continue
 		}
 		cleanRes := sanitizeResourceForTraining(st.AppPackage, st.TargetResource)
+		tapGrid := ""
+		if cleanRes == "" && st.HasTapXY && !planV2Dashboard(st.AppPackage) {
+			tapGrid = quantizeTapGrid(st.TapX, st.TapY)
+		}
+		anchor := cleanRes
+		if anchor == "" {
+			anchor = tapGrid
+		}
 		if st.Result == "NO_CHANGE" {
-			// Detect pitfall signals (no-effect tap or popup detour) from desensitized metadata only.
+			// Detect pitfall signals (no-effect tap, launch failure, or popup detour) from desensitized metadata only.
 			if st.ActionType == "tap" || st.ActionType == "double_tap" || st.ActionType == "long_press" {
 				out.HadNoEffectTap = true
+				sawFailureStep = true
 				if out.PitfallResource == "" && cleanRes != "" {
 					out.PitfallResource = cleanRes
+				}
+				if failedAnchorCandidate == "" && anchor != "" {
+					failedAnchorCandidate = anchor
+				}
+				if failedActionCandidate == "" {
+					failedActionCandidate = st.ActionType
+				}
+			}
+			if st.Reason == "LAUNCH_DENIED" || st.Reason == "LAUNCH_TIMEOUT" {
+				sawFailureStep = true
+				if out.FailureClass == "" {
+					out.FailureClass = "launch_failed"
+					failedActionCandidate = "open_app"
 				}
 			}
 			if st.Reason == "NOT_ISSUED" || st.Reason == "PAGE_CHANGED" || st.Reason == "SCREEN_CHANGED" {
 				out.HadPopupDetour = true
+				sawFailureStep = true
+				if failedActionCandidate == "" {
+					failedActionCandidate = st.ActionType
+				}
 			}
 			continue
 		}
 		if st.Result != "APPLIED" && st.Result != "VERIFIED" {
 			continue
 		}
-		if out.HadNoEffectTap || out.HadPopupDetour {
+		if out.HadNoEffectTap || out.HadPopupDetour || sawFailureStep {
 			out.HadRetrySuccess = true
+			if out.RecoveryAction == "" && st.ActionType != "wait" && st.ActionType != "observe" {
+				if anchor != "" {
+					out.RecoveryAction = st.ActionType + ":" + anchor
+				} else {
+					out.RecoveryAction = st.ActionType
+				}
+			}
 		}
 
-		tapGrid := ""
-		if cleanRes == "" && st.HasTapXY && !planV2Dashboard(st.AppPackage) {
-			tapGrid = quantizeTapGrid(st.TapX, st.TapY)
-		}
 		if cleanRes == "" && (st.HadImage || tapGrid != "") {
 			out.PureVisionSteps++
 		}
@@ -225,5 +265,36 @@ func separateSensitiveForTraining(tr *planV2Trace) sanitizedTrainingTrace {
 	out.MultiStep = len(out.CleanSteps) >= 3
 	out.CompletedClean = tr.State == stateVerified && len(out.CleanSteps) > 0
 	out.HadReplan = tr.Metrics != nil && tr.Metrics.Replanned > 0
+
+	// Filter in-task reflector notes through the same strict privacy & anti-injection gate.
+	for _, note := range tr.ReflectorNotes {
+		if clean := sanitizeReflectionSnippet(note); clean != "" {
+			out.CleanReflectorNotes = append(out.CleanReflectorNotes, clean)
+		}
+	}
+
+	// Classify learnable structural failure / mid-task recovery (strictly skipping infra,
+	// S1/S2/captcha/login/risk holds, and sensitive apps).
+	if !isNonLearnableFailureTrace(tr) {
+		switch {
+		case out.FailureClass == "launch_failed":
+		case tr.PagePeriod == 2 || tr.PagePeriod == 3:
+			out.FailureClass = "page_oscillation"
+		case out.HadNoEffectTap:
+			out.FailureClass = "no_effect_tap"
+		case out.HadPopupDetour:
+			out.FailureClass = "popup_detour"
+		case tr.ConsecutiveNoEffect >= 2 || tr.ConsecutiveReflections >= 1 || tr.ConsecutiveWaits >= 3:
+			out.FailureClass = "stall_timeout"
+		case tr.State == stateFailed && tr.FailureCode != "":
+			out.FailureClass = "wrong_action"
+		}
+		if out.FailureClass != "" {
+			out.FailedAction = failedActionCandidate
+			out.FailedAnchor = failedAnchorCandidate
+			out.FailureSignature = buildFailureSignature(out.FailureClass, failedAnchorCandidate, tr.PagePeriod, tr.FailureCode)
+			out.HasLearnableFailure = true
+		}
+	}
 	return out
 }

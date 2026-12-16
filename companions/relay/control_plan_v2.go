@@ -215,15 +215,19 @@ type planV2Trace struct {
 	skillNotes       []string            // request-local advisory notes from skill_web_search / skill_multi_ai_explore
 	skillWebUsed     bool                // request-local guard against repeated free web search in same step
 	skillMultiAIUsed bool                // request-local guard against repeated multi-AI explore in same step
-	reflectionAdvice string              // request-local on-demand Reflector breakout strategy
-	recalledTips     []string            // request-local desensitized L2/L3 UI tips for current foreground app
-	ProgressNote           string              `json:",omitempty"` // Notetaker persistent progress slot across pages
-	ConsecutiveNoEffect    int                 `json:",omitempty"` // consecutive Unchanged/NO_EFFECT count for on-demand Reflector
-	ConsecutiveReflections int                 `json:",omitempty"` // consecutive reflections without progress -> hard stall hold
-	ConsecutiveWaits       int                 `json:",omitempty"` // hard cap on consecutive wait actions
-	Explore                *planV2ExploreState `json:",omitempty"` // safe read-only exploration budget (>= 10 steps)
-	RecalledExpIDs         []string            `json:",omitempty"` // L3 control_trainer_experiences IDs recalled in this run
-	RecalledDemoIDs        []string            `json:",omitempty"` // L2 control_memory_demos IDs recalled in this run
+	reflectionAdvice        string              // request-local on-demand Reflector breakout strategy
+	recalledTips            []string            // request-local desensitized L2/L3 UI tips for current foreground app
+	recalledReflections     []string            // request-local desensitized failure reflection hints for current foreground app
+	ReflectorNotes          []string            `json:",omitempty"` // bounded (<=3) sanitized in-task reflector diagnostics
+	ProgressNote            string              `json:",omitempty"` // Notetaker persistent progress slot across pages
+	ConsecutiveNoEffect     int                 `json:",omitempty"` // consecutive Unchanged/NO_EFFECT count for on-demand Reflector
+	ConsecutiveReflections  int                 `json:",omitempty"` // consecutive reflections without progress -> hard stall hold
+	ConsecutiveWaits        int                 `json:",omitempty"` // hard cap on consecutive wait actions
+	Explore                 *planV2ExploreState `json:",omitempty"` // safe read-only exploration budget (>= 10 steps)
+	RecalledExpIDs          []string            `json:",omitempty"` // L3 control_trainer_experiences IDs recalled in this run
+	RecalledDemoIDs         []string            `json:",omitempty"` // L2 control_memory_demos IDs recalled in this run
+	RecalledReflectionIDs   []string            `json:",omitempty"` // L3 control_failure_reflections IDs recalled in this run
+	RecalledReflectionSigs  []string            `json:",omitempty"` // failure_signature list for counterfactual attribution
 	RecentTurnSummaries    []string            `json:",omitempty"` // last 3 ultra-compact sanitized turn lines (survives Relay restart)
 	PendingAlias           *planV2PendingAlias `json:",omitempty"` // fuzzy app alias pending crystallization on open_app APPLIED
 	UserDemos              []planV2DemoStep    `json:",omitempty"` // sanitized 1-3 step user demonstrations captured during hold

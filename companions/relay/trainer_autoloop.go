@@ -31,6 +31,8 @@ type autoTrainerStats struct {
 	PromotedAssets         int `json:"promoted_assets"`
 	CreatedTips            int `json:"created_tips"`
 	CreatedShortcuts       int `json:"created_shortcuts"`
+	CreatedReflections     int `json:"created_reflections"`
+	UpdatedReflections     int `json:"updated_reflections"`
 }
 
 func (c *controlPlane) notifyAutoTrainer() {
@@ -56,7 +58,7 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 	lastDailyDay := ""
 
 	run := func(trigger string) {
-		cycleCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		cycleCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		stats, err := c.runPrivateAutoTrainerCycle(cycleCtx)
 		if err != nil {
@@ -65,9 +67,9 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 			}
 			return
 		}
-		if stats.RunsScanned > 0 || stats.CreatedAssets > 0 || stats.PromotedAssets > 0 || stats.CreatedTips > 0 || stats.CreatedShortcuts > 0 || trigger == "startup" || trigger == "task_collected" {
-			log.Printf("private_auto_trainer trigger=%s runs=%d verified=%d steps_total=%d stripped_sensitive=%d kept_clean=%d groups=%d created=%d promoted=%d tips=%d shortcuts=%d",
-				trigger, stats.RunsScanned, stats.VerifiedRuns, stats.StepsTotal, stats.StepsStrippedSensitive, stats.StepsKeptClean, stats.Groups, stats.CreatedAssets, stats.PromotedAssets, stats.CreatedTips, stats.CreatedShortcuts)
+		if stats.RunsScanned > 0 || stats.CreatedAssets > 0 || stats.PromotedAssets > 0 || stats.CreatedTips > 0 || stats.CreatedShortcuts > 0 || stats.CreatedReflections > 0 || stats.UpdatedReflections > 0 || trigger == "startup" || trigger == "task_collected" {
+			log.Printf("private_auto_trainer trigger=%s runs=%d verified=%d steps_total=%d stripped_sensitive=%d kept_clean=%d groups=%d created=%d promoted=%d tips=%d shortcuts=%d reflections_new=%d reflections_upd=%d",
+				trigger, stats.RunsScanned, stats.VerifiedRuns, stats.StepsTotal, stats.StepsStrippedSensitive, stats.StepsKeptClean, stats.Groups, stats.CreatedAssets, stats.PromotedAssets, stats.CreatedTips, stats.CreatedShortcuts, stats.CreatedReflections, stats.UpdatedReflections)
 		}
 	}
 
@@ -190,26 +192,26 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		}
 	}
 
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return stats, err
-	}
-	defer tx.Rollback()
-
 	gateSQL := planLearningEnabled
 	if requireWitness {
 		gateSQL = planLearningEnabled + ` AND ` + knowledgeHeadOK
 	}
 
+	// Phase 1: Short read-only scan so we NEVER hold a SQLite write lock across optional LLM calls.
+	readTx, err := c.store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return stats, err
+	}
 	var enabled bool
-	if err = tx.QueryRowContext(ctx, `SELECT `+gateSQL).Scan(&enabled); err != nil || !enabled {
+	if err = readTx.QueryRowContext(ctx, `SELECT `+gateSQL).Scan(&enabled); err != nil || !enabled {
+		readTx.Rollback()
 		return stats, err
 	}
 
 	// Scan ALL non-invalidated, experience-enabled plan_v2 trajectories (including
 	// tasks that encountered a hold or safety override during execution) so our
 	// sanitizer can separate sensitive steps and train cleanly on non-sensitive steps!
-	rows, err := tx.QueryContext(ctx, `SELECT p.task_id, p.trace_json
+	rows, err := readTx.QueryContext(ctx, `SELECT p.task_id, p.trace_json
  FROM control_plan_v2 p
  WHERE p.invalidated=0
    AND COALESCE(json_extract(p.trace_json,'$.ExperienceV1'),0)=1
@@ -227,6 +229,7 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
      =COALESCE(json_extract(p.trace_json,'$.ExperienceEpoch'),0)
  ORDER BY p.rowid DESC LIMIT 250`)
 	if err != nil {
+		readTx.Rollback()
 		return stats, err
 	}
 	type rawTrace struct {
@@ -238,16 +241,19 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		var rt rawTrace
 		if err = rows.Scan(&rt.taskID, &rt.traceJSON); err != nil {
 			rows.Close()
+			readTx.Rollback()
 			return stats, err
 		}
 		traces = append(traces, rt)
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
+		readTx.Rollback()
 		return stats, err
 	}
 
 	groups := make(map[autoTrainerGroupKey]*autoTrainerGroupAgg)
+	reflEvidences := make(map[string]*failureReflectionEvidence)
 	for _, rt := range traces {
 		var tr planV2Trace
 		if json.Unmarshal([]byte(rt.traceJSON), &tr) != nil {
@@ -257,7 +263,7 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		// preserving full step receipts in control_plan_v2_ledger. Rehydrate up to 200 steps
 		// so multi-stage trajectories are distilled completely within the 64 MiB memory cap.
 		if tr.ArchivedSteps > 0 {
-			if ledgerSteps := loadLedgerStepsForTrainer(ctx, tx, rt.taskID, 200); len(ledgerSteps) > len(tr.Steps) {
+			if ledgerSteps := loadLedgerStepsForTrainer(ctx, readTx, rt.taskID, 200); len(ledgerSteps) > len(tr.Steps) {
 				tr.Steps = ledgerSteps
 			}
 		}
@@ -271,10 +277,6 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		stats.StepsStrippedSensitive += san.StrippedSteps
 		stats.StepsKeptClean += len(san.CleanSteps)
 
-		// Require either a clean verified completion OR >= 2 clean non-sensitive applied steps.
-		if !san.CompletedClean && len(san.CleanSteps) < 2 {
-			continue
-		}
 		rom, api, scope, intent := "OriginOS", 36, "third_party", ""
 		if tr.TrainerContext != nil {
 			if trainerROM(tr.TrainerContext.ROM) {
@@ -297,6 +299,57 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 			default:
 				intent = "navigation"
 			}
+		}
+
+		// Collect desensitized failure/recovery evidence for structured reflection distillation.
+		if san.HasLearnableFailure {
+			rKey := failureReflectionID(targetPkg, intent, san.FailureSignature)
+			ev := reflEvidences[rKey]
+			if ev == nil {
+				tailLimit := min(len(san.CleanSteps), 5)
+				tail := make([]string, 0, tailLimit)
+				for _, cs := range san.CleanSteps[len(san.CleanSteps)-tailLimit:] {
+					seg := cs.ActionType
+					if cs.TargetResource != "" {
+						seg += ":" + cs.TargetResource
+					} else if cs.TapGrid != "" {
+						seg += ":" + cs.TapGrid
+					}
+					tail = append(tail, seg)
+				}
+				note := ""
+				if len(san.CleanReflectorNotes) > 0 {
+					note = san.CleanReflectorNotes[len(san.CleanReflectorNotes)-1]
+				}
+				ev = &failureReflectionEvidence{
+					PackageName:      targetPkg,
+					AppVersion:       targetVer,
+					Intent:           intent,
+					FailureClass:     san.FailureClass,
+					FailureSignature: san.FailureSignature,
+					FailedAction:     san.FailedAction,
+					FailedAnchor:     san.FailedAnchor,
+					RecoveryAction:   san.RecoveryAction,
+					ReflectorNote:    note,
+					CleanStepsTail:   tail,
+				}
+				reflEvidences[rKey] = ev
+			}
+			ev.OccurrencesInBatch++
+			if san.HadRetrySuccess && (san.CompletedClean || len(san.CleanSteps) >= 4) {
+				ev.HasVerifiedRecovery = true
+			}
+			if ev.RecoveryAction == "" && san.RecoveryAction != "" {
+				ev.RecoveryAction = san.RecoveryAction
+			}
+			if ev.ReflectorNote == "" && len(san.CleanReflectorNotes) > 0 {
+				ev.ReflectorNote = san.CleanReflectorNotes[len(san.CleanReflectorNotes)-1]
+			}
+		}
+
+		// Require either a clean verified completion OR >= 2 clean non-sensitive applied steps for group assets.
+		if !san.CompletedClean && len(san.CleanSteps) < 2 {
+			continue
 		}
 
 		k := autoTrainerGroupKey{
@@ -355,12 +408,69 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 			}
 		}
 	}
+
+	// Check which reflections already exist as active/trusted/banned so we skip redundant LLM calls.
+	existingReflStatus := make(map[string]string, len(reflEvidences))
+	for rID := range reflEvidences {
+		var st string
+		if readTx.QueryRowContext(ctx, `SELECT status FROM control_failure_reflections WHERE refl_id=?`, rID).Scan(&st) == nil {
+			existingReflStatus[rID] = st
+		}
+	}
+	readTx.Rollback()
+
 	stats.Groups = len(groups)
-	if len(groups) == 0 {
+	if len(groups) == 0 && len(reflEvidences) == 0 {
 		return stats, nil
 	}
 
+	// Phase 2: Bounded semantic reflection distillation OUTSIDE any SQLite write lock.
+	reflCandidates := make([]failureReflectionCandidate, 0, len(reflEvidences))
+	aiDistillCount := 0
+	for rID, ev := range reflEvidences {
+		st := existingReflStatus[rID]
+		if st == "banned" || st == "trusted" {
+			continue
+		}
+		var cause, rule, rec string
+		usedAI := false
+		if st == "" && aiDistillCount < maxReflectionDistillsPerRun {
+			cause, rule, rec, usedAI = c.distillFailureReflectionWithAI(ctx, *ev)
+			aiDistillCount++
+		} else {
+			cause, rule, rec = deterministicFailureReflection(*ev)
+		}
+		reflCandidates = append(reflCandidates, failureReflectionCandidate{
+			Evidence:       *ev,
+			RootCause:      cause,
+			AvoidRule:      rule,
+			RecoveryAction: rec,
+			UsedAI:         usedAI,
+		})
+	}
+
+	// Phase 3: Single crisp SQLite write transaction for assets, experiences, and reflections.
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return stats, err
+	}
+	defer tx.Rollback()
+	if err = tx.QueryRowContext(ctx, `SELECT `+gateSQL).Scan(&enabled); err != nil || !enabled {
+		return stats, err
+	}
+
 	now := c.now().Unix()
+	for _, cand := range reflCandidates {
+		created, updated, e := upsertFailureReflection(ctx, tx, cand, now)
+		if e != nil {
+			return stats, e
+		}
+		if created {
+			stats.CreatedReflections++
+		} else if updated {
+			stats.UpdatedReflections++
+		}
+	}
 	for k, agg := range groups {
 		hint := chooseAutoHint(k, agg)
 		route := chooseAutoRoute(agg)

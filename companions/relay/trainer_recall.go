@@ -367,7 +367,8 @@ func (c *controlPlane) recallDesensitizedAppTipsInternal(ctx context.Context, in
 		return
 	}
 	run.Trace.recalledTips = nil
-	if planV2Dashboard(in.Package) || in.Package == "" || len(run.Trace.TrainerHits) > 0 {
+	run.Trace.recalledReflections = nil
+	if planV2Dashboard(in.Package) || in.Package == "" {
 		return
 	}
 	if run.Trace.Guarded || run.Trace.HadHold || run.Trace.Unresolved != 0 {
@@ -390,6 +391,25 @@ func (c *controlPlane) recallDesensitizedAppTipsInternal(ctx context.Context, in
 	defer tx.Rollback()
 	// Enforce the exact same live consent gate as trainerRecall(): opt-out = ZERO recall!
 	if !c.trainerConsentInternal(qctx, tx, &run.Trace, "private_reuse", requireWitness) {
+		return
+	}
+	// Dual-trigger precision failure reflection recall (NEVER blocked by len(TrainerHits) > 0).
+	liveSig := liveFailureSignatureForRecall(&run.Trace, in)
+	reflHints, reflIDs, reflSigs := recallFailureReflections(qctx, tx, in.Package, intent, liveSig)
+	for _, h := range reflHints {
+		if planV2Public(h, 240) {
+			run.Trace.recalledReflections = append(run.Trace.recalledReflections, h)
+		}
+	}
+	for i, id := range reflIDs {
+		if !slices.Contains(run.Trace.RecalledReflectionIDs, id) {
+			run.Trace.RecalledReflectionIDs = append(run.Trace.RecalledReflectionIDs, id)
+			if i < len(reflSigs) {
+				run.Trace.RecalledReflectionSigs = append(run.Trace.RecalledReflectionSigs, reflSigs[i])
+			}
+		}
+	}
+	if len(run.Trace.TrainerHits) > 0 {
 		return
 	}
 	expHints, expIDs := recallTrainerExperiencesWithIDs(qctx, tx, in.Package, intent)

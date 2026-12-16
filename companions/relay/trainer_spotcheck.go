@@ -228,12 +228,65 @@ func (c *controlPlane) runDailyTrainerInspection(ctx context.Context) (dailyInsp
 		decisions = append(decisions, decision{expID: exp.ExpID, score: score, promote: score >= 75})
 	}
 
+	type reflDecision struct {
+		reflID string
+		score  int
+		status string
+	}
+	var reflDecisions []reflDecision
+	if rrows, rerr := c.store.db.QueryContext(ctx, `SELECT refl_id,package_name,app_version,intent,failure_class,failure_signature,
+ root_cause,avoid_rule,recovery_action,status,confidence,occurrences,verified_recoveries,
+ recalled_count,prevented_count,recurred_count,ai_score,cooldown_until,created_at,updated_at,last_seen_at
+ FROM control_failure_reflections
+ WHERE status='pending_review' AND (occurrences>=2 OR verified_recoveries>=1)
+ ORDER BY updated_at DESC LIMIT 8`); rerr == nil {
+		var pendingRefls []failureReflection
+		for rrows.Next() {
+			var r failureReflection
+			if rrows.Scan(&r.ReflID, &r.PackageName, &r.AppVersion, &r.Intent, &r.FailureClass, &r.FailureSignature,
+				&r.RootCause, &r.AvoidRule, &r.RecoveryAction, &r.Status, &r.Confidence, &r.Occurrences, &r.VerifiedRecoveries,
+				&r.RecalledCount, &r.PreventedCount, &r.RecurredCount, &r.AIScore, &r.CooldownUntil, &r.CreatedAt, &r.UpdatedAt, &r.LastSeenAt) == nil {
+				pendingRefls = append(pendingRefls, r)
+			}
+		}
+		rrows.Close()
+		for _, r := range pendingRefls {
+			score, usedAI := c.scoreReflectionWithAI(ctx, r)
+			stats.Reviewed++
+			if usedAI {
+				stats.AIScored++
+			}
+			nextSt := "pending_review"
+			if score >= 78 {
+				nextSt = "active"
+			} else if score < 60 {
+				nextSt = "demoted"
+			}
+			reflDecisions = append(reflDecisions, reflDecision{reflID: r.ReflID, score: score, status: nextSt})
+		}
+	}
+
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return stats, err
 	}
 	defer tx.Rollback()
 	now := c.now().Unix()
+
+	for _, rd := range reflDecisions {
+		cooldown := int64(0)
+		if rd.status == "active" {
+			stats.Promoted++
+		} else if rd.status == "demoted" {
+			stats.Demoted++
+			cooldown = now + reflectionDemoteCooldownSec
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE control_failure_reflections
+ SET status=?, ai_score=?, confidence=MAX(confidence, ?), cooldown_until=?, updated_at=?
+ WHERE refl_id=? AND status='pending_review'`, rd.status, rd.score, rd.score, cooldown, now, rd.reflID); e != nil {
+			return stats, e
+		}
+	}
 
 	for _, d := range decisions {
 		nextStatus := "demoted"
@@ -314,9 +367,11 @@ func (c *controlPlane) serveTrainerSpotCheck(w http.ResponseWriter, r *http.Requ
 			controlError(w, 503, "TRAINER_UNAVAILABLE")
 			return
 		}
+		refls, _ := c.sampleReflectionSpotCheck(ctx, limit)
 		writeJSON(w, 200, map[string]any{
 			"sampled_count": len(items),
 			"items":         items,
+			"reflections":   refls,
 			"summary":       summary,
 		})
 		return
@@ -347,7 +402,13 @@ func (c *controlPlane) serveTrainerSpotCheck(w http.ResponseWriter, r *http.Requ
 		controlError(w, 400, "INVALID_SPOT_CHECK_DECISION")
 		return
 	}
-	res, status := c.applyTrainerSpotCheck(ctx, req.ExpID, req.Decision)
+	var res map[string]any
+	var status int
+	if strings.HasPrefix(req.ExpID, "refl_") {
+		res, status = c.applyReflectionSpotCheck(ctx, req.ExpID, req.Decision)
+	} else {
+		res, status = c.applyTrainerSpotCheck(ctx, req.ExpID, req.Decision)
+	}
 	if status >= 400 {
 		controlError(w, status, res["error"].(string))
 		return
@@ -398,6 +459,18 @@ func (c *controlPlane) trainerSpotCheckSummary(ctx context.Context) (map[string]
 	out["assets_total"] = assetsTotal
 	out["memory_demos_total"] = demosTotal
 	out["learning_jobs_total"] = jobsTotal
+	var reflTotal, reflActive, reflCanary, reflPending int
+	if err := c.store.db.QueryRowContext(ctx, `SELECT
+ COUNT(*),
+ COALESCE(SUM(CASE WHEN status IN ('active','trusted') THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(CASE WHEN status='canary' THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(CASE WHEN status='pending_review' THEN 1 ELSE 0 END),0)
+ FROM control_failure_reflections`).Scan(&reflTotal, &reflActive, &reflCanary, &reflPending); err == nil {
+		out["reflections_total"] = reflTotal
+		out["reflections_active"] = reflActive
+		out["reflections_canary"] = reflCanary
+		out["reflections_pending"] = reflPending
+	}
 
 	var jobID, jobStatus, statsRaw string
 	var completedAt int64

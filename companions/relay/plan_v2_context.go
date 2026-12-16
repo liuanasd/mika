@@ -176,9 +176,10 @@ type planV2ContextData struct {
 	Left             int                    `json:"steps_left"`
 	Older            map[string]int         `json:"older_action_counts,omitempty"`
 	Recent           []planV2ContextStep    `json:"recent,omitempty"`
-	Advice           string                 `json:"optional_advice,omitempty"`
-	UiTips           []string               `json:"ui_tips,omitempty"`
-	Working          *planV2WorkingView     `json:"working_memory,omitempty"`
+	Advice             string                 `json:"optional_advice,omitempty"`
+	UiTips             []string               `json:"ui_tips,omitempty"`
+	FailureReflections []string               `json:"failure_reflections,omitempty"`
+	Working            *planV2WorkingView     `json:"working_memory,omitempty"`
 	Package          string                 `json:"app_package"`
 	Capabilities     []string               `json:"capabilities"`
 	Controls         []planV2ContextControl `json:"controls"`
@@ -221,6 +222,16 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) p
 			if planV2Public(tip, 240) {
 				data.UiTips = append(data.UiTips, tip)
 				if len(data.UiTips) >= 3 {
+					break
+				}
+			}
+		}
+	}
+	if len(t.recalledReflections) > 0 {
+		for _, refl := range t.recalledReflections {
+			if planV2Public(refl, 240) {
+				data.FailureReflections = append(data.FailureReflections, refl)
+				if len(data.FailureReflections) >= 2 {
 					break
 				}
 			}
