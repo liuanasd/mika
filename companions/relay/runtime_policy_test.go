@@ -121,7 +121,7 @@ func TestSlimmedPromptTokenBudgetAndDesensitizedAppTipsRecall(t *testing.T) {
 		'避坑提示：列表逐项处理时先核对已沟通标记，避免重复点击同一条目。', 'active', 90, 0, 0, 0, 90, ?, ?)`, now, now); err != nil {
 		t.Fatal(err)
 	}
-	cp := &controlPlane{store: store}
+	cp := &controlPlane{store: store, now: time.Now}
 	in2 := &planV2Input{
 		Goal:         in.Goal,
 		Step:         2,
@@ -177,5 +177,41 @@ func TestPlanV2ToolCallsClassifiedAsRecoverablePlanReply(t *testing.T) {
 	}
 	if !strings.Contains(sys, "without tool_calls/function_call") {
 		t.Fatalf("expected planV2ReplyCorrection to instruct against tool_calls, got: %s", sys)
+	}
+}
+
+func TestMemoryOutcomeIgnoresInfraFailuresAndPreservesActiveExp(t *testing.T) {
+	store, err := openControlStore(context.Background(), filepath.Join(t.TempDir(), "mem.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.db.Close()
+	now := time.Now().Unix()
+	if _, err := store.db.Exec(`INSERT INTO control_trainer_experiences
+		(exp_id, exp_type, package_name, app_version, intent, trigger_feature, content, status, confidence, hits, successes, failures, ai_score, created_at, updated_at)
+		VALUES ('exp_boss_keep', 'tip', 'com.hpbr.bosszhipin', '1421010', 'recruitment', 'recruitment:test', '避坑提示：测试保留', 'active', 85, 1, 0, 1, 85, ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	cp := &controlPlane{store: store, now: time.Now}
+	tx, err := store.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	tr := &planV2Trace{
+		State:          stateFailed,
+		FailureCode:    "MODEL_PROPOSAL_REJECTED",
+		RecalledExpIDs: []string{"exp_boss_keep"},
+	}
+	if err := cp.recordMemoryOutcomes(context.Background(), tx, tr, stateFailed); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	var failures int
+	if err := tx.QueryRow(`SELECT status, failures FROM control_trainer_experiences WHERE exp_id='exp_boss_keep'`).Scan(&status, &failures); err != nil {
+		t.Fatal(err)
+	}
+	if status != "active" || failures != 1 {
+		t.Fatalf("expected MODEL_PROPOSAL_REJECTED not to penalize/demote exp, got status=%s failures=%d", status, failures)
 	}
 }

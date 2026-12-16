@@ -356,9 +356,12 @@ func (c *controlPlane) reservePlanV2(ctx context.Context, r *http.Request, id co
 	}
 	if err == nil && in.visual() {
 		t := &run.Trace
-		t.disableAnonymousExperience()
+		// Keep ExperienceOn + TrainerContext + TrainerExpIntent intact on L2 visual runs
+		// so the private in-process desensitized auto-trainer collects structural trajectories
+		// (zero screenshots or sensitive fields ever enter SQLite/training). Only disable
+		// L1-only burst acceleration and legacy L1 signed grants.
 		t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
-		t.TrainerHits, t.TrainerContext, t.BurstSample, t.TrainerExpIntent = nil, nil, nil, ""
+		t.BurstSample = nil
 	}
 	if err == nil && run.Trace.Durable != (in.GoalRevision > 0) {
 		return run, errPlanV2Stale

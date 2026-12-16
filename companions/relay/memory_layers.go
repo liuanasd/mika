@@ -251,7 +251,19 @@ func (c *controlPlane) recordMemoryOutcomes(ctx context.Context, tx *sql.Tx, t *
 		return nil
 	}
 	succeeded := state == stateVerified
-	failed := state == stateFailed && t.FailureCode != "STEP_LIMIT"
+	infraFailure := t.FailureCode == "STEP_LIMIT" ||
+		t.FailureCode == "MODEL_PROPOSAL_REJECTED" ||
+		t.FailureCode == "MODEL_EMPTY_OUTPUT" ||
+		t.FailureCode == "INVALID_PLAN_REPLY" ||
+		t.FailureCode == "MODEL_CONTEXT_LIMIT" ||
+		t.FailureCode == "MODEL_QUOTA_EXHAUSTED" ||
+		t.FailureCode == "MODEL_BUDGET_EXHAUSTED" ||
+		t.FailureCode == "NEED_HUMAN" ||
+		t.FailureCode == "STALL_NEED_HUMAN" ||
+		t.FailureCode == "USER_INPUT_NEEDED" ||
+		t.FailureCode == "EXPLORE_BUDGET_EXHAUSTED" ||
+		strings.HasPrefix(t.FailureCode, "MODEL_UPSTREAM_")
+	failed := state == stateFailed && !infraFailure
 	now := c.now().Unix()
 
 	// Update L3 experiences (fixes P0-4 dead-code demotion bug!)

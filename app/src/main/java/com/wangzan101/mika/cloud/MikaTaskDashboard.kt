@@ -241,6 +241,49 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     fun readyFor(goal: String) = !state.stopStorageUnavailable && !state.stopIdentityUnavailable &&
         state.accountReachable == true && !refreshing && !pending && intentSubmissionReady(goal,
         accessible != null, busy || liveId != null || planBusy, state.ota.requiresUpgrade())
+    fun startOrContinueFromReplay(wish: String) {
+        val sent = wish.trim()
+        if (sent.isEmpty() || pending || planBusy) return
+        notice = null
+        if (device == null) {
+            replayId = null
+            app.cloud.inputCoordinator.updateDraft(sent)
+            access = true
+            return
+        }
+        if (accessible == null) {
+            replayId = null
+            app.cloud.inputCoordinator.updateDraft(sent)
+            notice = "无障碍服务未开启或已被系统重置，请先开启无障碍后再继续。"
+            guide = true
+            return
+        }
+        if (!selected.mode.permitsDevice) {
+            controller.selectMode(InputMode.Control)
+        }
+        val submission = controller.selection.value
+        replayId = null
+        keyboard?.hide()
+        pending = true
+        scope.launch {
+            try {
+                // If an earlier process kill left a stale RUNNING task on Relay while local
+                // execution is idle, cancel the orphan lock automatically before relaunching.
+                val orphanId = state.residualTask?.taskId ?: liveId
+                if (orphanId != null && !controller.busy) {
+                    runCatching { app.cloud.stopTask(orphanId).await() }
+                    runCatching { app.cloud.refresh() }
+                }
+                val result = if (devicePlanner) app.cloud.submitDevicePlan(sent, submission)
+                    else app.cloud.submitIntent(sent, dashboardEntry = true)
+                notice = if (result == null) {
+                    if (devicePlanner) null else "云端已受理。执行进度与最终结果见任务回执。"
+                } else {
+                    cloudError(result)
+                }
+            } finally { pending = false }
+        }
+    }
     fun start(wish: String, again: PlanStatus? = null) {
         val sent = wish.trim()
         if (again != null && (again.scope != app.cloud.consentScope || !devicePlanner ||
@@ -251,6 +294,11 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         if (device == null) { app.cloud.inputCoordinator.updateDraft(sent); access = true; return }
         if (accessible == null) { app.cloud.inputCoordinator.updateDraft(sent); guide = true; return }
         if (!readyFor(sent)) {
+            val orphanId = state.residualTask?.taskId ?: liveId
+            if (orphanId != null && !controller.busy && !planBusy && state.accountReachable == true) {
+                startOrContinueFromReplay(sent)
+                return
+            }
             if (again == null) app.cloud.inputCoordinator.updateDraft(sent)
             notice = "暂时无法提交，请核对连接和当前任务。"
             return
@@ -489,15 +537,30 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val replay = recent.firstOrNull { it.taskId == replayId }
     if (replay != null) {
         BackHandler { replayId = null }
+        val liveCheckpoint = replay.currentCheckpoint(plan)
+        val canRelaunch = !pending && !planBusy && replay.goal.isNotBlank() && !replay.groupedFolder
         MikaCanvasReplay(
-            replay, again = selected.mode.permitsDevice && devicePlanner && device != null && replay.mayRunAgain() && readyFor(replay.goal),
-            resume = selected.mode.permitsDevice && replay.currentCheckpoint(plan),
+            replay,
+            again = canRelaunch,
+            resume = liveCheckpoint || canRelaunch,
             onBack = { replayId = null },
-            onRepeat = { start(replay.goal, replay) },
+            onRepeat = { startOrContinueFromReplay(replay.goal) },
             onResume = {
                 if (replay.currentCheckpoint(controller.progress.value) && replay.scope == app.cloud.consentScope) {
-                    goHome()
-                    controller.resume(replay.taskId)
+                    if (accessible == null) {
+                        replayId = null
+                        notice = "无障碍服务未开启或已被系统重置，请先开启无障碍后再继续。"
+                        guide = true
+                    } else {
+                        goHome()
+                        controller.resume(replay.taskId)
+                    }
+                } else {
+                    // Process was killed or task failed without an in-memory held checkpoint:
+                    // transparently clear any orphan lock and continue from the current live screen.
+                    val base = replay.goal.removeSuffix("（从当前手机页面继续，勿重复已完成项）").trim()
+                    val cont = "$base（从当前手机页面继续，勿重复已完成项）"
+                    startOrContinueFromReplay(if (cont.length <= 500) cont else base)
                 }
             },
         )
