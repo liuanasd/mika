@@ -35,34 +35,37 @@ func normPointDistance(x1, y1, x2, y2 int) float64 {
 // Triggers ONLY on:
 //  1. >= 2 consecutive steps with no effective progress (Unchanged / NO_EFFECT), OR
 //  2. Page oscillation (A->B->A->B or A->B->C->A->B->C), OR
-//  3. Within the last 6 steps, >= 2 taps landed within normalized distance < 60.
+//  3. The MOST RECENT step was a tap whose normalized distance to an earlier tap
+//     in the last 6 steps (without an intervening swipe/scroll/open_app/home that
+//     scrolled new items into the same screen slot) is < 60.
 func detectReflectionTrigger(t *planV2Trace) reflectionTrigger {
 	if t == nil || len(t.Steps) == 0 {
 		return reflectionTrigger{}
 	}
 	var trig reflectionTrigger
 
-	// Check repeated taps within distance < 60 across the last 6 steps.
+	// Check whether the LATEST step itself repeated a tap in the same region
+	// without an intervening scroll/swipe/open_app/home resetting list positions.
+	// This prevents phantom triggers on unrelated later steps and avoids false
+	// positives when scrolling a feed brings a new card into the same (x,y) slot.
 	start := max(0, len(t.Steps)-reflectorWindowSteps)
 	recent := t.Steps[start:]
-	var taps [][2]int
-	for _, st := range recent {
-		if st.ActionType == "tap" && st.HasTapXY {
-			taps = append(taps, [2]int{st.TapX, st.TapY})
-		}
-	}
-	for i := len(taps) - 1; i >= 0; i-- {
-		for j := i - 1; j >= 0; j-- {
-			if normPointDistance(taps[i][0], taps[i][1], taps[j][0], taps[j][1]) < reflectorRepeatTapRadius {
-				pt := taps[i]
+	last := t.Steps[len(t.Steps)-1]
+	if last.ActionType == "tap" && last.HasTapXY {
+		for i := len(t.Steps) - 2; i >= start; i-- {
+			prev := t.Steps[i]
+			if prev.ActionType == "swipe" || prev.ActionType == "scroll" ||
+				prev.ActionType == "open_app" || prev.ActionType == "home" {
+				break
+			}
+			if prev.ActionType == "tap" && prev.HasTapXY &&
+				normPointDistance(last.TapX, last.TapY, prev.TapX, prev.TapY) < reflectorRepeatTapRadius {
+				pt := [2]int{last.TapX, last.TapY}
 				trig.Triggered = true
 				trig.Reason = "repeated_tap_region"
 				trig.ForbiddenTap = &pt
 				break
 			}
-		}
-		if trig.Triggered {
-			break
 		}
 	}
 

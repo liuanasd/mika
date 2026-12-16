@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 )
 
@@ -63,7 +64,7 @@ func (c *controlPlane) runPrivateAutoTrainer(ctx context.Context) {
 			}
 			return
 		}
-		if stats.CreatedAssets > 0 || stats.PromotedAssets > 0 || stats.CreatedTips > 0 || stats.CreatedShortcuts > 0 || trigger == "startup" {
+		if stats.RunsScanned > 0 || stats.CreatedAssets > 0 || stats.PromotedAssets > 0 || stats.CreatedTips > 0 || stats.CreatedShortcuts > 0 || trigger == "startup" || trigger == "task_collected" {
 			log.Printf("private_auto_trainer trigger=%s runs=%d verified=%d steps_total=%d stripped_sensitive=%d kept_clean=%d groups=%d created=%d promoted=%d tips=%d shortcuts=%d",
 				trigger, stats.RunsScanned, stats.VerifiedRuns, stats.StepsTotal, stats.StepsStrippedSensitive, stats.StepsKeptClean, stats.Groups, stats.CreatedAssets, stats.PromotedAssets, stats.CreatedTips, stats.CreatedShortcuts)
 		}
@@ -121,6 +122,7 @@ type autoTrainerGroupAgg struct {
 	hadRetrySuccess int
 	pitfallResource string
 	shortcutAnchors []string
+	visualHotspots  []string
 }
 
 func autoAssetID(kind string, k autoTrainerGroupKey) string {
@@ -168,7 +170,10 @@ func chooseAutoRoute(agg *autoTrainerGroupAgg) string {
 // separation & training metrics in control_learning_jobs, and feeds the cards
 // directly back into trainerRecall.
 func (c *controlPlane) runPrivateAutoTrainerCycle(ctx context.Context) (autoTrainerStats, error) {
-	return c.runPrivateAutoTrainerCycleInternal(ctx, true)
+	// Do not require a legacy external witness head before distilling local private
+	// desensitized trajectories; planLearningEnabled, revocation, epoch & privacy
+	// separation remain strictly enforced inside runPrivateAutoTrainerCycleInternal.
+	return c.runPrivateAutoTrainerCycleInternal(ctx, false)
 }
 
 func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, requireWitness bool) (autoTrainerStats, error) {
@@ -248,7 +253,8 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		if json.Unmarshal([]byte(rt.traceJSON), &tr) != nil {
 			continue
 		}
-		if !packagePattern.MatchString(tr.EntryPackage) || planV2Dashboard(tr.EntryPackage) || !trainerVersion.MatchString(tr.EntryVersion) {
+		targetPkg, targetVer := effectiveTargetPackage(&tr)
+		if targetPkg == "" || !packagePattern.MatchString(targetPkg) || planV2Dashboard(targetPkg) || !trainerVersion.MatchString(targetVer) {
 			continue
 		}
 		san := separateSensitiveForTraining(&tr)
@@ -276,7 +282,7 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		}
 		if len(trainerVocabulary[intent]) == 0 {
 			switch {
-			case tr.EntryPackage == "com.hpbr.bosszhipin":
+			case targetPkg == "com.hpbr.bosszhipin":
 				intent = "recruitment"
 			case san.UsedSearchNav:
 				intent = "search"
@@ -286,8 +292,8 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		}
 
 		k := autoTrainerGroupKey{
-			pkg:        tr.EntryPackage,
-			appVersion: tr.EntryVersion,
+			pkg:        targetPkg,
+			appVersion: targetVer,
 			rom:        rom,
 			androidAPI: api,
 			scope:      scope,
@@ -333,6 +339,9 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		if len(agg.shortcutAnchors) == 0 && len(san.ShortcutResources) > 0 {
 			agg.shortcutAnchors = san.ShortcutResources
 		}
+		if len(agg.visualHotspots) == 0 && len(san.VisualHotspots) > 0 {
+			agg.visualHotspots = san.VisualHotspots
+		}
 	}
 	stats.Groups = len(groups)
 	if len(groups) == 0 {
@@ -351,12 +360,15 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		}
 		desiredConf := min(95, 58+16*min(1, agg.verifiedCount)+5*max(0, agg.verifiedCount-1)+2*min(3, agg.cleanRunCount))
 		// Mobile-Agent-E Tier 1 distillation:
-		// 1) Positive Shortcut card ONLY from verified clean completions (never failed-only runs).
-		if agg.verifiedCount > 0 {
+		// 1) Positive Shortcut card from verified clean completions (auto-promotes at >= 2 verified),
+		//    or pending_review structural candidate from clean multi-step pure-vision runs.
+		if agg.verifiedCount > 0 || (agg.multiStep > 0 && len(agg.visualHotspots) > 0) {
 			shortcutTrigger := k.intent + ":path"
 			shortcutText := trainerHints[hint]
 			if len(agg.shortcutAnchors) > 0 {
 				shortcutText += "（常用结构入口：" + fmt.Sprintf("%v", agg.shortcutAnchors) + "）"
+			} else if len(agg.visualHotspots) > 0 {
+				shortcutText += "（高频视觉热区：" + strings.Join(agg.visualHotspots, ",") + "）"
 			}
 			expStatus := "pending_review"
 			if agg.verifiedCount >= 2 {

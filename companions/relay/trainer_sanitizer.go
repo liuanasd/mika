@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -23,6 +24,7 @@ type cleanTrainingStep struct {
 	ActionType     string
 	AppPackage     string
 	TargetResource string // scrubbed: empty if sensitive or noisy
+	TapGrid        string // quantized 50x50 pure-vision coordinate cell (e.g. grid(500,900)), zero PII
 	Result         string
 }
 
@@ -41,6 +43,51 @@ type sanitizedTrainingTrace struct {
 	HadRetrySuccess   bool
 	PitfallResource   string
 	ShortcutResources []string
+	VisualHotspots    []string
+	PureVisionSteps   int
+}
+
+// effectiveTargetPackage resolves the real third-party/system target App for a trace.
+// Tasks started from Mika's chat canvas always have EntryPackage == com.wangzan101.mika.dev;
+// scanning Steps recovers the actual target package (e.g. com.hpbr.bosszhipin) so
+// private self-training & L2 golden demo memory work for 100% of real user tasks.
+func effectiveTargetPackage(tr *planV2Trace) (string, string) {
+	if tr == nil {
+		return "", ""
+	}
+	if packagePattern.MatchString(tr.EntryPackage) && !planV2Dashboard(tr.EntryPackage) {
+		ver := tr.EntryVersion
+		if !trainerVersion.MatchString(ver) {
+			ver = "1"
+		}
+		return tr.EntryPackage, ver
+	}
+	for _, st := range tr.Steps {
+		if packagePattern.MatchString(st.AppPackage) && !planV2Dashboard(st.AppPackage) && !trainingSensitivePkg.MatchString(st.AppPackage) {
+			ver := "1"
+			if tr.AppPackage == st.AppPackage && trainerVersion.MatchString(tr.AppVersion) {
+				ver = tr.AppVersion
+			}
+			return st.AppPackage, ver
+		}
+	}
+	if packagePattern.MatchString(tr.AppPackage) && !planV2Dashboard(tr.AppPackage) && !trainingSensitivePkg.MatchString(tr.AppPackage) {
+		ver := tr.AppVersion
+		if !trainerVersion.MatchString(ver) {
+			ver = "1"
+		}
+		return tr.AppPackage, ver
+	}
+	return "", ""
+}
+
+func quantizeTapGrid(x, y int) string {
+	if x < 0 || x > 1000 || y < 0 || y > 1000 {
+		return ""
+	}
+	gx := (x / 50) * 50
+	gy := (y / 50) * 50
+	return fmt.Sprintf("grid(%d,%d)", gx, gy)
 }
 
 func isSensitiveTrainingReason(reason string) bool {
@@ -73,7 +120,8 @@ func separateSensitiveForTraining(tr *planV2Trace) sanitizedTrainingTrace {
 	if tr == nil {
 		return out
 	}
-	if trainingSensitivePkg.MatchString(tr.EntryPackage) {
+	targetPkg, _ := effectiveTargetPackage(tr)
+	if trainingSensitivePkg.MatchString(tr.EntryPackage) || (targetPkg != "" && trainingSensitivePkg.MatchString(targetPkg)) {
 		out.TotalSteps = len(tr.Steps)
 		out.StrippedSteps = len(tr.Steps)
 		return out
@@ -120,12 +168,32 @@ func separateSensitiveForTraining(tr *planV2Trace) sanitizedTrainingTrace {
 			out.HadRetrySuccess = true
 		}
 
+		tapGrid := ""
+		if cleanRes == "" && st.HasTapXY && !planV2Dashboard(st.AppPackage) {
+			tapGrid = quantizeTapGrid(st.TapX, st.TapY)
+		}
+		if cleanRes == "" && (st.HadImage || tapGrid != "") {
+			out.PureVisionSteps++
+		}
 		out.CleanSteps = append(out.CleanSteps, cleanTrainingStep{
 			ActionType:     st.ActionType,
 			AppPackage:     st.AppPackage,
 			TargetResource: cleanRes,
+			TapGrid:        tapGrid,
 			Result:         st.Result,
 		})
+		if tapGrid != "" && len(out.VisualHotspots) < 4 {
+			dup := false
+			for _, prev := range out.VisualHotspots {
+				if prev == tapGrid {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out.VisualHotspots = append(out.VisualHotspots, tapGrid)
+			}
+		}
 		if cleanRes != "" && len(out.ShortcutResources) < 4 {
 			dup := false
 			for _, prev := range out.ShortcutResources {

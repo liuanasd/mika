@@ -172,10 +172,11 @@ func recallMemoryDemos(ctx context.Context, tx *sql.Tx, pkg, intent string) ([]s
 // ONLY clean VERIFIED_DONE trajectories (zero unresolved stalls) or user demos
 // that led to verified completion may enter control_memory_demos.
 func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t *planV2Trace) error {
-	if tx == nil || t == nil || t.State != stateVerified || t.EntryPackage == "" || planV2Dashboard(t.EntryPackage) {
+	if tx == nil || t == nil || t.State != stateVerified {
 		return nil
 	}
-	if trainingSensitivePkg.MatchString(t.EntryPackage) {
+	targetPkg, targetVer := effectiveTargetPackage(t)
+	if targetPkg == "" || planV2Dashboard(targetPkg) || trainingSensitivePkg.MatchString(targetPkg) {
 		return nil
 	}
 	intent := t.TrainerExpIntent
@@ -183,7 +184,11 @@ func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t
 		intent = t.TrainerContext.Intent
 	}
 	if intent == "" {
-		intent = "navigation"
+		if targetPkg == "com.hpbr.bosszhipin" {
+			intent = "recruitment"
+		} else {
+			intent = "navigation"
+		}
 	}
 	now := c.now().Unix()
 
@@ -193,7 +198,7 @@ func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t
 		if len(clean) > 0 {
 			b, err := json.Marshal(clean)
 			if err == nil && len(b) <= 2048 {
-				id := demoIDFor("user_demo", t.EntryPackage, intent, string(b))
+				id := demoIDFor("user_demo", targetPkg, intent, string(b))
 				_, err = tx.ExecContext(ctx, `INSERT INTO control_memory_demos
  (demo_id,source,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
  VALUES(?,'user_demo',?,?,?,?,?,'active',88,?,?)
@@ -201,7 +206,7 @@ func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t
   confidence=CASE WHEN status='banned' THEN confidence ELSE MIN(98, confidence+4) END,
   status=CASE WHEN status IN ('banned','trusted') THEN status ELSE 'active' END,
   updated_at=excluded.updated_at`,
-					id, t.EntryPackage, t.EntryVersion, intent, intent+":user_demo", string(b), now, now)
+					id, targetPkg, targetVer, intent, intent+":user_demo", string(b), now, now)
 				if err != nil {
 					return err
 				}
@@ -220,24 +225,28 @@ func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t
 	limit := min(len(san.CleanSteps), 12)
 	steps := make([]planV2DemoStep, 0, limit)
 	for _, st := range san.CleanSteps[:limit] {
+		res := st.TargetResource
+		if res == "" && st.TapGrid != "" {
+			res = st.TapGrid
+		}
 		steps = append(steps, planV2DemoStep{
 			ActionType:     st.ActionType,
 			AppPackage:     st.AppPackage,
-			TargetResource: st.TargetResource,
+			TargetResource: res,
 		})
 	}
 	b, err := json.Marshal(steps)
 	if err != nil || len(b) > 2048 {
 		return nil
 	}
-	id := demoIDFor("golden_run", t.EntryPackage, intent, string(b))
+	id := demoIDFor("golden_run", targetPkg, intent, string(b))
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_memory_demos
  (demo_id,source,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
  VALUES(?,'golden_run',?,?,?,?,?,'active',78,?,?)
  ON CONFLICT(demo_id) DO UPDATE SET
   confidence=CASE WHEN status='banned' THEN confidence ELSE MIN(96, confidence+3) END,
   updated_at=excluded.updated_at`,
-		id, t.EntryPackage, t.EntryVersion, intent, intent+":golden", string(b), now, now)
+		id, targetPkg, targetVer, intent, intent+":golden", string(b), now, now)
 	return err
 }
 

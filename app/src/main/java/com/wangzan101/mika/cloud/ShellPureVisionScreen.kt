@@ -353,8 +353,13 @@ internal class ShellPureVisionScreen(
                 ok
             }
             "swipe", "scroll" -> {
-                val dir = proposal.direction.ifBlank { "up" }
-                val (sx, sy, ex, ey) = resolveSwipeEndpoints(proposal, bounds, dir)
+                val rawDir = proposal.direction.ifBlank { if (proposal.type == "scroll") "down" else "up" }
+                val fingerDir = if (proposal.type == "scroll") {
+                    scrollContentToFingerDirection(rawDir)
+                } else {
+                    rawDir
+                }
+                val (sx, sy, ex, ey) = resolveSwipeEndpoints(proposal, bounds, fingerDir)
                 val timed = AntiBanController.humanizedBezierStroke(
                     sx, sy, ex, ey, bounds,
                     enabled = antiBanOn,
@@ -363,12 +368,12 @@ internal class ShellPureVisionScreen(
                 reserve()
                 handoff()
                 val ok = V33PlanGesture.injectShellTimedStroke(shell, targetDisplay, timed)
-                route(if (onSecondary) "shell_vd_swipe" else "shell_swipe")
+                route(if (onSecondary) "shell_vd_${proposal.type}" else "shell_${proposal.type}")
                 val first = timed.first()
                 val last = timed.last()
                 DevTraceLog.i(
                     "MikaPlanV2",
-                    "gesture engine=shell_pure_vision action=swipe route=${if (onSecondary) "shell_vd_swipe" else "shell_swipe"} display=$targetDisplay antiBan=$antiBanOn coords=(${first.x},${first.y})->(${last.x},${last.y}) bezierPts=${timed.size} dur=${last.tMs}ms easeInOut=$antiBanOn ok=$ok",
+                    "gesture engine=shell_pure_vision action=${proposal.type} rawDir=$rawDir fingerDir=$fingerDir route=${if (onSecondary) "shell_vd_${proposal.type}" else "shell_${proposal.type}"} display=$targetDisplay antiBan=$antiBanOn coords=(${first.x},${first.y})->(${last.x},${last.y}) bezierPts=${timed.size} dur=${last.tMs}ms easeInOut=$antiBanOn ok=$ok",
                 )
                 ok
             }
@@ -505,6 +510,22 @@ internal class ShellPureVisionScreen(
             val lower = pkg.lowercase()
             return SENSITIVE_PKG_HINTS.any { lower.contains(it.lowercase()) }
         }
+
+        /**
+         * Translates semantic content `scroll(direction)` into physical finger swipe direction:
+         * - `scroll("down")` reveals lower content -> finger swipes `"up"`
+         * - `scroll("up")` reveals upper content -> finger swipes `"down"`
+         * - `scroll("right")` reveals right content -> finger swipes `"left"`
+         * - `scroll("left")` reveals left content -> finger swipes `"right"`
+         */
+        internal fun scrollContentToFingerDirection(contentDirection: String): String =
+            when (contentDirection.trim().lowercase()) {
+                "down" -> "up"
+                "up" -> "down"
+                "right" -> "left"
+                "left" -> "right"
+                else -> "up"
+            }
 
         /**
          * Captures the main physical screen via [IMikaShell.captureMainScreen],

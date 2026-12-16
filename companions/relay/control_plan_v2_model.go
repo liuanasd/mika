@@ -128,6 +128,7 @@ func isRiskControlScreen(in *planV2Input) bool {
 			strings.Contains(txt, "操作过于频繁") || strings.Contains(txt, "操作太频繁") ||
 			strings.Contains(txt, "访问受限") || strings.Contains(txt, "账号已被限制") ||
 			strings.Contains(txt, "账号已被冻结") || strings.Contains(txt, "拖动滑块") ||
+			strings.Contains(txt, "滑块验证") ||
 			strings.Contains(txt, "向右滑动完成验证") || strings.Contains(txt, "拼图验证") ||
 			strings.Contains(txt, "人机验证") || strings.Contains(txt, "安全验证") ||
 			strings.Contains(txt, "请完成验证") || strings.Contains(txt, "异常登录") ||
@@ -208,6 +209,97 @@ func enforceJDReadBeforeDelivery(in *planV2Input, run *planV2Run, a planV2Action
 		summary:      "进入职位详情页后先自动下滑通读完整岗位 JD，确认匹配后再决定是否沟通。",
 		progressNote: a.progressNote,
 	}, true
+}
+
+func isSecurityOrAuthSummary(s string) bool {
+	if s == "" {
+		return false
+	}
+	l := strings.ToLower(s)
+	for _, kw := range []string{
+		"验证码", "滑块", "拼图", "风控", "封号", "账号异常", "冻结", "实名", "人脸",
+		"登录", "登入", "密码", "支付", "转账", "扣款", "付款", "生物识别", "指纹",
+		"captcha", "verify", "login", "password", "payment", "otp",
+	} {
+		if strings.Contains(l, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func planV2ImageBudgets(reflTrigger reflectionTrigger, t *planV2Trace) []int {
+	if reflTrigger.Triggered || (t != nil && (t.Unchanged || t.PagePeriod > 0 || t.ConsecutiveNoEffect > 0 || t.ConsecutiveReflections > 0)) {
+		return []int{5, 3, 2, 1}
+	}
+	return []int{3, 2, 1}
+}
+
+// unattendedAutoRecover provides a 3-tier unattended breakout ladder for durable/multi-step
+// tasks before interrupting the owner:
+//   L1: swipe("up") to advance past stuck cards/items
+//   L2: back to leave a dead-end detail/popup screen
+//   L3: open_app(targetPkg) to reset cleanly to the target app
+// Never overrides real risk-control, login-gate, or S1/S2/S3 security holds.
+func unattendedAutoRecover(in *planV2Input, run *planV2Run, trigger string) (planV2Action, bool) {
+	if in == nil || run == nil || planV2Dashboard(in.Package) {
+		return planV2Action{}, false
+	}
+	if isRiskControlScreen(in) || isLoginGateScreen(in) {
+		return planV2Action{}, false
+	}
+	if run.Session == nil && run.Trace.StepLimit < 20 {
+		return planV2Action{}, false
+	}
+	if run.Trace.ConsecutiveNoEffect >= 7 || run.Trace.ConsecutiveReflections >= 6 {
+		return planV2Action{}, false
+	}
+
+	var lastAction string
+	if n := len(run.Trace.Steps); n > 0 {
+		lastAction = run.Trace.Steps[n-1].ActionType
+	}
+	// L1: swipe("up") if the immediately preceding action was not already swipe/back/open_app.
+	if lastAction != "swipe" && lastAction != "back" && lastAction != "open_app" && slices.Contains(in.Capabilities, "swipe") {
+		sx, sy := 500, 760
+		log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L1_swipe trigger=%s", in.TaskID, in.Step, trigger)
+		return planV2Action{
+			Type:         "swipe",
+			Direction:    "up",
+			X:            &sx,
+			Y:            &sy,
+			summary:      "当前页面暂时受阻，自动向上滑动刷新下一批内容继续无人值守推进。",
+			progressNote: run.Trace.ProgressNote,
+		}, true
+	}
+	// L2: back if L1 swipe did not unblock (or swipe unavailable).
+	if lastAction != "back" && lastAction != "open_app" && slices.Contains(in.Capabilities, "back") {
+		log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L2_back trigger=%s", in.TaskID, in.Step, trigger)
+		return planV2Action{
+			Type:         "back",
+			summary:      "滑动后仍无新进展，自动返回上一级页面跳过当前阻塞项。",
+			progressNote: run.Trace.ProgressNote,
+		}, true
+	}
+	// L3: open_app(targetPkg) if L2 back still did not unblock.
+	if lastAction != "open_app" && slices.Contains(in.Capabilities, "open_app") {
+		targetPkg, _ := effectiveTargetPackage(&run.Trace)
+		if targetPkg == "" && !planV2Dashboard(in.Package) {
+			targetPkg = in.Package
+		}
+		if targetPkg != "" {
+			if _, ok := in.app(targetPkg); ok {
+				log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L3_open_app pkg=%s trigger=%s", in.TaskID, in.Step, targetPkg, trigger)
+				return planV2Action{
+					Type:         "open_app",
+					Package:      targetPkg,
+					summary:      "当前子页面连续受阻，自动重新拉起目标应用恢复列表推进。",
+					progressNote: run.Trace.ProgressNote,
+				}, true
+			}
+		}
+	}
+	return planV2Action{}, false
 }
 
 func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id controlIdentity, in *planV2Input, run *planV2Run) (planV2Action, error) {
@@ -356,27 +448,20 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	}
 	if reflTrigger.Triggered && !planV2Dashboard(in.Package) {
 		run.Trace.ConsecutiveReflections++
-		// P0-3 + Capability 2: Hard stall circuit breaker.
-		// On durable multi-step runs (e.g. 8h delivery), try ONE automatic back-skip before escalating
-		// so a single stuck item doesn't interrupt the owner; escalate to PAUSED_FOR_HUMAN on sustained stall.
-		sustainedStall := run.Trace.ConsecutiveNoEffect >= 5 || run.Trace.ConsecutiveReflections >= 3 ||
-			(run.Trace.ConsecutiveReflections >= 2 && run.Trace.ConsecutiveNoEffect >= 4)
+		// P0-3 + Capability 2: Hard stall circuit breaker with 3-tier unattended auto-recovery
+		// (L1 swipe -> L2 back -> L3 open_app) before escalating to PAUSED_FOR_HUMAN.
+		sustainedStall := run.Trace.ConsecutiveNoEffect >= 4 || run.Trace.ConsecutiveReflections >= 3 ||
+			(run.Trace.ConsecutiveReflections >= 2 && run.Trace.ConsecutiveNoEffect >= 3)
 		if sustainedStall {
-			lastWasBack := len(run.Trace.Steps) > 0 && run.Trace.Steps[len(run.Trace.Steps)-1].ActionType == "back"
-			if run.Session != nil && in.Step >= 6 && !lastWasBack && run.Trace.ConsecutiveNoEffect < 6 &&
-				slices.Contains(in.Capabilities, "back") {
-				return planV2Action{
-					Type:         "back",
-					summary:      "当前条目连续无进展，自动返回上一页跳过并继续处理下一条。",
-					progressNote: run.Trace.ProgressNote,
-				}, nil
+			if act, ok := unattendedAutoRecover(in, run, "sustained_stall"); ok {
+				return act, nil
 			}
 			if slices.Contains(in.Capabilities, "fail") {
 				run.Pending.CycleStop = true
 				return planV2Action{
 					Type:         "fail",
 					Reason:       "STALL_NEED_HUMAN",
-					summary:      "连续多步页面无推进或重复受阻，请给我一句文字提示，或亲自操作 1~2 步后点击继续。",
+					summary:      "连续多步页面无推进且三层自动脱困均未恢复，请给我一句文字提示，或亲自操作 1~2 步后点击继续。",
 					progressNote: run.Trace.ProgressNote,
 				}, nil
 			}
@@ -384,6 +469,8 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if advice := c.runOnDemandReflector(ctx, cutoff, spec, in, run, reflTrigger); advice != "" {
 			run.Trace.reflectionAdvice = advice
 		}
+	} else if !reflTrigger.Triggered {
+		run.Trace.ConsecutiveReflections = 0
 	}
 	if err := planV2BuildContext(&spec, in, run); err != nil {
 		return empty, err
@@ -399,7 +486,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	// live authority check, frame, action ID, meter and wall-clock deadline.
 	meter := run.Trace.Metrics
 	var replyCorrection, refCorrection, refCorrected, loopRejected bool
-	imageBudgets := []int{5, 3, 2, 1}
+	imageBudgets := planV2ImageBudgets(reflTrigger, &run.Trace)
 	imageBudgetIdx := 0
 	for round := 0; ; round++ {
 		// A web lookup needs one subsequent planning call on the same frame.
@@ -776,6 +863,16 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if !slices.Contains(in.Capabilities, a.Type) {
 			markDecision("capability_rejected")
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
+		}
+		// Unattended guard against premature planner surrender: on durable/multi-step runs,
+		// intercept non-security fail(NO_SAFE_PATH/USER_INPUT_NEEDED/EVIDENCE_MISSING) and run
+		// the 3-tier recovery ladder instead of halting a long unattended job prematurely.
+		if a.Type == "fail" && !isSecurityOrAuthSummary(a.summary) &&
+			(a.Reason == "NO_SAFE_PATH" || a.Reason == "USER_INPUT_NEEDED" || a.Reason == "EVIDENCE_MISSING" || a.Reason == "STALL_NEED_HUMAN" || a.Reason == "") {
+			if act, ok := unattendedAutoRecover(in, run, "premature_fail_"+a.Reason); ok {
+				markDecision("unattended_recover")
+				return act, nil
+			}
 		}
 		if blocked, msg := exploreFenceBlocks(in, &run.Trace, a); blocked && slices.Contains(in.Capabilities, "fail") {
 			run.Pending.CycleStop = true

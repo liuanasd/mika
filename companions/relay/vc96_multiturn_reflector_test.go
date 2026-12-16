@@ -246,7 +246,8 @@ func TestVC96UpstreamMultiImageLimitFallback5To3To2To1PreservesTextHistory(t *te
 	trace := planV2Trace{
 		TaskID: taskID, TenantID: tenantID, DeviceID: devID, State: stateRunning, StepLimit: 30,
 		Revision: 1, AppPackage: in.Package, AppVersion: in.Version, Steps: steps[:4],
-		Metrics: &planV2Metrics{Version: 1},
+		Unchanged: true, // exercises full 5-image reflection window fallback (5 -> 3 -> 2 -> 1)
+		Metrics:   &planV2Metrics{Version: 1},
 	}
 	pending := planV2Pending{
 		ID: "act_" + strings.Repeat("5", 32), Action: "swipe", Checked: true, IssuedAt: now.UnixMilli(),

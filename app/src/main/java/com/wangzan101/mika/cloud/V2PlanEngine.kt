@@ -1057,12 +1057,20 @@ internal class V2PlanEngine(
             planHash(parts.joinToString("") { it.toString().let { part -> "${part.length}:$part" } }.toByteArray())
         } else null
         val antiBanOn = SafetyPreferences.current().antiBanEnabled
+        val prevActionType = timeline.lastOrNull()?.action.orEmpty()
         val visualDelivery = if (a.type == "tap") {
             if (target != null) {
                 val hit = AntiBanController.isDeliveryControl(target.text)
                 VisualDeliveryMatch(hit, if (hit) target.text else "", if (hit) "target_ref" else "none")
             } else {
-                AntiBanController.matchDeliveryByPointOrThought(frame.items, a.x, a.y, latestModelThought)
+                AntiBanController.matchDeliveryByPointOrThought(
+                    items = frame.items,
+                    normX = a.x,
+                    normY = a.y,
+                    thoughtSummary = latestModelThought,
+                    pkg = frame.pkg,
+                    previousAction = prevActionType,
+                )
             }
         } else {
             VisualDeliveryMatch(false)

@@ -71,6 +71,7 @@ internal class SecondaryOutput(
     private var hasCapturedFrame: Boolean = false
     private var latestFrameSeq: Long = 0L
     private var lastConsumedSeq: Long = 0L
+    private var lastCaptureCopyMs: Long = 0L
     private val frameWaiter = AtomicReference<CompletableDeferred<Long>?>(null)
     private val previewFramesSinceClear = AtomicInteger(0)
 
@@ -168,6 +169,7 @@ internal class SecondaryOutput(
             hasCapturedFrame = false
             latestFrameSeq = 0L
             lastConsumedSeq = 0L
+            lastCaptureCopyMs = 0L
             frameWaiter.getAndSet(null)?.complete(0L)
         }
         val s = view
@@ -300,6 +302,13 @@ internal class SecondaryOutput(
 
                 val before = if (drawPreview) verify() else null
                 if (captureMode) {
+                    val waitingFresh = frameWaiter.get() != null
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (!drawPreview && !waitingFresh && hasCapturedFrame &&
+                        nowMs - lastCaptureCopyMs < FOLDED_CAPTURE_INTERVAL_MS
+                    ) {
+                        return
+                    }
                     val plane = image.planes[0]
                     val strideWidth = plane.rowStride / plane.pixelStride
                     var seq = 0L
@@ -318,6 +327,7 @@ internal class SecondaryOutput(
                         }
                         scratch = copyStridedFrame(bmp, plane.buffer, scratch)
                         hasCapturedFrame = true
+                        lastCaptureCopyMs = nowMs
                         latestFrameSeq++
                         seq = latestFrameSeq
                         if (drawPreview) {
@@ -416,5 +426,11 @@ internal class SecondaryOutput(
             reader.close()
             worker.quitSafely()
         }
+    }
+
+    companion object {
+        // Throttle folded background ImageReader copies to ~12.5fps (80ms) while keeping
+        // expanded preview and active captureJpeg() requests at full 60fps.
+        private const val FOLDED_CAPTURE_INTERVAL_MS = 80L
     }
 }

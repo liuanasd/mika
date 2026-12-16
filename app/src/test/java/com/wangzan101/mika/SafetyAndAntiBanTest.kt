@@ -95,4 +95,35 @@ class SafetyAndAntiBanTest {
         assertTrue(com.wangzan101.mika.cloud.ShellPureVisionScreen.isSensitivePackage("com.eg.android.AlipayGphone"))
         assertFalse(com.wangzan101.mika.cloud.ShellPureVisionScreen.isSensitivePackage("com.android.settings"))
     }
+
+    @Test
+    fun pureVisionScrollDirectionInversionAndBottomCtaAntiBanFallbackWork() {
+        assertEquals("up", com.wangzan101.mika.cloud.ShellPureVisionScreen.scrollContentToFingerDirection("down"))
+        assertEquals("down", com.wangzan101.mika.cloud.ShellPureVisionScreen.scrollContentToFingerDirection("up"))
+        assertEquals("left", com.wangzan101.mika.cloud.ShellPureVisionScreen.scrollContentToFingerDirection("right"))
+        assertEquals("right", com.wangzan101.mika.cloud.ShellPureVisionScreen.scrollContentToFingerDirection("left"))
+
+        // Pure-vision BOSS detail bottom CTA tap after JD scroll triggers anti-ban delivery cooldown
+        val hit = AntiBanController.matchDeliveryByPointOrThought(
+            items = emptyList(),
+            normX = 625,
+            normY = 954,
+            thoughtSummary = "岗位匹配C++实习，点击底部主按钮发起沟通",
+            pkg = "com.hpbr.bosszhipin",
+            previousAction = "swipe",
+        )
+        assertTrue(hit.isDelivery)
+        assertEquals("pure_vision_bottom_cta", hit.source)
+
+        // Tapping a bottom navigation tab must NOT be misclassified as delivery
+        val navTab = AntiBanController.matchDeliveryByPointOrThought(
+            items = emptyList(),
+            normX = 625,
+            normY = 965,
+            thoughtSummary = "点击底部消息标签切换到聊天列表",
+            pkg = "com.hpbr.bosszhipin",
+            previousAction = "swipe",
+        )
+        assertFalse(navTab.isDelivery)
+    }
 }

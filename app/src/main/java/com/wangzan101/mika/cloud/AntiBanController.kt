@@ -288,11 +288,26 @@ internal class AntiBanController(
          * (with a small 15-unit edge tolerance, smallest-area control first) AND inspects
          * `thoughtSummary` so pure-vision coordinate taps never bypass anti-ban delivery pacing.
          */
+        private val nonDeliveryBottomTab = Regex(
+            "(返回|切换|标签|首页|消息|我的|取消|关闭|tab)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /**
+         * Resolves whether a pure-vision coordinate tap `(normX, normY)` in `[0..1000]`
+         * targets an outbound delivery/apply control by:
+         *  1) Reverse-looking up any visible control whose `bounds_1000` contains `(normX, normY)`,
+         *  2) Checking model `thought_summary` intent in the bottom CTA zone,
+         *  3) Pure-vision bottom CTA bar fallback on high-risk apps (e.g. BOSS Zhipin) when
+         *     tapping `y >= 880, x in 250..900` right after a `swipe`/`scroll` JD read.
+         */
         fun matchDeliveryByPointOrThought(
             items: List<PlanControl>,
             normX: Int?,
             normY: Int?,
             thoughtSummary: String,
+            pkg: String = "",
+            previousAction: String = "",
         ): VisualDeliveryMatch {
             if (normX != null && normY != null && items.isNotEmpty()) {
                 val tolerance = 15
@@ -328,6 +343,17 @@ internal class AntiBanController(
                     isDelivery = true,
                     matchedLabel = "立即沟通",
                     source = "thought_intent",
+                )
+            }
+            if (items.isEmpty() && isHighRiskPackage(pkg) &&
+                normY != null && normY >= 880 && (normX ?: 500) in 250..900 &&
+                previousAction in setOf("swipe", "scroll") &&
+                !nonDeliveryBottomTab.containsMatchIn(thoughtSummary)
+            ) {
+                return VisualDeliveryMatch(
+                    isDelivery = true,
+                    matchedLabel = "立即沟通",
+                    source = "pure_vision_bottom_cta",
                 )
             }
             return VisualDeliveryMatch(isDelivery = false)

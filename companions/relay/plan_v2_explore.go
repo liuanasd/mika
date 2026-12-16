@@ -57,6 +57,14 @@ func shouldEnterExploreMode(goal string, hasMemory bool) (bool, int, string) {
 
 func isReadOnlyGoal(goal string) bool {
 	g := strings.ToLower(goal)
+	// Never classify an explicit outbound/delivery/write goal as read-only exploration
+	// just because it also mentions "浏览" (e.g. "筛选并浏览岗位详情再点击立即沟通").
+	if strings.Contains(g, "投递") || strings.Contains(g, "立即沟通") ||
+		strings.Contains(g, "打招呼") || strings.Contains(g, "发送") ||
+		strings.Contains(g, "申请") || strings.Contains(g, "提交") ||
+		strings.Contains(g, "下单") || strings.Contains(g, "回复") {
+		return false
+	}
 	return strings.Contains(g, "查看") || strings.Contains(g, "查询") ||
 		strings.Contains(g, "检查") || strings.Contains(g, "浏览") ||
 		strings.Contains(g, "只看") || strings.Contains(g, "不要发") ||
