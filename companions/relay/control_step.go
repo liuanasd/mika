@@ -465,7 +465,11 @@ func (u *stepUpstream) chatAdmit(ctx context.Context, spec modelRequest, recover
 	message := &normalized.Choices[0].Message
 	if spec.planV2 {
 		if len(message.ToolCalls) != 0 {
-			return normalized, errGeneralAction
+			// Some OpenAI-compatible models spontaneously emit native tool_calls
+			// instead of bare JSON text. Classify as errPlanReply so planV2's
+			// bounded reply-correction retry recovers cleanly on the same step
+			// rather than fatally aborting durable tasks with MODEL_PROPOSAL_REJECTED.
+			return normalized, errPlanReply
 		}
 	}
 	message.Role = "assistant"

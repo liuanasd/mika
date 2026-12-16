@@ -780,7 +780,7 @@ func decodePlanV2ReplyForFrame(response modelResponse, frame *planV2Input) (plan
 // Correct the envelope, not the decision. Never include malformed output
 // in another request. The alternate must fit the original observation.
 func planV2ReplyCorrection(spec modelRequest, run *planV2Run) modelRequest {
-	const fix = "\nCorrection: no action ran. Return exactly one nonempty JSON action object matching the schema above, without markdown, commentary or extra fields."
+	const fix = "\nCorrection: no action ran. Return exactly one nonempty JSON action object in plain text content matching the schema above, without tool_calls/function_call, markdown, commentary or extra fields."
 	retry := spec
 	retry.Messages = slices.Clone(spec.Messages)
 	retry.Messages[0] = spec.planV2System(spec.planV2RetryGrammar(run) + fix)

@@ -152,3 +152,30 @@ func TestSlimmedPromptTokenBudgetAndDesensitizedAppTipsRecall(t *testing.T) {
 		t.Fatalf("expected android.widget. prefix stripped from L2 controls, got: %s", userBody)
 	}
 }
+
+func TestPlanV2ToolCallsClassifiedAsRecoverablePlanReply(t *testing.T) {
+	// Verify that reply correction explicitly forbids tool_calls and that
+	// visionRecoverable treats errPlanReply as recoverable.
+	if !visionRecoverable(errPlanReply) {
+		t.Fatal("expected errPlanReply to be vision-recoverable")
+	}
+	if !strings.Contains(planV2Syntax, "never tool_calls") || !strings.Contains(planVisionRegionSyntax, "never tool_calls") {
+		t.Fatal("expected planV2 syntax strings to explicitly forbid native tool_calls")
+	}
+	spec := modelRequest{
+		planV2:    true,
+		Model:     "test-model",
+		MaxTokens: 1024,
+		routes:    &planV2Routes{primary: planV2Capabilities{name: "test-model", window: 16384, output: 1024}},
+		Messages:  []modelMessage{{Role: "system", Content: json.RawMessage(`"sys"`)}, {Role: "user", Content: json.RawMessage(`"u"`)}},
+	}
+	run := &planV2Run{Offered: &planV2Input{Capabilities: []string{"tap", "wait"}}}
+	corrected := planV2ReplyCorrection(spec, run)
+	var sys string
+	if err := json.Unmarshal(corrected.Messages[0].Content, &sys); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sys, "without tool_calls/function_call") {
+		t.Fatalf("expected planV2ReplyCorrection to instruct against tool_calls, got: %s", sys)
+	}
+}

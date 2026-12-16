@@ -127,9 +127,9 @@ func (in *planV2Input) validateV33() string {
 	return ""
 }
 
-const planV36VisionSyntax = "Return one bare JSON object with action_type, listed arguments and thought_summary. For tap, double_tap, long_press and swipe emit normalized integer x,y (0..1000, top-left 0,0, bottom-right 1000,1000). For drag emit x1,y1,x2,y2 (0..1000) and optional duration_ms. For multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}]. For finish only, copy target_ref from valid_target_refs.finish (live text evidence)."
+const planV36VisionSyntax = "Return one bare JSON object in plain text content (never tool_calls) with action_type, listed arguments and thought_summary. For tap, double_tap, long_press and swipe emit normalized integer x,y (0..1000, top-left 0,0, bottom-right 1000,1000). For drag emit x1,y1,x2,y2 (0..1000) and optional duration_ms. For multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}]. For finish only, copy target_ref from valid_target_refs.finish (live text evidence)."
 
-const planVisionRegionSyntax = `Return one bare JSON object with action_type, listed arguments and thought_summary.
+const planVisionRegionSyntax = `Return one bare JSON object in plain text content (never tool_calls) with action_type, listed arguments and thought_summary.
 vision_region_v1: for tap or long_press on a clearly visible target, use
 "vision_region":{"display_id":0,"x_min":150,"y_min":130,"x_max":250,"y_max":190,"confidence":0.9} OR normalized integer x,y in [0,1000] (never pixels; top-left 0,0, bottom-right 1000,1000) directly for any visible icon/game button/canvas area.
 For double_tap emit x,y; for drag emit x1,y1,x2,y2 and optional duration_ms; for multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}].
