@@ -34,6 +34,7 @@ import com.wangzan101.mika.core.device.shell.ShellTransport
 import com.wangzan101.mika.settings.MikaPause
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.settings.RecoverySettings
+import com.wangzan101.mika.settings.SafetyPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,10 +64,15 @@ class BuiltinShellRecovery(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var started = false
 
+    /** 防封开启且内置 Shell 通道就绪时，保持零无障碍纯视觉模式，绝不偷偷自动写回系统无障碍服务。 */
+    private fun zeroA11yPreferred(): Boolean =
+        SafetyPreferences.current().antiBanEnabled && control.status.value == BuiltinShellStatus.Running
+
     val permissions: RecoveryPermissions by lazy {
         // 助手在运行(不论怎么起的)或配对过,命令就有路可走
         RecoveryPermissions({ runner.takeIf { control.status.value == BuiltinShellStatus.Running || control.paired } }, settings, app.packageName,
-            paused = MikaPause.get(app)::paused)
+            paused = MikaPause.get(app)::paused,
+            skipCapability = { it == RecoveryCapability.Accessibility && zeroA11yPreferred() })
     }
 
     /**
@@ -77,7 +83,7 @@ class BuiltinShellRecovery(
         restart = { gap -> if (canWriteSecure()) restartDirectly(gap) else permissions.restartAccessibility(gap) },
         consent = { settings.consent.value },
         direct = ::canWriteSecure,
-        allowed = { !FeatureFlags.get(app).quitRequested() },
+        allowed = { !FeatureFlags.get(app).quitRequested() && !zeroA11yPreferred() },
         paused = MikaPause.get(app)::paused,
     )
 

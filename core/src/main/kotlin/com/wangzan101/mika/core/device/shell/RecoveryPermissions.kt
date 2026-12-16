@@ -135,6 +135,8 @@ class RecoveryPermissions(
     private val packageName: String,
     /** 用户暂停了 Mika(读持久化的暂停标记):暂停期间不自动打开任何一项,也不把无障碍加回去。 */
     private val paused: () -> Boolean = { false },
+    /** 某些能力在当前策略下应跳过自动补开（例如防封纯视觉 Shell 模式下不再偷偷写回系统无障碍）。 */
+    private val skipCapability: (RecoveryCapability) -> Boolean = { false },
 ) {
     private val lock = Mutex()
     private val _autoFailed = MutableStateFlow<Set<RecoveryCapability>>(emptySet())
@@ -172,6 +174,7 @@ class RecoveryPermissions(
         val shell = runner() ?: return@withLock PermissionResult.NoRunner
         var failure: PermissionResult? = null
         for (c in store.consent.value.pending) {
+            if (skipCapability(c)) continue
             val r = run(shell, listOf(c), on = true)
             if (r == PermissionResult.Done) store.save(store.consent.value.withApplied(c, true))
             else if (failure == null) failure = r

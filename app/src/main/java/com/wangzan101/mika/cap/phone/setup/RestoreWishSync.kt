@@ -8,6 +8,7 @@ import com.wangzan101.mika.core.device.shell.RecoveryCapability
 import com.wangzan101.mika.core.device.shell.RecoveryConsent
 import com.wangzan101.mika.core.device.shell.RestoreWish
 import com.wangzan101.mika.core.device.shell.RestoreWishSender
+import com.wangzan101.mika.settings.SafetyPreferences
 import com.wangzan101.mika.shell.IMikaShell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +54,9 @@ class RestoreWishSync(
             on
         }
         val wishes = combine(capsuleMode, taskRunning, consent, accessibilityOn, quit) { mode, busy, c, on, quit ->
-            RestoreWish.of(mode == CapsuleMode.Always && !quit, busy && !quit, c.wants(RecoveryCapability.Accessibility), on, quit)
+            // 防封模式下 Shell 助手可直接承担纯视觉执行，进程复活时绝不擅自写回系统无障碍列表
+            val wantA11y = c.wants(RecoveryCapability.Accessibility) && !SafetyPreferences.current().antiBanEnabled
+            RestoreWish.of(mode == CapsuleMode.Always && !quit, busy && !quit, wantA11y, on, quit)
         }.distinctUntilChanged()
         scope.launch { combine(hub.shell, wishes, ::Pair).collect { (shell, wish) -> sender.update(shell, wish) } }
     }
