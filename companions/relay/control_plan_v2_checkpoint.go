@@ -205,12 +205,12 @@ func (c *controlPlane) holdPlanV2(run *planV2Run, err error) bool {
 		switch {
 		case e.status == 429 && e.code == "MODEL_UPSTREAM_RATE_LIMITED",
 			e.status == 504 && e.code == "MODEL_UPSTREAM_TIMEOUT",
-			e.status == 503 && (e.code == "MODEL_UPSTREAM_UNAVAILABLE" || e.code == "MODEL_UNAVAILABLE"):
+			(e.status == 503 || e.status == 502) && (e.code == "MODEL_UPSTREAM_UNAVAILABLE" || e.code == "MODEL_UNAVAILABLE"):
 			cause = e.code
 		case run.Session != nil && ((e.status == 502 && e.code == "MODEL_EMPTY_OUTPUT") ||
-			(e.status == 422 && e.code == "INVALID_PLAN_REPLY")):
+			(e.status == 422 && (e.code == "INVALID_PLAN_REPLY" || e.code == "MODEL_PROPOSAL_REJECTED"))):
 			// Durable long-running sessions should recover via bounded checkpoint replan
-			// rather than fatally aborting a 30m/8h run on a single blank upstream reply.
+			// rather than fatally aborting a 30m/8h run on a transient upstream/reply glitch.
 			cause = e.code
 		default:
 			return false

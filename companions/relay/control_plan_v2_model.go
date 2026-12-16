@@ -503,7 +503,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if meter != nil {
 			calls = len(meter.Calls)
 		}
-		usingImage := len(vision) > 0 && round < planV2MaxCalls-1
+		usingImage := len(vision) > 0 && (round < planV2MaxCalls-1 || len(in.Controls) == 0)
 		if !usingImage && run.Offered.Level == "L2" {
 			// Never expose an unlabeled visual region to a text-only planner.
 			// This is the same reservation and fresh frame, without any pixels.
@@ -512,15 +512,23 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			if len(text.Controls) == 0 {
 				// If vision models ARE configured and merely exhausted transient upstream
 				// failures on this attempt (common in Zero-A11y pure-vision mode where
-				// Controls is always empty), return a retryable 502 instead of halting
-				// an unattended task with a misleading USER_INPUT_NEEDED!
+				// Controls is always empty), return a retryable 503 MODEL_UPSTREAM_UNAVAILABLE
+				// so holdPlanV2 triggers a clean checkpoint replan instead of failing the run!
 				if hadVisionModels {
 					code := "MODEL_UPSTREAM_UNAVAILABLE"
 					if lastVisionErr != nil {
-						code = stepFailureCode(lastVisionErr)
+						if c := stepFailureCode(lastVisionErr); c == "MODEL_UPSTREAM_TIMEOUT" || c == "MODEL_UPSTREAM_RATE_LIMITED" {
+							code = c
+						}
 					}
-					log.Printf("plan_v2_vision_transient_retry task_id=%s step=%d code=%s", in.TaskID, in.Step, code)
-					return empty, planV2Error{502, code}
+					status := http.StatusServiceUnavailable
+					if code == "MODEL_UPSTREAM_TIMEOUT" {
+						status = http.StatusGatewayTimeout
+					} else if code == "MODEL_UPSTREAM_RATE_LIMITED" {
+						status = http.StatusTooManyRequests
+					}
+					log.Printf("plan_v2_vision_transient_retry task_id=%s step=%d status=%d code=%s", in.TaskID, in.Step, status, code)
+					return empty, planV2Error{status, code}
 				}
 				// Already reserved: never send a replayable 409 or ask a
 				// text-only planner to guess at an unlabeled icon.
