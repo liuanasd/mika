@@ -295,9 +295,9 @@ internal fun MikaPermissionsCenter(
                         SettingsRow(MikaIcons.Shield, "安全底线（S1 / S2 / S3）", safety.allowedSummary()) { page = "safety" }
                         DividerLine()
                         SettingSwitch(
-                            title = "防封保护（防风控拟人节奏）",
+                            title = "防封保护（云端动态拟人节奏）",
                             detail = if (safety.antiBanEnabled)
-                                "已开启：拟人随机操作间隔与阅读停留、微小点击偏移、同岗位去重、每 8 次沟通自动冷却；遇滑块/人机验证立即暂停。"
+                                "已开启：拟人随机阅读停留、拇指弧线变速滑动、同岗位去重与云端热调冷却；遇登录页/滑块验证自动暂停。"
                             else
                                 "已关闭：按常规速度连续执行，高频投递平台可能触发风控限流。",
                             checked = safety.antiBanEnabled,

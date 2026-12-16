@@ -205,6 +205,7 @@ type planV2Trace struct {
 	skillWebUsed     bool                // request-local guard against repeated free web search in same step
 	skillMultiAIUsed bool                // request-local guard against repeated multi-AI explore in same step
 	reflectionAdvice string              // request-local on-demand Reflector breakout strategy
+	recalledTips     []string            // request-local desensitized L2/L3 UI tips for current foreground app
 	ProgressNote           string              `json:",omitempty"` // Notetaker persistent progress slot across pages
 	ConsecutiveNoEffect    int                 `json:",omitempty"` // consecutive Unchanged/NO_EFFECT count for on-demand Reflector
 	ConsecutiveReflections int                 `json:",omitempty"` // consecutive reflections without progress -> hard stall hold
@@ -654,7 +655,7 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 	out.ActionID = run.Pending.ID
 	out.Learning = run.Trace.LearningAllowed
 	out.Reuse = run.Trace.ReuseAllowed
-	cfg := defaultPlanV2RuntimeConfig()
+	cfg := currentPlanV2RuntimeConfig()
 	out.RuntimeConfig = &cfg
 	if run.Trace.Explore != nil && run.Trace.Explore.Active {
 		out.ExploreMode = true

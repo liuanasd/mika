@@ -34,6 +34,12 @@ import kotlin.random.Random
  */
 internal object V33PlanGesture {
     internal const val DOUBLE_TAP_GAP_MS = 75L
+    @Volatile internal var preferShellTouch: Boolean = true
+        private set
+
+    fun setPreferShellTouch(enabled: Boolean) {
+        preferShellTouch = enabled
+    }
 
     private fun rect(item: PlanControl, region: Rect): Rect {
         val b = item.bounds1000
@@ -257,7 +263,7 @@ internal object V33PlanGesture {
         val shellAlive = isShellAlive(shell)
         val antiBanOn = SafetyPreferences.current().antiBanEnabled
         val minPressFloor = if (landscape || gameOrCanvas) TouchRoutePolicy.MIN_GAME_PRESS_MS else AntiBanController.TAP_DWELL_MIN_MS
-        val preferShell = shellAlive && TouchRoutePolicy.shouldPreferShellTouch(
+        val preferShell = preferShellTouch && shellAlive && TouchRoutePolicy.shouldPreferShellTouch(
             displayId = displayId,
             shellAlive = true,
             carefulApp = true,

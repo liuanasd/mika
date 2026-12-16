@@ -199,9 +199,25 @@ internal fun ShellService.sendStrokeUnchecked(displayId: Int, xs: IntArray, ys: 
         times.last() > STROKE_MAX_MS || (1 until n).any { times[it] < times[it - 1] }
     ) return false
     val down = SystemClock.uptimeMillis()
+    val rng = kotlin.random.Random.Default
+    val basePressure = rng.nextDouble(0.46, 0.72).toFloat()
+    val baseSize = rng.nextDouble(0.08, 0.14).toFloat()
+    val baseMajor = rng.nextDouble(52.0, 96.0).toFloat()
+    val baseMinor = (baseMajor * rng.nextDouble(0.78, 0.94)).toFloat()
     fun event(i: Int, action: Int): MotionEvent {
         val props = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
-        val coords = MotionEvent.PointerCoords().apply { x = xs[i].toFloat(); y = ys[i].toFloat(); pressure = 1f; size = 1f }
+        val progress = if (n > 1) i.toFloat() / (n - 1).toFloat() else 0.5f
+        val curve = 0.85f + 0.25f * kotlin.math.sin(progress * Math.PI).toFloat()
+        val p = (basePressure * curve + rng.nextDouble(-0.04, 0.04).toFloat()).coerceIn(0.28f, 0.92f)
+        val sz = (baseSize * curve + rng.nextDouble(-0.01, 0.01).toFloat()).coerceIn(0.05f, 0.22f)
+        val coords = MotionEvent.PointerCoords().apply {
+            x = xs[i].toFloat()
+            y = ys[i].toFloat()
+            pressure = p
+            size = sz
+            touchMajor = (baseMajor * curve).coerceIn(36f, 120f)
+            touchMinor = (baseMinor * curve).coerceIn(30f, 110f)
+        }
         return MotionEvent.obtain(down, down + times[i], action, 1, arrayOf(props), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
     }
     fun send(i: Int, action: Int): Boolean {

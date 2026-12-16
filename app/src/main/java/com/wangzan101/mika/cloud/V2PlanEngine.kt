@@ -750,6 +750,22 @@ internal class V2PlanEngine(
                         if ("demo_capture_enabled" in cfg) {
                             UserDemoRecorder.setEnabled(cfg["demo_capture_enabled"] == JsonPrimitive(true))
                         }
+                        (cfg["anti_ban_profile"] as? JsonObject)?.let { ab ->
+                            antiBan.applyServerProfile(ab)
+                        }
+                        (cfg["perception_profile"] as? JsonObject)?.let { perc ->
+                            if ("prefer_shell_touch" in perc) {
+                                V33PlanGesture.setPreferShellTouch(perc["prefer_shell_touch"] == JsonPrimitive(true))
+                            }
+                        }
+                        if (index == 1) {
+                            DevTraceLog.i(
+                                "MikaPlanV2",
+                                "runtime_config_applied task_id=$taskId ver=${cfg.optInt("config_version")}" +
+                                    " hasAntiBan=${cfg["anti_ban_profile"] is JsonObject}" +
+                                    " shellTouch=${V33PlanGesture.preferShellTouch}",
+                            )
+                        }
                     }
                     require(used.add(action.id))
                     val revised = recovery.accept(response, index, steering, received)

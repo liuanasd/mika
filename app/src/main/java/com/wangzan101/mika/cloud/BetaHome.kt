@@ -215,11 +215,14 @@ internal fun CloudTaskStatus(task: TaskState, active: Boolean) {
 @Composable
 private fun BetaPermissions(accessibility: Boolean) {
     val context = LocalContext.current
+    val app = context.applicationContext as? MikaApp
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     fun notificationsEnabled() = context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
     var notifications by remember { mutableStateOf(notificationsEnabled()) }
     var battery by remember { mutableStateOf(BatteryOptimizationGuide.isIgnoringBatteryOptimizations(context)) }
+    var inspect by remember { mutableStateOf(AndroidPermissionGuide.inspect(context)) }
     var accessibilityResumed by remember { mutableStateOf(accessibility || ScreenAccessibility.instance.value != null) }
+    var shellAlive by remember { mutableStateOf(V33PlanGesture.isShellAlive(app?.phone?.hub?.shell?.value)) }
     LaunchedEffect(accessibility) { accessibilityResumed = accessibility }
     var notificationsRequested by rememberSaveable { mutableStateOf(false) }
     val requestNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -230,14 +233,36 @@ private fun BetaPermissions(accessibility: Boolean) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 notifications = notificationsEnabled()
                 battery = BatteryOptimizationGuide.isIgnoringBatteryOptimizations(context)
+                inspect = AndroidPermissionGuide.inspect(context)
                 accessibilityResumed = ScreenAccessibility.instance.value != null
+                shellAlive = V33PlanGesture.isShellAlive(app?.phone?.hub?.shell?.value)
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    BetaCard("设备权限") {
-        PermissionRow("无障碍服务", accessibility || accessibilityResumed) { AndroidPermissionGuide.openAccessibilitySettings(context) }
+    val a11yLive = accessibility || accessibilityResumed || inspect.accessibilityAlive
+    val a11yEnabledInSystem = !a11yLive && runCatching {
+        val enabled = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+        enabled.contains("${context.packageName}/")
+    }.getOrDefault(false)
+    BetaCard("设备权限与注入通道") {
+        if (a11yLive) {
+            PermissionRow("无障碍服务", true) { AndroidPermissionGuide.openAccessibilitySettings(context) }
+        } else if (a11yEnabledInSystem) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("无障碍服务（系统已开，待重连）")
+                TextButton(onClick = { AndroidPermissionGuide.openAccessibilitySettings(context) }) { Text("去核对") }
+            }
+        } else {
+            PermissionRow("无障碍服务", false) { AndroidPermissionGuide.openAccessibilitySettings(context) }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("触控注入通道")
+            Text(if (shellAlive) "真手指通道（Shell）" else "无障碍变速通道")
+        }
         run {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {

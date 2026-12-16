@@ -1,6 +1,11 @@
 package com.wangzan101.mika.cloud
 
 import android.graphics.Rect
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -52,31 +57,73 @@ internal class AntiBanController(
     private val deliveryTimestampsMs = ArrayDeque<Long>()
     private var totalDeliveries = 0
 
+    @Volatile private var browsePaceMinMs = BROWSE_PACE_MIN_MS
+    @Volatile private var browsePaceMaxMs = BROWSE_PACE_MAX_MS
+    @Volatile private var hesitationProbPct = 15
+    @Volatile private var hesitationMinMs = BROWSE_HESITATION_MIN_MS
+    @Volatile private var hesitationMaxMs = BROWSE_HESITATION_MAX_MS
+    @Volatile private var deliveryReadMinMs = DELIVERY_READ_MIN_MS
+    @Volatile private var deliveryReadMaxMs = DELIVERY_READ_MAX_MS
+    @Volatile private var postDeliveryMinMs = POST_DELIVERY_MIN_MS
+    @Volatile private var postDeliveryMaxMs = POST_DELIVERY_MAX_MS
+    @Volatile private var batchSize = BATCH_SIZE
+    @Volatile private var batchRestMinMs = BATCH_REST_MIN_MS
+    @Volatile private var batchRestMaxMs = BATCH_REST_MAX_MS
+    @Volatile private var hourlySoftCap = HOURLY_SOFT_CAP
+
     val deliveredCount: Int get() = totalDeliveries
 
     /**
-     * Pre-action dwell in ms for outbound delivery/send/sensitive actions (3.5–7.5s).
+     * Dynamically applies server-pushed `runtime_config.anti_ban_profile` with safe bounds,
+     * enabling instant anti-ban tuning from Relay without rebuilding the Android APK.
+     */
+    fun applyServerProfile(profile: JsonObject) {
+        fun numLong(k: String): Long? = (profile[k] as? JsonPrimitive)?.longOrNull
+        fun numInt(k: String): Int? = (profile[k] as? JsonPrimitive)?.intOrNull
+        numLong("browse_pace_min_ms")?.let { browsePaceMinMs = it.coerceIn(200L, 10_000L) }
+        numLong("browse_pace_max_ms")?.let { browsePaceMaxMs = it.coerceIn(browsePaceMinMs, 15_000L) }
+        if (browsePaceMaxMs < browsePaceMinMs) browsePaceMaxMs = browsePaceMinMs
+        numInt("hesitation_prob_pct")?.let { hesitationProbPct = it.coerceIn(0, 60) }
+        numLong("hesitation_min_ms")?.let { hesitationMinMs = it.coerceIn(500L, 15_000L) }
+        numLong("hesitation_max_ms")?.let { hesitationMaxMs = it.coerceIn(hesitationMinMs, 20_000L) }
+        if (hesitationMaxMs < hesitationMinMs) hesitationMaxMs = hesitationMinMs
+        numLong("delivery_read_min_ms")?.let { deliveryReadMinMs = it.coerceIn(1_000L, 30_000L) }
+        numLong("delivery_read_max_ms")?.let { deliveryReadMaxMs = it.coerceIn(deliveryReadMinMs, 45_000L) }
+        if (deliveryReadMaxMs < deliveryReadMinMs) deliveryReadMaxMs = deliveryReadMinMs
+        numLong("post_delivery_min_ms")?.let { postDeliveryMinMs = it.coerceIn(5_000L, 180_000L) }
+        numLong("post_delivery_max_ms")?.let { postDeliveryMaxMs = it.coerceIn(postDeliveryMinMs, 300_000L) }
+        if (postDeliveryMaxMs < postDeliveryMinMs) postDeliveryMaxMs = postDeliveryMinMs
+        numInt("batch_size")?.let { batchSize = it.coerceIn(2, 20) }
+        numLong("batch_rest_min_ms")?.let { batchRestMinMs = it.coerceIn(15_000L, 300_000L) }
+        numLong("batch_rest_max_ms")?.let { batchRestMaxMs = it.coerceIn(batchRestMinMs, 600_000L) }
+        if (batchRestMaxMs < batchRestMinMs) batchRestMaxMs = batchRestMinMs
+        numInt("hourly_soft_cap")?.let { hourlySoftCap = it.coerceIn(5, 100) }
+        applyGlobalServerProfile(profile)
+    }
+
+    /**
+     * Pre-action dwell in ms for outbound delivery/send/sensitive actions.
      * Returns 0 when anti-ban is disabled or for non-delivery controls.
      */
     fun preActionDelayMs(enabled: Boolean, actionType: String, targetText: String): Long {
         if (!enabled) return 0L
         return when {
             actionType == "tap" && isDeliveryControl(targetText) ->
-                rng.nextLong(DELIVERY_READ_MIN_MS, DELIVERY_READ_MAX_MS + 1)
+                rng.nextLong(deliveryReadMinMs, deliveryReadMaxMs + 1)
             else -> 0L
         }
     }
 
     /**
-     * Natural human browsing rhythm (1.2–3.2s, with ~15% occasional 3.5–5.8s reading hesitation)
-     * between ordinary browsing steps when anti-ban is enabled; 0 when disabled.
+     * Natural human browsing rhythm (server-tunable, default 1.2–3.2s with ~15% occasional
+     * 3.5–5.8s reading hesitation) between ordinary browsing steps when anti-ban is enabled.
      */
     fun browsePaceDelayMs(enabled: Boolean): Long {
         if (!enabled) return 0L
-        if (rng.nextDouble() < 0.15) {
-            return rng.nextLong(BROWSE_HESITATION_MIN_MS, BROWSE_HESITATION_MAX_MS + 1)
+        if (hesitationProbPct > 0 && rng.nextInt(100) < hesitationProbPct) {
+            return rng.nextLong(hesitationMinMs, hesitationMaxMs + 1)
         }
-        return rng.nextLong(BROWSE_PACE_MIN_MS, BROWSE_PACE_MAX_MS + 1)
+        return rng.nextLong(browsePaceMinMs, browsePaceMaxMs + 1)
     }
 
     /**
@@ -90,16 +137,16 @@ internal class AntiBanController(
         pruneHourWindow(now)
         if (!enabled) return 0L to ""
 
-        if (deliveryTimestampsMs.size >= HOURLY_SOFT_CAP) {
+        if (deliveryTimestampsMs.size >= hourlySoftCap) {
             val oldest = deliveryTimestampsMs.first()
-            val waitMs = max(BATCH_REST_MIN_MS, (oldest + HOUR_MS - now).coerceAtMost(MAX_HOURLY_WAIT_MS))
+            val waitMs = max(batchRestMinMs, (oldest + HOUR_MS - now).coerceAtMost(MAX_HOURLY_WAIT_MS))
             return waitMs to "防封保护：近 1 小时已投递 ${deliveryTimestampsMs.size} 次，冷却 ${waitMs / 1000} 秒…"
         }
-        if (totalDeliveries % BATCH_SIZE == 0) {
-            val restMs = rng.nextLong(BATCH_REST_MIN_MS, BATCH_REST_MAX_MS + 1)
+        if (totalDeliveries % batchSize == 0) {
+            val restMs = rng.nextLong(batchRestMinMs, batchRestMaxMs + 1)
             return restMs to "防封保护：已沟通 $totalDeliveries 个岗位，模拟真人休息 ${restMs / 1000} 秒…"
         }
-        val cooldownMs = rng.nextLong(POST_DELIVERY_MIN_MS, POST_DELIVERY_MAX_MS + 1)
+        val cooldownMs = rng.nextLong(postDeliveryMinMs, postDeliveryMaxMs + 1)
         return cooldownMs to "防封保护：已完成第 $totalDeliveries 次沟通，等待 ${cooldownMs / 1000} 秒后继续…"
     }
 
@@ -130,6 +177,36 @@ internal class AntiBanController(
         const val HOURLY_SOFT_CAP = 25
         const val HOUR_MS = 3_600_000L
         const val MAX_HOURLY_WAIT_MS = 300_000L
+
+        @Volatile internal var dynamicSwipeDurMinMs: Long = SWIPE_DUR_MIN_MS
+        @Volatile internal var dynamicSwipeDurMaxMs: Long = SWIPE_DUR_MAX_MS
+        @Volatile internal var dynamicExtraRiskKeywords: List<String> = emptyList()
+        @Volatile internal var dynamicExtraDeliveryLabels: List<String> = emptyList()
+
+        fun applyGlobalServerProfile(profile: JsonObject) {
+            (profile["swipe_dur_min_ms"] as? JsonPrimitive)?.longOrNull?.let {
+                dynamicSwipeDurMinMs = it.coerceIn(160L, 1_200L)
+            }
+            (profile["swipe_dur_max_ms"] as? JsonPrimitive)?.longOrNull?.let {
+                dynamicSwipeDurMaxMs = it.coerceIn(dynamicSwipeDurMinMs, 2_000L)
+            }
+            if (dynamicSwipeDurMaxMs < dynamicSwipeDurMinMs) dynamicSwipeDurMaxMs = dynamicSwipeDurMinMs
+            (profile["extra_risk_keywords"] as? JsonArray)?.let { arr ->
+                dynamicExtraRiskKeywords = arr.mapNotNull { (it as? JsonPrimitive)?.content?.trim() }
+                    .filter { it.isNotEmpty() && it.length <= 32 }.take(24)
+            }
+            (profile["extra_delivery_labels"] as? JsonArray)?.let { arr ->
+                dynamicExtraDeliveryLabels = arr.mapNotNull { (it as? JsonPrimitive)?.content?.trim() }
+                    .filter { it.isNotEmpty() && it.length <= 24 }.take(16)
+            }
+        }
+
+        internal fun resetGlobalServerProfileForTest() {
+            dynamicSwipeDurMinMs = SWIPE_DUR_MIN_MS
+            dynamicSwipeDurMaxMs = SWIPE_DUR_MAX_MS
+            dynamicExtraRiskKeywords = emptyList()
+            dynamicExtraDeliveryLabels = emptyList()
+        }
 
         private val deliveryPattern = Regex(
             """立即沟通|马上沟通|打招呼|投递简历|立即投递|投简历|发送简历|申请职位|立即申请|立刻沟通""",
@@ -163,7 +240,8 @@ internal class AntiBanController(
         fun isDeliveryControl(text: String): Boolean {
             val s = text.trim()
             if (s.isEmpty() || alreadyCommunicatedPattern.containsMatchIn(s)) return false
-            return deliveryPattern.containsMatchIn(s)
+            if (deliveryPattern.containsMatchIn(s)) return true
+            return dynamicExtraDeliveryLabels.any { kw -> s.contains(kw, ignoreCase = true) }
         }
 
         fun isDeliveryIntent(thoughtSummary: String): Boolean {
@@ -223,8 +301,11 @@ internal class AntiBanController(
             return VisualDeliveryMatch(isDelivery = false)
         }
 
-        fun isRiskControlPrompt(text: String): Boolean =
-            text.isNotBlank() && riskControlBanner.containsMatchIn(text)
+        fun isRiskControlPrompt(text: String): Boolean {
+            if (text.isBlank()) return false
+            if (riskControlBanner.containsMatchIn(text)) return true
+            return dynamicExtraRiskKeywords.any { kw -> text.contains(kw, ignoreCase = true) }
+        }
 
         fun detectRiskControl(items: List<PlanControl>): String? =
             items.firstOrNull { isRiskControlPrompt(it.text) || isRiskControlPrompt(it.hint) }
@@ -396,15 +477,17 @@ internal class AntiBanController(
                 }
             }
 
+            val swipeMin = dynamicSwipeDurMinMs
+            val swipeMax = dynamicSwipeDurMaxMs.coerceAtLeast(swipeMin)
             val totalDur = when {
-                requestedDurationMs != null && requestedDurationMs > SWIPE_DUR_MAX_MS -> {
+                requestedDurationMs != null && requestedDurationMs > swipeMax -> {
                     val jitter = (requestedDurationMs * 0.12).roundToLong().coerceAtLeast(20L)
                     rng.nextLong(
-                        (requestedDurationMs - jitter).coerceAtLeast(SWIPE_DUR_MIN_MS),
+                        (requestedDurationMs - jitter).coerceAtLeast(swipeMin),
                         (requestedDurationMs + jitter).coerceAtMost(4_000L) + 1,
                     )
                 }
-                else -> rng.nextLong(SWIPE_DUR_MIN_MS, SWIPE_DUR_MAX_MS + 1)
+                else -> rng.nextLong(swipeMin, swipeMax + 1)
             }
 
             // Slight Gaussian micro-offset on start & end points.

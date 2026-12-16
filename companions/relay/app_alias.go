@@ -28,24 +28,30 @@ CREATE INDEX IF NOT EXISTS app_alias_lookup ON control_app_aliases(alias_norm, c
 // so Android adopts server-side tuning (retries, catalog size, explore fence, demo capture)
 // immediately without requiring a client APK rebuild.
 type planV2RuntimeConfig struct {
-	ConfigVersion       int  `json:"config_version"`
-	MaxLocalRetries     int  `json:"max_local_retries"`
-	PreferL2Vision      bool `json:"prefer_l2_vision"`
-	AppCatalogLimit     int  `json:"app_catalog_limit"`
-	ExploreReadOnly     bool `json:"explore_readonly_fence"`
-	DemoCaptureEnabled  bool `json:"demo_capture_enabled"`
-	MaxConsecutiveWaits int  `json:"max_consecutive_waits"`
+	ConfigVersion       int                      `json:"config_version"`
+	MaxLocalRetries     int                      `json:"max_local_retries"`
+	PreferL2Vision      bool                     `json:"prefer_l2_vision"`
+	AppCatalogLimit     int                      `json:"app_catalog_limit"`
+	ExploreReadOnly     bool                     `json:"explore_readonly_fence"`
+	DemoCaptureEnabled  bool                     `json:"demo_capture_enabled"`
+	MaxConsecutiveWaits int                      `json:"max_consecutive_waits"`
+	AntiBan             *planV2AntiBanProfile    `json:"anti_ban_profile,omitempty"`
+	Perception          *planV2PerceptionProfile `json:"perception_profile,omitempty"`
 }
 
 func defaultPlanV2RuntimeConfig() planV2RuntimeConfig {
+	ab := defaultPlanV2AntiBanProfile()
+	perc := defaultPlanV2PerceptionProfile()
 	return planV2RuntimeConfig{
-		ConfigVersion:       1,
+		ConfigVersion:       2,
 		MaxLocalRetries:     24,
 		PreferL2Vision:      true,
 		AppCatalogLimit:     80,
 		ExploreReadOnly:     true,
 		DemoCaptureEnabled:  true,
 		MaxConsecutiveWaits: 3,
+		AntiBan:             &ab,
+		Perception:          &perc,
 	}
 }
 

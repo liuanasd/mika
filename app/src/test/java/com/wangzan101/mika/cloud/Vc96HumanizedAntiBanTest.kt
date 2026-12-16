@@ -145,4 +145,45 @@ class Vc96HumanizedAntiBanTest {
         )
         assertEquals(0L, controller.browsePaceDelayMs(false))
     }
+
+    @Test
+    fun serverPushedAntiBanProfileDynamicallyUpdatesCooldownKeywordsAndSwipeDuration() {
+        try {
+            val ctl = AntiBanController(rng = Random(100), clockMs = { 5_000_000L })
+            val profile = kotlinx.serialization.json.buildJsonObject {
+                put("browse_pace_min_ms", kotlinx.serialization.json.JsonPrimitive(2_000))
+                put("browse_pace_max_ms", kotlinx.serialization.json.JsonPrimitive(2_500))
+                put("hesitation_prob_pct", kotlinx.serialization.json.JsonPrimitive(0))
+                put("post_delivery_min_ms", kotlinx.serialization.json.JsonPrimitive(38_000))
+                put("post_delivery_max_ms", kotlinx.serialization.json.JsonPrimitive(42_000))
+                put("batch_size", kotlinx.serialization.json.JsonPrimitive(3))
+                put("batch_rest_min_ms", kotlinx.serialization.json.JsonPrimitive(70_000))
+                put("batch_rest_max_ms", kotlinx.serialization.json.JsonPrimitive(75_000))
+                put("swipe_dur_min_ms", kotlinx.serialization.json.JsonPrimitive(450))
+                put("swipe_dur_max_ms", kotlinx.serialization.json.JsonPrimitive(500))
+                put("extra_risk_keywords", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("风控安全核验"))))
+                put("extra_delivery_labels", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("一键打招呼"))))
+            }
+            ctl.applyServerProfile(profile)
+
+            assertTrue(ctl.browsePaceDelayMs(true) in 2_000L..2_500L)
+            assertTrue(AntiBanController.isRiskControlPrompt("触发风控安全核验，请完成验证"))
+            assertTrue(AntiBanController.isDeliveryControl("一键打招呼"))
+
+            val (cd1, _) = ctl.onDeliveryCompleted(true)
+            assertTrue("cd1=$cd1 must follow server 38..42s", cd1 in 38_000L..42_000L)
+            ctl.onDeliveryCompleted(true)
+            val (batchCd, _) = ctl.onDeliveryCompleted(true)
+            assertTrue("batchCd=$batchCd must trigger at server batch_size=3 in 70..75s", batchCd in 70_000L..75_000L)
+
+            val stroke = AntiBanController.humanizedBezierStrokeInBounds(
+                sx = 720, sy = 2400, ex = 720, ey = 1000,
+                displayLeft = 0, displayTop = 0, displayRight = 1440, displayBottom = 3200,
+                enabled = true, rng = Random(100),
+            )
+            assertTrue("swipe dur ${stroke.last().tMs} must follow server 450..500ms", stroke.last().tMs in 450L..500L)
+        } finally {
+            AntiBanController.resetGlobalServerProfileForTest()
+        }
+    }
 }

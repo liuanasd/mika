@@ -145,6 +145,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 	}
 	run.Hint = c.trainerRecall(ctx, in, run)
+	c.recallDesensitizedAppTips(ctx, in, run)
 	if run.Hint == "" {
 		run.Hint = c.planV2Advice(ctx, run.Trace)
 	}

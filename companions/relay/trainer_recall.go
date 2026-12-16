@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 	"time"
 )
@@ -344,4 +345,51 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 		c.trialReference(ctx, tx, run)
 	}
 	return s
+}
+
+// recallDesensitizedAppTips dynamically recalls sanitized, closed-template Tips/Shortcuts
+// and L2 golden demo summaries for the CURRENT foreground app package (even after Step 1
+// launches out of Mika Dashboard into a third-party app like BOSS Zhipin).
+// Never exposes raw private user text or legacy control_trainer_assets (TrainerHits).
+func (c *controlPlane) recallDesensitizedAppTips(ctx context.Context, in *planV2Input, run *planV2Run) {
+	if c == nil || c.store == nil || c.store.db == nil || in == nil || run == nil {
+		return
+	}
+	run.Trace.recalledTips = nil
+	if planV2Dashboard(in.Package) || in.Package == "" || len(run.Trace.TrainerHits) > 0 {
+		return
+	}
+	goal := in.Goal
+	if run.Session != nil && run.Session.Tree.merged() != "" {
+		goal = run.Session.Tree.merged()
+	}
+	intent := trainerIntent(goal)
+	if intent == "" {
+		intent = "navigation"
+	}
+	qctx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel()
+	tx, err := c.store.db.BeginTx(qctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	expHints, expIDs := recallTrainerExperiencesWithIDs(qctx, tx, in.Package, intent)
+	demoHints, demoIDs := recallMemoryDemos(qctx, tx, in.Package, intent)
+	for _, h := range append(expHints, demoHints...) {
+		clean := strings.TrimSpace(redactPlanV2Summary(h))
+		if clean != "" && planV2Public(clean, 240) {
+			run.Trace.recalledTips = append(run.Trace.recalledTips, clean)
+		}
+	}
+	for _, id := range expIDs {
+		if !slices.Contains(run.Trace.RecalledExpIDs, id) {
+			run.Trace.RecalledExpIDs = append(run.Trace.RecalledExpIDs, id)
+		}
+	}
+	for _, id := range demoIDs {
+		if !slices.Contains(run.Trace.RecalledDemoIDs, id) {
+			run.Trace.RecalledDemoIDs = append(run.Trace.RecalledDemoIDs, id)
+		}
+	}
 }

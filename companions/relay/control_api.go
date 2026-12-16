@@ -369,7 +369,7 @@ func (c *controlPlane) deviceStatus(w http.ResponseWriter, r *http.Request, iden
 		projection["privacy_back_limit"] = tuningInt("MIKA_PRIVACY_BACK_LIMIT", 3, 0, 10)
 		projection["rebind_enabled"] = tuningBool("MIKA_REBIND_ENABLED", true)
 		projection["rebind_limit"] = tuningInt("MIKA_REBIND_LIMIT", 1, 1, 4)
-		projection["runtime_config"] = defaultPlanV2RuntimeConfig()
+		projection["runtime_config"] = currentPlanV2RuntimeConfig()
 	}
 	if c.knowledgeCapable(r, identity) {
 		projection["knowledge_capability"] = true
