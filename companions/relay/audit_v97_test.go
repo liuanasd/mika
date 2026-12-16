@@ -109,15 +109,24 @@ func TestCap1_FuzzyAppMatchAndCrystallize(t *testing.T) {
 	}
 }
 
-// TestCap3_ExploreBudgetAndReadOnlyFence verifies budget >= 10 clamping and read-only write fence.
+// TestCap3_ExploreBudgetAndReadOnlyFence verifies default explore mode (30-40 budget) and read-only write fence.
 func TestCap3_ExploreBudgetAndReadOnlyFence(t *testing.T) {
-	if got := clampExploreBudget(3); got != 10 {
-		t.Fatalf("expected min explore budget 10, got %d", got)
+	if got := clampExploreBudget(3); got != 30 {
+		t.Fatalf("expected min explore budget 30, got %d", got)
 	}
-	if got := clampExploreBudget(99); got != 25 {
-		t.Fatalf("expected max explore budget 25, got %d", got)
+	if got := clampExploreBudget(99); got != 40 {
+		t.Fatalf("expected max explore budget 40, got %d", got)
 	}
-	tr := &planV2Trace{Explore: &planV2ExploreState{Active: true, Budget: 12, Used: 2}}
+	if enter, budget, reason := shouldEnterExploreMode("打开系统设置查看剩余存储空间", true); !enter || budget < 30 || budget > 40 || reason != "readonly_explore" {
+		t.Fatalf("expected default readonly_explore without trigger keywords and budget 30-40, got enter=%v budget=%d reason=%s", enter, budget, reason)
+	}
+	if enter, budget, reason := shouldEnterExploreMode("打开系统设置", true); !enter || budget < 30 || budget > 40 || reason != "default_write_explore" {
+		t.Fatalf("expected default explore without trigger keywords and budget 30-40, got enter=%v budget=%d reason=%s", enter, budget, reason)
+	}
+	if enter, budget, reason := shouldEnterExploreMode("在BOSS直聘搜索C++实习生并点击立即沟通投递40次", false); !enter || budget != 40 || reason != "default_write_explore" {
+		t.Fatalf("expected write task to enter default_write_explore with budget 40, got enter=%v budget=%d reason=%s", enter, budget, reason)
+	}
+	tr := &planV2Trace{Explore: &planV2ExploreState{Active: true, Budget: 35, Used: 2}}
 	in := &planV2Input{
 		Controls: []planV2Node{
 			{Ref: "e1", Role: "Button", Text: "删除全部", Bounds: []int{100, 100, 300, 200}, Clickable: true},

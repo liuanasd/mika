@@ -77,6 +77,11 @@ func TestVC109ReadOnlyGoalOverridesPositiveDeliveryWords(t *testing.T) {
 	if blocked, _ := exploreFenceBlocks(in, trExplore, browseAct); blocked {
 		t.Fatal("expected exploreFenceBlocks to allow ordinary read-only card tap")
 	}
+	// Default write-authorized exploration (WriteAllowed=true) must NOT block authorized delivery tap.
+	trWriteExplore := &planV2Trace{Explore: &planV2ExploreState{Active: true, Budget: 40, WriteAllowed: true}}
+	if blocked, _ := exploreFenceBlocks(in, trWriteExplore, act); blocked {
+		t.Fatal("expected default write-authorized explore to allow delivery tap")
+	}
 }
 
 // T06 (P1-03): Explicit human confirmation/takeover prompts and pure-vision security cues

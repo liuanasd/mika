@@ -435,21 +435,35 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		seed := c.planV2ExternalSeed(ctx, run.Trace)
 		run.Hint, run.Pending.ExternalSeedRelease = seed.Text, seed.Release
 	}
-	// Capability 3: Safe read-only exploration mode with >= 10 step budget in unfamiliar scenes.
+	// Capability 3: Autonomous exploration enabled by default (no trigger keywords needed)
+	// with a 30-40 step budget. Read-only/general tasks enforce the write fence and pause
+	// when budget is exhausted; explicit write/delivery tasks get full exploration guidance
+	// without blocking authorized writes and seamlessly exit exploration after 30-40 steps.
 	if in.Step == 1 && run.Trace.Explore == nil {
 		hasMem := run.Hint != "" || len(run.Trace.RecalledExpIDs) > 0 || len(run.Trace.RecalledDemoIDs) > 0
 		if enter, budget, reason := shouldEnterExploreMode(in.Goal, hasMem); enter {
-			run.Trace.Explore = &planV2ExploreState{Active: true, Budget: budget, Used: 0, Reason: reason}
+			run.Trace.Explore = &planV2ExploreState{
+				Active:       true,
+				Budget:       budget,
+				Used:         0,
+				Reason:       reason,
+				WriteAllowed: reason == "default_write_explore",
+			}
 		}
 	}
-	if run.Trace.Explore != nil && run.Trace.Explore.Active && run.Trace.Explore.Used >= run.Trace.Explore.Budget &&
-		slices.Contains(in.Capabilities, "fail") {
-		run.Pending.CycleStop = true
-		return planV2Action{
-			Type:    "fail",
-			Reason:  "EXPLORE_BUDGET_EXHAUSTED",
-			summary: fmt.Sprintf("已在陌生场景安全探索 %d 步，尚未找到目标入口，请文字提示或示范 1~2 步后点击继续。", run.Trace.Explore.Used),
-		}, nil
+	if run.Trace.Explore != nil && run.Trace.Explore.Active && run.Trace.Explore.Used >= run.Trace.Explore.Budget {
+		if run.Trace.Explore.WriteAllowed {
+			// Authorized write/long-running task finished its initial 30-40 step exploration
+			// window; transition smoothly into normal execution without interrupting the run.
+			run.Trace.Explore.Active = false
+		} else if slices.Contains(in.Capabilities, "fail") {
+			run.Pending.CycleStop = true
+			return planV2Action{
+				Type:    "fail",
+				Reason:  "EXPLORE_BUDGET_EXHAUSTED",
+				summary: fmt.Sprintf("已在陌生场景安全探索 %d 步，尚未找到目标入口，请文字提示或示范 1~2 步后点击继续。", run.Trace.Explore.Used),
+			}, nil
+		}
 	}
 	allowedAttempts := 0
 	maxTotalAttempts := planV2MaxCalls + 4

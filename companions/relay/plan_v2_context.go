@@ -230,7 +230,11 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) p
 	}
 	if t.Explore != nil && t.Explore.Active {
 		left := max(0, t.Explore.Budget-t.Explore.Used)
-		data.ExploreStatus = fmt.Sprintf("安全只读探索中（剩余探索步数 %d/%d）：请优先滚动、翻页、切换标签或搜索定位目标入口；禁止触发支付、删除、提交、发送或授权等写操作，找到目标或预算将耗尽时可说明情况。", left, t.Explore.Budget)
+		if t.Explore.WriteAllowed {
+			data.ExploreStatus = fmt.Sprintf("默认自主探索已开启（探索窗口剩余 %d/%d 步）：优先通过滚动、翻页、切换标签、搜索与返回自主定位目标页面并按用户授权推进任务。", left, t.Explore.Budget)
+		} else {
+			data.ExploreStatus = fmt.Sprintf("默认安全只读探索已开启（剩余探索步数 %d/%d）：请优先滚动、翻页、切换标签或搜索定位目标入口；禁止触发支付、删除、提交、发送或授权等写操作，找到目标或预算将耗尽时可说明情况。", left, t.Explore.Budget)
+		}
 	}
 	if len(t.UserDemos) > 0 {
 		data.UserDemoHint = formatUserDemoSummary(t.UserDemos)

@@ -6,18 +6,23 @@ import (
 )
 
 const (
-	exploreMinBudget = 10
-	exploreMaxBudget = 25
+	exploreMinBudget = 30
+	exploreMaxBudget = 40
 )
 
-// planV2ExploreState tracks read-only autonomous exploration in unfamiliar scenes.
-// Budget is always >= 10 steps (clamped to [10, 25]). Exhausting the budget or
-// encountering a write/destructive/outbound control escalates cleanly to PAUSED_FOR_HUMAN.
+// planV2ExploreState tracks autonomous exploration mode (enabled by default without
+// requiring explicit trigger keywords from the user). Budget is always in [30, 40].
+// When WriteAllowed is false (read-only/general discovery), mutating/outbound actions
+// are fenced and exhausting the budget pauses cleanly for human guidance.
+// When WriteAllowed is true (user explicitly requested delivery/messaging/write),
+// exploration guidance stays active for 30-40 steps without blocking authorized writes
+// and transitions smoothly into normal execution after the exploration phase.
 type planV2ExploreState struct {
-	Active bool   `json:"active,omitempty"`
-	Budget int    `json:"budget,omitempty"`
-	Used   int    `json:"used,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	Active       bool   `json:"active,omitempty"`
+	Budget       int    `json:"budget,omitempty"`
+	Used         int    `json:"used,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	WriteAllowed bool   `json:"write_allowed,omitempty"`
 }
 
 var (
@@ -29,7 +34,7 @@ var (
 	exploreSearchCue = regexp.MustCompile(`(?i)search|query|filter|搜索|查找|筛选`)
 )
 
-// clampExploreBudget enforces AI-selected optimal budget >= 10 and <= 25 steps.
+// clampExploreBudget enforces autonomous exploration budget within [30, 40] steps.
 func clampExploreBudget(aiEstimate int) int {
 	if aiEstimate < exploreMinBudget {
 		return exploreMinBudget
@@ -40,21 +45,24 @@ func clampExploreBudget(aiEstimate int) int {
 	return aiEstimate
 }
 
-// shouldEnterExploreMode activates safe read-only exploration when the goal is
-// explicitly exploratory, or when entering an unfamiliar app with no active L2/L3 memory
-// and a read-only/discovery intent.
+// shouldEnterExploreMode enables autonomous exploration BY DEFAULT without requiring
+// the user to enter trigger keywords ("探索/找一下"). Budget is always in [30, 40].
+//   - Explicit exploratory or read-only/prohibition goals enter read-only exploration
+//     (WriteAllowed=false, enforcing exploreFenceBlocks).
+//   - All other ordinary goals enter default exploration (WriteAllowed=true) so the
+//     model gets autonomous exploration guidance without falsely blocking normal inputs/writes.
 func shouldEnterExploreMode(goal string, hasMemory bool) (bool, int, string) {
+	est := 35
+	if !hasMemory || len([]rune(strings.TrimSpace(goal))) > 24 {
+		est = 40
+	}
 	if exploreGoalCue.MatchString(goal) {
-		est := 12
-		if len([]rune(goal)) > 36 {
-			est = 16
-		}
 		return true, clampExploreBudget(est), "exploratory_goal"
 	}
-	if !hasMemory && isReadOnlyGoal(goal) {
-		return true, clampExploreBudget(12), "unfamiliar_readonly_scene"
+	if isReadOnlyGoal(goal) {
+		return true, clampExploreBudget(est), "readonly_explore"
 	}
-	return false, 0, ""
+	return true, clampExploreBudget(est), "default_write_explore"
 }
 
 func isReadOnlyGoal(goal string) bool {
@@ -81,7 +89,7 @@ func isReadOnlyGoal(goal string) bool {
 // exploreFenceBlocks checks whether a proposed action violates the read-only safety
 // fence during unfamiliar-scene exploration. Covers BOTH target_ref and pure-vision (x,y).
 func exploreFenceBlocks(in *planV2Input, t *planV2Trace, a planV2Action) (bool, string) {
-	if t == nil || t.Explore == nil || !t.Explore.Active {
+	if t == nil || t.Explore == nil || !t.Explore.Active || t.Explore.WriteAllowed {
 		return false, ""
 	}
 	// If owner explicitly enabled ALL S1+S2+S3 overrides, respect owner's full-permission grant.
