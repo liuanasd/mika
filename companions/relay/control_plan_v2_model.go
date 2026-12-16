@@ -899,7 +899,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			}, nil
 		}
 		code := c.checkPlanV2Action(in, run, a)
-		badRef := code == "UNKNOWN_TARGET_REF" || code == "NOT_CLICKABLE" || code == "INVALID_SCROLL"
+		badRef := code == "UNKNOWN_TARGET_REF" || code == "NOT_CLICKABLE" || code == "INVALID_SCROLL" || code == "APP_PROPOSAL_OUT_OF_SCOPE"
 		if badRef {
 			markDecision("invalid_target")
 		} else if code != "" {
@@ -924,6 +924,15 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			}
 		}
 		if code != "" {
+			if code == "APP_PROPOSAL_OUT_OF_SCOPE" {
+				if act, ok := unattendedAutoRecover(in, run, "app_out_of_scope"); ok {
+					markDecision("unattended_recover")
+					run.Pending.Action = act.Type
+					run.Pending.Resource = ""
+					run.Pending.Role = ""
+					return act, nil
+				}
+			}
 			return empty, planV2Error{422, code}
 		}
 		if rewritten, enforced := enforceJDReadBeforeDelivery(in, run, a, currentPlanV2RuntimeConfig()); enforced {
