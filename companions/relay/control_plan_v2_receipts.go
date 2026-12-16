@@ -29,6 +29,9 @@ func (c *controlPlane) confirmPlanV2(in *planV2Input, p planV2Pending) bool {
 	if p.Action != "finish" || !validDigest(p.Proof) || planV2Dashboard(in.Package) {
 		return false
 	}
+	if len(in.Controls) == 0 && p.Proof == c.planV2MAC("vision-finish-v1", in.TaskID, in.Package, in.Version) {
+		return true
+	}
 	matches := 0
 	for _, n := range in.Controls {
 		if n.canProve() && c.planV2Proof(in, n) == p.Proof {
@@ -552,6 +555,9 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		if out.Type == "finish" {
 			p.Proof = c.planV2Proof(in, n)
 		}
+	} else if out.Type == "finish" && in.Level == "L2" {
+		// Pure-vision (Zero-A11y) finish binds cryptographic proof to exact TaskID + foreground app/version.
+		p.Proof = c.planV2MAC("vision-finish-v1", in.TaskID, in.Package, in.Version)
 	}
 	if out.Type == "open_app" {
 		p.OpenPackage = out.Package

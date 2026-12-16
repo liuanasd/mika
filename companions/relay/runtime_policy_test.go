@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/jpeg"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,5 +283,62 @@ func TestRiskControlScreenImmediateHalt(t *testing.T) {
 	}
 	if isRiskControlScreen(normal) {
 		t.Fatal("did not expect normal job detail screen to trigger isRiskControlScreen")
+	}
+}
+
+func TestPureVisionL2EmptyControlsAccepted(t *testing.T) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 16, 16)), nil); err != nil {
+		t.Fatal(err)
+	}
+	in := &planV2Input{
+		Package:      "com.android.settings",
+		Capabilities: []string{"open_app", "tap", "swipe", "drag", "back", "finish"},
+		Controls:     nil,
+	}
+	in.Level = "L2"
+	in.Image = transientJPEG(base64.StdEncoding.EncodeToString(buf.Bytes()))
+	if code := in.validateV33(); code != "" {
+		t.Fatalf("expected Zero-A11y pure-vision L2 frame with 0 controls to pass validateV33, got %q", code)
+	}
+	inL3 := &planV2Input{
+		Package:      "com.android.settings",
+		Capabilities: []string{"tap", "back", "finish"},
+		Controls:     nil,
+	}
+	inL3.Level = "L3"
+	if code := inL3.validateV33(); code != "INVALID_PERCEPTION" {
+		t.Fatalf("expected L3 frame with 0 controls and no image to be rejected, got %q", code)
+	}
+	inL3.Receipt = &planV2Receipt{ActionID: "act_finish", Result: "VERIFIED"}
+	if code := inL3.validateV33(); code != "" {
+		t.Fatalf("expected pure-vision terminal VERIFIED receipt round with 0 controls to pass validateV33, got %q", code)
+	}
+	// Verify standard Skia APP2 ICC_PROFILE segment is accepted while EXIF (APP1) is still rejected.
+	raw := buf.Bytes()
+	iccSeg := append([]byte{0xff, 0xe2, 0x00, 0x10}, append([]byte("ICC_PROFILE\x00"), 0x01, 0x01)...)
+	withICC := append(append([]byte{}, raw[:2]...), append(iccSeg, raw[2:]...)...)
+	in.Image = transientJPEG(base64.StdEncoding.EncodeToString(withICC))
+	if code := in.validateV33(); code != "" {
+		t.Fatalf("expected APP2 ICC_PROFILE JPEG to pass validateV33, got %q", code)
+	}
+	exifSeg := append([]byte{0xff, 0xe1, 0x00, 0x0a}, []byte("Exif\x00\x00\x00\x00")...)
+	withExif := append(append([]byte{}, raw[:2]...), append(exifSeg, raw[2:]...)...)
+	in.Image = transientJPEG(base64.StdEncoding.EncodeToString(withExif))
+	if code := in.validateV33(); code != "INVALID_PERCEPTION" {
+		t.Fatalf("expected EXIF APP1 JPEG to still be rejected, got %q", code)
+	}
+	// Verify pure-vision finish MAC proof confirms cleanly on the same foreground app/version.
+	cp := &controlPlane{redeemKey: []byte("test-redeem-key-32-bytes-long-00")}
+	proofIn := &planV2Input{TaskID: "task_pv_1", Package: "com.android.settings", Version: "16"}
+	pend := planV2Pending{
+		Action: "finish",
+		Proof:  cp.planV2MAC("vision-finish-v1", proofIn.TaskID, proofIn.Package, proofIn.Version),
+	}
+	if !cp.confirmPlanV2(proofIn, pend) {
+		t.Fatalf("expected pure-vision finish MAC proof to confirm on matching package/version")
+	}
+	if cp.confirmPlanV2(&planV2Input{TaskID: "task_pv_1", Package: "com.other.app", Version: "16"}, pend) {
+		t.Fatalf("expected pure-vision finish MAC proof to fail on mismatched foreground package")
 	}
 }

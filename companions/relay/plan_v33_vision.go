@@ -46,11 +46,21 @@ func validVisionJPEG(s transientJPEG) bool {
 	}
 	// Device must re-encode a sanitized capture, never pass through EXIF,
 	// comments, arbitrary APP metadata, or appended images.
+	// Allow standard Android Skia wide-color APP2 ("ICC_PROFILE\x00") segments
+	// while still strictly rejecting EXIF (0xE1), COM (0xFE), APP3..APP15,
+	// and embedded SOI/EOI markers.
 	for i := 0; i < len(data)-1; i++ {
 		if data[i] != 0xff {
 			continue
 		}
 		m := data[i+1]
+		if m == 0xe2 && i+16 < len(data) && bytes.Equal(data[i+4:i+16], []byte("ICC_PROFILE\x00")) {
+			segLen := int(data[i+2])<<8 | int(data[i+3])
+			if segLen >= 14 && i+2+segLen < len(data) {
+				i += 1 + segLen
+				continue
+			}
+		}
 		if m == 0xfe || m >= 0xe1 && m <= 0xef || m == 0xd9 && i != len(data)-2 || m == 0xd8 && i != 0 {
 			return false
 		}
@@ -93,7 +103,10 @@ func (in *planV2Input) validateV33() string {
 			return "INVALID_PERCEPTION"
 		}
 	}
-	if planV2Dashboard(in.Package) || in.Burst != nil || len(in.Controls) == 0 || len(in.Controls) > 80 || in.Level == "L2" && !validVisionJPEG(in.Image) || in.Level == "L3" && in.Image != "" {
+	isTerminalReceipt := in.Receipt != nil && (in.Receipt.Result == "VERIFIED" || in.Receipt.Result == "FAILED" || in.Receipt.Result == "HELD" || in.Receipt.Result == "UNKNOWN")
+	if planV2Dashboard(in.Package) || in.Burst != nil || len(in.Controls) > 80 ||
+		(in.Level == "L3" && ((len(in.Controls) == 0 && !isTerminalReceipt) || in.Image != "")) ||
+		(in.Level == "L2" && !validVisionJPEG(in.Image)) {
 		return "INVALID_PERCEPTION"
 	}
 	regions := 0
@@ -127,13 +140,13 @@ func (in *planV2Input) validateV33() string {
 	return ""
 }
 
-const planV36VisionSyntax = "Return one bare JSON object in plain text content (never tool_calls) with action_type, listed arguments and thought_summary. For tap, double_tap, long_press and swipe emit normalized integer x,y (0..1000, top-left 0,0, bottom-right 1000,1000). For drag emit x1,y1,x2,y2 (0..1000) and optional duration_ms. For multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}]. For finish only, copy target_ref from valid_target_refs.finish (live text evidence)."
+const planV36VisionSyntax = "Return one bare JSON object in plain text content (never tool_calls) with action_type, listed arguments and thought_summary. For tap, double_tap, long_press and swipe emit normalized integer x,y (0..1000, top-left 0,0, bottom-right 1000,1000). For drag emit x1,y1,x2,y2 (0..1000) and optional duration_ms. For multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}]. For finish, copy target_ref from valid_target_refs.finish if present, or on pure-vision frames omit target_ref and report the verified screen result in text."
 
 const planVisionRegionSyntax = `Return one bare JSON object in plain text content (never tool_calls) with action_type, listed arguments and thought_summary.
 vision_region_v1: for tap or long_press on a clearly visible target, use
 "vision_region":{"display_id":0,"x_min":150,"y_min":130,"x_max":250,"y_max":190,"confidence":0.9} OR normalized integer x,y in [0,1000] (never pixels; top-left 0,0, bottom-right 1000,1000) directly for any visible icon/game button/canvas area.
 For double_tap emit x,y; for drag emit x1,y1,x2,y2 and optional duration_ms; for multi_touch emit strokes:[{points:[{x,y}],start_ms,duration_ms}].
-Swipe uses normalized integer x,y and direction. For finish only, copy target_ref from valid_target_refs.finish (live text evidence).`
+Swipe uses normalized integer x,y and direction. For finish, copy target_ref from valid_target_refs.finish if present, or on pure-vision frames omit target_ref and report the verified screen result in text.`
 
 func (in *planV2Input) ocrOnly() planV2Input {
 	out := *in

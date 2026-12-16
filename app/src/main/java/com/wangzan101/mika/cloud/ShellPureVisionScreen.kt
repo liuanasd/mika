@@ -449,12 +449,21 @@ internal class ShellPureVisionScreen(
          */
         internal suspend fun captureShellJpeg(shell: IMikaShell?, maxBytes: Int = L2_MAX_BYTES): ByteArray? {
             if (!V33PlanGesture.isShellAlive(shell)) return null
-            val png = withContext(Dispatchers.IO) {
+            val raw = withContext(Dispatchers.IO) {
                 runCatching { requireNotNull(shell).captureMainScreen() }.getOrNull()
             } ?: return null
-            if (png.isEmpty()) return null
+            if (raw.isEmpty()) return null
+            // Helper already downscales & encodes <= 80 KiB JPEG to stay well below Binder 1 MiB limit.
+            if (raw.size >= 2 && raw[0] == 0xFF.toByte() && raw[1] == 0xD8.toByte()) {
+                val copy = raw.copyOf()
+                val stripped = VisualJpeg.stripMetadata(copy)
+                if (stripped != null && stripped in 1..maxBytes) {
+                    return copy.copyOf(stripped)
+                }
+                if (raw.size <= maxBytes) return raw
+            }
             return withContext(Dispatchers.Default) {
-                compressPngToJpeg(png, maxBytes)
+                compressPngToJpeg(raw, maxBytes)
             }
         }
 

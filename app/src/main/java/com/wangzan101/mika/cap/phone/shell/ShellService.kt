@@ -7,6 +7,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.hardware.display.DisplayManager
@@ -25,11 +27,14 @@ import android.view.KeyCharacterMap
 import android.view.Surface
 import com.wangzan101.mika.core.device.shell.DevtoolsSocket
 import com.wangzan101.mika.core.screen.uistate.AppCopies
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import com.wangzan101.mika.shell.IMikaShell
 
@@ -667,16 +672,46 @@ class ShellService(
         launchOnMainDisplay(packageName, cold)
 
     override fun captureMainScreen(): ByteArray? = try {
-        val p = ProcessBuilder("screencap", "-d", "${Display.DEFAULT_DISPLAY}", "-p").start()
+        // Android 14+ rejects `-d 0` ("Display Id '0' is not valid"); plain `screencap -p`
+        // captures the primary physical display cleanly across Android 10-16.
+        // Compress to <= 80 KiB JPEG inside the helper process so Binder never hits the
+        // 1 MiB TransactionTooLargeException limit on high-res (1440x3200+) screens.
+        val p = ProcessBuilder("screencap", "-p").start()
         val collector = com.wangzan101.mika.cap.OutputCollector(12 * 1024 * 1024)
         val reader = Thread { runCatching { p.inputStream.use(collector::drain) } }.apply { isDaemon = true; start() }
         val ok = p.waitFor(5, TimeUnit.SECONDS)
         if (!ok) p.destroyForcibly()
         reader.join(READER_JOIN_MS)
-        if (ok && p.exitValue() == 0) collector.snapshot().first.takeIf { it.isNotEmpty() } else null
+        val png = if (ok && p.exitValue() == 0) collector.snapshot().first.takeIf { it.isNotEmpty() } else null
+        png?.let(::compressScreenToJpeg)
     } catch (t: Throwable) {
         Log.w(TAG, "captureMainScreen failed", t)
         null
+    }
+
+    private fun compressScreenToJpeg(png: ByteArray): ByteArray? {
+        val raw = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return null
+        var scaled: Bitmap? = null
+        return try {
+            val longEdge = max(raw.width, raw.height)
+            val target = if (longEdge > 1080) {
+                val ratio = 1080f / longEdge.toFloat()
+                val nw = (raw.width * ratio).roundToInt().coerceAtLeast(1)
+                val nh = (raw.height * ratio).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(raw, nw, nh, true).also { scaled = it }
+            } else raw
+            val out = ByteArrayOutputStream(32 * 1024)
+            val maxBytes = 80 * 1024
+            for (q in intArrayOf(78, 66, 54, 42, 32)) {
+                out.reset()
+                target.compress(Bitmap.CompressFormat.JPEG, q, out)
+                if (out.size() <= maxBytes) return out.toByteArray()
+            }
+            out.toByteArray().takeIf { it.size <= maxBytes + 16 * 1024 }
+        } finally {
+            if (scaled != null && scaled !== raw) scaled?.recycle()
+            raw.recycle()
+        }
     }
 
     override fun injectMainStroke(xs: IntArray, ys: IntArray, times: LongArray): Boolean =
