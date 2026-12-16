@@ -79,11 +79,12 @@ internal class V2PlanRecovery(
 
     fun progressed() { retry = 0 }
 
-    private fun recoverable(e: Exception): Boolean = when (e) {
+    internal fun recoverable(e: Exception): Boolean = when (e) {
         is CancellationException -> false
         is IOException, is ModelError.Network -> true
         is CloudHttpError -> when (e.status) {
             408, 502, 503, 504 -> true
+            422 -> e.code in setOf("INVALID_PLAN_REPLY", "MODEL_PROPOSAL_REJECTED")
             429 -> e.code == "MODEL_UPSTREAM_RATE_LIMITED"
             409 -> e.code in setOf("PLAN_CHANGED_OR_EXPIRED", "PLAN_BUSY", "TASK_BUSY", "PLANNING_IN_PROGRESS",
                 "STALE_CHECKPOINT", "CHECKPOINT_MISMATCH", "PLAN_PENDING")

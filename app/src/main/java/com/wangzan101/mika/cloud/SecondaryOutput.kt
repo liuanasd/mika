@@ -14,8 +14,12 @@ import android.view.Surface
 import com.wangzan101.mika.capsule.SecondaryPreviewLifecycle
 import com.wangzan101.mika.media.copyStridedFrame
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -71,7 +75,12 @@ internal class SecondaryOutput(
     private var hasCapturedFrame: Boolean = false
     private var latestFrameSeq: Long = 0L
     private var lastConsumedSeq: Long = 0L
-    private var lastCaptureCopyMs: Long = 0L
+    private val coalescer = FoldedFrameCoalescer(FOLDED_CAPTURE_INTERVAL_MS)
+    @Volatile private var drainScheduled = false
+    private val deferredDrain = Runnable {
+        drainScheduled = false
+        receive(reader, forceDrain = true)
+    }
     private val frameWaiter = AtomicReference<CompletableDeferred<Long>?>(null)
     private val previewFramesSinceClear = AtomicInteger(0)
 
@@ -169,7 +178,9 @@ internal class SecondaryOutput(
             hasCapturedFrame = false
             latestFrameSeq = 0L
             lastConsumedSeq = 0L
-            lastCaptureCopyMs = 0L
+            coalescer.reset()
+            drainScheduled = false
+            handler.removeCallbacks(deferredDrain)
             frameWaiter.getAndSet(null)?.complete(0L)
         }
         val s = view
@@ -195,6 +206,23 @@ internal class SecondaryOutput(
     ): ByteArray? {
         if (closed || stopped) return null
         val bounded = maxBytes.coerceIn(16 * 1024, VisualJpeg.MAX_BYTES)
+        // Flush any deferred folded frame before snapshotting so the final frame before a
+        // static screen is never lost behind the 80ms throttle window.
+        if (captureMode && (drainScheduled || coalescer.hasDeferredPending())) {
+            val flushed = CountDownLatch(1)
+            handler.post {
+                try {
+                    handler.removeCallbacks(deferredDrain)
+                    drainScheduled = false
+                    receive(reader, forceDrain = true)
+                } finally {
+                    flushed.countDown()
+                }
+            }
+            withContext(Dispatchers.IO) {
+                runCatching { flushed.await(150L, TimeUnit.MILLISECONDS) }
+            }
+        }
         val needWait = synchronized(this) {
             !hasCapturedFrame || stridedBitmap == null || (preferFresh && latestFrameSeq <= lastConsumedSeq)
         }
@@ -237,6 +265,8 @@ internal class SecondaryOutput(
         previewLifecycle.onTaskStopped()
         noteFoldedInterval()
         stopped = true
+        drainScheduled = false
+        handler.removeCallbacks(deferredDrain)
         detach()
         clear(clearCapture = true)
         // Do not acquire further buffers while a protected task is handed back to the owner.
@@ -245,10 +275,36 @@ internal class SecondaryOutput(
 
     fun action() { lastInput = SystemClock.elapsedRealtime() }
 
-    private fun receive(source: ImageReader) {
+    private fun receive(source: ImageReader) = receive(source, forceDrain = false)
+
+    private fun receive(source: ImageReader, forceDrain: Boolean) {
         try {
+            val deferDelayMs = synchronized(this) {
+                if (stopped || closed || reader !== source) return
+                val nowMs = SystemClock.elapsedRealtime()
+                val previewOpen = preview.frame != null
+                val waitingFresh = frameWaiter.get() != null
+                if (captureMode && !forceDrain && !previewOpen && !waitingFresh && hasCapturedFrame) {
+                    coalescer.deferDelayMs(nowMs)
+                } else {
+                    0L
+                }
+            }
+            if (deferDelayMs > 0L) {
+                // Leave the newer buffer queued in ImageReader instead of acquiring & dropping it;
+                // schedule a single coalesced drain at the end of the 80ms window.
+                if (!drainScheduled) {
+                    drainScheduled = true
+                    handler.postDelayed(deferredDrain, deferDelayMs)
+                }
+                return
+            }
             val latest = synchronized(this) {
                 if (stopped || closed || reader !== source) return
+                if (drainScheduled) {
+                    drainScheduled = false
+                    handler.removeCallbacks(deferredDrain)
+                }
                 source.acquireLatestImage()
             }
             if (latest == null) {
@@ -302,13 +358,7 @@ internal class SecondaryOutput(
 
                 val before = if (drawPreview) verify() else null
                 if (captureMode) {
-                    val waitingFresh = frameWaiter.get() != null
                     val nowMs = SystemClock.elapsedRealtime()
-                    if (!drawPreview && !waitingFresh && hasCapturedFrame &&
-                        nowMs - lastCaptureCopyMs < FOLDED_CAPTURE_INTERVAL_MS
-                    ) {
-                        return
-                    }
                     val plane = image.planes[0]
                     val strideWidth = plane.rowStride / plane.pixelStride
                     var seq = 0L
@@ -327,7 +377,7 @@ internal class SecondaryOutput(
                         }
                         scratch = copyStridedFrame(bmp, plane.buffer, scratch)
                         hasCapturedFrame = true
-                        lastCaptureCopyMs = nowMs
+                        coalescer.onDrained(nowMs)
                         latestFrameSeq++
                         seq = latestFrameSeq
                         if (drawPreview) {
@@ -421,6 +471,8 @@ internal class SecondaryOutput(
         if (closed) return
         stopped = true
         closed = true
+        drainScheduled = false
+        handler.removeCallbacks(deferredDrain)
         detach()
         handler.post {
             reader.close()
@@ -431,6 +483,39 @@ internal class SecondaryOutput(
     companion object {
         // Throttle folded background ImageReader copies to ~12.5fps (80ms) while keeping
         // expanded preview and active captureJpeg() requests at full 60fps.
-        private const val FOLDED_CAPTURE_INTERVAL_MS = 80L
+        internal const val FOLDED_CAPTURE_INTERVAL_MS = 80L
+    }
+}
+
+/**
+ * Pure coalescing scheduler for folded VirtualDisplay frame throttling.
+ * Guarantees the final frame arriving within [intervalMs] of the last copy is
+ * NEVER dropped: it defers acquisition until the window elapses or an explicit
+ * capture flush occurs.
+ */
+internal class FoldedFrameCoalescer(private val intervalMs: Long = SecondaryOutput.FOLDED_CAPTURE_INTERVAL_MS) {
+    private var lastDrainMs: Long = Long.MIN_VALUE
+    private var deferredPending: Boolean = false
+
+    @Synchronized fun deferDelayMs(nowMs: Long): Long {
+        if (lastDrainMs == Long.MIN_VALUE) return 0L
+        val elapsed = nowMs - lastDrainMs
+        if (elapsed in 0L until intervalMs) {
+            deferredPending = true
+            return (intervalMs - elapsed).coerceAtLeast(1L)
+        }
+        return 0L
+    }
+
+    @Synchronized fun onDrained(nowMs: Long) {
+        lastDrainMs = nowMs
+        deferredPending = false
+    }
+
+    @Synchronized fun hasDeferredPending(): Boolean = deferredPending
+
+    @Synchronized fun reset() {
+        lastDrainMs = Long.MIN_VALUE
+        deferredPending = false
     }
 }

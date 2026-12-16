@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -170,10 +171,9 @@ func chooseAutoRoute(agg *autoTrainerGroupAgg) string {
 // separation & training metrics in control_learning_jobs, and feeds the cards
 // directly back into trainerRecall.
 func (c *controlPlane) runPrivateAutoTrainerCycle(ctx context.Context) (autoTrainerStats, error) {
-	// Do not require a legacy external witness head before distilling local private
-	// desensitized trajectories; planLearningEnabled, revocation, epoch & privacy
-	// separation remain strictly enforced inside runPrivateAutoTrainerCycleInternal.
-	return c.runPrivateAutoTrainerCycleInternal(ctx, false)
+	// Strictly enforce external independent witness head (knowledgeHeadOK) alongside
+	// planLearningEnabled, revocation, epoch & privacy separation per TRAINER_API.md.
+	return c.runPrivateAutoTrainerCycleInternal(ctx, true)
 }
 
 func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, requireWitness bool) (autoTrainerStats, error) {
@@ -252,6 +252,14 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		var tr planV2Trace
 		if json.Unmarshal([]byte(rt.traceJSON), &tr) != nil {
 			continue
+		}
+		// P2-06: long-running durable sessions trim tr.Steps to the last 12 entries while
+		// preserving full step receipts in control_plan_v2_ledger. Rehydrate up to 200 steps
+		// so multi-stage trajectories are distilled completely within the 64 MiB memory cap.
+		if tr.ArchivedSteps > 0 {
+			if ledgerSteps := loadLedgerStepsForTrainer(ctx, tx, rt.taskID, 200); len(ledgerSteps) > len(tr.Steps) {
+				tr.Steps = ledgerSteps
+			}
 		}
 		targetPkg, targetVer := effectiveTargetPackage(&tr)
 		if targetPkg == "" || !packagePattern.MatchString(targetPkg) || planV2Dashboard(targetPkg) || !trainerVersion.MatchString(targetVer) {
@@ -336,11 +344,15 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		if san.HadRetrySuccess {
 			agg.hadRetrySuccess++
 		}
-		if len(agg.shortcutAnchors) == 0 && len(san.ShortcutResources) > 0 {
-			agg.shortcutAnchors = san.ShortcutResources
-		}
-		if len(agg.visualHotspots) == 0 && len(san.VisualHotspots) > 0 {
-			agg.visualHotspots = san.VisualHotspots
+		// P2-05: positive Shortcut anchors and visual hotspots MUST come strictly from
+		// independently verified completions (VERIFIED_DONE), never from failed/stalled runs.
+		if san.CompletedClean {
+			if len(agg.shortcutAnchors) == 0 && len(san.ShortcutResources) > 0 {
+				agg.shortcutAnchors = san.ShortcutResources
+			}
+			if len(agg.visualHotspots) == 0 && len(san.VisualHotspots) > 0 {
+				agg.visualHotspots = san.VisualHotspots
+			}
 		}
 	}
 	stats.Groups = len(groups)
@@ -360,9 +372,9 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		}
 		desiredConf := min(95, 58+16*min(1, agg.verifiedCount)+5*max(0, agg.verifiedCount-1)+2*min(3, agg.cleanRunCount))
 		// Mobile-Agent-E Tier 1 distillation:
-		// 1) Positive Shortcut card from verified clean completions (auto-promotes at >= 2 verified),
-		//    or pending_review structural candidate from clean multi-step pure-vision runs.
-		if agg.verifiedCount > 0 || (agg.multiStep > 0 && len(agg.visualHotspots) > 0) {
+		// 1) Positive Shortcut card strictly from verified clean completions (auto-promotes at >= 2 verified).
+		//    Failed runs can only contribute pitfall Tips, never positive Shortcuts.
+		if agg.verifiedCount > 0 {
 			shortcutTrigger := k.intent + ":path"
 			shortcutText := trainerHints[hint]
 			if len(agg.shortcutAnchors) > 0 {
@@ -454,4 +466,31 @@ func (c *controlPlane) runPrivateAutoTrainerCycleInternal(ctx context.Context, r
 		return stats, err
 	}
 	return stats, nil
+}
+
+// loadLedgerStepsForTrainer reads up to maxSteps archived+recent step receipts from
+// control_plan_v2_ledger for long-running durable tasks whose trace_json Steps slice
+// was trimmed to the last 12 entries.
+func loadLedgerStepsForTrainer(ctx context.Context, tx *sql.Tx, taskID string, maxSteps int) []planV2TraceStep {
+	if tx == nil || taskID == "" || maxSteps <= 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT receipt_json FROM control_plan_v2_ledger
+ WHERE task_id=? ORDER BY step_no ASC LIMIT ?`, taskID, maxSteps)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make([]planV2TraceStep, 0, 32)
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var st planV2TraceStep
+		if json.Unmarshal([]byte(raw), &st) == nil && st.ActionType != "" {
+			out = append(out, st)
+		}
+	}
+	return out
 }

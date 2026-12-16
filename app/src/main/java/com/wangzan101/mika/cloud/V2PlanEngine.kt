@@ -219,6 +219,11 @@ internal class V2PlanEngine(
     private val privacyBack = ProtectedBack()
     private val antiBan = AntiBanController()
     private var consecutiveTransientErrors = 0
+    private var lastCompletedRawAction: String = ""
+    private var lastCompletedResult: String = ""
+    private val deliveredVisualDigests = mutableListOf<String>()
+    private var pendingAntiBanCooldownMs: Long = 0L
+    private var pendingAntiBanNotice: String = ""
 
     companion object {
         internal val TRANSIENT_SCREEN_REASONS = setOf(
@@ -227,21 +232,53 @@ internal class V2PlanEngine(
         internal const val MAX_TRANSIENT_SCREEN_RETRIES = 6
 
         /**
+         * Returns the previous completed raw protocol action type (never UI timeline labels)
+         * strictly when its native receipt succeeded (APPLIED/VERIFIED).
+         */
+        internal fun previousRawActionForDelivery(lastRawAction: String, lastResult: String): String =
+            if (lastResult in setOf("APPLIED", "VERIFIED")) lastRawAction else ""
+
+        /**
+         * Canonicalizes a visual content digest against already-delivered screens in this task.
+         * When the current screen's cropped 64-bit dHash is within [DHASH_SAME_SCREEN_THRESHOLD]
+         * Hamming bits of a previously delivered screen, returns that prior digest so both
+         * in-memory [effects] and durable [PlanJournal] compute the exact same dedup key.
+         */
+        internal fun canonicalVisualDigest(
+            currentDigest: String?,
+            priorDigests: Collection<String>,
+        ): String? {
+            val raw = currentDigest?.takeIf { it.isNotBlank() } ?: return null
+            if (raw in priorDigests) return raw
+            if (raw.startsWith("dhash:")) {
+                val match = priorDigests.firstOrNull { prev ->
+                    ShellPureVisionScreen.hammingDistanceDHash64(raw, prev) <=
+                        ShellPureVisionScreen.DHASH_SAME_SCREEN_THRESHOLD
+                }
+                if (match != null) return match
+            }
+            return raw
+        }
+
+        /**
          * Computes a per-page context digest for [PlanJournal] effect deduplication.
          * In Accessibility mode it binds to visible labels + local title digest;
          * in Zero-Accessibility pure-vision mode (`items` empty) it binds to the
-         * screenshot pixel hash (`localTitleDigest`) with `frame.stamp` fallback,
-         * so different screens/items never collapse into one constant empty hash
-         * while identical screens still strictly prevent duplicate write replay.
+         * cropped perceptual dHash (`localTitleDigest`), falling back strictly to
+         * `"window:${frame.window}"` (never monotonic `frame.stamp` / generation)
+         * so slightly scrolled or clock-ticked frames of the same job dedup reliably.
          */
-        internal fun pageContextDigest(frame: PlanFrame): String {
+        internal fun pageContextDigest(
+            frame: PlanFrame,
+            priorVisualDigests: Collection<String> = emptyList(),
+        ): String {
             val labels = frame.items.asSequence()
                 .filter { !it.editable && it.text.isNotBlank() }
                 .map { it.text.trim().take(48) }
                 .take(8)
                 .joinToString("|")
-            val titleOrVisual = frame.localTitleDigest?.takeIf { it.isNotBlank() }
-                ?: if (labels.isEmpty()) frame.stamp else ""
+            val titleOrVisual = canonicalVisualDigest(frame.localTitleDigest, priorVisualDigests)
+                ?: if (labels.isEmpty()) "window:${frame.window}" else ""
             return planHash("${frame.pkg}|$titleOrVisual|$labels".toByteArray())
         }
     }
@@ -466,6 +503,9 @@ internal class V2PlanEngine(
         put("learning_epoch", 0)
         put("reuse_allowed", false)
         receipt?.let { put("receipt", it.wire()) }
+        if (frame != null && pendingAntiBanCooldownMs > 0L) {
+            put("anti_ban_cooldown_ms", pendingAntiBanCooldownMs.coerceIn(1_000L, 600_000L))
+        }
     }
 
     /** The only replay permitted here is the explicit pre-reservation
@@ -829,19 +869,31 @@ internal class V2PlanEngine(
                         continue
                     }
                     presentAction(tool)
+                    if (action.type == "wait" && (action.durationMs ?: 0) >= 1_000) {
+                        pendingAntiBanCooldownMs = 0L
+                    }
                     val deadline = minOf(received + 60_000L, expires)
                     val target = observed.items.firstOrNull { it.ref == action.targetRef }
                     try {
                         noChange = ""
                         stage = "GUARD"
                         frame = apply(live, observed, action, deadline)
-                        waitingOnPage = if (action.type in setOf("wait", "observe") &&
+                        val isAntiBanCooldownWait = action.type == "wait" && (action.durationMs ?: 0) >= 3_000
+                        waitingOnPage = if (action.type in setOf("wait", "observe") && !isAntiBanCooldownWait &&
                             frame.sameObservationSurface(observed)) minOf(2, waitingOnPage + 1) else 0
-                        pendingReceipt = PlanReceipt(action.id, when {
+                        val receiptResult = when {
                             proof.isNotBlank() -> "VERIFIED"
                             noChange.isNotEmpty() -> "NO_CHANGE"
                             else -> "APPLIED"
-                        }, noChange, target?.resource.orEmpty())
+                        }
+                        pendingReceipt = PlanReceipt(action.id, receiptResult, noChange, target?.resource.orEmpty())
+                        if (receiptResult in setOf("APPLIED", "VERIFIED")) {
+                            lastCompletedRawAction = action.type
+                            lastCompletedResult = receiptResult
+                        } else {
+                            lastCompletedRawAction = ""
+                            lastCompletedResult = receiptResult
+                        }
                         if (action.inBurst) Log.i("MikaBurst", "step=" + index + " action=" + action.type +
                             " result=" + pendingReceipt?.result + " revision=" + revision)
                         pendingReceipt?.let { presentReceipt(it.result, it.reason) }
@@ -849,6 +901,8 @@ internal class V2PlanEngine(
                         consecutiveTransientErrors = 0
                         step++
                     } catch (e: PlanHalt) {
+                        lastCompletedRawAction = ""
+                        lastCompletedResult = "NO_CHANGE"
                         if (!issued && !touched && e.reason in TRANSIENT_SCREEN_REASONS) {
                             consecutiveTransientErrors++
                             Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool transient_replan=${e.reason} count=$consecutiveTransientErrors")
@@ -999,8 +1053,20 @@ internal class V2PlanEngine(
         }
         if (a.type == "wait" || a.type == "observe") {
             stage = "OBSERVE"
-            progress("正在重新观察当前页面")
-            delay(if (a.type == "wait") 850L else 220L)
+            val waitMs = if (a.type == "wait") {
+                (a.durationMs?.toLong() ?: 850L).coerceIn(250L, 600_000L)
+            } else {
+                220L
+            }
+            if (a.type == "wait" && waitMs >= 3_000L) {
+                val notice = pendingAntiBanNotice.ifBlank { "防封保护：拟人冷却等待 ${(waitMs + 500) / 1000} 秒…" }
+                pendingAntiBanNotice = ""
+                progress(notice)
+            } else {
+                progress("正在重新观察当前页面")
+            }
+            delay(waitMs)
+            currentCoroutineContext().ensureActive()
             return screen.stable()
         }
         val target = a.targetRef.takeIf { it.isNotEmpty() }?.let { ref ->
@@ -1061,13 +1127,13 @@ internal class V2PlanEngine(
             val item = resolvedTarget
             // Scope per-page content digest so repeated actions (e.g. "立即沟通") on DIFFERENT jobs
             // succeed while duplicate clicks on the SAME job page are still strictly blocked.
-            val pageCtx = pageContextDigest(frame)
+            val pageCtx = pageContextDigest(frame, deliveredVisualDigests)
             val parts = listOf(PlanApplications.folded(goal), frame.pkg, pageCtx, a.type, item.resource,
                 item.role, if (item.editable) item.path else item.text, item.checked, a.text)
             planHash(parts.joinToString("") { it.toString().let { part -> "${part.length}:$part" } }.toByteArray())
         } else null
         val antiBanOn = SafetyPreferences.current().antiBanEnabled
-        val prevActionType = timeline.lastOrNull()?.action.orEmpty()
+        val prevActionType = previousRawActionForDelivery(lastCompletedRawAction, lastCompletedResult)
         val visualDelivery = if (a.type == "tap") {
             if (target != null) {
                 val hit = AntiBanController.isDeliveryControl(target.text)
@@ -1088,7 +1154,7 @@ internal class V2PlanEngine(
         val effectiveEffectKey = if (effectKey != null) {
             effectKey
         } else if (visualDelivery.isDelivery) {
-            val pageCtx = pageContextDigest(frame)
+            val pageCtx = pageContextDigest(frame, deliveredVisualDigests)
             val parts = listOf(PlanApplications.folded(goal), frame.pkg, pageCtx, "visual_delivery", visualDelivery.matchedLabel)
             planHash(parts.joinToString("") { part -> "${part.length}:$part" }.toByteArray())
         } else null
@@ -1194,6 +1260,11 @@ internal class V2PlanEngine(
                     if (effectiveEffectKey != null) {
                         issued = true
                         touched = true
+                        if (visualDelivery.isDelivery) {
+                            frame.localTitleDigest?.takeIf { it.isNotBlank() }?.let { d ->
+                                if (d !in deliveredVisualDigests) deliveredVisualDigests.add(d)
+                            }
+                        }
                     }
                     called = true
                     handed = true
@@ -1335,9 +1406,11 @@ internal class V2PlanEngine(
                     DevTraceLog.i("MikaPlanV2", "antiban_delivery_cooldown task_id=$taskId step=$step source=${visualDelivery.source} cooldownMs=$cooldownMs total=${antiBan.deliveredCount}")
                 }
                 if (cooldownMs > 0L) {
-                    progress(notice)
-                    delay(cooldownMs)
-                    currentCoroutineContext().ensureActive()
+                    // Decouple delivery receipt settlement from anti-ban cooldown:
+                    // settle Step k's APPLIED receipt immediately within strict 75s TTL,
+                    // then let Relay issue an explicit non-effect wait(duration_ms) step.
+                    pendingAntiBanCooldownMs = cooldownMs.coerceIn(1_000L, 600_000L)
+                    pendingAntiBanNotice = notice
                 }
             }
             return observed

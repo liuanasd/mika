@@ -192,22 +192,34 @@ func TestCap4_LayeredMemoryWriteGateAndFailureDemotion(t *testing.T) {
 		t.Fatalf("failed trace must NOT write L2 memory demo, got %d", demoCount)
 	}
 
-	// Verified run with user demo writes L2 memory cleanly.
+	// Verified run with user demo writes L2 memory cleanly (scoped by tenant+device & consent).
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_users(id) VALUES('u_v97')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO control_devices(id,user_id,fingerprint_hash,token_hash,revoked,tenant_id)
+ VALUES('dev_v97','u_v97','fpv97','thv97',0,'default')`); err != nil {
+		t.Fatal(err)
+	}
 	verifiedTrace := &planV2Trace{
+		Revision:         1,
+		TenantID:         "default",
+		DeviceID:         "dev_v97",
+		ExperienceV1:     true,
+		ExperienceOn:     true,
 		State:            stateVerified,
 		EntryPackage:     "com.example.app",
 		EntryVersion:     "1",
 		TrainerExpIntent: "search",
-		UserDemos:        []planV2DemoStep{{ActionType: "tap", AppPackage: "com.example.app", Label: "筛选"}},
+		UserDemos:        []planV2DemoStep{{ActionType: "tap", AppPackage: "com.example.app", TargetResource: "com.example.app:id/filter_btn"}},
 		Steps: []planV2TraceStep{
 			{ActionType: "open_app", AppPackage: "com.example.app", Result: "APPLIED"},
 			{ActionType: "tap", AppPackage: "com.example.app", TargetResource: "com.example.app:id/search_btn", Result: "APPLIED"},
 		},
 	}
-	if err := c.recordMemoryOutcomes(ctx, tx, verifiedTrace, stateVerified); err != nil {
-		t.Fatalf("recordMemoryOutcomes verified: %v", err)
+	if err := c.saveVerifiedGoldenDemoInternal(ctx, tx, verifiedTrace, false); err != nil {
+		t.Fatalf("saveVerifiedGoldenDemoInternal verified: %v", err)
 	}
-	demos, demoIDs := recallMemoryDemos(ctx, tx, "com.example.app", "search")
+	demos, demoIDs := recallMemoryDemos(ctx, tx, "default", "dev_v97", "com.example.app", "search")
 	if len(demos) == 0 || len(demoIDs) == 0 {
 		t.Fatalf("expected recalled L2 demo after verified run")
 	}

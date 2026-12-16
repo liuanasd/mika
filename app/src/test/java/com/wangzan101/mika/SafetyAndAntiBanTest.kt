@@ -177,9 +177,121 @@ class SafetyAndAntiBanTest {
         val dB = com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(jobB)
         assertEquals(dA1, dA2) // Same screen pixels -> identical digest (strictly blocks duplicate replay)
         assertFalse(dA1 == dB) // Different screen pixels -> distinct digest (allows delivering Job B)
-        assertFalse(
-            com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(noDigest1) ==
-                com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(noDigest2),
+        // P1-02: without localTitleDigest, fallback binds to stable window ID (never monotonic stamp/generation).
+        assertEquals(
+            com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(noDigest1),
+            com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(noDigest2),
         )
+    }
+
+    @Test
+    fun t01PureVisionPreviousRawActionWiringWorksAndRejectsChineseLabels() {
+        // P1-01: Engine must pass raw protocol action ("swipe") only after APPLIED/VERIFIED,
+        // never UI timeline labels ("点击控件"/"滑动页面").
+        val afterAppliedSwipe = com.wangzan101.mika.cloud.V2PlanEngine.previousRawActionForDelivery("swipe", "APPLIED")
+        assertEquals("swipe", afterAppliedSwipe)
+        val hit = AntiBanController.matchDeliveryByPointOrThought(
+            items = emptyList(),
+            normX = 625,
+            normY = 954,
+            thoughtSummary = "岗位符合要求，点击底部主按钮",
+            pkg = "com.hpbr.bosszhipin",
+            previousAction = afterAppliedSwipe,
+        )
+        assertTrue(hit.isDelivery)
+        assertEquals("pure_vision_bottom_cta", hit.source)
+
+        val afterFailedSwipe = com.wangzan101.mika.cloud.V2PlanEngine.previousRawActionForDelivery("swipe", "NO_CHANGE")
+        assertEquals("", afterFailedSwipe)
+        val missAfterNoChange = AntiBanController.matchDeliveryByPointOrThought(
+            items = emptyList(),
+            normX = 625,
+            normY = 954,
+            thoughtSummary = "岗位符合要求，点击底部主按钮",
+            pkg = "com.hpbr.bosszhipin",
+            previousAction = afterFailedSwipe,
+        )
+        assertFalse(missAfterNoChange.isDelivery)
+    }
+
+    @Test
+    fun t02T03CroppedDHashDedupHandlesClockTickAndSmallScrollWhileDistinguishingJobs() {
+        val w = 108
+        val h = 240
+        // Synthetic Job A: horizontal gradient + distinct block pattern in middle content band.
+        fun jobALuma(x: Int, y: Int, clockBright: Int, scrollDy: Int): Int {
+            if (y < 14) return clockBright // top 6% status bar clock change
+            if (y >= 221) return 240 - clockBright // bottom 8% nav bar
+            val yy = (y + scrollDy).coerceIn(14, 220)
+            val band = (yy / 24) % 3
+            return when (band) {
+                0 -> (x * 2).coerceAtMost(255)
+                1 -> (255 - x * 2).coerceAtLeast(0)
+                else -> if (x < 54) 40 else 220
+            }
+        }
+        // Synthetic Job B: completely different layout/gradients.
+        fun jobBLuma(x: Int, y: Int): Int {
+            val stripe = (x / 12) % 2
+            return if ((y / 30) % 2 == stripe) 230 else 30
+        }
+
+        val hA1 = com.wangzan101.mika.cloud.ShellPureVisionScreen.computeDHash64FromLuma(w, h) { x, y -> jobALuma(x, y, 20, 0) }
+        val hA2 = com.wangzan101.mika.cloud.ShellPureVisionScreen.computeDHash64FromLuma(w, h) { x, y -> jobALuma(x, y, 230, 2) }
+        val hB = com.wangzan101.mika.cloud.ShellPureVisionScreen.computeDHash64FromLuma(w, h) { x, y -> jobBLuma(x, y) }
+
+        assertTrue(hA1.startsWith("dhash:"))
+        val distSameJob = com.wangzan101.mika.cloud.ShellPureVisionScreen.hammingDistanceDHash64(hA1, hA2)
+        val distDiffJob = com.wangzan101.mika.cloud.ShellPureVisionScreen.hammingDistanceDHash64(hA1, hB)
+        assertTrue("same job with clock+2px scroll should have dHash distance <= 6, got $distSameJob", distSameJob <= 6)
+        assertTrue("different job should have dHash distance > 6, got $distDiffJob", distDiffJob > 6)
+
+        val frameA1 = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin", version = "14.0", stamp = "shell:1:a:1",
+            window = 100, generation = 1L, items = emptyList(), localTitleDigest = hA1,
+        )
+        val frameA2 = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin", version = "14.0", stamp = "shell:1:a:2",
+            window = 100, generation = 2L, items = emptyList(), localTitleDigest = hA2,
+        )
+        val frameB = com.wangzan101.mika.cloud.PlanFrame(
+            pkg = "com.hpbr.bosszhipin", version = "14.0", stamp = "shell:1:a:3",
+            window = 100, generation = 3L, items = emptyList(), localTitleDigest = hB,
+        )
+
+        val digestA1 = com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(frameA1, emptyList())
+        val digestA2 = com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(frameA2, listOf(hA1))
+        val digestB = com.wangzan101.mika.cloud.V2PlanEngine.pageContextDigest(frameB, listOf(hA1))
+
+        assertEquals(digestA1, digestA2)
+        assertFalse(digestA1 == digestB)
+    }
+
+    @Test
+    fun t04RecoveryAllowsHeld422GlitchAndRejectsCapability422() {
+        val rec = com.wangzan101.mika.cloud.V2PlanRecovery("task_" + "a".repeat(32), 0L)
+        assertTrue(rec.recoverable(com.wangzan101.mika.core.cloud.CloudHttpError(503, "INVALID_PLAN_REPLY")))
+        assertTrue(rec.recoverable(com.wangzan101.mika.core.cloud.CloudHttpError(422, "INVALID_PLAN_REPLY")))
+        assertTrue(rec.recoverable(com.wangzan101.mika.core.cloud.CloudHttpError(422, "MODEL_PROPOSAL_REJECTED")))
+        assertFalse(rec.recoverable(com.wangzan101.mika.core.cloud.CloudHttpError(422, "CAPABILITY_NOT_OFFERED")))
+        assertFalse(rec.recoverable(com.wangzan101.mika.core.cloud.CloudHttpError(422, "APP_PROPOSAL_OUT_OF_SCOPE")))
+    }
+
+    @Test
+    fun t10FoldedFrameCoalescerDefersInsteadOfDroppingFinalFrame() {
+        val coalescer = com.wangzan101.mika.cloud.FoldedFrameCoalescer(80L)
+        // Frame A at t=1000 drains immediately.
+        assertEquals(0L, coalescer.deferDelayMs(1_000L))
+        coalescer.onDrained(1_000L)
+        assertFalse(coalescer.hasDeferredPending())
+
+        // Frame B arrives 15ms later: must defer for 65ms and flag pending instead of dropping!
+        assertEquals(65L, coalescer.deferDelayMs(1_015L))
+        assertTrue(coalescer.hasDeferredPending())
+
+        // After 80ms elapses (or explicit flush in captureJpeg), coalescer drains cleanly.
+        assertEquals(0L, coalescer.deferDelayMs(1_080L))
+        coalescer.onDrained(1_080L)
+        assertFalse(coalescer.hasDeferredPending())
     }
 }

@@ -364,9 +364,9 @@ func (c *controlPlane) advancePlanV2Session(ctx context.Context, tx *sql.Tx, in 
 	}
 	if t.HadHold || in.Step > planV2MaxSteps {
 		// A renewed grant never overrides a protected hold or extends the legacy
-		// 15-step signed evidence window. Durable long-running sessions (>15 steps)
-		// keep ExperienceOn enabled unless HadHold occurred, so private_auto_trainer
-		// can sanitize and learn from real 30-min / 8-hour trajectories.
+		// 30-step (planV2MaxSteps) signed evidence window. Durable long-running sessions
+		// (>planV2MaxSteps) keep ExperienceOn enabled unless HadHold occurred, so
+		// private_auto_trainer can sanitize and learn from real 30-min / 8-hour trajectories.
 		t.LearningAllowed, t.ReuseAllowed, t.ExternalSeedEligible, t.LearningEpoch = false, false, false, 0
 		if t.HadHold {
 			t.disableAnonymousExperience()

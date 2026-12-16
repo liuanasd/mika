@@ -266,12 +266,11 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 		}
 	}
 	receiptMaxAge := planV2TTL + 15*time.Second
-	if run.Session != nil && p.Checked && in.FolderV1 == nil {
-		// Durable long-running sessions with anti-ban post-delivery cooldowns (35-85s)
-		// and batch breaks (80-160s) sleep after executing a preflight-checked action
-		// before reporting the next frame; allow up to 5 minutes for their receipt
-		// while keeping the strict 60s preflight TTL and 75s short/folder window intact.
-		receiptMaxAge = planV2TTL + 240*time.Second
+	if p.Action == "wait" && p.WaitDurationMs > 0 {
+		// Only explicit server-issued non-effect wait steps (e.g. anti-ban cooldowns
+		// decoupled from delivery receipts) extend the receipt window by WaitDurationMs;
+		// all effectful actions (tap/input_text/etc.) stay strictly within 75s!
+		receiptMaxAge = planV2TTL + time.Duration(min(p.WaitDurationMs, int64(600_000)))*time.Millisecond + 30*time.Second
 	}
 	if in.negative() {
 		switch r.Result {
@@ -373,7 +372,9 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 	}
 	c.receiveBurst(in, run)
 	if p.Action == "wait" {
-		t.ConsecutiveWaits++
+		if p.WaitDurationMs <= 0 {
+			t.ConsecutiveWaits++
+		}
 	} else {
 		t.ConsecutiveWaits = 0
 	}
@@ -514,6 +515,11 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 		run.Trace.Metrics.Replanned++
 	}
 	p.Action = out.Type
+	if out.Type == "wait" && out.DurationMs > 0 {
+		p.WaitDurationMs = int64(min(out.DurationMs, 600_000))
+	} else {
+		p.WaitDurationMs = 0
+	}
 	userSum := summarizeUserFrameForHistory(in)
 	actionSum := summarizeActionForHistory(out.planV2Action, in)
 	p.ProgressNote = out.progressNote

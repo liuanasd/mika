@@ -12,7 +12,7 @@ on:
       test_filter:
         description: "Gradle --tests filters (space separated)"
         required: false
-        default: "com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest com.wangzan101.mika.about.ApkIntegrityTest"
+        default: "com.wangzan101.mika.SafetyAndAntiBanTest com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest com.wangzan101.mika.about.ApkIntegrityTest"
       min_tests:
         description: "Minimum executed tests required"
         required: false
@@ -26,6 +26,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  relay_tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: companions/relay/go.mod
+          cache-dependency-path: companions/relay/go.sum
+      - name: Run Go Relay audit & regression tests
+        working-directory: companions/relay
+        run: |
+          set -euo pipefail
+          go test -v -count=1 -run 'TestVC109|TestReflector|TestDynamicImageBudget|TestUnattended|TestAutoTrainer|TestP0_|TestP1_|TestCap4_|TestSlimmedPrompt|TestControlStoreTaskFK|TestMultiTurn|TestExplore|TestFuzzyApp|TestSpotCheck|TestTrainerSanitizer' .
+
   unit_tests:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -63,7 +80,7 @@ jobs:
           FILTER: ${{ github.event.inputs.test_filter }}
         run: |
           set -euo pipefail
-          FILTER="${FILTER:-com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest com.wangzan101.mika.about.ApkIntegrityTest}"
+          FILTER="${FILTER:-com.wangzan101.mika.SafetyAndAntiBanTest com.wangzan101.mika.cloud.UnifiedCoreEntryTest com.wangzan101.mika.cloud.InputSelectionSyncTest com.wangzan101.mika.cloud.StableTargetRebindTest com.wangzan101.mika.cloud.DisplayBackAndSlotTest com.wangzan101.mika.cloud.ProgressAndEdgeGlowStateTest com.wangzan101.mika.ui.components.FramePacingCoordinatorTest com.wangzan101.mika.cloud.VisionOcrDecouplingTest com.wangzan101.mika.cloud.SecondaryDisplayIsolationTest com.wangzan101.mika.capsule.SecondaryPreviewLifecycleTest com.wangzan101.mika.hotupdate.OtaAndABSlotTest com.wangzan101.mika.cloud.InstallRegistrationTest com.wangzan101.mika.cloud.VisionRegionNegotiationTest com.wangzan101.mika.about.ApkIntegrityTest}"
           TEST_ARGS=()
           for t in ${FILTER}; do
             [[ "$t" =~ ^[A-Za-z0-9_.*]+$ ]]

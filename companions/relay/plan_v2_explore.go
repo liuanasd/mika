@@ -22,6 +22,8 @@ type planV2ExploreState struct {
 
 var (
 	exploreGoalCue = regexp.MustCompile(`(?i)探索|摸索|找一下|找找|看看在哪|哪里设置|怎么进入|帮我找|先看看|只看|只查|readonly|read-only|explore`)
+	// Explicit prohibition or read-only inspection queries that MUST win over any write keyword.
+	exploreProhibitOrReadCue = regexp.MustCompile(`(?i)(?:严禁|禁止|不要|别|切勿|不能|不可).{0,4}(?:投递|投简历|投|立即沟通|沟通|打招呼|发消息|发送|申请|提交|下单|回复)|只看|只浏览|只查|仅查看|查询申请记录|查看申请记录|查看投递记录|查询投递记录|查看消息|查看聊天|do\s+not\s+(?:apply|click\s+chat|send)|don't\s+(?:apply|send)|read[- ]?only`)
 	// High-risk mutating/destructive/outbound/authorization cues blocked during blind exploration.
 	exploreWriteCue = regexp.MustCompile(`(?i)支付|付款|转账|下单|结算|购买|充值|提现|删除|清空|卸载|注销|重置|格式化|恢复出厂|提交|发送|发出|发布|发表|投递|投简历|打招呼|立即沟通|授权|同意并继续|允许访问|确认订单|pay|payment|checkout|transfer|delete|remove|uninstall|reset|wipe|submit|send|publish|apply|authorize|grant`)
 	exploreSearchCue = regexp.MustCompile(`(?i)search|query|filter|搜索|查找|筛选`)
@@ -57,18 +59,23 @@ func shouldEnterExploreMode(goal string, hasMemory bool) (bool, int, string) {
 
 func isReadOnlyGoal(goal string) bool {
 	g := strings.ToLower(goal)
-	// Never classify an explicit outbound/delivery/write goal as read-only exploration
-	// just because it also mentions "浏览" (e.g. "筛选并浏览岗位详情再点击立即沟通").
+	// 1. Explicit prohibition or read-only inspection queries ALWAYS take precedence
+	//    (e.g. "浏览岗位，严禁投递", "查看消息，不要发送", "查询申请记录").
+	if exploreProhibitOrReadCue.MatchString(g) {
+		return true
+	}
+	// 2. Affirmative outbound/delivery/write authorization is NOT read-only exploration
+	//    even when paired with "浏览" (e.g. "筛选并浏览岗位详情再点击立即沟通").
 	if strings.Contains(g, "投递") || strings.Contains(g, "立即沟通") ||
 		strings.Contains(g, "打招呼") || strings.Contains(g, "发送") ||
 		strings.Contains(g, "申请") || strings.Contains(g, "提交") ||
-		strings.Contains(g, "下单") || strings.Contains(g, "回复") {
+		strings.Contains(g, "下单") || strings.Contains(g, "回复") ||
+		strings.Contains(g, "apply") {
 		return false
 	}
+	// 3. General read-only discovery cues.
 	return strings.Contains(g, "查看") || strings.Contains(g, "查询") ||
-		strings.Contains(g, "检查") || strings.Contains(g, "浏览") ||
-		strings.Contains(g, "只看") || strings.Contains(g, "不要发") ||
-		strings.Contains(g, "不要投") || strings.Contains(g, "严禁投递")
+		strings.Contains(g, "检查") || strings.Contains(g, "浏览")
 }
 
 // exploreFenceBlocks checks whether a proposed action violates the read-only safety
@@ -112,6 +119,10 @@ func exploreFenceBlocks(in *planV2Input, t *planV2Trace, a planV2Action) (bool, 
 		}
 		if ok && exploreWriteCue.MatchString(hit.Text+" "+hit.Hint+" "+hit.Resource) {
 			return true, "探索模式只读围栏：检测到可能触发写操作/外发/删除/支付的控件（「" + strings.TrimSpace(hit.Text) + "」），已暂停交由你确认。"
+		}
+		// Pure-vision fallback (Zero-A11y where Controls is empty): block outbound delivery/write proposals.
+		if !ok && (isDeliveryProposal(a, in) || exploreWriteCue.MatchString(a.summary)) {
+			return true, "探索模式只读围栏：检测到可能触发外发/写操作的纯视觉点击，已暂停交由你确认。"
 		}
 	}
 	return false, ""

@@ -105,6 +105,10 @@ const trainerLatestActive = `NOT EXISTS(SELECT 1 FROM control_trainer_assets b L
  AND (a.scope='third_party' OR (b.rom_family=a.rom_family AND b.android_api=a.android_api)))`
 
 func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2Trace, purpose string) bool {
+	return c.trainerConsentInternal(ctx, tx, t, purpose, true)
+}
+
+func (c *controlPlane) trainerConsentInternal(ctx context.Context, tx *sql.Tx, t *planV2Trace, purpose string, requireWitness bool) bool {
 	if t == nil || t.Revision < 1 || (purpose != "distill" && purpose != "private_reuse") {
 		return false
 	}
@@ -113,11 +117,14 @@ func (c *controlPlane) trainerConsent(ctx context.Context, tx *sql.Tx, t *planV2
 		return false
 	}
 	if t.ExperienceV1 {
+		gate := `EXISTS(SELECT 1 FROM control_devices d
+ WHERE d.id=? AND d.tenant_id=? AND d.revoked=0) AND ` + planLearningEnabled
+		if requireWitness {
+			gate += ` AND ` + knowledgeHeadOK
+		}
 		var live bool
 		return t.ExperienceOn && epoch == t.ExperienceEpoch &&
-			tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM control_devices d
- WHERE d.id=? AND d.tenant_id=? AND d.revoked=0) AND `+planLearningEnabled+` AND `+knowledgeHeadOK,
-				t.DeviceID, t.TenantID).Scan(&live) == nil && live
+			tx.QueryRowContext(ctx, `SELECT `+gate, t.DeviceID, t.TenantID).Scan(&live) == nil && live
 	}
 	if epoch != 0 || t.LearningEpoch <= 0 || !(purpose == "distill" && t.LearningAllowed || purpose == "private_reuse" && t.ReuseAllowed) {
 		return false
@@ -170,7 +177,7 @@ func (c *controlPlane) trainerLiveHint(ctx context.Context, tx *sql.Tx, t *planV
 		if len(expIDs) > 0 {
 			t.RecalledExpIDs = expIDs
 		}
-		demoHints, demoIDs := recallMemoryDemos(ctx, tx, t.EntryPackage, t.TrainerExpIntent)
+		demoHints, demoIDs := recallMemoryDemos(ctx, tx, t.TenantID, t.DeviceID, t.EntryPackage, t.TrainerExpIntent)
 		hints = append(hints, demoHints...)
 		if len(demoIDs) > 0 {
 			t.RecalledDemoIDs = demoIDs
@@ -319,7 +326,7 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 	}
 	t.TrainerExpIntent = ""
 	expHints, expIDs := recallTrainerExperiencesWithIDs(ctx, tx, app.Package, intent)
-	demoHints, demoIDs := recallMemoryDemos(ctx, tx, app.Package, intent)
+	demoHints, demoIDs := recallMemoryDemos(ctx, tx, t.TenantID, t.DeviceID, app.Package, intent)
 	if len(expHints) > 0 || len(demoHints) > 0 {
 		t.TrainerExpIntent = intent
 		t.RecalledExpIDs = expIDs
@@ -352,11 +359,18 @@ func (c *controlPlane) trainerRecallWithin(ctx context.Context, in *planV2Input,
 // launches out of Mika Dashboard into a third-party app like BOSS Zhipin).
 // Never exposes raw private user text or legacy control_trainer_assets (TrainerHits).
 func (c *controlPlane) recallDesensitizedAppTips(ctx context.Context, in *planV2Input, run *planV2Run) {
+	c.recallDesensitizedAppTipsInternal(ctx, in, run, true)
+}
+
+func (c *controlPlane) recallDesensitizedAppTipsInternal(ctx context.Context, in *planV2Input, run *planV2Run, requireWitness bool) {
 	if c == nil || c.store == nil || c.store.db == nil || in == nil || run == nil {
 		return
 	}
 	run.Trace.recalledTips = nil
 	if planV2Dashboard(in.Package) || in.Package == "" || len(run.Trace.TrainerHits) > 0 {
+		return
+	}
+	if run.Trace.Guarded || run.Trace.HadHold || run.Trace.Unresolved != 0 {
 		return
 	}
 	goal := in.Goal
@@ -374,8 +388,12 @@ func (c *controlPlane) recallDesensitizedAppTips(ctx context.Context, in *planV2
 		return
 	}
 	defer tx.Rollback()
+	// Enforce the exact same live consent gate as trainerRecall(): opt-out = ZERO recall!
+	if !c.trainerConsentInternal(qctx, tx, &run.Trace, "private_reuse", requireWitness) {
+		return
+	}
 	expHints, expIDs := recallTrainerExperiencesWithIDs(qctx, tx, in.Package, intent)
-	demoHints, demoIDs := recallMemoryDemos(qctx, tx, in.Package, intent)
+	demoHints, demoIDs := recallMemoryDemos(qctx, tx, run.Trace.TenantID, run.Trace.DeviceID, in.Package, intent)
 	for _, h := range append(expHints, demoHints...) {
 		clean := strings.TrimSpace(redactPlanV2Summary(h))
 		if clean != "" && planV2Public(clean, 240) {

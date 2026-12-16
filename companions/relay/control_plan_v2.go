@@ -120,8 +120,9 @@ type planV2Input struct {
 	Epoch        int64          `json:"learning_epoch"`
 	Reuse        bool           `json:"reuse_allowed"`
 
-	InstalledApps []planV2CatalogApp `json:"installed_apps,omitempty"`
-	UserDemoSteps []planV2DemoStep   `json:"user_demo_steps,omitempty"`
+	InstalledApps     []planV2CatalogApp `json:"installed_apps,omitempty"`
+	UserDemoSteps     []planV2DemoStep   `json:"user_demo_steps,omitempty"`
+	AntiBanCooldownMs int64              `json:"anti_ban_cooldown_ms,omitempty"`
 
 	Burst *burstObservation `json:"burst,omitempty"`
 }
@@ -403,7 +404,8 @@ func (in *planV2Input) validate() string {
 	if !planV2TaskID.MatchString(in.TaskID) || !planV2Frame.MatchString(in.FrameID) ||
 		in.Step < 1 || in.Step > 1<<31-1 || (in.Step == 1 && in.Receipt != nil) ||
 		(in.Step > 1 && in.Receipt == nil && in.CheckpointID == "") ||
-		len(in.Capabilities) > len(planV2ActionTypes) {
+		len(in.Capabilities) > len(planV2ActionTypes) ||
+		in.AntiBanCooldownMs < 0 || in.AntiBanCooldownMs > 600_000 {
 		return "INVALID_PLAN_FRAME"
 	}
 	if r := in.Receipt; r != nil {
@@ -697,6 +699,13 @@ func (c *controlPlane) planV2Step(w http.ResponseWriter, r *http.Request, id con
 		var wait int64
 		if cp := run.Pending.Checkpoint; cp != nil && cp.Cause != "" {
 			wait = max(int64(1), (cp.ReadyAt-c.now().UnixMilli()+999)/1000)
+			// When a durable checkpoint was persisted for bounded replan on a transient
+			// 422 proposal/reply glitch, return HTTP 503 + Retry-After so every client
+			// cleanly enters checkpoint recovery instead of aborting on 422.
+			var pe planV2Error
+			if errors.As(e, &pe) && pe.status == http.StatusUnprocessableEntity {
+				e = planV2Error{http.StatusServiceUnavailable, pe.code}
+			}
 		}
 		reply.failure(e, wait)
 		return

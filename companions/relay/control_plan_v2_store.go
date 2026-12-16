@@ -67,10 +67,11 @@ type planV2Pending struct {
 	ThoughtSummary string `json:"-"`
 	ActionSummary  string `json:"-"`
 	ProgressNote   string `json:",omitempty"`
-	TapX           int    `json:",omitempty"`
-	TapY           int    `json:",omitempty"`
-	HasTapXY       bool   `json:",omitempty"`
-	HadImage       bool   `json:",omitempty"`
+	TapX           int   `json:",omitempty"`
+	TapY           int   `json:",omitempty"`
+	HasTapXY       bool  `json:",omitempty"`
+	HadImage       bool  `json:",omitempty"`
+	WaitDurationMs int64 `json:",omitempty"`
 }
 
 func (p planV2Pending) requiresPreflight() bool {

@@ -227,7 +227,7 @@ internal class ShellPureVisionScreen(
             "MikaPerception",
             "capture_result engine=shell_pure_vision status=OK detail=$sourceDetail display=${frame.boundDisplay} hasImg=true imgBytes=${jpeg.size} pkg=${frame.pkg}",
         )
-        val visualDigest = planHash(jpeg)
+        val visualDigest = computeContentDHash64(jpeg).ifBlank { planHash(jpeg) }
         val stampedFrame = PlanFrame(
             pkg = frame.pkg,
             version = frame.version,
@@ -537,6 +537,81 @@ internal class ShellPureVisionScreen(
          * - `scroll("right")` reveals right content -> finger swipes `"left"`
          * - `scroll("left")` reveals left content -> finger swipes `"right"`
          */
+        internal const val DHASH_SAME_SCREEN_THRESHOLD = 6
+
+        /**
+         * Computes a 64-bit cropped grayscale difference hash (dHash) over the central
+         * content band (cropping top 6% status bar and bottom 8% navigation bar) so
+         * clock ticks, small scrolls, or minor async UI refreshes produce near-identical
+         * hashes (Hamming distance <= 6), while different screens/jobs diverge widely.
+         */
+        internal fun computeDHash64FromLuma(width: Int, height: Int, lumaAt: (x: Int, y: Int) -> Int): String {
+            if (width < 9 || height < 8) return ""
+            val cropTop = (height * 6) / 100
+            val cropBottom = height - (height * 8) / 100
+            val y0 = if (cropBottom - cropTop >= 8) cropTop else 0
+            val bandH = if (cropBottom - cropTop >= 8) cropBottom - cropTop else height
+            val cols = 9
+            val rows = 8
+            val grid = IntArray(rows * cols)
+            for (r in 0 until rows) {
+                val py0 = y0 + (r * bandH) / rows
+                val py1 = (y0 + ((r + 1) * bandH) / rows).coerceIn(py0 + 1, y0 + bandH)
+                for (c in 0 until cols) {
+                    val px0 = (c * width) / cols
+                    val px1 = (((c + 1) * width) / cols).coerceIn(px0 + 1, width)
+                    val stepY = max(1, (py1 - py0) / 4)
+                    val stepX = max(1, (px1 - px0) / 4)
+                    var sum = 0L
+                    var cnt = 0L
+                    var yy = py0
+                    while (yy < py1) {
+                        var xx = px0
+                        while (xx < px1) {
+                            sum += lumaAt(xx, yy)
+                            cnt++
+                            xx += stepX
+                        }
+                        yy += stepY
+                    }
+                    grid[r * cols + c] = if (cnt > 0L) (sum / cnt).toInt() else 0
+                }
+            }
+            var bits = 0UL
+            var bitIdx = 0
+            for (r in 0 until rows) {
+                val base = r * cols
+                for (c in 0 until 8) {
+                    if (grid[base + c] > grid[base + c + 1]) {
+                        bits = bits or (1UL shl bitIdx)
+                    }
+                    bitIdx++
+                }
+            }
+            return "dhash:" + bits.toString(16).padStart(16, '0')
+        }
+
+        internal fun computeContentDHash64(jpeg: ByteArray): String {
+            if (jpeg.isEmpty()) return ""
+            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+            val bmp = runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) }.getOrNull() ?: return ""
+            return try {
+                computeDHash64FromLuma(bmp.width, bmp.height) { x, y ->
+                    val p = bmp.getPixel(x, y)
+                    (((p shr 16) and 0xff) * 77 + ((p shr 8) and 0xff) * 150 + (p and 0xff) * 29) shr 8
+                }
+            } finally {
+                bmp.recycle()
+            }
+        }
+
+        internal fun hammingDistanceDHash64(a: String, b: String): Int {
+            if (!a.startsWith("dhash:") || !b.startsWith("dhash:")) return Int.MAX_VALUE
+            val ua = a.removePrefix("dhash:").toULongOrNull(16) ?: return Int.MAX_VALUE
+            val ub = b.removePrefix("dhash:").toULongOrNull(16) ?: return Int.MAX_VALUE
+            return (ua xor ub).countOneBits()
+        }
+
         internal fun scrollContentToFingerDirection(contentDirection: String): String =
             when (contentDirection.trim().lowercase()) {
                 "down" -> "up"

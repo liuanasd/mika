@@ -26,6 +26,8 @@ const memoryLayersSchema = `
 CREATE TABLE IF NOT EXISTS control_memory_demos (
  demo_id TEXT PRIMARY KEY,
  source TEXT NOT NULL CHECK(source IN ('golden_run','user_demo')),
+ tenant_id TEXT NOT NULL DEFAULT '',
+ device_id TEXT NOT NULL DEFAULT '',
  package_name TEXT NOT NULL,
  app_version TEXT NOT NULL,
  intent TEXT NOT NULL,
@@ -76,24 +78,22 @@ func sanitizeUserDemoSteps(raw []planV2DemoStep) []planV2DemoStep {
 		if planV2LiveProtected.MatchString(st.Label + " " + st.TargetResource) {
 			continue
 		}
-		label := strings.TrimSpace(st.Label)
-		if len([]rune(label)) > 32 {
-			label = string([]rune(label)[:32])
-		}
-		if !planV2Public(label, 32) {
-			label = ""
-		}
 		res := sanitizeResourceForTraining(st.AppPackage, st.TargetResource)
-		x, y := st.X, st.Y
-		if x < 0 || x > 1000 || y < 0 || y > 1000 {
-			x, y = 0, 0
+		// Quantize user demo coordinates to coarse 50x50 grid and strip freeform text labels
+		// so L2 demonstrations contain strictly structural navigation hints without PII.
+		x, y := 0, 0
+		if st.X >= 0 && st.X <= 1000 && st.Y >= 0 && st.Y <= 1000 && (st.X > 0 || st.Y > 0) {
+			x = (st.X / 50) * 50
+			y = (st.Y / 50) * 50
+			if res == "" {
+				res = quantizeTapGrid(st.X, st.Y)
+			}
 		}
 		out = append(out, planV2DemoStep{
 			ActionType:     st.ActionType,
 			AppPackage:     st.AppPackage,
 			TargetResource: res,
 			Role:           strings.TrimSpace(st.Role),
-			Label:          label,
 			X:              x,
 			Y:              y,
 		})
@@ -120,20 +120,20 @@ func formatUserDemoSummary(demos []planV2DemoStep) string {
 	return "用户刚刚亲自示范了以下操作：" + strings.Join(parts, " → ") + "。请沿此路径继续完成目标。"
 }
 
-func demoIDFor(source, pkg, intent, stepsJSON string) string {
-	h := sha256.Sum256([]byte("mika-l2-demo|" + source + "|" + pkg + "|" + intent + "|" + stepsJSON))
+func demoIDFor(source, tenantID, deviceID, pkg, intent, stepsJSON string) string {
+	h := sha256.Sum256([]byte("mika-l2-demo-v2|" + source + "|" + tenantID + "|" + deviceID + "|" + pkg + "|" + intent + "|" + stepsJSON))
 	return "demo_" + hex.EncodeToString(h[:])[:14]
 }
 
-// recallMemoryDemos queries L2 golden trajectories / user demonstrations for (pkg, intent),
-// returning up to 2 compact path summaries and their demo_ids for outcome tracking.
-func recallMemoryDemos(ctx context.Context, tx *sql.Tx, pkg, intent string) ([]string, []string) {
-	if tx == nil || pkg == "" || intent == "" {
+// recallMemoryDemos queries L2 golden trajectories / user demonstrations strictly scoped
+// to (tenantID, deviceID, pkg, intent) so private demonstrations NEVER cross tenants or devices.
+func recallMemoryDemos(ctx context.Context, tx *sql.Tx, tenantID, deviceID, pkg, intent string) ([]string, []string) {
+	if tx == nil || tenantID == "" || deviceID == "" || pkg == "" || intent == "" {
 		return nil, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT demo_id, source, steps_json FROM control_memory_demos
- WHERE package_name=? AND intent=? AND status IN ('trusted','active') AND confidence>=55
- ORDER BY (status='trusted') DESC, (source='user_demo') DESC, confidence DESC, updated_at DESC LIMIT 2`, pkg, intent)
+ WHERE tenant_id=? AND device_id=? AND package_name=? AND intent=? AND status IN ('trusted','active') AND confidence>=55
+ ORDER BY (status='trusted') DESC, (source='user_demo') DESC, confidence DESC, updated_at DESC LIMIT 2`, tenantID, deviceID, pkg, intent)
 	if err != nil {
 		return nil, nil
 	}
@@ -171,8 +171,21 @@ func recallMemoryDemos(ctx context.Context, tx *sql.Tx, pkg, intent string) ([]s
 // saveVerifiedGoldenDemo enforces the strict L2 anti-pollution write gate:
 // ONLY clean VERIFIED_DONE trajectories (zero unresolved stalls) or user demos
 // that led to verified completion may enter control_memory_demos.
+// saveVerifiedGoldenDemo enforces the strict L2 consent, tenant/device isolation, and
+// anti-pollution write gate: ONLY consented (trainerConsent distill), clean VERIFIED_DONE
+// trajectories (zero unresolved stalls, zero holds) may enter control_memory_demos.
 func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t *planV2Trace) error {
-	if tx == nil || t == nil || t.State != stateVerified {
+	return c.saveVerifiedGoldenDemoInternal(ctx, tx, t, true)
+}
+
+func (c *controlPlane) saveVerifiedGoldenDemoInternal(ctx context.Context, tx *sql.Tx, t *planV2Trace, requireWitness bool) error {
+	if tx == nil || t == nil || t.State != stateVerified || t.HadHold {
+		return nil
+	}
+	if t.TenantID == "" || t.DeviceID == "" {
+		return nil
+	}
+	if !c.trainerConsentInternal(ctx, tx, t, "distill", requireWitness) {
 		return nil
 	}
 	targetPkg, targetVer := effectiveTargetPackage(t)
@@ -192,21 +205,21 @@ func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t
 	}
 	now := c.now().Unix()
 
-	// 1. Persist verified user demonstration with elevated trust.
+	// 1. Persist verified user demonstration strictly scoped to (tenant_id, device_id).
 	if len(t.UserDemos) > 0 {
 		clean := sanitizeUserDemoSteps(t.UserDemos)
 		if len(clean) > 0 {
 			b, err := json.Marshal(clean)
 			if err == nil && len(b) <= 2048 {
-				id := demoIDFor("user_demo", targetPkg, intent, string(b))
+				id := demoIDFor("user_demo", t.TenantID, t.DeviceID, targetPkg, intent, string(b))
 				_, err = tx.ExecContext(ctx, `INSERT INTO control_memory_demos
- (demo_id,source,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
- VALUES(?,'user_demo',?,?,?,?,?,'active',88,?,?)
+ (demo_id,source,tenant_id,device_id,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
+ VALUES(?,'user_demo',?,?,?,?,?,?,?,'active',88,?,?)
  ON CONFLICT(demo_id) DO UPDATE SET
   confidence=CASE WHEN status='banned' THEN confidence ELSE MIN(98, confidence+4) END,
   status=CASE WHEN status IN ('banned','trusted') THEN status ELSE 'active' END,
   updated_at=excluded.updated_at`,
-					id, targetPkg, targetVer, intent, intent+":user_demo", string(b), now, now)
+					id, t.TenantID, t.DeviceID, targetPkg, targetVer, intent, intent+":user_demo", string(b), now, now)
 				if err != nil {
 					return err
 				}
@@ -239,14 +252,14 @@ func (c *controlPlane) saveVerifiedGoldenDemo(ctx context.Context, tx *sql.Tx, t
 	if err != nil || len(b) > 2048 {
 		return nil
 	}
-	id := demoIDFor("golden_run", targetPkg, intent, string(b))
+	id := demoIDFor("golden_run", t.TenantID, t.DeviceID, targetPkg, intent, string(b))
 	_, err = tx.ExecContext(ctx, `INSERT INTO control_memory_demos
- (demo_id,source,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
- VALUES(?,'golden_run',?,?,?,?,?,'active',78,?,?)
+ (demo_id,source,tenant_id,device_id,package_name,app_version,intent,goal_pattern,steps_json,status,confidence,created_at,updated_at)
+ VALUES(?,'golden_run',?,?,?,?,?,?,?,'active',78,?,?)
  ON CONFLICT(demo_id) DO UPDATE SET
   confidence=CASE WHEN status='banned' THEN confidence ELSE MIN(96, confidence+3) END,
   updated_at=excluded.updated_at`,
-		id, targetPkg, targetVer, intent, intent+":golden", string(b), now, now)
+		id, t.TenantID, t.DeviceID, targetPkg, targetVer, intent, intent+":golden", string(b), now, now)
 	return err
 }
 

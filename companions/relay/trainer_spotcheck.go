@@ -75,7 +75,9 @@ func upsertTrainerExperience(
 		return false, err
 	}
 	// Never overwrite a human-approved trusted card or resurrect a human-banned card.
-	if existingStatus == "banned" || existingStatus == "trusted" {
+	// P2-05: also never let an unverified pending_review candidate overwrite an already active card.
+	if existingStatus == "banned" || existingStatus == "trusted" ||
+		(existingStatus == "active" && desiredStatus != "active") {
 		return false, nil
 	}
 	nextStatus := existingStatus
@@ -193,8 +195,8 @@ func (c *controlPlane) runDailyTrainerInspection(ctx context.Context) (dailyInsp
 	if c == nil || c.store == nil || c.store.db == nil {
 		return stats, nil
 	}
-	// First run a fresh trajectory scan so today's trajectories are distilled.
-	_, _ = c.runPrivateAutoTrainerCycleInternal(ctx, false)
+	// First run a fresh trajectory scan under full production witness/consent enforcement.
+	_, _ = c.runPrivateAutoTrainerCycle(ctx)
 
 	rows, err := c.store.db.QueryContext(ctx, `SELECT exp_id,exp_type,package_name,app_version,intent,trigger_feature,content,status,confidence,hits,successes,failures,ai_score,created_at,updated_at
  FROM control_trainer_experiences WHERE status='pending_review' ORDER BY updated_at DESC LIMIT 12`)
@@ -307,7 +309,11 @@ func (c *controlPlane) serveTrainerSpotCheck(w http.ResponseWriter, r *http.Requ
 			controlError(w, 503, "TRAINER_UNAVAILABLE")
 			return
 		}
-		summary := c.trainerSpotCheckSummary(ctx)
+		summary, sumErr := c.trainerSpotCheckSummary(ctx)
+		if sumErr != nil {
+			controlError(w, 503, "TRAINER_UNAVAILABLE")
+			return
+		}
 		writeJSON(w, 200, map[string]any{
 			"sampled_count": len(items),
 			"items":         items,
@@ -349,7 +355,7 @@ func (c *controlPlane) serveTrainerSpotCheck(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, status, res)
 }
 
-func (c *controlPlane) trainerSpotCheckSummary(ctx context.Context) map[string]any {
+func (c *controlPlane) trainerSpotCheckSummary(ctx context.Context) (map[string]any, error) {
 	out := map[string]any{
 		"experiences_total":   0,
 		"experiences_active":  0,
@@ -361,16 +367,18 @@ func (c *controlPlane) trainerSpotCheckSummary(ctx context.Context) map[string]a
 		"learning_jobs_total": 0,
 	}
 	if c == nil || c.store == nil || c.store.db == nil {
-		return out
+		return out, nil
 	}
 	var expTotal, expActive, expPending, expTrusted, expBanned int
-	_ = c.store.db.QueryRowContext(ctx, `SELECT
+	if err := c.store.db.QueryRowContext(ctx, `SELECT
  COUNT(*),
  COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN status='pending_review' THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN status='trusted' THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN status='banned' THEN 1 ELSE 0 END),0)
- FROM control_trainer_experiences`).Scan(&expTotal, &expActive, &expPending, &expTrusted, &expBanned)
+ FROM control_trainer_experiences`).Scan(&expTotal, &expActive, &expPending, &expTrusted, &expBanned); err != nil {
+		return nil, err
+	}
 	out["experiences_total"] = expTotal
 	out["experiences_active"] = expActive
 	out["experiences_pending"] = expPending
@@ -378,17 +386,24 @@ func (c *controlPlane) trainerSpotCheckSummary(ctx context.Context) map[string]a
 	out["experiences_banned"] = expBanned
 
 	var assetsTotal, demosTotal, jobsTotal int
-	_ = c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_trainer_assets`).Scan(&assetsTotal)
-	_ = c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_memory_demos`).Scan(&demosTotal)
-	_ = c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_learning_jobs`).Scan(&jobsTotal)
+	if err := c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_trainer_assets`).Scan(&assetsTotal); err != nil {
+		return nil, err
+	}
+	if err := c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_memory_demos`).Scan(&demosTotal); err != nil {
+		return nil, err
+	}
+	if err := c.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM control_learning_jobs`).Scan(&jobsTotal); err != nil {
+		return nil, err
+	}
 	out["assets_total"] = assetsTotal
 	out["memory_demos_total"] = demosTotal
 	out["learning_jobs_total"] = jobsTotal
 
 	var jobID, jobStatus, statsRaw string
 	var completedAt int64
-	if err := c.store.db.QueryRowContext(ctx, `SELECT job_id, status, COALESCE(stats_json,'{}'), COALESCE(completed_at,0)
- FROM control_learning_jobs ORDER BY completed_at DESC, rowid DESC LIMIT 1`).Scan(&jobID, &jobStatus, &statsRaw, &completedAt); err == nil {
+	err := c.store.db.QueryRowContext(ctx, `SELECT job_id, status, COALESCE(stats_json,'{}'), COALESCE(completed_at,0)
+ FROM control_learning_jobs ORDER BY completed_at DESC, rowid DESC LIMIT 1`).Scan(&jobID, &jobStatus, &statsRaw, &completedAt)
+	if err == nil {
 		var parsed any
 		if json.Unmarshal([]byte(statsRaw), &parsed) != nil {
 			parsed = statsRaw
@@ -399,8 +414,10 @@ func (c *controlPlane) trainerSpotCheckSummary(ctx context.Context) map[string]a
 			"completed_at": completedAt,
 			"stats":        parsed,
 		}
+	} else if err != sql.ErrNoRows {
+		return nil, err
 	}
-	return out
+	return out, nil
 }
 
 func (c *controlPlane) sampleTrainerSpotCheck(ctx context.Context, limit int) ([]trainerExperience, error) {

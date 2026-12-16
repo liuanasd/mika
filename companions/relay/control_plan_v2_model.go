@@ -211,6 +211,13 @@ func enforceJDReadBeforeDelivery(in *planV2Input, run *planV2Run, a planV2Action
 	}, true
 }
 
+func planV2ImageBudgets(reflTrigger reflectionTrigger, t *planV2Trace) []int {
+	if reflTrigger.Triggered || (t != nil && (t.Unchanged || t.PagePeriod > 0 || t.ConsecutiveNoEffect > 0 || t.ConsecutiveReflections > 0)) {
+		return []int{5, 3, 2, 1}
+	}
+	return []int{3, 2, 1}
+}
+
 func isSecurityOrAuthSummary(s string) bool {
 	if s == "" {
 		return false
@@ -219,7 +226,9 @@ func isSecurityOrAuthSummary(s string) bool {
 	for _, kw := range []string{
 		"验证码", "滑块", "拼图", "风控", "封号", "账号异常", "冻结", "实名", "人脸",
 		"登录", "登入", "密码", "支付", "转账", "扣款", "付款", "生物识别", "指纹",
+		"确认", "授权", "接管", "亲自", "手动", "人工", "选择", "本人", "隐私", "个人信息",
 		"captcha", "verify", "login", "password", "payment", "otp",
+		"confirm", "authorize", "human", "manual", "takeover", "consent",
 	} {
 		if strings.Contains(l, kw) {
 			return true
@@ -228,24 +237,36 @@ func isSecurityOrAuthSummary(s string) bool {
 	return false
 }
 
-func planV2ImageBudgets(reflTrigger reflectionTrigger, t *planV2Trace) []int {
-	if reflTrigger.Triggered || (t != nil && (t.Unchanged || t.PagePeriod > 0 || t.ConsecutiveNoEffect > 0 || t.ConsecutiveReflections > 0)) {
-		return []int{5, 3, 2, 1}
+// recentVisualSecuritySignal checks whether recent VLM thoughts or Reflector advice
+// already observed a login/captcha/risk/human-confirmation screen in pure-vision mode
+// (where Controls is empty so isRiskControlScreen/isLoginGateScreen cannot inspect text).
+func recentVisualSecuritySignal(t *planV2Trace) bool {
+	if t == nil {
+		return false
 	}
-	return []int{3, 2, 1}
+	if isSecurityOrAuthSummary(t.reflectionAdvice) {
+		return true
+	}
+	for i := len(t.Steps) - 1; i >= max(0, len(t.Steps)-2); i-- {
+		if isSecurityOrAuthSummary(t.Steps[i].ThoughtSummary) {
+			return true
+		}
+	}
+	return false
 }
 
-// unattendedAutoRecover provides a 3-tier unattended breakout ladder for durable/multi-step
-// tasks before interrupting the owner:
-//   L1: swipe("up") to advance past stuck cards/items
-//   L2: back to leave a dead-end detail/popup screen
-//   L3: open_app(targetPkg) to reset cleanly to the target app
-// Never overrides real risk-control, login-gate, or S1/S2/S3 security holds.
-func unattendedAutoRecover(in *planV2Input, run *planV2Run, trigger string) (planV2Action, bool) {
+// unattendedAutoRecover provides a bounded, action-validated breakout ladder for pure
+// navigation stalls on durable/multi-step runs:
+//   L1:  swipe("up") to advance past stuck cards/items
+//   L2:  back to leave a dead-end detail/popup screen
+//   L3a: home (when foreground is already targetPkg, so Android's same-pkg open_app guard won't skip)
+//   L3b: open_app(targetPkg) to relaunch the target app cleanly from launcher
+// NEVER overrides risk-control, login-gate, S1/S2/S3, or explicit human-confirmation holds.
+func (c *controlPlane) unattendedAutoRecover(in *planV2Input, run *planV2Run, trigger string) (planV2Action, bool) {
 	if in == nil || run == nil || planV2Dashboard(in.Package) {
 		return planV2Action{}, false
 	}
-	if isRiskControlScreen(in) || isLoginGateScreen(in) {
+	if isRiskControlScreen(in) || isLoginGateScreen(in) || recentVisualSecuritySignal(&run.Trace) {
 		return planV2Action{}, false
 	}
 	if run.Session == nil && run.Trace.StepLimit < 20 {
@@ -255,47 +276,98 @@ func unattendedAutoRecover(in *planV2Input, run *planV2Run, trigger string) (pla
 		return planV2Action{}, false
 	}
 
+	validate := func(act planV2Action) (planV2Action, bool) {
+		if !slices.Contains(in.Capabilities, act.Type) {
+			return planV2Action{}, false
+		}
+		if c != nil && run.Offered != nil {
+			if code := c.checkPlanV2Action(in, run, act); code != "" {
+				return planV2Action{}, false
+			}
+		}
+		return act, true
+	}
+
 	var lastAction string
 	if n := len(run.Trace.Steps); n > 0 {
 		lastAction = run.Trace.Steps[n-1].ActionType
 	}
-	// L1: swipe("up") if the immediately preceding action was not already swipe/back/open_app.
-	if lastAction != "swipe" && lastAction != "back" && lastAction != "open_app" && slices.Contains(in.Capabilities, "swipe") {
+	targetPkg, _ := effectiveTargetPackage(&run.Trace)
+	if targetPkg == "" && !planV2Dashboard(in.Package) {
+		targetPkg = in.Package
+	}
+
+	// L3b: Immediately after L3a home (or when foreground left targetPkg), relaunch targetPkg.
+	if lastAction == "home" && targetPkg != "" && in.Package != targetPkg {
+		if _, ok := in.app(targetPkg); ok {
+			act := planV2Action{
+				Type:         "open_app",
+				Package:      targetPkg,
+				summary:      "已返回桌面，自动重新拉起目标应用恢复列表推进。",
+				progressNote: run.Trace.ProgressNote,
+			}
+			if checked, ok := validate(act); ok {
+				log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L3b_open_app pkg=%s trigger=%s", in.TaskID, in.Step, targetPkg, trigger)
+				return checked, true
+			}
+		}
+	}
+
+	// L1: swipe("up") if the immediately preceding action was not already swipe/back/home/open_app.
+	if lastAction != "swipe" && lastAction != "back" && lastAction != "home" && lastAction != "open_app" {
 		sx, sy := 500, 760
-		log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L1_swipe trigger=%s", in.TaskID, in.Step, trigger)
-		return planV2Action{
+		act := planV2Action{
 			Type:         "swipe",
 			Direction:    "up",
 			X:            &sx,
 			Y:            &sy,
 			summary:      "当前页面暂时受阻，自动向上滑动刷新下一批内容继续无人值守推进。",
 			progressNote: run.Trace.ProgressNote,
-		}, true
+		}
+		if checked, ok := validate(act); ok {
+			log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L1_swipe trigger=%s", in.TaskID, in.Step, trigger)
+			return checked, true
+		}
 	}
 	// L2: back if L1 swipe did not unblock (or swipe unavailable).
-	if lastAction != "back" && lastAction != "open_app" && slices.Contains(in.Capabilities, "back") {
-		log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L2_back trigger=%s", in.TaskID, in.Step, trigger)
-		return planV2Action{
+	if lastAction != "back" && lastAction != "home" && lastAction != "open_app" {
+		act := planV2Action{
 			Type:         "back",
 			summary:      "滑动后仍无新进展，自动返回上一级页面跳过当前阻塞项。",
 			progressNote: run.Trace.ProgressNote,
-		}, true
-	}
-	// L3: open_app(targetPkg) if L2 back still did not unblock.
-	if lastAction != "open_app" && slices.Contains(in.Capabilities, "open_app") {
-		targetPkg, _ := effectiveTargetPackage(&run.Trace)
-		if targetPkg == "" && !planV2Dashboard(in.Package) {
-			targetPkg = in.Package
 		}
-		if targetPkg != "" {
-			if _, ok := in.app(targetPkg); ok {
-				log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L3_open_app pkg=%s trigger=%s", in.TaskID, in.Step, targetPkg, trigger)
-				return planV2Action{
+		if checked, ok := validate(act); ok {
+			log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L2_back trigger=%s", in.TaskID, in.Step, trigger)
+			return checked, true
+		}
+	}
+	// L3a/L3b: relaunch target app if L2 back still did not unblock.
+	if lastAction != "open_app" && lastAction != "home" && targetPkg != "" {
+		if _, ok := in.app(targetPkg); ok {
+			if in.Package == targetPkg {
+				// Current foreground is ALREADY targetPkg: Android's open_app guard skips
+				// same-package relaunch as NOT_ISSUED, so step L3a returns to Home first,
+				// and the next step (L3b) cleanly relaunches targetPkg.
+				act := planV2Action{
+					Type:         "home",
+					summary:      "当前应用页面持续受阻，先返回桌面再重新拉起目标应用恢复推进。",
+					progressNote: run.Trace.ProgressNote,
+				}
+				if checked, ok := validate(act); ok {
+					log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L3a_home pkg=%s trigger=%s", in.TaskID, in.Step, targetPkg, trigger)
+					return checked, true
+				}
+			} else {
+				act := planV2Action{
 					Type:         "open_app",
 					Package:      targetPkg,
 					summary:      "当前子页面连续受阻，自动重新拉起目标应用恢复列表推进。",
 					progressNote: run.Trace.ProgressNote,
-				}, true
+				}
+				if checked, ok := validate(act); ok {
+					log.Printf("plan_v2_unattended_recover task_id=%s step=%d tier=L3b_open_app pkg=%s trigger=%s", in.TaskID, in.Step, targetPkg, trigger)
+					return checked, true
+				}
 			}
 		}
 	}
@@ -319,6 +391,17 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			Type:         "fail",
 			Reason:       "NEED_HUMAN",
 			summary:      "检测到目标应用已跳转至登录/验证页，已自动暂停防误点，请您手动完成登录后点击继续。",
+			progressNote: run.Trace.ProgressNote,
+		}, nil
+	}
+	if in.AntiBanCooldownMs > 0 && slices.Contains(in.Capabilities, "wait") {
+		dur := min(max(in.AntiBanCooldownMs, int64(1000)), int64(600_000))
+		run.Pending.WaitDurationMs = dur
+		log.Printf("plan_v2_antiban_wait task_id=%s step=%d wait_ms=%d", in.TaskID, in.Step, dur)
+		return planV2Action{
+			Type:         "wait",
+			DurationMs:   int(dur),
+			summary:      fmt.Sprintf("防封保护：投递回执已确认，拟人冷却等待 %d 秒后再继续。", (dur+500)/1000),
 			progressNote: run.Trace.ProgressNote,
 		}, nil
 	}
@@ -448,12 +531,17 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	}
 	if reflTrigger.Triggered && !planV2Dashboard(in.Package) {
 		run.Trace.ConsecutiveReflections++
-		// P0-3 + Capability 2: Hard stall circuit breaker with 3-tier unattended auto-recovery
-		// (L1 swipe -> L2 back -> L3 open_app) before escalating to PAUSED_FOR_HUMAN.
+		// Run Reflector first so the model sees the live screen (including any pure-vision
+		// login/captcha/confirmation prompts) before sustained-stall recovery decides.
+		if advice := c.runOnDemandReflector(ctx, cutoff, spec, in, run, reflTrigger); advice != "" {
+			run.Trace.reflectionAdvice = advice
+		}
+		// P0-3 + Capability 2: Hard stall circuit breaker with validated auto-recovery
+		// strictly for sustained navigation stalls (never overriding security/human prompts).
 		sustainedStall := run.Trace.ConsecutiveNoEffect >= 4 || run.Trace.ConsecutiveReflections >= 3 ||
 			(run.Trace.ConsecutiveReflections >= 2 && run.Trace.ConsecutiveNoEffect >= 3)
 		if sustainedStall {
-			if act, ok := unattendedAutoRecover(in, run, "sustained_stall"); ok {
+			if act, ok := c.unattendedAutoRecover(in, run, "sustained_stall"); ok {
 				return act, nil
 			}
 			if slices.Contains(in.Capabilities, "fail") {
@@ -465,9 +553,6 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 					progressNote: run.Trace.ProgressNote,
 				}, nil
 			}
-		}
-		if advice := c.runOnDemandReflector(ctx, cutoff, spec, in, run, reflTrigger); advice != "" {
-			run.Trace.reflectionAdvice = advice
 		}
 	} else if !reflTrigger.Triggered {
 		run.Trace.ConsecutiveReflections = 0
@@ -515,20 +600,29 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				// Controls is always empty), return a retryable 503 MODEL_UPSTREAM_UNAVAILABLE
 				// so holdPlanV2 triggers a clean checkpoint replan instead of failing the run!
 				if hadVisionModels {
-					code := "MODEL_UPSTREAM_UNAVAILABLE"
-					if lastVisionErr != nil {
-						if c := stepFailureCode(lastVisionErr); c == "MODEL_UPSTREAM_TIMEOUT" || c == "MODEL_UPSTREAM_RATE_LIMITED" {
-							code = c
-						}
+					// Preserve deterministic non-retryable errors (capability/context/budget/quota/access)
+					// instead of misclassifying them as 503 transient upstream outages.
+					switch {
+					case errors.Is(lastVisionErr, errPlanCapability):
+						return empty, planV2Error{502, "MODEL_CAPABILITY_MISMATCH"}
+					case errors.Is(lastVisionErr, errPlanContext):
+						return empty, planV2Error{502, "MODEL_CONTEXT_LIMIT"}
+					case errors.Is(lastVisionErr, errPlanBudget):
+						return empty, planV2Error{502, "MODEL_BUDGET_EXHAUSTED"}
+					case errors.Is(lastVisionErr, errPlanQuota):
+						return empty, planV2Error{502, "MODEL_QUOTA_EXHAUSTED"}
+					case errors.Is(lastVisionErr, errPlanAccess):
+						return empty, planV2Error{502, "MODEL_ACCESS_DENIED"}
+					case errors.Is(lastVisionErr, errUpstreamRateLimit):
+						log.Printf("plan_v2_vision_transient_retry task_id=%s step=%d status=429 code=MODEL_UPSTREAM_RATE_LIMITED", in.TaskID, in.Step)
+						return empty, planV2Error{http.StatusTooManyRequests, "MODEL_UPSTREAM_RATE_LIMITED"}
+					case errors.Is(lastVisionErr, errUpstreamTimeout), errors.Is(lastVisionErr, errRecoveryTime), errors.Is(lastVisionErr, context.DeadlineExceeded):
+						log.Printf("plan_v2_vision_transient_retry task_id=%s step=%d status=504 code=MODEL_UPSTREAM_TIMEOUT", in.TaskID, in.Step)
+						return empty, planV2Error{http.StatusGatewayTimeout, "MODEL_UPSTREAM_TIMEOUT"}
+					default:
+						log.Printf("plan_v2_vision_transient_retry task_id=%s step=%d status=503 code=MODEL_UPSTREAM_UNAVAILABLE", in.TaskID, in.Step)
+						return empty, planV2Error{http.StatusServiceUnavailable, "MODEL_UPSTREAM_UNAVAILABLE"}
 					}
-					status := http.StatusServiceUnavailable
-					if code == "MODEL_UPSTREAM_TIMEOUT" {
-						status = http.StatusGatewayTimeout
-					} else if code == "MODEL_UPSTREAM_RATE_LIMITED" {
-						status = http.StatusTooManyRequests
-					}
-					log.Printf("plan_v2_vision_transient_retry task_id=%s step=%d status=%d code=%s", in.TaskID, in.Step, status, code)
-					return empty, planV2Error{status, code}
 				}
 				// Already reserved: never send a replayable 409 or ask a
 				// text-only planner to guess at an unlabeled icon.
@@ -765,7 +859,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				spec = spec.planV2EmptyRetry(run, response, err, round+2 >= planV2MaxCalls)
 				replyCorrection = true
 			}
-			if len(vision) == 0 || round+2 >= planV2MaxCalls {
+			if len(vision) == 0 || (round+2 >= planV2MaxCalls && len(in.Controls) > 0) {
 				vision = nil
 				if len(in.ocrOnly().Controls) > 0 {
 					signalOCR(ctx)
@@ -887,12 +981,13 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			markDecision("capability_rejected")
 			return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
 		}
-		// Unattended guard against premature planner surrender: on durable/multi-step runs,
-		// intercept non-security fail(NO_SAFE_PATH/USER_INPUT_NEEDED/EVIDENCE_MISSING) and run
-		// the 3-tier recovery ladder instead of halting a long unattended job prematurely.
-		if a.Type == "fail" && !isSecurityOrAuthSummary(a.summary) &&
-			(a.Reason == "NO_SAFE_PATH" || a.Reason == "USER_INPUT_NEEDED" || a.Reason == "EVIDENCE_MISSING" || a.Reason == "STALL_NEED_HUMAN" || a.Reason == "") {
-			if act, ok := unattendedAutoRecover(in, run, "premature_fail_"+a.Reason); ok {
+		// Unattended guard against pure navigation dead-ends ONLY:
+		// NEVER override explicit USER_INPUT_NEEDED, NEED_HUMAN, EVIDENCE_MISSING,
+		// GOAL_AMBIGUOUS, or security/confirmation prompts; only recover NO_SAFE_PATH
+		// when no security/confirmation cue is present and navigation actually stalled.
+		if a.Type == "fail" && a.Reason == "NO_SAFE_PATH" && !isSecurityOrAuthSummary(a.summary) &&
+			run.Trace.ConsecutiveNoEffect >= 1 {
+			if act, ok := c.unattendedAutoRecover(in, run, "premature_fail_NO_SAFE_PATH"); ok {
 				markDecision("unattended_recover")
 				return act, nil
 			}
@@ -933,7 +1028,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		if code != "" {
 			if code == "APP_PROPOSAL_OUT_OF_SCOPE" {
-				if act, ok := unattendedAutoRecover(in, run, "app_out_of_scope"); ok {
+				if act, ok := c.unattendedAutoRecover(in, run, "app_out_of_scope"); ok {
 					markDecision("unattended_recover")
 					run.Pending.Action = act.Type
 					run.Pending.Resource = ""

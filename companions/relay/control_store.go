@@ -307,6 +307,17 @@ func openControlStore(ctx context.Context, path, key string) (*controlStore, err
 			return fail(err)
 		}
 	}
+	// Strict tenant + device isolation columns on L2 memory demos (additive, zero table rebuild).
+	if err = ensureColumn(ctx, db, "control_memory_demos", "tenant_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fail(err)
+	}
+	if err = ensureColumn(ctx, db, "control_memory_demos", "device_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fail(err)
+	}
+	if _, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS memory_demos_scoped_recall
+ ON control_memory_demos(tenant_id, device_id, package_name, intent, status, confidence DESC, updated_at DESC)`); err != nil {
+		return fail(err)
+	}
 	if err = ensureKnowledgeSchema(ctx, db); err != nil {
 		return fail(err)
 	}

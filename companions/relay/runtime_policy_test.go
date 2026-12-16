@@ -125,6 +125,13 @@ func TestSlimmedPromptTokenBudgetAndDesensitizedAppTipsRecall(t *testing.T) {
 		'避坑提示：列表逐项处理时先核对已沟通标记，避免重复点击同一条目。', 'active', 90, 0, 0, 0, 90, ?, ?)`, now, now); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.db.Exec(`INSERT INTO control_users(id) VALUES('u_rp')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO control_devices(id,user_id,fingerprint_hash,token_hash,revoked,tenant_id)
+		VALUES('dev_rp','u_rp','fprp','thrp',0,'default')`); err != nil {
+		t.Fatal(err)
+	}
 	cp := &controlPlane{store: store, now: time.Now}
 	in2 := &planV2Input{
 		Goal:         in.Goal,
@@ -136,8 +143,11 @@ func TestSlimmedPromptTokenBudgetAndDesensitizedAppTipsRecall(t *testing.T) {
 		},
 	}
 	in2.Level = "L2"
-	run2 := &planV2Run{Step: 2, Trace: planV2Trace{Durable: true, StepLimit: 2048}}
-	cp.recallDesensitizedAppTips(context.Background(), in2, run2)
+	run2 := &planV2Run{Step: 2, Trace: planV2Trace{
+		Revision: 1, TenantID: "default", DeviceID: "dev_rp",
+		ExperienceV1: true, ExperienceOn: true, Durable: true, StepLimit: 2048,
+	}}
+	cp.recallDesensitizedAppTipsInternal(context.Background(), in2, run2, false)
 	if len(run2.Trace.recalledTips) == 0 || len(run2.Trace.RecalledExpIDs) != 1 {
 		t.Fatalf("expected desensitized BOSS tip recalled dynamically at Step 2, got tips=%v ids=%v",
 			run2.Trace.recalledTips, run2.Trace.RecalledExpIDs)
