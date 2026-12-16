@@ -64,6 +64,9 @@ func planV2GrammarWithSyntax(in *planV2Input, t planV2Trace, syntax string, reco
 	if t.Durable {
 		out.WriteString("\nDurable session: follow latest goal, reuse verified facts, verify before finish.")
 	}
+	if t.Intent == nil || in.RevisionNote != "" {
+		out.WriteString("\n【先理解意图】首步/转向需附 intent_brief:{mode:\"readonly\"|\"execute\",target,prohibitions,done_when}，先对齐意图再行动。")
+	}
 	if strings.Contains(in.Goal, "投递") || strings.Contains(strings.ToUpper(in.Goal), "BOSS") || strings.Contains(in.Goal, "立即沟通") || strings.Contains(in.Goal, "招聘") {
 		out.WriteString("\n【招聘长跑与防封】进职位详情先 swipe(up) 下滑看完整JD再决定是否点底部「立即沟通」（禁秒点，thought_summary 需明确写出“立即沟通/投递”）；在 progress_note 维护已投公司列表防重复；非登录/滑块卡顿时先上滑换卡片或 back 跳过，勿轻易 fail；遇登录/滑块/账号异常立刻 fail(USER_INPUT_NEEDED)。")
 	}
@@ -162,6 +165,7 @@ type planV2ContextData struct {
 	ValidRefs        map[string][]string    `json:"valid_target_refs,omitempty"`
 	Notice           string                 `json:"navigation_feedback,omitempty"`
 	ProgressNote     string                 `json:"progress_note,omitempty"`
+	IntentBrief      *planV2IntentBrief     `json:"intent_brief,omitempty"`
 	ReflectionAdvice string                 `json:"reflection_advice,omitempty"`
 	ExploreStatus    string                 `json:"explore_status,omitempty"`
 	UserDemoHint     string                 `json:"user_demo_hint,omitempty"`
@@ -224,6 +228,9 @@ func planV2ProjectContext(in *planV2Input, t planV2Trace, publicAdvice string) p
 	}
 	if t.ProgressNote != "" {
 		data.ProgressNote = t.ProgressNote
+	}
+	if t.Intent != nil {
+		data.IntentBrief = t.Intent
 	}
 	if t.reflectionAdvice != "" {
 		data.ReflectionAdvice = t.reflectionAdvice

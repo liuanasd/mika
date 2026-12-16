@@ -1006,6 +1006,9 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				return act, nil
 			}
 		}
+		if a.intentBrief != nil {
+			applyIntentBriefToExplore(in, &run.Trace, a.intentBrief)
+		}
 		if blocked, msg := exploreFenceBlocks(in, &run.Trace, a); blocked && slices.Contains(in.Capabilities, "fail") {
 			run.Pending.CycleStop = true
 			return planV2Action{
@@ -1218,6 +1221,23 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 					clean = string([]rune(clean)[:319]) + "…"
 				}
 				a.progressNote = clean
+			}
+			return nil
+		}
+		if k == "intent_brief" {
+			// Optional AI-first structured intent understanding; bad optional data must not reject a valid action.
+			var item json.RawMessage
+			if err := dec.Decode(&item); err != nil {
+				return err
+			}
+			var rawBrief struct {
+				Mode         string `json:"mode"`
+				Target       string `json:"target"`
+				Prohibitions string `json:"prohibitions"`
+				DoneWhen     string `json:"done_when"`
+			}
+			if json.Unmarshal(item, &rawBrief) == nil {
+				a.intentBrief = sanitizePlanV2IntentBrief(rawBrief.Mode, rawBrief.Target, rawBrief.Prohibitions, rawBrief.DoneWhen)
 			}
 			return nil
 		}

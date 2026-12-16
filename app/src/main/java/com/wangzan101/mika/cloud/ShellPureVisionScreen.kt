@@ -267,7 +267,11 @@ internal class ShellPureVisionScreen(
         route: (String) -> Unit,
     ): Boolean = withContext(Dispatchers.IO) {
         val shell = liveShell()
+        val liveDisplay = activeDisplayId()
         val targetDisplay = frame.boundDisplay
+        if (targetDisplay != liveDisplay) {
+            throw PlanHalt("DISPLAY_SWITCHED", "任务已切换屏幕，正在重新识屏。")
+        }
         val onSecondary = targetDisplay > Display.DEFAULT_DISPLAY && secondary?.running == true
         if (onSecondary) {
             // Hard display-isolation check (C07-1): secondary actions never leak onto Display 0.

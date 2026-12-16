@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.capsule.IslandPreferences
 import com.wangzan101.mika.core.cloud.CloudApi
 import com.wangzan101.mika.core.cloud.CloudHttpError
 import com.wangzan101.mika.core.cloud.PlanProgress
@@ -224,12 +225,45 @@ internal class V2PlanEngine(
     private val deliveredVisualDigests = mutableListOf<String>()
     private var pendingAntiBanCooldownMs: Long = 0L
     private var pendingAntiBanNotice: String = ""
+    @Volatile internal var lastTargetApp: PlanApp? = null
 
     companion object {
         internal val TRANSIENT_SCREEN_REASONS = setOf(
-            "SCREEN_CHANGED", "STALE_FRAME", "UNSTABLE_SCREEN", "EXPIRED_FRAME",
+            "SCREEN_CHANGED", "STALE_FRAME", "UNSTABLE_SCREEN", "EXPIRED_FRAME", "DISPLAY_SWITCHED",
         )
         internal const val MAX_TRANSIENT_SCREEN_RETRIES = 6
+
+        private val SYSTEM_OVERLAY_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.lbe.security.miui",
+        )
+
+        /**
+         * Determines whether Mika should automatically move the active target app into the
+         * VirtualDisplay when the user leaves the target app on Display 0 to use their phone.
+         */
+        internal fun shouldAutoHandoffToSecondary(
+            secondaryRunning: Boolean,
+            userPrefersMain: Boolean,
+            secondaryEnabled: Boolean,
+            step: Int,
+            hasCheckpoint: Boolean,
+            lastTargetPkg: String?,
+            foregroundPkg: String,
+            mikaPkg: String,
+            knownTargetPkgs: Set<String>,
+        ): Boolean {
+            if (secondaryRunning || userPrefersMain || !secondaryEnabled) return false
+            if (step <= 1 || !hasCheckpoint || lastTargetPkg.isNullOrBlank()) return false
+            if (foregroundPkg.isBlank() || foregroundPkg == mikaPkg || foregroundPkg == lastTargetPkg) return false
+            if (foregroundPkg in knownTargetPkgs || foregroundPkg in SYSTEM_OVERLAY_PACKAGES) return false
+            return true
+        }
 
         /**
          * Returns the previous completed raw protocol action type (never UI timeline labels)
@@ -299,6 +333,33 @@ internal class V2PlanEngine(
     private var tool = "none"
     var attempted = false
         private set
+
+    /**
+     * Dynamically toggles the active task between the physical main display (Display 0 — never
+     * Mika's MainActivity) and the VirtualDisplay (`displayId > 0`) without pausing the task.
+     */
+    internal suspend fun toggleDisplay(): String {
+        return if (secondary.running) {
+            if (secondary.switchToMainDisplay()) {
+                progress("已切到主屏继续运行")
+                "MAIN"
+            } else {
+                progress("切到主屏未成功，保持当前屏幕")
+                "FAILED"
+            }
+        } else {
+            val target = lastTargetApp
+                ?: apps.firstOrNull { it.pkg != app.packageName }
+                ?: return "NO_TARGET".also { progress("目标应用尚未打开，暂无法切到副屏") }
+            if (secondary.switchToSecondary(target)) {
+                progress("已切到副屏运行，主屏可自由使用")
+                "SECONDARY"
+            } else {
+                progress("副屏切换未就绪（请确认内置 Shell 通道在线），继续在主屏运行")
+                "FAILED"
+            }
+        }
+    }
 
     private fun running() = valid() && SystemClock.elapsedRealtime() < expires
     private fun requireCurrent() = planRequire(running(), "SESSION_CHANGED", "任务已停止或已过期。")
@@ -724,6 +785,29 @@ internal class V2PlanEngine(
                     }
                     expandForNote()
                     val sourceFrame = frame ?: screen.stable()
+                    if (sourceFrame.pkg.isNotBlank() && sourceFrame.pkg != app.packageName) {
+                        apps.firstOrNull { it.pkg == sourceFrame.pkg }?.let { lastTargetApp = it }
+                    }
+                    val handoffTarget = lastTargetApp
+                    if (handoffTarget != null && shouldAutoHandoffToSecondary(
+                            secondaryRunning = secondary.running,
+                            userPrefersMain = secondary.userPrefersMain,
+                            secondaryEnabled = IslandPreferences.secondary(app),
+                            step = step,
+                            hasCheckpoint = recovery.checkpoint.isNotEmpty(),
+                            lastTargetPkg = handoffTarget.pkg,
+                            foregroundPkg = sourceFrame.pkg,
+                            mikaPkg = app.packageName,
+                            knownTargetPkgs = apps.mapTo(mutableSetOf()) { it.pkg },
+                        )
+                    ) {
+                        if (secondary.switchToSecondary(handoffTarget)) {
+                            frame = null
+                            progress("检测到你正在使用主屏，已自动切到副屏继续运行")
+                            delay(350L)
+                            continue
+                        }
+                    }
                     if (recovery.checkpoint.isEmpty()) {
                         planRequire(!sourceFrame.obscured && sourceFrame.pkg == app.packageName,
                             "STALE_ENTRY", "请在 Mika 首页开始任务。")
@@ -903,7 +987,7 @@ internal class V2PlanEngine(
                     } catch (e: PlanHalt) {
                         lastCompletedRawAction = ""
                         lastCompletedResult = "NO_CHANGE"
-                        if (!issued && !touched && e.reason in TRANSIENT_SCREEN_REASONS) {
+                        if (!issued && (!touched || e.reason == "DISPLAY_SWITCHED") && e.reason in TRANSIENT_SCREEN_REASONS) {
                             consecutiveTransientErrors++
                             Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool transient_replan=${e.reason} count=$consecutiveTransientErrors")
                             if (consecutiveTransientErrors <= MAX_TRANSIENT_SCREEN_RETRIES) {
@@ -912,7 +996,7 @@ internal class V2PlanEngine(
                                 presentReceipt(r.result, r.reason)
                                 frame = null
                                 step++
-                                progress("页面刚刚变化，正在重新识屏规划…")
+                                progress(if (e.reason == "DISPLAY_SWITCHED") "已切换屏幕，正在新屏幕继续规划…" else "页面刚刚变化，正在重新识屏规划…")
                                 delay(320L)
                                 continue
                             }
@@ -932,12 +1016,12 @@ internal class V2PlanEngine(
                         return reportHalt(live, r, e.userMessage)
                     }
                 } catch (e: PlanHalt) {
-                    if (e.reason in TRANSIENT_SCREEN_REASONS && !issued && !touched) {
+                    if (e.reason in TRANSIENT_SCREEN_REASONS && !issued && (!touched || e.reason == "DISPLAY_SWITCHED")) {
                         consecutiveTransientErrors++
                         Log.i("MikaPlanV2", "task_id=$taskId step=$step outer_transient_replan=${e.reason} count=$consecutiveTransientErrors")
                         if (consecutiveTransientErrors <= MAX_TRANSIENT_SCREEN_RETRIES) {
                             frame = null
-                            progress("页面正在刷新，重新获取当前画面…")
+                            progress(if (e.reason == "DISPLAY_SWITCHED") "已切换屏幕，正在新屏幕重新识屏…" else "页面正在刷新，重新获取当前画面…")
                             delay(320L)
                             continue
                         }

@@ -785,11 +785,41 @@ internal class V2PlanScreen(
         refreshAllowed: (() -> Boolean)?,
         settleAfterAction: Boolean,
     ): V33Observation {
-        planRequire(frame.boundDisplay == displayId, "STALE_FRAME", "任务所在的屏幕已更改。")
-        // L2/L3 operate on the primary display only. Never substitute its pixels for a
-        // virtual page, even when an unrelated main-screen app has an identical package.
+        planRequire(frame.boundDisplay == displayId, "DISPLAY_SWITCHED", "任务已切换屏幕，正在重新识屏。")
+        // On a VirtualDisplay, capture live L2 frames directly from the secondary ImageReader
+        // (never substituting Display 0 pixels) so hybrid/pure-vision tasks run seamlessly on VD.
         if (displayId != Display.DEFAULT_DISPLAY) {
             planRequire(!rebind && frame.region == null, "STALE_FRAME", "请重新核验副屏。")
+            if (wantImage && frame.visualEligible && secondary?.running == true && secondary.displayId == displayId) {
+                val jpeg = secondary.captureCurrentJpeg(maxBytes = VisualJpeg.MAX_BYTES, preferFresh = settleAfterAction)
+                if (jpeg != null) {
+                    val bounds = secondary.currentBounds() ?: Rect(0, 0, 720, 1440)
+                    val digest = ShellPureVisionScreen.computeContentDHash64(jpeg)
+                    val lifted = PlanFrame(
+                        pkg = frame.pkg,
+                        version = frame.version,
+                        stamp = frame.stamp,
+                        window = frame.window,
+                        generation = frame.generation,
+                        items = frame.items,
+                        foreground = frame.foreground,
+                        nodeCount = frame.nodeCount,
+                        visualGate = frame.visualGate,
+                        region = bounds,
+                        nativeSource = frame,
+                        localTitleDigest = digest.ifBlank { frame.localTitleDigest },
+                        loadingIndicator = frame.loadingIndicator,
+                        boundDisplay = frame.boundDisplay,
+                        nativeTaps = frame.nativeTaps,
+                    )
+                    captureAudit("OK")
+                    DevTraceLog.i(
+                        "MikaPerception",
+                        "capture_result engine=hybrid_vd_capture status=OK hasImg=true imgBytes=${jpeg.size} display=$displayId pkg=${frame.pkg}",
+                    )
+                    return V33Observation(lifted, rawJpeg = jpeg)
+                }
+            }
             if (frame.items.isEmpty()) throw PlanHalt("SECONDARY_HANDOFF", "此页需要主屏，已暂停。", "HELD")
             return V33Observation(frame)
         }

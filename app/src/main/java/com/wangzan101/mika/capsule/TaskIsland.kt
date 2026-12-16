@@ -33,6 +33,7 @@ import com.wangzan101.mika.cloud.CloudDisplay
 import com.wangzan101.mika.cloud.InputModePill
 import com.wangzan101.mika.cloud.PlanPrivacy
 import com.wangzan101.mika.cloud.PlanStatus
+import com.wangzan101.mika.cloud.SecondarySession
 import com.wangzan101.mika.ui.theme.MikaIcons
 import com.wangzan101.mika.ui.theme.MikaTheme
 import kotlinx.coroutines.delay
@@ -48,7 +49,10 @@ internal fun TaskIsland(
     onExpand: () -> Unit, onFold: () -> Unit, onStop: () -> Unit, onPause: () -> Unit,
     onContinue: () -> Unit, onEdit: () -> Unit, onSend: (String) -> Boolean,
     onMain: () -> Unit, onDetails: () -> Unit, onQueue: (String) -> Boolean,
+    onToggleDisplay: () -> Unit = onMain,
 ) {
+    val onSecondary by SecondarySession.active.collectAsState()
+    val displayToggleLabel = SecondarySession.toggleDisplayLabel(onSecondary)
     val editor = editing && plan.paused && plan.canResume && !plan.groupedFolder
     val controls = expanded && plan.running && !editing
     val active = plan.held || plan.running
@@ -155,12 +159,18 @@ internal fun TaskIsland(
                             if (web || controls) IslandLight(tone, motion)
                             if (controls) {
                                 IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
-                                SecondaryPreviewPanel(motion)
-                                RunningActions(onPause, onEdit.takeUnless { plan.groupedFolder }, onMain, onStop)
+                                SecondaryPreviewPanel(motion, onSwitchToMain = onToggleDisplay)
+                                RunningActions(
+                                    onPause = onPause,
+                                    onEdit = onEdit.takeUnless { plan.groupedFolder },
+                                    displayLabel = displayToggleLabel,
+                                    onToggleDisplay = onToggleDisplay,
+                                    onStop = onStop,
+                                )
                             }
                         }
                         plan.held -> {
-                            Handoff(plan, onContinue, onEdit, onMain, onStop)
+                            Handoff(plan, onContinue, onEdit, displayToggleLabel, onToggleDisplay, onStop)
                             if (plan.paused && plan.canResume) IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
                         }
                         else -> {
@@ -318,11 +328,17 @@ private fun CurrentLine(
 }
 
 @Composable
-private fun RunningActions(onPause: () -> Unit, onEdit: (() -> Unit)?, onMain: () -> Unit, onStop: () -> Unit) {
+private fun RunningActions(
+    onPause: () -> Unit,
+    onEdit: (() -> Unit)?,
+    displayLabel: String,
+    onToggleDisplay: () -> Unit,
+    onStop: () -> Unit,
+) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         IslandButton("暂停接管", Modifier.weight(1f), icon = MikaIcons.Hand, onClick = onPause)
         if (onEdit != null) IslandButton("追加一句", Modifier.weight(1f), icon = MikaIcons.Message, onClick = onEdit)
-        IslandButton("切回主屏", Modifier.weight(1f), icon = MikaIcons.Home, onClick = onMain)
+        IslandButton(displayLabel, Modifier.weight(1f), icon = MikaIcons.Home, onClick = onToggleDisplay)
         IslandButton("停止", Modifier.weight(.8f), tint = IslandInk.coral, icon = MikaIcons.Stop,
             fill = Color(0xff461e29), onClick = onStop)
     }
@@ -330,7 +346,12 @@ private fun RunningActions(onPause: () -> Unit, onEdit: (() -> Unit)?, onMain: (
 
 @Composable
 private fun Handoff(
-    plan: PlanStatus, onContinue: () -> Unit, onEdit: () -> Unit, onMain: () -> Unit, onStop: () -> Unit,
+    plan: PlanStatus,
+    onContinue: () -> Unit,
+    onEdit: () -> Unit,
+    displayLabel: String,
+    onToggleDisplay: () -> Unit,
+    onStop: () -> Unit,
 ) {
     // Prefer the controller's public reason. Do not infer S1/S2 from a task name or a screen.
     val text = when {
@@ -350,7 +371,7 @@ private fun Handoff(
         if (plan.paused && plan.canResume && !plan.groupedFolder) {
             IslandButton("追加一句", Modifier.weight(1f), onClick = onEdit)
         } else {
-            IslandButton("切回主屏", Modifier.weight(1f), onClick = onMain)
+            IslandButton(displayLabel, Modifier.weight(1f), onClick = onToggleDisplay)
         }
         IslandButton("停止", Modifier.weight(.68f), tint = IslandInk.coral, onClick = onStop)
     }

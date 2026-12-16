@@ -454,6 +454,15 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         }
     }
 
+    fun toggleDisplay(id: String) {
+        val run = active.get()?.takeIf { it.id == id } ?: return
+        val engine = run.engine ?: return
+        if (run.stopped.get() || run.retired) return
+        app.appScope.launch(Dispatchers.IO) {
+            runCatching { engine.toggleDisplay() }
+        }
+    }
+
     fun stop(id: String) {
         next.clear(id)
         val run = active.get()?.takeIf { it.id == id } ?: return

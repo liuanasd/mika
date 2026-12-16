@@ -68,6 +68,61 @@ func shouldEnterExploreMode(goal string, hasMemory bool) (bool, int, string) {
 	return true, clampExploreBudget(est), "default_write_explore"
 }
 
+func isExplicitProhibitionGoal(goal string) bool {
+	g := strings.ToLower(exploreDedupQualifier.ReplaceAllString(goal, " "))
+	return exploreProhibitOrReadCue.MatchString(g)
+}
+
+func capIntentBriefField(raw string, maxRunes int) string {
+	clean := strings.TrimSpace(redactPlanV2Summary(raw))
+	if clean == "" {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes-1]) + "…"
+	}
+	return clean
+}
+
+func sanitizePlanV2IntentBrief(mode, target, prohibitions, doneWhen string) *planV2IntentBrief {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m != "readonly" && m != "execute" {
+		m = ""
+	}
+	b := &planV2IntentBrief{
+		Mode:         m,
+		Target:       capIntentBriefField(target, 140),
+		Prohibitions: capIntentBriefField(prohibitions, 140),
+		DoneWhen:     capIntentBriefField(doneWhen, 140),
+	}
+	if b.Mode == "" && b.Target == "" && b.Prohibitions == "" && b.DoneWhen == "" {
+		return nil
+	}
+	return b
+}
+
+// applyIntentBriefToExplore aligns the exploration write fence with the AI's structured
+// understanding of the user's intent, while NEVER allowing an LLM hallucination to weaken
+// an explicit user prohibition (e.g. "严禁投递" / "do not apply").
+func applyIntentBriefToExplore(in *planV2Input, t *planV2Trace, brief *planV2IntentBrief) {
+	if t == nil || t.Explore == nil || !t.Explore.Active || brief == nil {
+		return
+	}
+	effectiveGoal := ""
+	if in != nil {
+		effectiveGoal = strings.TrimSpace(in.Goal + " " + in.RevisionNote)
+	}
+	switch brief.Mode {
+	case "readonly":
+		t.Explore.WriteAllowed = false
+	case "execute":
+		if !isExplicitProhibitionGoal(effectiveGoal) {
+			t.Explore.WriteAllowed = true
+		}
+	}
+}
+
 func isReadOnlyGoal(goal string) bool {
 	g := strings.ToLower(exploreDedupQualifier.ReplaceAllString(goal, " "))
 	// 1. Explicit prohibition or read-only inspection queries ALWAYS take precedence

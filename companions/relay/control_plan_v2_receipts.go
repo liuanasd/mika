@@ -536,6 +536,10 @@ func (c *controlPlane) issuePlanV2(ctx context.Context, r *http.Request, id cont
 	if out.progressNote != "" {
 		run.Trace.ProgressNote = out.progressNote
 	}
+	if out.intentBrief != nil {
+		run.Trace.Intent = out.intentBrief
+		applyIntentBriefToExplore(in, &run.Trace, out.intentBrief)
+	}
 	if run.Trace.Explore != nil && run.Trace.Explore.Active {
 		out.ExploreMode = true
 	}

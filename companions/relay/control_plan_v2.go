@@ -138,11 +138,21 @@ type planV2TouchStroke struct {
 	DurationMs int                `json:"duration_ms"`
 }
 
+// planV2IntentBrief captures the model's structured understanding of the user's true
+// intent on Step 1 (or any mid-task steering revision) before acting blindly.
+type planV2IntentBrief struct {
+	Mode         string `json:"mode,omitempty"`         // "readonly" | "execute"
+	Target       string `json:"target,omitempty"`       // core target & filter criteria
+	Prohibitions string `json:"prohibitions,omitempty"` // explicit prohibitions / dedup rules
+	DoneWhen     string `json:"done_when,omitempty"`    // clear stopping condition
+}
+
 type planV2Action struct {
 	// Ephemeral public display copy; not part of the executable envelope.
 	grounded     bool // only set after unique L2 coordinate-to-box binding; never on the wire
 	summary      string
-	progressNote string // optional Notetaker summary persisted on Relay, never echoed to device
+	progressNote string             // optional Notetaker summary persisted on Relay, never echoed to device
+	intentBrief  *planV2IntentBrief // optional structured intent brief parsed on Step 1 / revision
 	alternates   [2]string
 	Type       string              `json:"action_type"`
 	Ref        string              `json:"target_ref,omitempty"`
@@ -243,8 +253,9 @@ type planV2Trace struct {
 	RevisionStep                                                int            `json:",omitempty"`
 	ArchivedSteps                                               int            `json:",omitempty"`
 	CanLeaveHold                                                bool           `json:",omitempty"`
-	HadHold                                                     bool           `json:",omitempty"`
-	HadSafetyOverride                                           bool           `json:",omitempty"`
+	HadHold                                                     bool               `json:",omitempty"`
+	HadSafetyOverride                                           bool               `json:",omitempty"`
+	Intent                                                      *planV2IntentBrief `json:",omitempty"`
 
 	BurstAdmission string      `json:",omitempty"`
 	BurstSample    *burstEdge  `json:",omitempty"`

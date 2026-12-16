@@ -71,7 +71,10 @@ private class PreviewBinding : SurfaceHolder.Callback {
 
 /** Never attach a view by default. Leaving the expanded island removes the secure surface. */
 @Composable
-internal fun SecondaryPreviewPanel(motion: State<Float>?) {
+internal fun SecondaryPreviewPanel(
+    motion: State<Float>?,
+    onSwitchToMain: () -> Unit = { SecondarySession.requestPrimary() },
+) {
     val active by SecondarySession.active.collectAsState()
     if (!active) return
     val secondaryDisplay by SecondarySession.activeDisplayId.collectAsState()
@@ -118,7 +121,7 @@ internal fun SecondaryPreviewPanel(motion: State<Float>?) {
                     else { preview.close(); binding = null }
                 }.padding(horizontal = 9.dp, vertical = 9.dp),
                 color = IslandInk.cyan, fontSize = 13.sp)
-            Text("切主屏", Modifier.clickable { SecondarySession.requestPrimary() }
+            Text("切到主屏", Modifier.clickable { onSwitchToMain() }
                 .padding(horizontal = 9.dp, vertical = 9.dp), color = IslandInk.white, fontSize = 13.sp)
         }
     }

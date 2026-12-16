@@ -41,7 +41,7 @@ jobs:
         working-directory: companions/relay
         run: |
           set -euo pipefail
-          go test -v -count=1 -run 'TestVC109|TestReflector|TestDynamicImageBudget|TestUnattended|TestAutoTrainer|TestP0_|TestP1_|TestCap4_|TestSlimmedPrompt|TestControlStoreTaskFK|TestMultiTurn|TestExplore|TestFuzzyApp|TestSpotCheck|TestTrainerSanitizer' .
+          go test -v -count=1 -run 'TestVC109|TestVC110|TestReflector|TestDynamicImageBudget|TestUnattended|TestAutoTrainer|TestP0_|TestP1_|TestCap4_|TestSlimmedPrompt|TestControlStoreTaskFK|TestMultiTurn|TestExplore|TestFuzzyApp|TestSpotCheck|TestTrainerSanitizer' .
 
   unit_tests:
     runs-on: ubuntu-latest

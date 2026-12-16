@@ -211,7 +211,13 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             var nextAccountRead = android.os.SystemClock.elapsedRealtime() + accountRetryMs
             while (isActive) {
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (deviceToken != null && state.value.device == null && now >= nextAccountRead) {
+                if (!plans.busy && deviceToken == null && now >= nextAccountRead) {
+                    // Seamless self-healing: silently re-register when idle if a token was rotated/expired.
+                    ensureCredential()
+                    if (deviceToken != null) refreshAccount()
+                    accountRetryMs = (accountRetryMs * 2).coerceAtMost(60_000L)
+                    nextAccountRead = android.os.SystemClock.elapsedRealtime() + accountRetryMs
+                } else if (deviceToken != null && state.value.device == null && now >= nextAccountRead) {
                     refreshAccount()
                     accountRetryMs = (accountRetryMs * 2).coerceAtMost(60_000L)
                     nextAccountRead = android.os.SystemClock.elapsedRealtime() + accountRetryMs
@@ -230,6 +236,12 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     }
 
     suspend fun refresh() {
+        // Keep active tasks completely seamless: never tear down or rotate credentials while a task runs.
+        if (shouldDeferCredentialRefresh(plans.busy, deviceToken != null, state.value.device != null)) {
+            val ota = attempt { api.latest() }
+            if (ota != null) mutable.update { it.copy(ota = ota) }
+            return
+        }
         // v4.4 C02-2: a fresh install registers itself before any authenticated
         // read. "重新连接" therefore recovers a wiped or rotated credential too.
         ensureCredential()
@@ -252,9 +264,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             val account = api.deviceWithLock(credential)
             synchronized(this) {
                 if (identityEpoch !== epoch) return null
-                if (state.value.device?.id == account.id && state.value.device?.stopCapability != account.stopCapability)
-                    retireClaimIdentity()
-                else setClaimOwner(account.id)
+                if (state.value.device?.id == account.id && state.value.device?.stopCapability != account.stopCapability) {
+                    if (!shouldPreserveActiveSessionOnAuthStatus(plans.busy)) retireClaimIdentity()
+                } else setClaimOwner(account.id)
                 history.bind(account.id)
                 val scope = CloudReceiptHistory.scopeKey(account.id)
                 experience.bind(scope, account.experienceEnabled, beforeRead)
@@ -276,6 +288,12 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             synchronized(this) {
                 if (identityEpoch !== epoch) return null
                 if (e.status == 401) {
+                    if (shouldPreserveActiveSessionOnAuthStatus(plans.busy)) {
+                        // Never tear down active task credentials mid-run (e.g. during a Relay hotfix);
+                        // defer silent re-registration until the running task finishes.
+                        mutable.update { it.copy(accountReachable = false) }
+                        return@synchronized
+                    }
                     setClaimCredential(null)
                     setClaimOwner(null)
                     prefs.edit().remove("device").remove("receipt_scope").apply()
@@ -284,6 +302,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     // Keep the last known residual instead of fabricating an unlock.
                     mutable.update { it.copy(device = null, error = e.code,
                         accountVerifiedAtMs = null, accountReachable = false) }
+                    wake.trySend(Unit)
                 } else mutable.update { it.copy(error = e.code, accountReachable = false) }
             }
             null
@@ -1382,3 +1401,9 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
 /** C02-1: both the release and the .dev variant run the same universal agent core. */
 internal fun isUnifiedAgentCoreEnabled(packageName: String): Boolean =
     packageName == "com.wangzan101.mika" || packageName == "com.wangzan101.mika.dev"
+
+/** Keep active tasks seamless across Relay hotfixes or UI foregrounding: never churn live credentials mid-run. */
+internal fun shouldDeferCredentialRefresh(taskBusy: Boolean, hasToken: Boolean, hasDevice: Boolean): Boolean =
+    taskBusy && hasToken && hasDevice
+
+internal fun shouldPreserveActiveSessionOnAuthStatus(taskBusy: Boolean): Boolean = taskBusy

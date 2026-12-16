@@ -294,4 +294,75 @@ class SafetyAndAntiBanTest {
         coalescer.onDrained(1_080L)
         assertFalse(coalescer.hasDeferredPending())
     }
+
+    @Test
+    fun t18DynamicIslandDisplayToggleLabelAndAutoHandoff() {
+        assertEquals("切到副屏", com.wangzan101.mika.cloud.SecondarySession.toggleDisplayLabel(onSecondary = false))
+        assertEquals("切到主屏", com.wangzan101.mika.cloud.SecondarySession.toggleDisplayLabel(onSecondary = true))
+
+        // User switches from BOSS to WeChat on Display 0 while task is running -> auto-handoff to VirtualDisplay.
+        assertTrue(
+            com.wangzan101.mika.cloud.V2PlanEngine.shouldAutoHandoffToSecondary(
+                secondaryRunning = false,
+                userPrefersMain = false,
+                secondaryEnabled = true,
+                step = 5,
+                hasCheckpoint = true,
+                lastTargetPkg = "com.hpbr.bosszhipin",
+                foregroundPkg = "com.tencent.mm",
+                mikaPkg = "com.wangzan101.mika.dev",
+                knownTargetPkgs = setOf("com.hpbr.bosszhipin"),
+            ),
+        )
+        // Respect userPrefersMain when user explicitly switched to physical main screen.
+        assertFalse(
+            com.wangzan101.mika.cloud.V2PlanEngine.shouldAutoHandoffToSecondary(
+                secondaryRunning = false,
+                userPrefersMain = true,
+                secondaryEnabled = true,
+                step = 5,
+                hasCheckpoint = true,
+                lastTargetPkg = "com.hpbr.bosszhipin",
+                foregroundPkg = "com.tencent.mm",
+                mikaPkg = "com.wangzan101.mika.dev",
+                knownTargetPkgs = setOf("com.hpbr.bosszhipin"),
+            ),
+        )
+        // Never auto-handoff on system permission dialogs or Step 1.
+        assertFalse(
+            com.wangzan101.mika.cloud.V2PlanEngine.shouldAutoHandoffToSecondary(
+                secondaryRunning = false,
+                userPrefersMain = false,
+                secondaryEnabled = true,
+                step = 5,
+                hasCheckpoint = true,
+                lastTargetPkg = "com.hpbr.bosszhipin",
+                foregroundPkg = "com.android.permissioncontroller",
+                mikaPkg = "com.wangzan101.mika.dev",
+                knownTargetPkgs = setOf("com.hpbr.bosszhipin"),
+            ),
+        )
+        assertFalse(
+            com.wangzan101.mika.cloud.V2PlanEngine.shouldAutoHandoffToSecondary(
+                secondaryRunning = false,
+                userPrefersMain = false,
+                secondaryEnabled = true,
+                step = 1,
+                hasCheckpoint = false,
+                lastTargetPkg = "com.hpbr.bosszhipin",
+                foregroundPkg = "com.tencent.mm",
+                mikaPkg = "com.wangzan101.mika.dev",
+                knownTargetPkgs = setOf("com.hpbr.bosszhipin"),
+            ),
+        )
+    }
+
+    @Test
+    fun t19SeamlessCredentialRefreshPreservesActiveTask() {
+        assertTrue(com.wangzan101.mika.cloud.shouldDeferCredentialRefresh(taskBusy = true, hasToken = true, hasDevice = true))
+        assertFalse(com.wangzan101.mika.cloud.shouldDeferCredentialRefresh(taskBusy = false, hasToken = true, hasDevice = true))
+        assertFalse(com.wangzan101.mika.cloud.shouldDeferCredentialRefresh(taskBusy = true, hasToken = false, hasDevice = false))
+        assertTrue(com.wangzan101.mika.cloud.shouldPreserveActiveSessionOnAuthStatus(taskBusy = true))
+        assertFalse(com.wangzan101.mika.cloud.shouldPreserveActiveSessionOnAuthStatus(taskBusy = false))
+    }
 }

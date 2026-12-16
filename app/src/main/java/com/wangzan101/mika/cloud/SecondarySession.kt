@@ -48,6 +48,8 @@ internal class SecondarySession(
     private val inspecting = SecondaryPolicy.InspectionGate()
     private val revoked = AtomicBoolean()
     private var primaryOnResume = false
+    @Volatile var userPrefersMain: Boolean = false
+    private val switching = AtomicBoolean(false)
     private var disconnect: Job? = null
     private val death = IBinder.DeathRecipient { handBack() }
     private val power get() = app.getSystemService(PowerManager::class.java)
@@ -97,7 +99,7 @@ internal class SecondarySession(
      * smoothly to Display 0 (never leaving the task dead-ended).
      */
     suspend fun launchOnShell(target: PlanApp): Boolean = withContext(Dispatchers.IO) {
-        if (primaryOnResume || !IslandPreferences.secondary(app)) return@withContext false
+        if (userPrefersMain || primaryOnResume || !IslandPreferences.secondary(app)) return@withContext false
         if (!SafetyPreferences.current().allowS1 &&
             (PlanApplications.sensitivePackage(app, target.pkg) || ShellPureVisionScreen.isSensitivePackage(target.pkg))) {
             return@withContext false
@@ -279,7 +281,7 @@ internal class SecondarySession(
         val scale = minOf(1f, 720f / minOf(dm.widthPixels, dm.heightPixels),
             1440f / maxOf(dm.widthPixels, dm.heightPixels))
         val sink = runCatching { SecondaryOutput((dm.widthPixels*scale).toInt(), (dm.heightPixels*scale).toInt(),
-            (dm.densityDpi*scale).toInt().coerceIn(120,640), { proof() }) {
+            (dm.densityDpi*scale).toInt().coerceIn(120,640), { proof() }, captureMode = true) {
                 power?.let { it.isPowerSaveMode || it.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE } != false
             } }.getOrNull() ?: unavailable(SecondaryGuard.noDisplay)
         var id = Display.INVALID_DISPLAY
@@ -603,6 +605,171 @@ internal class SecondarySession(
         }
     }
 
+    /**
+     * Dynamically moves the currently running target app from the physical main screen (Display 0)
+     * into a live VirtualDisplay (`displayId > 0`) without pausing or interrupting the task,
+     * freeing Display 0 for the user to use their phone normally.
+     */
+    suspend fun switchToSecondary(target: PlanApp): Boolean = withContext(Dispatchers.IO) {
+        if (!switching.compareAndSet(false, true)) return@withContext false
+        try {
+            val existing = route.get()
+            if (existing != null && runCatching { existing.helper.hasDisplay(existing.displayId) }.getOrDefault(false)) {
+                userPrefersMain = false
+                primaryOnResume = false
+                return@withContext true
+            }
+            if (!SafetyPreferences.current().allowS1 &&
+                (PlanApplications.sensitivePackage(app, target.pkg) || ShellPureVisionScreen.isSensitivePackage(target.pkg))) {
+                return@withContext false
+            }
+            userPrefersMain = false
+            primaryOnResume = false
+            revoked.set(false)
+            val sdk = Build.VERSION.SDK_INT
+            val helper = app.phone.hub.shell.value?.takeIf { sdk >= SecondaryGuard.MIN_SDK && authorized(it) }
+                ?: return@withContext false
+            val supportsActivities = runCatching {
+                app.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)
+            }.getOrDefault(false)
+            val support = SecondaryGuard.checkSupport(
+                sdk, helperReady = true,
+                supportsActivities = supportsActivities,
+                islandEnabled = FeatureFlags.get(app).capsuleMode() != CapsuleMode.Off,
+            )
+            if (support is SecondarySupportResult.Unsupported) {
+                DevTraceLog.i("MikaSideDisplay", "switchToSecondary unsupported=${support.code} pkg=${target.pkg}")
+                return@withContext false
+            }
+
+            val dm = app.getResources().displayMetrics
+            val shortEdge = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(720)
+            val longEdge = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280)
+            val scale = minOf(1f, 720f / shortEdge, 1600f / longEdge)
+            val vdWidth = ((dm.widthPixels * scale).toInt() and 1.inv()).coerceIn(360, 1080)
+            val vdHeight = ((dm.heightPixels * scale).toInt() and 1.inv()).coerceIn(640, 1920)
+            val vdDpi = (dm.densityDpi * scale).toInt().coerceIn(160, 480)
+            val sink = runCatching {
+                SecondaryOutput(vdWidth, vdHeight, vdDpi, { proof() }, captureMode = true) {
+                    power?.let { it.isPowerSaveMode || it.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE } != false
+                }
+            }.getOrNull() ?: return@withContext false
+
+            var id = Display.INVALID_DISPLAY
+            var admitted = false
+            var reserved = false
+            try {
+                id = runCatching { helper.createDisplay(sink.surface, sink.width, sink.height, sink.dpi) }
+                    .getOrDefault(Display.INVALID_DISPLAY)
+                if (id <= Display.DEFAULT_DISPLAY || !authorized(helper) ||
+                    manager?.getDisplay(id)?.isValid != true || !helper.hasDisplay(id)) {
+                    return@withContext false
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    reserved = ControlBorder.reserveSecondary(id)
+                }
+                if (!reserved || !authorized(helper)) return@withContext false
+
+                val mainTask = runCatching { helper.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+                val mainPkg = if (mainTask > 0) runCatching { helper.packageOfTask(mainTask) }.getOrNull() else null
+                val moved = mainTask > 0 && mainPkg == target.pkg &&
+                    runCatching { helper.moveTask(mainTask, id) }.getOrDefault(false)
+                if (!moved) {
+                    val rc = runCatching { helper.startApp(id, target.pkg) }.getOrDefault(2)
+                    if (rc != 0) {
+                        DevTraceLog.i("MikaSideDisplay", "switchToSecondary startApp_failed display=$id rc=$rc pkg=${target.pkg}")
+                        return@withContext false
+                    }
+                }
+                for (attempt in 0 until 20) {
+                    if (!authorized(helper)) break
+                    val task = runCatching { helper.topTaskId(id) }.getOrDefault(-1)
+                    if (task > 0 && runCatching { helper.packageOfTask(task) }.getOrNull() == target.pkg) {
+                        val r = Route(helper, id, sink, target, task)
+                        if (!sameTask(r)) break
+                        val claimed = owner.compareAndSet(null, this@SecondarySession) || owner.get() === this@SecondarySession
+                        if (!claimed) break
+                        synchronized(route) {
+                            route.set(r)
+                            admitted = true
+                            ControlBorder.registerDisplayGlow(r.displayId, true)
+                            visible.value = true
+                            activeDisplayFlow.value = r.displayId
+                        }
+                        DevTraceLog.i(
+                            "MikaSideDisplay",
+                            "switchToSecondary route=SIDE moved=$moved display=$id task=$task pkg=${target.pkg}",
+                        )
+                        try {
+                            helper.asBinder().linkToDeath(death, 0)
+                            disconnect = app.appScope.launch(Dispatchers.IO) {
+                                app.phone.hub.shell.first { it !== helper }
+                                if (route.get() === r) handBack()
+                            }
+                            if (!authorized(helper)) handBack()
+                        } catch (_: Exception) { handBack() }
+                        return@withContext true
+                    }
+                    delay(180L)
+                }
+                DevTraceLog.i("MikaSideDisplay", "switchToSecondary land_timeout display=$id pkg=${target.pkg}")
+                false
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                DevTraceLog.i("MikaSideDisplay", "switchToSecondary error=${t.javaClass.simpleName}:${t.message}")
+                false
+            } finally {
+                if (!admitted) {
+                    try {
+                        if (id > 0) destroy(helper, id, sink, target, move = false, task = null)
+                        else sink.close()
+                    } finally {
+                        if (reserved) ControlBorder.releaseSecondary(id)
+                    }
+                }
+            }
+        } finally {
+            switching.set(false)
+        }
+    }
+
+    /**
+     * Dynamically moves the running target app from the VirtualDisplay back onto the physical
+     * main screen (`Display.DEFAULT_DISPLAY` — never Mika's MainActivity) and continues running
+     * seamlessly without pausing the task.
+     */
+    suspend fun switchToMainDisplay(): Boolean = withContext(Dispatchers.IO) {
+        if (!switching.compareAndSet(false, true)) return@withContext false
+        try {
+            userPrefersMain = true
+            primaryOnResume = true
+            val r = route.getAndSet(null) ?: return@withContext false
+            revoked.set(true)
+            generation.incrementAndGet()
+            ControlBorder.registerDisplayGlow(r.displayId, false)
+            disconnect?.cancel()
+            disconnect = null
+            runCatching { r.helper.asBinder().unlinkToDeath(death, 0) }
+            if (owner.compareAndSet(this@SecondarySession, null)) {
+                visible.value = false
+                activeDisplayFlow.value = null
+            }
+            try {
+                destroy(r.helper, r.displayId, r.output, r.target, move = true, task = r.task)
+            } finally {
+                ControlBorder.releaseSecondary(r.displayId, app.cloud.plans.progress.value?.takeIf {
+                    it.taskId == taskId && it.running
+                })
+                revoked.set(false)
+            }
+            DevTraceLog.i("MikaSideDisplay", "switchToMainDisplay route=MAIN display=0 task=${r.task} pkg=${r.target.pkg}")
+            true
+        } finally {
+            switching.set(false)
+        }
+    }
+
     fun finish(handoff: Boolean) {
         revoke()
         val r = route.getAndSet(null) ?: return
@@ -629,6 +796,7 @@ internal class SecondarySession(
         private val activeDisplayFlow = MutableStateFlow<Int?>(null)
         val active = visible.asStateFlow()
         val activeDisplayId = activeDisplayFlow.asStateFlow()
+        internal fun toggleDisplayLabel(onSecondary: Boolean): String = if (onSecondary) "切到主屏" else "切到副屏"
         fun requestPrimary() { owner.get()?.handBack() }
         fun changed(id: Int, type: Int, password: Boolean) { owner.get()?.event(id, type, password) }
 
