@@ -486,6 +486,8 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 	// live authority check, frame, action ID, meter and wall-clock deadline.
 	meter := run.Trace.Metrics
 	var replyCorrection, refCorrection, refCorrected, loopRejected bool
+	hadVisionModels := len(vision) > 0
+	var lastVisionErr error
 	imageBudgets := planV2ImageBudgets(reflTrigger, &run.Trace)
 	imageBudgetIdx := 0
 	for round := 0; ; round++ {
@@ -508,6 +510,18 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			in.Image = ""
 			text := in.ocrOnly()
 			if len(text.Controls) == 0 {
+				// If vision models ARE configured and merely exhausted transient upstream
+				// failures on this attempt (common in Zero-A11y pure-vision mode where
+				// Controls is always empty), return a retryable 502 instead of halting
+				// an unattended task with a misleading USER_INPUT_NEEDED!
+				if hadVisionModels {
+					code := "MODEL_UPSTREAM_UNAVAILABLE"
+					if lastVisionErr != nil {
+						code = stepFailureCode(lastVisionErr)
+					}
+					log.Printf("plan_v2_vision_transient_retry task_id=%s step=%d code=%s", in.TaskID, in.Step, code)
+					return empty, planV2Error{502, code}
+				}
 				// Already reserved: never send a replayable 409 or ask a
 				// text-only planner to guess at an unlabeled icon.
 				if !slices.Contains(in.Capabilities, "fail") {
@@ -605,6 +619,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			continue
 		}
 		if usingImage && err != nil {
+			lastVisionErr = err
 			vision = vision[1:]
 		}
 		// A withdrawn release cannot authorize a stale response. Rebuild
