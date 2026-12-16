@@ -265,6 +265,14 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 			t.recordSubgoalReceipt(r.Subgoal)
 		}
 	}
+	receiptMaxAge := planV2TTL + 15*time.Second
+	if run.Session != nil && p.Checked && in.FolderV1 == nil {
+		// Durable long-running sessions with anti-ban post-delivery cooldowns (35-85s)
+		// and batch breaks (80-160s) sleep after executing a preflight-checked action
+		// before reporting the next frame; allow up to 5 minutes for their receipt
+		// while keeping the strict 60s preflight TTL and 75s short/folder window intact.
+		receiptMaxAge = planV2TTL + 240*time.Second
+	}
 	if in.negative() {
 		switch r.Result {
 		case "REJECTED", "HELD":
@@ -298,7 +306,7 @@ func (c *controlPlane) receivePlanV2(ctx context.Context, tx *sql.Tx, in *planV2
 			state = stateFailed
 			code = "FAILED"
 		}
-	} else if p.IssuedAt <= 0 || now.UnixMilli() < p.IssuedAt || now.UnixMilli()-p.IssuedAt > (planV2TTL+15*time.Second).Milliseconds() ||
+	} else if p.IssuedAt <= 0 || now.UnixMilli() < p.IssuedAt || now.UnixMilli()-p.IssuedAt > receiptMaxAge.Milliseconds() ||
 		!run.planV2LeaseLive(now) {
 		// Delivery time by itself is not proof a native operation was never tried.
 		state = planV2Unknown
