@@ -243,6 +243,17 @@ internal object PlanPrivacy {
     }
     fun validGoal(text: String) = CloudApi.validIntent(text) && safeLabel(text, CloudApi.MAX_INTENT) && !protected(text)
 
+    /**
+     * Validates accumulated multi-turn steering transcripts (original goal + up to 3072 cp of
+     * `DISPLAY_AMENDMENT` turns) so `V2PlanHistory.record()` never wipes amended tasks to `""`.
+     */
+    fun validTranscript(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val cp = trimmed.codePointCount(0, trimmed.length)
+        return cp in 1..4_096 && safeLabel(trimmed, 4_096) && !protected(trimmed)
+    }
+
     fun prohibits(goal: String, target: String, recordOnly: Boolean = false): Boolean {
         val name = PlanApplications.folded(target)
         if (name.isBlank()) return false

@@ -104,11 +104,11 @@ internal class ShellPureVisionScreen(
                 Rect(wm.currentWindowMetrics.bounds)
             } else {
                 val dm = app.getResources().displayMetrics
-                Rect(0, 0, dm.widthPixels.coerceAtLeast(720), dm.heightPixels.coerceAtLeast(1280))
+                Rect(0, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
             }
         }.getOrElse {
             val dm = app.getResources().displayMetrics
-            Rect(0, 0, dm.widthPixels.coerceAtLeast(720), dm.heightPixels.coerceAtLeast(1280))
+            Rect(0, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
         }
     }
 
@@ -158,6 +158,14 @@ internal class ShellPureVisionScreen(
                 else -> VisualGate.ELIGIBLE
             }
             val gen = genSeq.incrementAndGet()
+            val geo = FrameGeometry.fullDisplay(
+                displayId = targetDisplay,
+                width = bounds.width(),
+                height = bounds.height(),
+                taskId = task,
+                windowId = task.coerceAtLeast(0),
+                frameSeq = gen,
+            )
             val frame = PlanFrame(
                 pkg = pkg,
                 version = version,
@@ -170,6 +178,9 @@ internal class ShellPureVisionScreen(
                 visualGate = gate,
                 region = if (gate == VisualGate.ELIGIBLE) bounds else null,
                 boundDisplay = targetDisplay,
+                geometry = geo,
+                // Honest capability reporting: pure Shell driver does not advertise unimplemented multi_touch.
+                supportsMultiTouch = false,
             )
             lastFrame = frame
             val reachedTarget = launched == null || pkg == launched
@@ -208,8 +219,11 @@ internal class ShellPureVisionScreen(
         if (settleAfterAction) delay(320L)
         val onSecondary = frame.boundDisplay > Display.DEFAULT_DISPLAY && secondary?.running == true &&
             secondary.displayId == frame.boundDisplay
+        val vdRes = if (onSecondary) {
+            secondary!!.captureCurrentResult(maxBytes = L2_MAX_BYTES, preferFresh = settleAfterAction)
+        } else null
         val jpeg = if (onSecondary) {
-            secondary!!.captureCurrentJpeg(maxBytes = L2_MAX_BYTES, preferFresh = settleAfterAction)
+            vdRes?.jpeg
         } else {
             captureShellJpeg(shell, maxBytes = L2_MAX_BYTES)
         }
@@ -225,9 +239,23 @@ internal class ShellPureVisionScreen(
         captureAudit("OK")
         DevTraceLog.i(
             "MikaPerception",
-            "capture_result engine=shell_pure_vision status=OK detail=$sourceDetail display=${frame.boundDisplay} hasImg=true imgBytes=${jpeg.size} pkg=${frame.pkg}",
+            "capture_result engine=shell_pure_vision status=OK detail=$sourceDetail display=${frame.boundDisplay} hasImg=true imgBytes=${jpeg.size} fresh=${vdRes?.fresh ?: true} seq=${vdRes?.frameSeq ?: frame.generation} pkg=${frame.pkg}",
         )
         val visualDigest = computeContentDHash64(jpeg).ifBlank { planHash(jpeg) }
+        val updatedRegion = if (vdRes != null && vdRes.width > 0 && vdRes.height > 0) {
+            Rect(0, 0, vdRes.width, vdRes.height)
+        } else frame.region
+        val updatedGeo = if (vdRes != null && vdRes.width > 0 && vdRes.height > 0) {
+            FrameGeometry.fullDisplay(
+                displayId = frame.boundDisplay,
+                width = vdRes.width,
+                height = vdRes.height,
+                taskId = frame.geometry?.taskId ?: frame.window,
+                windowId = frame.window,
+                frameSeq = vdRes.frameSeq,
+                fresh = vdRes.fresh,
+            )
+        } else frame.geometry
         val stampedFrame = PlanFrame(
             pkg = frame.pkg,
             version = frame.version,
@@ -239,12 +267,14 @@ internal class ShellPureVisionScreen(
             foreground = frame.foreground,
             nodeCount = frame.nodeCount,
             visualGate = frame.visualGate,
-            region = frame.region,
+            region = updatedRegion,
             nativeSource = frame.nativeSource,
             localTitleDigest = visualDigest,
             loadingIndicator = frame.loadingIndicator,
             boundDisplay = frame.boundDisplay,
             nativeTaps = frame.nativeTaps,
+            geometry = updatedGeo,
+            supportsMultiTouch = false,
         )
         return V33Observation(stampedFrame, rawJpeg = jpeg)
     }
@@ -253,9 +283,80 @@ internal class ShellPureVisionScreen(
         prior: PlanFrame,
         fresh: PlanFrame,
         settleAllowed: (() -> Boolean)?,
-    ): PlanFrame {
+    ): PlanFrame = withContext(Dispatchers.IO) {
         delay(220L)
-        return fresh
+        if (!fresh.visualEligible || fresh.obscured) return@withContext fresh
+        val shell = app.phone.hub.shell.value ?: return@withContext fresh
+        if (!V33PlanGesture.isShellAlive(shell)) return@withContext fresh
+        val onSecondary = fresh.boundDisplay > Display.DEFAULT_DISPLAY &&
+            secondary?.running == true && secondary.displayId == fresh.boundDisplay
+        val vdRes = if (onSecondary) {
+            secondary?.captureCurrentResult(maxBytes = VisualJpeg.MAX_BYTES, preferFresh = true)
+        } else null
+        if (onSecondary && vdRes != null && !vdRes.fresh) {
+            // Never mistake a stale pre-action VD buffer for a confirmed post-action visual change.
+            DevTraceLog.i(
+                "MikaPerception",
+                "vd_post_action_stale display=${fresh.boundDisplay} seq=${vdRes.frameSeq} pkg=${fresh.pkg}",
+            )
+            return@withContext PlanFrame(
+                pkg = fresh.pkg,
+                version = fresh.version,
+                stamp = fresh.stamp,
+                window = fresh.window,
+                generation = fresh.generation,
+                items = fresh.items,
+                id = fresh.id,
+                foreground = fresh.foreground,
+                nodeCount = fresh.nodeCount,
+                visualGate = fresh.visualGate,
+                region = fresh.region,
+                nativeSource = fresh.nativeSource,
+                localTitleDigest = null,
+                loadingIndicator = fresh.loadingIndicator,
+                boundDisplay = fresh.boundDisplay,
+                nativeTaps = fresh.nativeTaps,
+                geometry = fresh.geometry?.copy(frameSeq = vdRes.frameSeq, fresh = false),
+                supportsMultiTouch = false,
+            )
+        }
+        val jpeg = if (onSecondary) {
+            vdRes?.jpeg
+        } else {
+            captureShellJpeg(shell, maxBytes = VisualJpeg.MAX_BYTES)
+        } ?: return@withContext fresh
+        val digest = computeContentDHash64(jpeg).ifBlank { planHash(jpeg) }
+        val updatedGeo = if (vdRes != null && vdRes.width > 0 && vdRes.height > 0) {
+            FrameGeometry.fullDisplay(
+                displayId = fresh.boundDisplay,
+                width = vdRes.width,
+                height = vdRes.height,
+                taskId = fresh.geometry?.taskId ?: fresh.window,
+                windowId = fresh.window,
+                frameSeq = vdRes.frameSeq,
+                fresh = vdRes.fresh,
+            )
+        } else fresh.geometry
+        PlanFrame(
+            pkg = fresh.pkg,
+            version = fresh.version,
+            stamp = fresh.stamp,
+            window = fresh.window,
+            generation = fresh.generation,
+            items = fresh.items,
+            id = fresh.id,
+            foreground = fresh.foreground,
+            nodeCount = fresh.nodeCount,
+            visualGate = fresh.visualGate,
+            region = if (vdRes != null && vdRes.width > 0 && vdRes.height > 0) Rect(0, 0, vdRes.width, vdRes.height) else fresh.region,
+            nativeSource = fresh.nativeSource,
+            localTitleDigest = digest,
+            loadingIndicator = fresh.loadingIndicator,
+            boundDisplay = fresh.boundDisplay,
+            nativeTaps = fresh.nativeTaps,
+            geometry = updatedGeo,
+            supportsMultiTouch = false,
+        )
     }
 
     override suspend fun act(

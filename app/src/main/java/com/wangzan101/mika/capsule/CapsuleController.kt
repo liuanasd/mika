@@ -334,7 +334,7 @@ class CapsuleController(
                         },
                         onMain = { openApp(state, replay = false) },
                         onDetails = { openApp(state, replay = true) },
-                        onToggleDisplay = { collapse(); plans.toggleDisplay(state.taskId) },
+                        onToggleDisplay = { plans.toggleDisplay(state.taskId) },
                     )
                     else -> Unit
                 }

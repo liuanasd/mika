@@ -205,6 +205,7 @@ internal class V2PlanEngine(
     private val used = mutableSetOf<String>()
     private val effects = mutableSetOf<String>()
     private var noChange = ""
+    private var uncertainReason = ""
     private var changedEffect = false
     private var lastWriteSurface: Set<List<Any?>>? = null
     private fun evidence(item: PlanControl) =
@@ -225,13 +226,178 @@ internal class V2PlanEngine(
     private val deliveredVisualDigests = mutableListOf<String>()
     private var pendingAntiBanCooldownMs: Long = 0L
     private var pendingAntiBanNotice: String = ""
+    private var pendingAntiBanOrigin: WaitOrigin = WaitOrigin.ANTI_BAN_COOLDOWN
+    private var currentStepAntiBanWait: Boolean = false
+    private var lastIndependentActionDoneMs: Long = 0L
+    private val waitGate = InterruptibleWaitGate()
+    private val pendingLiveRevision = java.util.concurrent.atomic.AtomicReference<String?>(null)
     @Volatile internal var lastTargetApp: PlanApp? = null
 
+    internal fun wakeForControl(reason: String) {
+        waitGate.wake(reason)
+    }
+
+    /**
+     * Submits a live user steering note without pausing the task or destroying SecondarySession.
+     * Wakes any active wait immediately (< 100ms) and NEVER pre-increments `goal_revision_id`
+     * (Relay owns revision increment; client adopts it from Relay's response).
+     */
+    internal fun submitLiveRevision(addition: String): Boolean {
+        val clean = addition.trim()
+        if (clean.isEmpty() || !acceptingRevision || !PlanPrivacy.validGoal(clean)) return false
+        if (!pendingLiveRevision.compareAndSet(null, clean)) return false
+        waitGate.wake("amend")
+        return true
+    }
+
     companion object {
+        internal enum class WaitOrigin {
+            MODEL_PAGE_LOAD,
+            ANTI_BAN_CLICK_INTERVAL,
+            ANTI_BAN_HUMAN_READ,
+            ANTI_BAN_COOLDOWN,
+            PLATFORM_LIMIT,
+            USER_REQUESTED,
+        }
+
+        internal fun describeWait(origin: WaitOrigin, waitMs: Long, customNotice: String = ""): String {
+            val secs = ((waitMs + 500L) / 1_000L).coerceAtLeast(1L)
+            return when (origin) {
+                WaitOrigin.MODEL_PAGE_LOAD -> "页面加载中，等待 $secs 秒后重新查看…"
+                WaitOrigin.ANTI_BAN_CLICK_INTERVAL -> "防封节奏：拟人点击间隔（$secs 秒）…"
+                WaitOrigin.ANTI_BAN_HUMAN_READ -> "防封节奏：模拟阅读停留（$secs 秒）…"
+                WaitOrigin.ANTI_BAN_COOLDOWN -> customNotice.ifBlank { "防封节奏：模拟操作休息（$secs 秒）…" }
+                WaitOrigin.PLATFORM_LIMIT -> customNotice.ifBlank { "平台频率保护：暂停等待 $secs 秒…" }
+                WaitOrigin.USER_REQUESTED -> "按你的要求等待 $secs 秒…"
+            }
+        }
+
+        /**
+         * Immediately interruptible wait gate so amend / pause / stop / display-switch wake any
+         * active wait in < 100ms instead of blocking until a long timer expires.
+         */
+        internal class InterruptibleWaitGate {
+            private val active = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.CompletableDeferred<String>?>(null)
+            private val pendingWake = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+            fun wake(reason: String) {
+                val waiter = active.getAndSet(null)
+                if (waiter != null && waiter.complete(reason)) {
+                    pendingWake.set(null)
+                } else {
+                    pendingWake.set(reason)
+                }
+            }
+
+            fun clearPendingWake() {
+                pendingWake.set(null)
+            }
+
+            suspend fun awaitMs(durationMs: Long): String? {
+                if (durationMs <= 0L) return pendingWake.getAndSet(null)
+                pendingWake.getAndSet(null)?.let { return it }
+                val deferred = kotlinx.coroutines.CompletableDeferred<String>()
+                active.getAndSet(deferred)?.cancel()
+                // Double-check for a wake that raced right before active.getAndSet.
+                pendingWake.getAndSet(null)?.let { raced ->
+                    active.compareAndSet(deferred, null)
+                    deferred.complete(raced)
+                    return raced
+                }
+                return try {
+                    withTimeoutOrNull(durationMs) { deferred.await() }
+                } finally {
+                    active.compareAndSet(deferred, null)
+                }
+            }
+        }
         internal val TRANSIENT_SCREEN_REASONS = setOf(
             "SCREEN_CHANGED", "STALE_FRAME", "UNSTABLE_SCREEN", "EXPIRED_FRAME", "DISPLAY_SWITCHED",
         )
         internal const val MAX_TRANSIENT_SCREEN_RETRIES = 6
+
+        internal enum class GestureOutcomeState {
+            NOT_ISSUED,
+            DISPATCHED_NO_EFFECT,
+            DISPATCHED_UNCONFIRMED,
+            PAGE_CHANGED,
+            VERIFIED,
+            UNKNOWN,
+        }
+
+        internal data class GestureReceiptDecision(
+            val state: GestureOutcomeState,
+            val wireResult: String,
+            val wireReason: String,
+            val keepIssuedLock: Boolean,
+        )
+
+        /**
+         * Six-state local gesture outcome classifier mapped strictly onto canonical wire tuples
+         * accepted by BOTH old and new Relay whitelists (zero unknown JSON fields / reason codes).
+         * Never treats OS touch acknowledgement (`acknowledged=true`) alone as `APPLIED` when the
+         * screen did not actually change.
+         */
+        internal fun classifyGestureOutcome(
+            acknowledged: Boolean,
+            frameChanged: Boolean,
+            isWriteEffect: Boolean,
+            reversibleToggle: Boolean,
+        ): GestureReceiptDecision = when {
+            frameChanged -> GestureReceiptDecision(
+                state = GestureOutcomeState.PAGE_CHANGED,
+                wireResult = "APPLIED",
+                wireReason = "",
+                keepIssuedLock = false,
+            )
+            !acknowledged -> GestureReceiptDecision(
+                state = GestureOutcomeState.NOT_ISSUED,
+                wireResult = "NO_CHANGE",
+                wireReason = "NOT_ISSUED",
+                keepIssuedLock = false,
+            )
+            isWriteEffect && !reversibleToggle -> GestureReceiptDecision(
+                state = GestureOutcomeState.DISPATCHED_UNCONFIRMED,
+                wireResult = "UNKNOWN",
+                wireReason = "EFFECT_NOT_OBSERVED",
+                keepIssuedLock = true,
+            )
+            else -> GestureReceiptDecision(
+                state = GestureOutcomeState.DISPATCHED_NO_EFFECT,
+                wireResult = "NO_CHANGE",
+                wireReason = "NO_EFFECT",
+                keepIssuedLock = false,
+            )
+        }
+
+        /**
+         * Determines whether the screen genuinely changed between [before] and [after] on either
+         * Main Display (0) or VirtualDisplay (> 0). Never mistakes a monotonic `shell:*:gen`
+         * stamp increment for a real visual change.
+         */
+        internal fun didScreenActuallyChange(before: PlanFrame, after: PlanFrame): Boolean {
+            if (after.obscured) return false
+            if (before.boundDisplay != after.boundDisplay ||
+                before.pkg != after.pkg ||
+                before.window != after.window
+            ) {
+                return true
+            }
+            if (before.items.isNotEmpty() || after.items.isNotEmpty()) {
+                if (before.items != after.items) return true
+                val shellStamp = before.stamp.startsWith("shell:") || after.stamp.startsWith("shell:")
+                if (!shellStamp && before.stamp != after.stamp) return true
+            }
+            val d1 = before.localTitleDigest?.takeIf { it.isNotBlank() }
+            val d2 = after.localTitleDigest?.takeIf { it.isNotBlank() }
+            if (d1 != null && d2 != null) {
+                if (d1.startsWith("dhash:") && d2.startsWith("dhash:")) {
+                    return ShellPureVisionScreen.hammingDistanceDHash64(d1, d2) > 3
+                }
+                return d1 != d2
+            }
+            return false
+        }
 
         private val SYSTEM_OVERLAY_PACKAGES = setOf(
             "android",
@@ -339,6 +505,7 @@ internal class V2PlanEngine(
      * Mika's MainActivity) and the VirtualDisplay (`displayId > 0`) without pausing the task.
      */
     internal suspend fun toggleDisplay(): String {
+        waitGate.wake("toggle_display")
         return if (secondary.running) {
             if (secondary.switchToMainDisplay()) {
                 progress("已切到主屏继续运行")
@@ -783,6 +950,13 @@ internal class V2PlanEngine(
                     if (pending != null && pending.result in setOf("HELD", "UNKNOWN", "FAILED", "REJECTED")) {
                         return reportHalt(live, pending, "上次操作的结果需要你核实，未重复操作。")
                     }
+                    pendingLiveRevision.getAndSet(null)?.let { liveNote ->
+                        if (acceptingRevision && PlanPrivacy.validGoal(liveNote)) {
+                            recovery.enqueue(liveNote)
+                            goal += DISPLAY_AMENDMENT + liveNote
+                            progress("已收到补充，正在切换到新方向…")
+                        }
+                    }
                     expandForNote()
                     val sourceFrame = frame ?: screen.stable()
                     if (sourceFrame.pkg.isNotBlank() && sourceFrame.pkg != app.packageName) {
@@ -935,6 +1109,7 @@ internal class V2PlanEngine(
                     if (revised) {
                         expanded = false
                         traceCheckpoint("REVISED")
+                        progress("新目标已生效（v$revision）")
                     } else traceCheckpoint("BOUND")
                     resumeHeld = false
                     pendingUserDemos = emptyList()
@@ -953,6 +1128,7 @@ internal class V2PlanEngine(
                         continue
                     }
                     presentAction(tool)
+                    currentStepAntiBanWait = action.type == "wait" && pendingAntiBanCooldownMs > 0L
                     if (action.type == "wait" && (action.durationMs ?: 0) >= 1_000) {
                         pendingAntiBanCooldownMs = 0L
                     }
@@ -960,17 +1136,20 @@ internal class V2PlanEngine(
                     val target = observed.items.firstOrNull { it.ref == action.targetRef }
                     try {
                         noChange = ""
+                        uncertainReason = ""
                         stage = "GUARD"
                         frame = apply(live, observed, action, deadline)
-                        val isAntiBanCooldownWait = action.type == "wait" && (action.durationMs ?: 0) >= 3_000
+                        val isAntiBanCooldownWait = action.type == "wait" && currentStepAntiBanWait
                         waitingOnPage = if (action.type in setOf("wait", "observe") && !isAntiBanCooldownWait &&
                             frame.sameObservationSurface(observed)) minOf(2, waitingOnPage + 1) else 0
                         val receiptResult = when {
                             proof.isNotBlank() -> "VERIFIED"
+                            uncertainReason.isNotEmpty() -> "UNKNOWN"
                             noChange.isNotEmpty() -> "NO_CHANGE"
                             else -> "APPLIED"
                         }
-                        pendingReceipt = PlanReceipt(action.id, receiptResult, noChange, target?.resource.orEmpty())
+                        val receiptReason = if (uncertainReason.isNotEmpty()) uncertainReason else noChange
+                        pendingReceipt = PlanReceipt(action.id, receiptResult, receiptReason, target?.resource.orEmpty())
                         if (receiptResult in setOf("APPLIED", "VERIFIED")) {
                             lastCompletedRawAction = action.type
                             lastCompletedResult = receiptResult
@@ -1142,15 +1321,19 @@ internal class V2PlanEngine(
             } else {
                 220L
             }
-            if (a.type == "wait" && waitMs >= 3_000L) {
-                val notice = pendingAntiBanNotice.ifBlank { "防封保护：拟人冷却等待 ${(waitMs + 500) / 1000} 秒…" }
+            if (a.type == "wait") {
+                val origin = if (currentStepAntiBanWait) pendingAntiBanOrigin else WaitOrigin.MODEL_PAGE_LOAD
+                val custom = if (currentStepAntiBanWait) pendingAntiBanNotice else ""
                 pendingAntiBanNotice = ""
-                progress(notice)
+                progress(describeWait(origin, waitMs, custom))
             } else {
                 progress("正在重新观察当前页面")
             }
-            delay(waitMs)
+            val woke = waitGate.awaitMs(waitMs)
             currentCoroutineContext().ensureActive()
+            if (woke == "amend" || woke == "toggle_display") {
+                DevTraceLog.i("MikaPlanV2", "wait_interrupted task_id=$taskId step=$step reason=$woke")
+            }
             return screen.stable()
         }
         val target = a.targetRef.takeIf { it.isNotEmpty() }?.let { ref ->
@@ -1259,19 +1442,29 @@ internal class V2PlanEngine(
             a.type in setOf("tap", "double_tap", "long_press", "swipe", "scroll", "drag", "back")) {
             antiBan.browsePaceDelayMs(antiBanOn)
         } else 0L
-        val preWait = (when {
-            deliveryWait > 0L -> deliveryWait
-            skipBackWait > 0L -> skipBackWait
-            else -> browsePaceWait
-        }).coerceAtMost((deadline - SystemClock.elapsedRealtime() - 4_500L).coerceAtLeast(0L))
+        // Never stack simulated waits: pick the single applicable target interval and subtract
+        // elapsed time since the previous action (AI inference + screenshot + network latency).
+        val (targetWaitMs, waitOrigin) = when {
+            deliveryWait > 0L -> deliveryWait to WaitOrigin.ANTI_BAN_HUMAN_READ
+            skipBackWait > 0L -> skipBackWait to WaitOrigin.ANTI_BAN_HUMAN_READ
+            else -> browsePaceWait to WaitOrigin.ANTI_BAN_CLICK_INTERVAL
+        }
+        val elapsedSincePrev = if (lastIndependentActionDoneMs > 0L) {
+            (SystemClock.elapsedRealtime() - lastIndependentActionDoneMs).coerceAtLeast(0L)
+        } else 0L
+        val remainingTargetWait = AntiBanController.computeRemainingWaitMs(targetWaitMs, elapsedSincePrev)
+        val preWait = remainingTargetWait.coerceAtMost((deadline - SystemClock.elapsedRealtime() - 4_500L).coerceAtLeast(0L))
         if (preWait > 0L) {
-            if (visualDelivery.isDelivery) {
-                progress("防封保护：模拟真人浏览页面（${(preWait + 500) / 1000} 秒）…")
-            } else if (app.packageName.endsWith(".dev")) {
-                DevTraceLog.i("MikaPlanV2", "antiban_pace task_id=$taskId step=$step action=${a.type} paceMs=$preWait")
+            progress(describeWait(waitOrigin, preWait))
+            if (app.packageName.endsWith(".dev")) {
+                DevTraceLog.i("MikaPlanV2", "antiban_pace task_id=$taskId step=$step action=${a.type} targetMs=$targetWaitMs elapsedMs=$elapsedSincePrev waitMs=$preWait origin=$waitOrigin")
             }
-            delay(preWait)
+            val woke = waitGate.awaitMs(preWait)
             currentCoroutineContext().ensureActive()
+            if (woke == "amend") {
+                noChange = "NOT_ISSUED"
+                return screen.stable(repeatFrame = false)
+            }
         }
         progress(when (a.type) {
             "open_app" -> "正在打开本次目标应用"
@@ -1435,7 +1628,13 @@ internal class V2PlanEngine(
                 backPastProtected(frame, from, detour, principal, excluded, deadline, boundRevision, boundStep)
                     ?: throw e
             }
-            val observed = nativeAfter
+            val observed = if (frame.items.isEmpty() && !launching &&
+                a.type in setOf("tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "scroll")
+            ) {
+                screen.afterVisual(frame, nativeAfter)
+            } else {
+                nativeAfter
+            }
             after = observed
             stage = "POST_EVIDENCE"
             if (launching) {
@@ -1451,39 +1650,58 @@ internal class V2PlanEngine(
                         journal.unreserve(scope, taskId, effectKey)
                         effects.remove(effectKey)
                     }
-                    noChange = if (acknowledged) "" else "NO_EFFECT"
+                    noChange = if (acknowledged) "NO_EFFECT" else "NOT_ISSUED"
                     issued = false
                     return observed
                 }
-            } else if (!isEffect && (!acknowledged || observed.same(frame))) {
-                noChange = "NO_EFFECT"
+            } else if (!isEffect && (!acknowledged || !didScreenActuallyChange(frame, observed))) {
+                noChange = if (acknowledged) "NO_EFFECT" else "NOT_ISSUED"
             }
             if (a.type in setOf("tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "scroll")) {
-                val frameChanged = !observed.obscured && !observed.same(frame) &&
-                    (frame.region == null || observed.region != null || observed.stamp != frame.stamp)
-                noChange = if (frameChanged || acknowledged) "" else "NO_EFFECT"
-                if (isEffect && (acknowledged || frameChanged)) {
+                val frameChanged = didScreenActuallyChange(frame, observed)
+                val decision = classifyGestureOutcome(
+                    acknowledged = acknowledged,
+                    frameChanged = frameChanged,
+                    isWriteEffect = isEffect,
+                    reversibleToggle = reversibleToggle,
+                )
+                when (decision.wireResult) {
+                    "APPLIED" -> {
+                        noChange = ""
+                        uncertainReason = ""
+                    }
+                    "UNKNOWN" -> {
+                        noChange = ""
+                        uncertainReason = decision.wireReason
+                    }
+                    else -> {
+                        noChange = decision.wireReason
+                        uncertainReason = ""
+                    }
+                }
+                if (isEffect && (frameChanged || acknowledged)) {
                     touched = true
-                    // Re-tapping an already selected reversible control is not a new
-                    // effect and must not discard the real change from a previous step.
                     if (frameChanged || !reversibleToggle) {
                         lastWriteSurface = witnessed(frame)
                         changedEffect = frameChanged
                     }
                 }
-                // The receipt describes the latest screen, not merely the Android return value.
-                // Keep the doubt marker for a possibly issued non-reversible write.
-                if (frameChanged || !isEffect || reversibleToggle) issued = false
+                issued = decision.keepIssuedLock
             } else if (isEffect) {
                 lastWriteSurface = witnessed(frame)
                 changedEffect = observed.items.any { !it.editable && it.text == a.text &&
                     evidence(it) !in lastWriteSurface.orEmpty() }
                 issued = false
             }
-            outcome = noChange.ifEmpty { "APPLIED" }
+            outcome = when {
+                uncertainReason.isNotEmpty() -> uncertainReason
+                noChange.isNotEmpty() -> noChange
+                else -> "APPLIED"
+            }
             AntiBanController.detectRiskControl(observed.items)?.let { hit ->
                 throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
             }
+            lastIndependentActionDoneMs = SystemClock.elapsedRealtime()
             if (visualDelivery.isDelivery && noChange.isEmpty()) {
                 val (cooldownMs, notice) = antiBan.onDeliveryCompleted(SafetyPreferences.current().antiBanEnabled)
                 if (app.packageName.endsWith(".dev")) {
@@ -1495,6 +1713,7 @@ internal class V2PlanEngine(
                     // then let Relay issue an explicit non-effect wait(duration_ms) step.
                     pendingAntiBanCooldownMs = cooldownMs.coerceIn(1_000L, 600_000L)
                     pendingAntiBanNotice = notice
+                    pendingAntiBanOrigin = if (notice.contains("近 1 小时")) WaitOrigin.PLATFORM_LIMIT else WaitOrigin.ANTI_BAN_COOLDOWN
                 }
             }
             return observed

@@ -25,7 +25,10 @@ func TestRuntimePolicyHotReloadAndClamping(t *testing.T) {
 	if def.AntiBan == nil || def.Perception == nil {
 		t.Fatalf("expected non-nil anti_ban_profile and perception_profile in default config")
 	}
-	if def.AntiBan.PostDeliveryMinMs != 35000 || def.AntiBan.BatchSize != 3 || def.AntiBan.HourlySoftCap != 15 || !def.AntiBan.RequireJDScrollBeforeDelivery || !def.Perception.PreferShellCapture {
+	if def.ConfigVersion != 3 || def.AntiBan.BrowsePaceMinMs != 2000 || def.AntiBan.BrowsePaceMaxMs != 6000 ||
+		def.AntiBan.PostDeliveryMinMs != 4000 || def.AntiBan.PostDeliveryMaxMs != 10000 ||
+		def.AntiBan.BatchRestMinMs != 4000 || def.AntiBan.BatchRestMaxMs != 10000 ||
+		def.AntiBan.BatchSize != 4 || def.AntiBan.HourlySoftCap != 15 || !def.AntiBan.RequireJDScrollBeforeDelivery || !def.Perception.PreferShellCapture {
 		t.Fatalf("unexpected default anti_ban_profile: %+v perception=%+v", *def.AntiBan, *def.Perception)
 	}
 

@@ -307,7 +307,7 @@ func (c *controlPlane) matchPlanV2Session(ctx context.Context, tx *sql.Tx, r *ht
 		return err
 	}
 	if c.openPlanV2Memory(*t, "tree", s.ID, tree, &s.Tree) != nil || s.Tree.Original != in.Goal || len(s.Tree.Revisions)+1 != t.Revision ||
-		(s.Tree.Apps < 1 && in.FolderV1 == nil) || s.Tree.Apps > len(in.Apps) || (s.Tree.Apps != len(in.Apps) && in.RevisionNote == "") {
+		(s.Tree.Apps < 1 && in.FolderV1 == nil) || s.Tree.Apps > len(in.Apps) {
 		return errPlanV2Stale
 	}
 	original := *in
@@ -327,9 +327,27 @@ func (c *controlPlane) advancePlanV2Session(ctx context.Context, tx *sql.Tx, in 
 	if err := c.rolloverExhaustedSession(ctx, tx, run, in, now); err != nil {
 		return err
 	}
+	if len(in.Apps) > s.Tree.Apps && in.RevisionNote == "" {
+		// Allow safe dynamic app append from installed_apps without failing PLAN_CHANGED_OR_EXPIRED,
+		// while preserving original prefix scope and verifying any linked-app signature pins.
+		for _, a := range in.Apps {
+			if pin, ok := t.LinkedPins[a.Package]; ok && pin != c.planV2MAC("linked", in.TaskID, a.Package, a.Signer, a.Version) {
+				return errPlanV2Stale
+			}
+		}
+		s.Tree.Apps, s.Tree.Scope = len(in.Apps), c.planV2Scope(in)
+	}
 	if in.RevisionNote != "" {
 		t.Revision++
 		t.RevisionStep = in.Step
+		// Reset stall / wait / oscillation counters cleanly on steering so new direction
+		// never inherits old-goal consecutive wait or loop limits.
+		t.ConsecutiveWaits = 0
+		t.ConsecutiveNoEffect = 0
+		t.ConsecutiveReflections = 0
+		t.Unchanged = false
+		t.PagePeriod = 0
+		t.PageCycleSince = 0
 		s.Tree.Revisions = append(s.Tree.Revisions, planV2Revision{t.Revision, in.Step, in.RevisionNote})
 		var notes strings.Builder
 		notes.WriteString(s.Tree.Original)

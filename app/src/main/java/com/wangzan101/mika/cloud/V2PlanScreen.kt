@@ -56,6 +56,9 @@ internal data class PlanControl(
     // Local-only. Structural equality binds the entire masked canvas, glyph class and exact
     // source bounds, even if a drawing change emitted no accessibility event.
     val glyph: V36Glyphs.Mark? = null,
+    // Local-only original pixel bounds in screen space (never serialized) so cropped L2 frames
+    // re-normalize native controls into the exact same crop coordinate system as OCR / VLM.
+    val screenBounds: Rect? = null,
 ) {
     // checked is projected only from a real checkable node, its labelled row or a
     // single verified selection container. No package or resource-name test.
@@ -98,6 +101,8 @@ internal class PlanFrame(
     val loadingIndicator: Boolean = false,
     val boundDisplay: Int = Display.DEFAULT_DISPLAY,
     val nativeTaps: NativeTapWitness? = null,
+    val geometry: FrameGeometry? = null,
+    val supportsMultiTouch: Boolean = true,
 ) {
     val visualEligible: Boolean get() = visualGate == VisualGate.ELIGIBLE
     val nativeReady: Boolean get() = items.size > 2 && items.any { it.clickable || it.scrollable }
@@ -123,7 +128,7 @@ internal class PlanFrame(
             add("long_press")
             add("swipe")
             add("drag")
-            add("multi_touch")
+            if (supportsMultiTouch) add("multi_touch")
             add("scroll")
             add("input_text")
             add("back")
@@ -685,7 +690,7 @@ internal class V2PlanScreen(
                     clickable && click != null && click !== row -> "row_action"
                     else -> ""
                 }, navigationOwner = navigationOwner, navigationProbe = navigationProbe,
-                bounds1000 = bounds1000)
+                bounds1000 = bounds1000, screenBounds = Rect(nodeBox))
             val cost = control.projected().toString().toByteArray().size + 1
             if (budget + cost > 33_000) { omitted = true; continue }
             budget += cost
@@ -791,10 +796,20 @@ internal class V2PlanScreen(
         if (displayId != Display.DEFAULT_DISPLAY) {
             planRequire(!rebind && frame.region == null, "STALE_FRAME", "请重新核验副屏。")
             if (wantImage && frame.visualEligible && secondary?.running == true && secondary.displayId == displayId) {
-                val jpeg = secondary.captureCurrentJpeg(maxBytes = VisualJpeg.MAX_BYTES, preferFresh = settleAfterAction)
-                if (jpeg != null) {
-                    val bounds = secondary.currentBounds() ?: Rect(0, 0, 720, 1440)
-                    val digest = ShellPureVisionScreen.computeContentDHash64(jpeg)
+                val vdRes = secondary.captureCurrentResult(maxBytes = VisualJpeg.MAX_BYTES, preferFresh = settleAfterAction)
+                if (vdRes != null) {
+                    val bounds = if (vdRes.width > 0 && vdRes.height > 0) Rect(0, 0, vdRes.width, vdRes.height)
+                    else secondary.currentBounds() ?: Rect(0, 0, 720, 1440)
+                    val digest = ShellPureVisionScreen.computeContentDHash64(vdRes.jpeg)
+                    val geo = FrameGeometry.fullDisplay(
+                        displayId = displayId,
+                        width = bounds.width(),
+                        height = bounds.height(),
+                        taskId = secondary.currentTask(),
+                        windowId = frame.window,
+                        frameSeq = vdRes.frameSeq,
+                        fresh = vdRes.fresh,
+                    )
                     val lifted = PlanFrame(
                         pkg = frame.pkg,
                         version = frame.version,
@@ -811,13 +826,14 @@ internal class V2PlanScreen(
                         loadingIndicator = frame.loadingIndicator,
                         boundDisplay = frame.boundDisplay,
                         nativeTaps = frame.nativeTaps,
+                        geometry = geo,
                     )
                     captureAudit("OK")
                     DevTraceLog.i(
                         "MikaPerception",
-                        "capture_result engine=hybrid_vd_capture status=OK hasImg=true imgBytes=${jpeg.size} display=$displayId pkg=${frame.pkg}",
+                        "capture_result engine=hybrid_vd_capture status=OK hasImg=true imgBytes=${vdRes.jpeg.size} fresh=${vdRes.fresh} seq=${vdRes.frameSeq} display=$displayId pkg=${frame.pkg}",
                     )
-                    return V33Observation(lifted, rawJpeg = jpeg)
+                    return V33Observation(lifted, rawJpeg = vdRes.jpeg)
                 }
             }
             if (frame.items.isEmpty()) throw PlanHalt("SECONDARY_HANDOFF", "此页需要主屏，已暂停。", "HELD")
@@ -837,7 +853,15 @@ internal class V2PlanScreen(
             val jpeg = ShellPureVisionScreen.captureShellJpeg(shellHelper)
             if (jpeg != null) {
                 val dm = app.getResources().displayMetrics
-                val bounds = Rect(0, 0, dm.widthPixels.coerceAtLeast(720), dm.heightPixels.coerceAtLeast(1280))
+                val actualW = dm.widthPixels.coerceAtLeast(1)
+                val actualH = dm.heightPixels.coerceAtLeast(1)
+                val bounds = Rect(0, 0, actualW, actualH)
+                val geo = FrameGeometry.fullDisplay(
+                    displayId = expected.boundDisplay,
+                    width = actualW,
+                    height = actualH,
+                    windowId = expected.window,
+                )
                 val lifted = PlanFrame(
                     pkg = expected.pkg,
                     version = expected.version,
@@ -854,6 +878,7 @@ internal class V2PlanScreen(
                     loadingIndicator = expected.loadingIndicator,
                     boundDisplay = expected.boundDisplay,
                     nativeTaps = expected.nativeTaps,
+                    geometry = geo,
                 )
                 captureAudit("OK")
                 DevTraceLog.i(

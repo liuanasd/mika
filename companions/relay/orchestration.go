@@ -451,8 +451,10 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 	defer tx.Rollback()
 	// Expiry also runs on the request path. Bound each transaction so a
 	// backlog cannot monopolise the control connection or delay STOP.
+	// Honor explicit timeout_at when > 0 so durable 4h holds are NOT prematurely
+	// killed at 30m by the legacy suspended_at fallback.
 	rows, err := tx.QueryContext(ctx, `SELECT task_id FROM control_human_holds
- WHERE resolved_at IS NULL AND circuit_broken=0 AND (timeout_at<=? OR suspended_at<=?)
+ WHERE resolved_at IS NULL AND circuit_broken=0 AND ((timeout_at>0 AND timeout_at<=?) OR (timeout_at<=0 AND suspended_at<=?))
  ORDER BY timeout_at,task_id LIMIT 16`, now.Unix(), now.Add(-defaultHumanHoldTimeout).Unix())
 	if err != nil {
 		return 0, err
@@ -473,7 +475,7 @@ func circuitBreakExpiredHolds(ctx context.Context, db *sql.DB, now time.Time) (i
 	expired := 0
 	for _, id := range ids {
 		if err = requireHoldUpdate(tx.ExecContext(ctx, `UPDATE control_human_holds SET circuit_broken=1, resolved_at=?, resume_observe_pending=0
-			WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0 AND (timeout_at<=? OR suspended_at<=?)`,
+			WHERE task_id=? AND resolved_at IS NULL AND circuit_broken=0 AND ((timeout_at>0 AND timeout_at<=?) OR (timeout_at<=0 AND suspended_at<=?))`,
 			now.Unix(), id, now.Unix(), now.Add(-defaultHumanHoldTimeout).Unix())); err != nil {
 			return 0, err
 		}

@@ -43,7 +43,7 @@ func defaultPlanV2RuntimeConfig() planV2RuntimeConfig {
 	ab := defaultPlanV2AntiBanProfile()
 	perc := defaultPlanV2PerceptionProfile()
 	return planV2RuntimeConfig{
-		ConfigVersion:       2,
+		ConfigVersion:       3,
 		MaxLocalRetries:     24,
 		PreferL2Vision:      true,
 		AppCatalogLimit:     80,

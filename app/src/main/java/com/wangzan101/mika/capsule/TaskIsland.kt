@@ -52,7 +52,11 @@ internal fun TaskIsland(
     onToggleDisplay: () -> Unit = onMain,
 ) {
     val onSecondary by SecondarySession.active.collectAsState()
-    val displayToggleLabel = SecondarySession.toggleDisplayLabel(onSecondary)
+    val switchState by SecondarySession.switchState.collectAsState()
+    val switchingDisplay = switchState is SecondarySession.DisplaySwitchState.Switching
+    val switchFailure = (switchState as? SecondarySession.DisplaySwitchState.Failed)?.reason
+    val displayToggleLabel = if (switchingDisplay) "正在切换…" else SecondarySession.toggleDisplayLabel(onSecondary)
+    val safeToggleDisplay: () -> Unit = { if (!switchingDisplay) onToggleDisplay() }
     val editor = editing && plan.paused && plan.canResume && !plan.groupedFolder
     val controls = expanded && plan.running && !editing
     val active = plan.held || plan.running
@@ -159,18 +163,34 @@ internal fun TaskIsland(
                             if (web || controls) IslandLight(tone, motion)
                             if (controls) {
                                 IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
-                                SecondaryPreviewPanel(motion, onSwitchToMain = onToggleDisplay)
+                                SecondaryPreviewPanel(motion, onSwitchToMain = safeToggleDisplay)
+                                if (!switchFailure.isNullOrBlank()) {
+                                    Text(
+                                        "切屏提示：$switchFailure",
+                                        color = IslandInk.gold,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp,
+                                    )
+                                }
                                 RunningActions(
                                     onPause = onPause,
                                     onEdit = onEdit.takeUnless { plan.groupedFolder },
                                     displayLabel = displayToggleLabel,
-                                    onToggleDisplay = onToggleDisplay,
+                                    onToggleDisplay = safeToggleDisplay,
                                     onStop = onStop,
                                 )
                             }
                         }
                         plan.held -> {
-                            Handoff(plan, onContinue, onEdit, displayToggleLabel, onToggleDisplay, onStop)
+                            Handoff(plan, onContinue, onEdit, displayToggleLabel, safeToggleDisplay, onStop)
+                            if (!switchFailure.isNullOrBlank()) {
+                                Text(
+                                    "切屏提示：$switchFailure",
+                                    color = IslandInk.gold,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                )
+                            }
                             if (plan.paused && plan.canResume) IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
                         }
                         else -> {

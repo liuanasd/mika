@@ -24,6 +24,73 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
+ * Structured VirtualDisplay capture outcome carrying explicit frame freshness and live dimensions
+ * so callers never mistake a stale pre-action buffer for a fresh post-action frame.
+ */
+internal data class SecondaryCaptureResult(
+    val jpeg: ByteArray,
+    val frameSeq: Long,
+    val fresh: Boolean,
+    val width: Int,
+    val height: Int,
+)
+
+/**
+ * Pure frame freshness and dimension tracker for VirtualDisplay capture.
+ * Separates frame arrival sequence, last consumed sequence, and resize invalidation so both
+ * runtime capture and deterministic JVM tests verify freshness without Android ImageReader.
+ */
+internal class SecondaryFrameFreshnessTracker(initialWidth: Int, initialHeight: Int) {
+    @Volatile var width: Int = initialWidth
+        private set
+    @Volatile var height: Int = initialHeight
+        private set
+    private var hasFrame: Boolean = false
+    private var latestSeq: Long = 0L
+    private var lastConsumedSeq: Long = 0L
+
+    @Synchronized fun onFrameArrived(frameWidth: Int = width, frameHeight: Int = height): Long {
+        if (frameWidth > 0 && frameHeight > 0 && (frameWidth != width || frameHeight != height)) {
+            width = frameWidth
+            height = frameHeight
+        }
+        hasFrame = true
+        latestSeq++
+        return latestSeq
+    }
+
+    @Synchronized fun onResized(newWidth: Int, newHeight: Int): Boolean {
+        if (newWidth <= 0 || newHeight <= 0) return false
+        val changed = newWidth != width || newHeight != height
+        width = newWidth
+        height = newHeight
+        hasFrame = false
+        latestSeq = 0L
+        lastConsumedSeq = 0L
+        return changed
+    }
+
+    @Synchronized fun reset() {
+        hasFrame = false
+        latestSeq = 0L
+        lastConsumedSeq = 0L
+    }
+
+    @Synchronized fun baselineSeq(): Long = lastConsumedSeq
+
+    @Synchronized fun needsWait(preferFresh: Boolean): Boolean =
+        !hasFrame || (preferFresh && latestSeq <= lastConsumedSeq)
+
+    @Synchronized fun isFreshSince(baseline: Long): Boolean = hasFrame && latestSeq > baseline
+
+    @Synchronized fun currentSeq(): Long = latestSeq
+
+    @Synchronized fun markConsumed(seq: Long) {
+        if (seq > lastConsumedSeq) lastConsumedSeq = seq
+    }
+}
+
+/**
  * A non-secure, own-content-only VD will never mirror the default display or present
  * Android secure layers. Its producer needs a sink even when folded. Folded frames
  * are returned unopened to BufferQueue: no bitmap, preview blit, polling or cache.
@@ -32,7 +99,7 @@ import java.util.concurrent.atomic.AtomicReference
  * while the owner or a credential prompt changes is unacceptable.
  */
 internal class SecondaryOutput(
-    val width: Int, val height: Int, val dpi: Int,
+    @Volatile var width: Int, @Volatile var height: Int, @Volatile var dpi: Int,
     private val verify: () -> SecondaryPolicy.Proof?,
     private val captureMode: Boolean = false,
     private val constrained: () -> Boolean,
@@ -73,8 +140,7 @@ internal class SecondaryOutput(
     private var stridedBitmap: Bitmap? = null
     private var scratch: ByteBuffer? = null
     private var hasCapturedFrame: Boolean = false
-    private var latestFrameSeq: Long = 0L
-    private var lastConsumedSeq: Long = 0L
+    private val freshness = SecondaryFrameFreshnessTracker(width, height)
     private val coalescer = FoldedFrameCoalescer(FOLDED_CAPTURE_INTERVAL_MS)
     @Volatile private var drainScheduled = false
     private val deferredDrain = Runnable {
@@ -167,6 +233,19 @@ internal class SecondaryOutput(
         foldedPosts = posted
     }
 
+    @Synchronized fun onResized(newWidth: Int, newHeight: Int, newDpi: Int = dpi) {
+        if (newWidth <= 0 || newHeight <= 0) return
+        val changed = newWidth != width || newHeight != height || newDpi != dpi
+        width = newWidth
+        height = newHeight
+        dpi = newDpi
+        if (changed) {
+            freshness.onResized(newWidth, newHeight)
+            clear(clearCapture = true)
+            DevTraceLog.i("MikaSideDisplay", "vd_resized width=$width height=$height dpi=$dpi")
+        }
+    }
+
     @Synchronized fun clear(clearCapture: Boolean = true) {
         preview.invalidate()
         opened = System.nanoTime()
@@ -176,8 +255,7 @@ internal class SecondaryOutput(
             stridedBitmap = null
             scratch = null
             hasCapturedFrame = false
-            latestFrameSeq = 0L
-            lastConsumedSeq = 0L
+            freshness.reset()
             coalescer.reset()
             drainScheduled = false
             handler.removeCallbacks(deferredDrain)
@@ -203,9 +281,21 @@ internal class SecondaryOutput(
         maxBytes: Int = VisualJpeg.MAX_BYTES,
         waitFreshMs: Long = 450L,
         preferFresh: Boolean = true,
-    ): ByteArray? {
+    ): ByteArray? = captureResult(maxBytes, waitFreshMs, preferFresh)?.jpeg
+
+    /**
+     * Captures the latest VirtualDisplay frame directly from the ImageReader with explicit
+     * [SecondaryCaptureResult.fresh] metadata so callers can distinguish a newly rendered frame
+     * (`seq > baselineSeq`) from a timed-out stale buffer snapshot.
+     */
+    suspend fun captureResult(
+        maxBytes: Int = VisualJpeg.MAX_BYTES,
+        waitFreshMs: Long = 450L,
+        preferFresh: Boolean = true,
+    ): SecondaryCaptureResult? {
         if (closed || stopped) return null
         val bounded = maxBytes.coerceIn(16 * 1024, VisualJpeg.MAX_BYTES)
+        val baselineSeq = freshness.baselineSeq()
         // Flush any deferred folded frame before snapshotting so the final frame before a
         // static screen is never lost behind the 80ms throttle window.
         if (captureMode && (drainScheduled || coalescer.hasDeferredPending())) {
@@ -224,37 +314,40 @@ internal class SecondaryOutput(
             }
         }
         val needWait = synchronized(this) {
-            !hasCapturedFrame || stridedBitmap == null || (preferFresh && latestFrameSeq <= lastConsumedSeq)
+            !hasCapturedFrame || stridedBitmap == null || freshness.needsWait(preferFresh)
         }
         if (needWait) {
             val deferred = CompletableDeferred<Long>()
             frameWaiter.getAndSet(deferred)?.cancel()
             // Re-check after installing waiter to avoid missing a frame that raced right before getAndSet.
             val alreadyFresh = synchronized(this) {
-                hasCapturedFrame && stridedBitmap != null && (!preferFresh || latestFrameSeq > lastConsumedSeq)
+                hasCapturedFrame && stridedBitmap != null && !freshness.needsWait(preferFresh)
             }
             if (!alreadyFresh) {
                 withTimeoutOrNull(waitFreshMs) { deferred.await() }
             }
             frameWaiter.compareAndSet(deferred, null)
         }
-        val snapshot: Pair<Bitmap, Long>? = synchronized(this) {
+        val snapshot: Triple<Bitmap, Long, Pair<Int, Int>>? = synchronized(this) {
             val current = stridedBitmap?.takeIf { hasCapturedFrame && !it.isRecycled } ?: return@synchronized null
             val cropW = width.coerceAtMost(current.width)
             val cropH = height.coerceAtMost(current.height)
             val copy = runCatching { Bitmap.createBitmap(current, 0, 0, cropW, cropH) }.getOrNull()
                 ?: return@synchronized null
-            copy to latestFrameSeq
+            Triple(copy, freshness.currentSeq(), cropW to cropH)
         }
-        val (bitmap, seq) = snapshot ?: return null
+        val (bitmap, seq, dims) = snapshot ?: return null
+        val isFresh = seq > baselineSeq
         return try {
-            val jpeg = VisualJpeg.encodeBounded(bitmap, bounded)
-            if (jpeg != null) {
-                synchronized(this) {
-                    if (seq > lastConsumedSeq) lastConsumedSeq = seq
-                }
-            }
-            jpeg
+            val jpeg = VisualJpeg.encodeBounded(bitmap, bounded) ?: return null
+            freshness.markConsumed(seq)
+            SecondaryCaptureResult(
+                jpeg = jpeg,
+                frameSeq = seq,
+                fresh = isFresh,
+                width = dims.first,
+                height = dims.second,
+            )
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
         }
@@ -361,10 +454,16 @@ internal class SecondaryOutput(
                     val nowMs = SystemClock.elapsedRealtime()
                     val plane = image.planes[0]
                     val strideWidth = plane.rowStride / plane.pixelStride
+                    val imgW = image.width.takeIf { it > 0 } ?: width
+                    val imgH = image.height.takeIf { it > 0 } ?: height
                     var seq = 0L
                     var shouldDraw = false
                     synchronized(this) {
                         if (stopped || closed) return
+                        if (imgW != width || imgH != height) {
+                            width = imgW
+                            height = imgH
+                        }
                         if (drawPreview && (preview.frame !== ticket || view?.isValid != true || before?.admissible() != true)) {
                             drawPreview = false
                             if (ticket != null && before?.admissible() != true) clear(clearCapture = false)
@@ -378,8 +477,7 @@ internal class SecondaryOutput(
                         scratch = copyStridedFrame(bmp, plane.buffer, scratch)
                         hasCapturedFrame = true
                         coalescer.onDrained(nowMs)
-                        latestFrameSeq++
-                        seq = latestFrameSeq
+                        seq = freshness.onFrameArrived(width, height)
                         if (drawPreview) {
                             mapped++
                             shouldDraw = true

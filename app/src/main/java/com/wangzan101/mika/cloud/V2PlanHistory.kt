@@ -39,6 +39,7 @@ internal data class PlanStatus(
     val resumeAllowed: Boolean = true,
     val turnBoundaries: List<PlanTurnBoundary> = emptyList(),
     val endedAt: Long = 0L,
+    val conversationId: String = "",
     // Live presentation only, never restored from a replay or used as proof.
     @kotlinx.serialization.Transient val modelSummaryStep: Int = 0,
     // Ephemeral dashboard edit capability, not the network action ID or a grant to replay.
@@ -114,7 +115,7 @@ internal class V2PlanHistory(private val app: Context) {
         bind(scope, current)
         val next = synchronized(binding) {
             if (!current() || owner != scope) return
-            val goal = status.goal.takeIf(PlanPrivacy::validGoal).orEmpty()
+            val goal = status.goal.takeIf(PlanPrivacy::validTranscript).orEmpty()
             val entry = status.copy(
                 goal = goal,
                 turnBoundaries = if (goal.isEmpty()) emptyList() else status.turnBoundaries,

@@ -46,6 +46,7 @@ private const val PHASE_LIMIT = 12
 internal fun MikaCanvasReplay(
     plan: PlanStatus, again: Boolean, resume: Boolean,
     onBack: () -> Unit, onRepeat: () -> Unit, onResume: () -> Unit,
+    onContinueSession: (() -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxSize().background(canvasColors.surface).safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -63,15 +64,28 @@ internal fun MikaCanvasReplay(
             Button(onClick = onBack, modifier = Modifier.fillMaxWidth().padding(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Link)) { Text("返回正在执行的任务") }
         } else {
-            Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = onRepeat, enabled = again, modifier = Modifier.weight(1f).heightIn(min = 50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Mist, contentColor = Ink,
-                        disabledContainerColor = Mist, disabledContentColor = Grey),
-                    shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(10.dp)) { Text("再跑一次") }
-                Button(onClick = onResume, enabled = resume, modifier = Modifier.weight(1.2f).heightIn(min = 50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Glow, contentColor = Color.White,
-                        disabledContainerColor = Mist, disabledContentColor = Grey),
-                    shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(10.dp)) { Text("从检查点继续") }
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onContinueSession != null) {
+                    Button(
+                        onClick = onContinueSession,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Glow, contentColor = Color.White),
+                        shape = RoundedCornerShape(16.dp),
+                    ) { Text("继续此会话（追问或下发新任务）") }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = onRepeat, enabled = again, modifier = Modifier.weight(1f).heightIn(min = 50.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Mist, contentColor = Ink,
+                            disabledContainerColor = Mist, disabledContentColor = Grey),
+                        shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(10.dp)) { Text("再跑一次") }
+                    Button(onClick = onResume, enabled = resume, modifier = Modifier.weight(1.2f).heightIn(min = 50.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (onContinueSession != null) Mist else Glow,
+                            contentColor = if (onContinueSession != null) Ink else Color.White,
+                            disabledContainerColor = Mist, disabledContentColor = Grey,
+                        ),
+                        shape = RoundedCornerShape(16.dp), contentPadding = PaddingValues(10.dp)) { Text("从检查点继续") }
+                }
             }
         }
     }

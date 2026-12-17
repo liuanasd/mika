@@ -158,9 +158,12 @@ func (c *controlPlane) finishPlanV2(ctx context.Context, tx *sql.Tx, run *planV2
 		if event != nil && event.Code == "CAPTCHA" {
 			reason = "captcha"
 		}
-		// A hold is bounded by its review window. The session may only shorten
-		// it, so a device that went away cannot keep the lock until the session ends.
+		// Durable long-running sessions allow up to 4 hours of human takeover window
+		// (still bounded by the session expiration); non-durable tasks keep 30 minutes.
 		timeout := defaultHumanHoldTimeout
+		if t.Durable {
+			timeout = 4 * time.Hour
+		}
 		if run.Session != nil && run.Session.ExpiresAt > now.Unix() {
 			if remaining := time.Duration(run.Session.ExpiresAt-now.Unix()) * time.Second; remaining < timeout {
 				timeout = remaining

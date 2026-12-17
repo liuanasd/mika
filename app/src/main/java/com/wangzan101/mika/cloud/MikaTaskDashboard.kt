@@ -128,10 +128,20 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
             app.cloud.inputCoordinator.clearDraft()
         }
     }
+    val conversationThreads by controller.conversations.threads.collectAsState()
+    val activeConvId by controller.conversations.activeConversationId.collectAsState()
     var dialogue by remember(consentScope) { mutableStateOf(emptyList<CloudConversationTurn>()) }
     var answering by remember(consentScope) { mutableStateOf(false) }
     var hiddenId by remember(consentScope) { mutableStateOf<String?>(null) }
     var replayId by remember(consentScope) { mutableStateOf<String?>(null) }
+    LaunchedEffect(consentScope, activeConvId, conversationThreads) {
+        if (consentScope != null && activeConvId.isNotBlank() && !answering) {
+            val restored = controller.conversations.dialogueFor(activeConvId)
+            if (restored.isNotEmpty() && dialogue.isEmpty()) {
+                dialogue = restored
+            }
+        }
+    }
     val permissions = rememberMikaPermissionReadiness(app)
     val prefs = remember(app) { app.getSharedPreferences("mika_presentation_checks", Context.MODE_PRIVATE) }
     var guide by remember(app) {
@@ -312,8 +322,11 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         pending = true
         scope.launch {
             try {
-                val result = if (devicePlanner) app.cloud.submitDevicePlan(sent, submission)
-                    else app.cloud.submitIntent(sent, dashboardEntry = true)
+                val effectiveGoal = if (again == null && activeConvId.isNotBlank()) {
+                    controller.conversations.buildFollowUpGoal(activeConvId, sent)
+                } else sent
+                val result = if (devicePlanner) app.cloud.submitDevicePlan(effectiveGoal, submission)
+                    else app.cloud.submitIntent(effectiveGoal, dashboardEntry = true)
                 if (result == null) {
                     if (again == null && draft.trim() == sent) app.cloud.inputCoordinator.clearDraft()
                     notice = if (devicePlanner) null else "云端已受理。执行进度与最终结果见任务回执。"
@@ -365,6 +378,15 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 } else if (result != null) {
                     dialogue = (dialogue + CloudConversationTurn("assistant", result.answer)).takeLast(12)
                     if (draft.trim() == text) app.cloud.inputCoordinator.clearDraft()
+                    if (owner != null) {
+                        withContext(Dispatchers.IO) {
+                            val cid = activeConvId.ifBlank {
+                                controller.conversations.ensureActive(owner) { owner == app.cloud.consentScope }.conversationId
+                            }
+                            controller.conversations.appendTurn(owner, cid, "user", text) { owner == app.cloud.consentScope }
+                            controller.conversations.appendTurn(owner, cid, "assistant", result.answer) { owner == app.cloud.consentScope }
+                        }
+                    }
                 } else {
                     dialogue = original
                     hiddenId = originalHidden
@@ -467,6 +489,12 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         dialogue = emptyList()
         app.cloud.inputCoordinator.clearDraft()
         notice = null
+        val owner = consentScope
+        if (owner != null) {
+            scope.launch(Dispatchers.IO) {
+                controller.conversations.createNew(owner) { owner == app.cloud.consentScope }
+            }
+        }
     }
     LaunchedEffect(editId) { if (editId != null) notice = null }
     val decisions = consents.orEmpty().filter {
@@ -566,6 +594,17 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     startOrContinueFromReplay(if (cont.length <= 500) cont else base)
                 }
             },
+            onContinueSession = if (!planBusy && !pending) ({
+                scope.launch {
+                    val thread = withContext(Dispatchers.IO) {
+                        controller.conversations.openForTask(replay) { replay.scope == app.cloud.consentScope }
+                    }
+                    replayId = null
+                    hiddenId = current?.taskId
+                    dialogue = thread.turns.takeLast(12).map { CloudConversationTurn(it.role, it.text) }
+                    if (thread.draft.isNotBlank()) app.cloud.inputCoordinator.updateDraft(thread.draft)
+                }
+            }) else null,
         )
         return
     }

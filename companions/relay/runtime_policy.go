@@ -48,25 +48,25 @@ type planV2PerceptionProfile struct {
 
 func defaultPlanV2AntiBanProfile() planV2AntiBanProfile {
 	return planV2AntiBanProfile{
-		BrowsePaceMinMs:               1200,
-		BrowsePaceMaxMs:               3200,
+		BrowsePaceMinMs:               2000,
+		BrowsePaceMaxMs:               6000,
 		HesitationProbPct:             15,
-		HesitationMinMs:               3500,
-		HesitationMaxMs:               5800,
-		DeliveryReadMinMs:             5500,
-		DeliveryReadMaxMs:             11500,
-		PostDeliveryMinMs:             35000,
-		PostDeliveryMaxMs:             85000,
-		BatchSize:                     3,
-		BatchRestMinMs:                80000,
-		BatchRestMaxMs:                160000,
+		HesitationMinMs:               4000,
+		HesitationMaxMs:               10000,
+		DeliveryReadMinMs:             4000,
+		DeliveryReadMaxMs:             10000,
+		PostDeliveryMinMs:             4000,
+		PostDeliveryMaxMs:             10000,
+		BatchSize:                     4,
+		BatchRestMinMs:                4000,
+		BatchRestMaxMs:                10000,
 		HourlySoftCap:                 15,
 		SwipeDurMinMs:                 320,
 		SwipeDurMaxMs:                 660,
 		HighRiskPackages:              []string{"com.hpbr.bosszhipin"},
 		RequireJDScrollBeforeDelivery: true,
-		SkipDetailDwellMinMs:          4500,
-		SkipDetailDwellMaxMs:          8500,
+		SkipDetailDwellMinMs:          4000,
+		SkipDetailDwellMaxMs:          10000,
 		CooldownLockHoursOnRisk:       24,
 	}
 }
@@ -248,10 +248,10 @@ func applyRuntimePolicyBytes(base planV2RuntimeConfig, raw []byte) (planV2Runtim
 			ab.DeliveryReadMaxMs = ab.DeliveryReadMinMs
 		}
 		if a.PostDeliveryMinMs != nil {
-			ab.PostDeliveryMinMs = clampInt64(*a.PostDeliveryMinMs, 5000, 180000)
+			ab.PostDeliveryMinMs = clampInt64(*a.PostDeliveryMinMs, 2000, 60000)
 		}
 		if a.PostDeliveryMaxMs != nil {
-			ab.PostDeliveryMaxMs = clampInt64(*a.PostDeliveryMaxMs, ab.PostDeliveryMinMs, 300000)
+			ab.PostDeliveryMaxMs = clampInt64(*a.PostDeliveryMaxMs, ab.PostDeliveryMinMs, 120000)
 		}
 		if ab.PostDeliveryMaxMs < ab.PostDeliveryMinMs {
 			ab.PostDeliveryMaxMs = ab.PostDeliveryMinMs
@@ -260,10 +260,10 @@ func applyRuntimePolicyBytes(base planV2RuntimeConfig, raw []byte) (planV2Runtim
 			ab.BatchSize = clampInt(*a.BatchSize, 2, 20)
 		}
 		if a.BatchRestMinMs != nil {
-			ab.BatchRestMinMs = clampInt64(*a.BatchRestMinMs, 15000, 300000)
+			ab.BatchRestMinMs = clampInt64(*a.BatchRestMinMs, 4000, 60000)
 		}
 		if a.BatchRestMaxMs != nil {
-			ab.BatchRestMaxMs = clampInt64(*a.BatchRestMaxMs, ab.BatchRestMinMs, 600000)
+			ab.BatchRestMaxMs = clampInt64(*a.BatchRestMaxMs, ab.BatchRestMinMs, 120000)
 		}
 		if ab.BatchRestMaxMs < ab.BatchRestMinMs {
 			ab.BatchRestMaxMs = ab.BatchRestMinMs

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -98,6 +99,21 @@ func (c *controlPlane) planV2Observation(in *planV2Input) string {
 // Android can reorder nodes and regenerate both refs and child paths on a
 // redraw. Keep multiplicity and every semantic field (including Checked).
 // Never reorder the live controls or weaken proof/checkpoint comparisons.
+// planV2ControlsLackSemanticText returns true for empty control trees OR legacy
+// placeholder-only frames (e.g. a single synthetic VisualIcon box with empty text/resource)
+// so Canvas/game frames ALWAYS incorporate the real JPEG digest into PageMAC.
+func planV2ControlsLackSemanticText(controls []planV2Node) bool {
+	if len(controls) == 0 {
+		return true
+	}
+	for _, n := range controls {
+		if strings.TrimSpace(n.Text) != "" || strings.TrimSpace(n.Hint) != "" || strings.TrimSpace(n.Resource) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 	nodes := make([]string, len(in.Controls))
 	for i, n := range in.Controls {
@@ -106,9 +122,9 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 	}
 	slices.Sort(nodes)
 	current := c.planV2MAC("page-v2", in.TaskID, in.Package, in.Version, nodes)
-	if len(in.Controls) == 0 && in.Level == "L2" && in.Image != "" {
-		// Pure-vision Canvas/game/WebView frames have empty control trees; hash
-		// the JPEG bytes so distinct screens are not falsely flagged Unchanged=true.
+	if in.Level == "L2" && in.Image != "" && planV2ControlsLackSemanticText(in.Controls) {
+		// Pure-vision Canvas/game/WebView frames (or legacy placeholder-only frames) must hash
+		// real JPEG bytes so distinct screens (e.g. CF Lobby -> Mail panel) never collide!
 		current = c.planV2MAC("page-v2-visual", in.TaskID, in.Package, in.Version, digest(string(in.Image)))
 	}
 	history := t.PageHistory
@@ -120,6 +136,7 @@ func (c *controlPlane) markPlanV2Progress(in *planV2Input, t *planV2Trace) {
 		// A user handoff or a new direction starts a fresh exploration window.
 		history = nil
 		t.NavHistory, t.PageCycleSince = nil, 0
+		t.ConsecutiveWaits = 0
 	} else if len(history) == 0 && t.PageMAC != "" && in.Receipt != nil {
 		history = []string{t.PageMAC} // pre-window checkpoint
 	}

@@ -92,12 +92,12 @@ internal class AntiBanController(
         numLong("delivery_read_min_ms")?.let { deliveryReadMinMs = it.coerceIn(1_000L, 30_000L) }
         numLong("delivery_read_max_ms")?.let { deliveryReadMaxMs = it.coerceIn(deliveryReadMinMs, 45_000L) }
         if (deliveryReadMaxMs < deliveryReadMinMs) deliveryReadMaxMs = deliveryReadMinMs
-        numLong("post_delivery_min_ms")?.let { postDeliveryMinMs = it.coerceIn(5_000L, 180_000L) }
-        numLong("post_delivery_max_ms")?.let { postDeliveryMaxMs = it.coerceIn(postDeliveryMinMs, 300_000L) }
+        numLong("post_delivery_min_ms")?.let { postDeliveryMinMs = it.coerceIn(2_000L, 60_000L) }
+        numLong("post_delivery_max_ms")?.let { postDeliveryMaxMs = it.coerceIn(postDeliveryMinMs, 120_000L) }
         if (postDeliveryMaxMs < postDeliveryMinMs) postDeliveryMaxMs = postDeliveryMinMs
         numInt("batch_size")?.let { batchSize = it.coerceIn(2, 20) }
-        numLong("batch_rest_min_ms")?.let { batchRestMinMs = it.coerceIn(15_000L, 300_000L) }
-        numLong("batch_rest_max_ms")?.let { batchRestMaxMs = it.coerceIn(batchRestMinMs, 600_000L) }
+        numLong("batch_rest_min_ms")?.let { batchRestMinMs = it.coerceIn(4_000L, 60_000L) }
+        numLong("batch_rest_max_ms")?.let { batchRestMaxMs = it.coerceIn(batchRestMinMs, 120_000L) }
         if (batchRestMaxMs < batchRestMinMs) batchRestMaxMs = batchRestMinMs
         numInt("hourly_soft_cap")?.let { hourlySoftCap = it.coerceIn(5, 100) }
         numLong("skip_detail_dwell_min_ms")?.let { skipDetailDwellMinMs = it.coerceIn(1_000L, 20_000L) }
@@ -171,28 +171,40 @@ internal class AntiBanController(
     }
 
     companion object {
-        const val BROWSE_PACE_MIN_MS = 1_200L
-        const val BROWSE_PACE_MAX_MS = 3_200L
-        const val BROWSE_HESITATION_MIN_MS = 3_500L
-        const val BROWSE_HESITATION_MAX_MS = 5_800L
+        const val BROWSE_PACE_MIN_MS = 2_000L
+        const val BROWSE_PACE_MAX_MS = 6_000L
+        const val BROWSE_HESITATION_MIN_MS = 4_000L
+        const val BROWSE_HESITATION_MAX_MS = 10_000L
         const val TAP_DWELL_MIN_MS = 55L
         const val TAP_DWELL_MAX_MS = 115L
         const val SWIPE_DUR_MIN_MS = 320L
         const val SWIPE_DUR_MAX_MS = 660L
-        const val NORMAL_STEP_MIN_MS = 1_200L
-        const val NORMAL_STEP_MAX_MS = 2_800L
-        const val DELIVERY_READ_MIN_MS = 5_500L
-        const val DELIVERY_READ_MAX_MS = 11_500L
-        const val POST_DELIVERY_MIN_MS = 25_000L
-        const val POST_DELIVERY_MAX_MS = 55_000L
+        const val NORMAL_STEP_MIN_MS = 2_000L
+        const val NORMAL_STEP_MAX_MS = 6_000L
+        const val DELIVERY_READ_MIN_MS = 4_000L
+        const val DELIVERY_READ_MAX_MS = 10_000L
+        const val POST_DELIVERY_MIN_MS = 4_000L
+        const val POST_DELIVERY_MAX_MS = 10_000L
         const val BATCH_SIZE = 4
-        const val BATCH_REST_MIN_MS = 80_000L
-        const val BATCH_REST_MAX_MS = 160_000L
+        const val BATCH_REST_MIN_MS = 4_000L
+        const val BATCH_REST_MAX_MS = 10_000L
         const val HOURLY_SOFT_CAP = 15
-        const val SKIP_DETAIL_DWELL_MIN_MS = 4_500L
-        const val SKIP_DETAIL_DWELL_MAX_MS = 8_500L
+        const val SKIP_DETAIL_DWELL_MIN_MS = 4_000L
+        const val SKIP_DETAIL_DWELL_MAX_MS = 10_000L
         const val HOUR_MS = 3_600_000L
         const val MAX_HOURLY_WAIT_MS = 300_000L
+
+        /**
+         * Computes remaining simulated wait after subtracting already-elapsed AI inference /
+         * network / post-observation time and any prior simulated wait in the same step so
+         * simulated waits NEVER stack redundantly.
+         */
+        fun computeRemainingWaitMs(
+            targetWaitMs: Long,
+            elapsedSinceLastActionMs: Long,
+            alreadyWaitedMs: Long = 0L,
+        ): Long = (targetWaitMs - elapsedSinceLastActionMs.coerceAtLeast(0L) - alreadyWaitedMs.coerceAtLeast(0L))
+            .coerceAtLeast(0L)
 
         @Volatile internal var dynamicSwipeDurMinMs: Long = SWIPE_DUR_MIN_MS
         @Volatile internal var dynamicSwipeDurMaxMs: Long = SWIPE_DUR_MAX_MS
@@ -359,10 +371,19 @@ internal class AntiBanController(
             return VisualDeliveryMatch(isDelivery = false)
         }
 
+        private val benignRiskContext = Regex(
+            """没有发现账号异常|未发现账号异常|无账号异常|非账号异常|没有账号异常|岗位职责|职位描述|任职要求|工作内容|申诉工单|工单|负责账号异常|处理账号异常|排查账号异常""",
+            RegexOption.IGNORE_CASE,
+        )
+
         fun isRiskControlPrompt(text: String): Boolean {
-            if (text.isBlank()) return false
-            if (riskControlBanner.containsMatchIn(text)) return true
-            return dynamicExtraRiskKeywords.any { kw -> text.contains(kw, ignoreCase = true) }
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return false
+            // Long JD/article paragraphs (> 60 chars) or explicit negations/job duties
+            // must NOT false-positive as a live platform risk-control modal.
+            if (trimmed.length > 60 || benignRiskContext.containsMatchIn(trimmed)) return false
+            if (riskControlBanner.containsMatchIn(trimmed)) return true
+            return dynamicExtraRiskKeywords.any { kw -> trimmed.contains(kw, ignoreCase = true) }
         }
 
         fun detectRiskControl(items: List<PlanControl>): String? =
@@ -388,13 +409,13 @@ internal class AntiBanController(
         fun jitterPoint(bounds: Rect, enabled: Boolean, rng: Random = Random.Default): Pair<Int, Int> {
             val cx = bounds.centerX()
             val cy = bounds.centerY()
-            if (!enabled || bounds.width() < 16 || bounds.height() < 16) return cx to cy
-            val dxMax = min(14, max(2, bounds.width() / 5))
-            val dyMax = min(14, max(2, bounds.height() / 5))
+            if (!enabled || bounds.width() < 24 || bounds.height() < 24) return cx to cy
+            val dxMax = min(10, max(2, bounds.width() / 6))
+            val dyMax = min(10, max(2, bounds.height() / 6))
             val dx = gaussianDelta(dxMax / 2.2, dxMax, rng)
             val dy = gaussianDelta(dyMax / 2.2, dyMax, rng)
-            val x = (cx + dx).coerceIn(bounds.left + 3, bounds.right - 3)
-            val y = (cy + dy).coerceIn(bounds.top + 3, bounds.bottom - 3)
+            val x = (cx + dx).coerceIn(bounds.left + 4, bounds.right - 4)
+            val y = (cy + dy).coerceIn(bounds.top + 4, bounds.bottom - 4)
             return x to y
         }
 
@@ -448,15 +469,20 @@ internal class AntiBanController(
             }
             val boxW = if (boxLeft != null && boxRight != null) boxRight - boxLeft else 0
             val boxH = if (boxTop != null && boxBottom != null) boxBottom - boxTop else 0
-            val hasSafeBox = boxW >= 16 && boxH >= 16
-            val dxMax = if (hasSafeBox) min(14, max(2, boxW / 5)) else 10
-            val dyMax = if (hasSafeBox) min(14, max(2, boxH / 5)) else 10
+            // Small icons (< 24px) or pure-vision coordinates without an explicit target box
+            // MUST preserve the exact AI coordinate (0px jitter) so small icons never miss!
+            val hasSafeBox = boxW >= 24 && boxH >= 24
+            if (!hasSafeBox || boxLeft == null || boxRight == null || boxTop == null || boxBottom == null) {
+                return x.coerceIn(minX, maxX) to y.coerceIn(minY, maxY)
+            }
+            val dxMax = min(10, max(2, boxW / 6))
+            val dyMax = min(10, max(2, boxH / 6))
             val dx = gaussianDelta(dxMax / 2.2, dxMax, rng)
             val dy = gaussianDelta(dyMax / 2.2, dyMax, rng)
-            val lowX = if (hasSafeBox && boxLeft != null) max(minX, boxLeft + 3) else minX
-            val highX = if (hasSafeBox && boxRight != null) min(maxX, boxRight - 3).coerceAtLeast(lowX) else maxX
-            val lowY = if (hasSafeBox && boxTop != null) max(minY, boxTop + 3) else minY
-            val highY = if (hasSafeBox && boxBottom != null) min(maxY, boxBottom - 3).coerceAtLeast(lowY) else maxY
+            val lowX = max(minX, boxLeft + 4)
+            val highX = min(maxX, boxRight - 4).coerceAtLeast(lowX)
+            val lowY = max(minY, boxTop + 4)
+            val highY = min(maxY, boxBottom - 4).coerceAtLeast(lowY)
             return (x + dx).coerceIn(lowX, highX) to (y + dy).coerceIn(lowY, highY)
         }
 

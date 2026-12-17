@@ -61,6 +61,8 @@ internal class SecondarySession(
     fun currentTask(): Int = route.get()?.task ?: -1
     suspend fun captureCurrentJpeg(maxBytes: Int = VisualJpeg.MAX_BYTES, preferFresh: Boolean = true): ByteArray? =
         route.get()?.output?.captureJpeg(maxBytes = maxBytes, preferFresh = preferFresh)
+    suspend fun captureCurrentResult(maxBytes: Int = VisualJpeg.MAX_BYTES, preferFresh: Boolean = true): SecondaryCaptureResult? =
+        route.get()?.output?.captureResult(maxBytes = maxBytes, preferFresh = preferFresh)
 
     private fun authorized(helper: IMikaShell): Boolean = runCatching {
         val control = app.phone.shellControl
@@ -585,11 +587,12 @@ internal class SecondarySession(
     }
 
     private fun destroy(helper: IMikaShell, id: Int, output: SecondaryOutput, target: PlanApp,
-                        move: Boolean, task: Int?) {
+                        move: Boolean, task: Int?): SecondaryPolicy.Handoff {
         output.stop()
+        var handoffResult = SecondaryPolicy.Handoff.NOT_BOUND
         try {
             if (move) {
-                val result = SecondaryPolicy.handoff(id, task, topForTarget = { display ->
+                handoffResult = SecondaryPolicy.handoff(id, task, topForTarget = { display ->
                     if (display != Display.DEFAULT_DISPLAY && !helper.hasDisplay(display)) null
                     else helper.topTaskId(display).takeIf { top ->
                         top == task && helper.displayOfTask(top) == display &&
@@ -597,12 +600,13 @@ internal class SecondarySession(
                             PlanApplications.bind(app, target.pkg, target.label) == target
                     }
                 }, move = { helper.moveTask(it, Display.DEFAULT_DISPLAY) })
-                if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "transfer=$result")
+                if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "transfer=$handoffResult")
             }
         } finally {
             runCatching { helper.releaseDisplay(id) }
             output.close()
         }
+        return handoffResult
     }
 
     /**
@@ -611,16 +615,23 @@ internal class SecondarySession(
      * freeing Display 0 for the user to use their phone normally.
      */
     suspend fun switchToSecondary(target: PlanApp): Boolean = withContext(Dispatchers.IO) {
-        if (!switching.compareAndSet(false, true)) return@withContext false
+        if (!switching.compareAndSet(false, true)) {
+            switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = true, reason = "正在切换屏幕，请稍候")
+            return@withContext false
+        }
+        switchStateFlow.value = DisplaySwitchState.Switching(toSecondary = true)
+        var failReason = "副屏切换未就绪"
         try {
             val existing = route.get()
             if (existing != null && runCatching { existing.helper.hasDisplay(existing.displayId) }.getOrDefault(false)) {
                 userPrefersMain = false
                 primaryOnResume = false
+                switchStateFlow.value = DisplaySwitchState.Succeeded(onSecondary = true, displayId = existing.displayId)
                 return@withContext true
             }
             if (!SafetyPreferences.current().allowS1 &&
                 (PlanApplications.sensitivePackage(app, target.pkg) || ShellPureVisionScreen.isSensitivePackage(target.pkg))) {
+                failReason = "敏感应用不允许切入副屏"
                 return@withContext false
             }
             userPrefersMain = false
@@ -628,7 +639,10 @@ internal class SecondarySession(
             revoked.set(false)
             val sdk = Build.VERSION.SDK_INT
             val helper = app.phone.hub.shell.value?.takeIf { sdk >= SecondaryGuard.MIN_SDK && authorized(it) }
-                ?: return@withContext false
+            if (helper == null) {
+                failReason = "内置 Shell 通道未就绪"
+                return@withContext false
+            }
             val supportsActivities = runCatching {
                 app.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)
             }.getOrDefault(false)
@@ -638,6 +652,7 @@ internal class SecondarySession(
                 islandEnabled = FeatureFlags.get(app).capsuleMode() != CapsuleMode.Off,
             )
             if (support is SecondarySupportResult.Unsupported) {
+                failReason = "当前设备不支持副屏活动（${support.code}）"
                 DevTraceLog.i("MikaSideDisplay", "switchToSecondary unsupported=${support.code} pkg=${target.pkg}")
                 return@withContext false
             }
@@ -653,7 +668,11 @@ internal class SecondarySession(
                 SecondaryOutput(vdWidth, vdHeight, vdDpi, { proof() }, captureMode = true) {
                     power?.let { it.isPowerSaveMode || it.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE } != false
                 }
-            }.getOrNull() ?: return@withContext false
+            }.getOrNull()
+            if (sink == null) {
+                failReason = "创建副屏输出缓冲失败"
+                return@withContext false
+            }
 
             var id = Display.INVALID_DISPLAY
             var admitted = false
@@ -663,12 +682,16 @@ internal class SecondarySession(
                     .getOrDefault(Display.INVALID_DISPLAY)
                 if (id <= Display.DEFAULT_DISPLAY || !authorized(helper) ||
                     manager?.getDisplay(id)?.isValid != true || !helper.hasDisplay(id)) {
+                    failReason = "创建虚拟副屏失败"
                     return@withContext false
                 }
                 withContext(Dispatchers.Main.immediate) {
                     reserved = ControlBorder.reserveSecondary(id)
                 }
-                if (!reserved || !authorized(helper)) return@withContext false
+                if (!reserved || !authorized(helper)) {
+                    failReason = "副屏窗口权限未就绪"
+                    return@withContext false
+                }
 
                 val mainTask = runCatching { helper.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
                 val mainPkg = if (mainTask > 0) runCatching { helper.packageOfTask(mainTask) }.getOrNull() else null
@@ -677,6 +700,7 @@ internal class SecondarySession(
                 if (!moved) {
                     val rc = runCatching { helper.startApp(id, target.pkg) }.getOrDefault(2)
                     if (rc != 0) {
+                        failReason = "系统拒绝将 ${target.label} 切入副屏（rc=$rc）"
                         DevTraceLog.i("MikaSideDisplay", "switchToSecondary startApp_failed display=$id rc=$rc pkg=${target.pkg}")
                         return@withContext false
                     }
@@ -696,9 +720,10 @@ internal class SecondarySession(
                             visible.value = true
                             activeDisplayFlow.value = r.displayId
                         }
+                        switchStateFlow.value = DisplaySwitchState.Succeeded(onSecondary = true, displayId = id)
                         DevTraceLog.i(
                             "MikaSideDisplay",
-                            "switchToSecondary route=SIDE moved=$moved display=$id task=$task pkg=${target.pkg}",
+                            "switchToSecondary route=SIDE moved=$moved origTask=$mainTask display=$id task=$task pkg=${target.pkg}",
                         )
                         try {
                             helper.asBinder().linkToDeath(death, 0)
@@ -712,15 +737,18 @@ internal class SecondarySession(
                     }
                     delay(180L)
                 }
+                failReason = "等待目标应用落入副屏超时"
                 DevTraceLog.i("MikaSideDisplay", "switchToSecondary land_timeout display=$id pkg=${target.pkg}")
                 false
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
+                failReason = "副屏切换异常（${t.javaClass.simpleName}）"
                 DevTraceLog.i("MikaSideDisplay", "switchToSecondary error=${t.javaClass.simpleName}:${t.message}")
                 false
             } finally {
                 if (!admitted) {
+                    switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = true, reason = failReason)
                     try {
                         if (id > 0) destroy(helper, id, sink, target, move = false, task = null)
                         else sink.close()
@@ -730,6 +758,9 @@ internal class SecondarySession(
                 }
             }
         } finally {
+            if (switchStateFlow.value is DisplaySwitchState.Switching) {
+                switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = true, reason = failReason)
+            }
             switching.set(false)
         }
     }
@@ -737,14 +768,22 @@ internal class SecondarySession(
     /**
      * Dynamically moves the running target app from the VirtualDisplay back onto the physical
      * main screen (`Display.DEFAULT_DISPLAY` — never Mika's MainActivity) and continues running
-     * seamlessly without pausing the task.
+     * seamlessly without pausing the task. Confirms handoff before returning `true`.
      */
     suspend fun switchToMainDisplay(): Boolean = withContext(Dispatchers.IO) {
-        if (!switching.compareAndSet(false, true)) return@withContext false
+        if (!switching.compareAndSet(false, true)) {
+            switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = false, reason = "正在切换屏幕，请稍候")
+            return@withContext false
+        }
+        switchStateFlow.value = DisplaySwitchState.Switching(toSecondary = false)
         try {
             userPrefersMain = true
             primaryOnResume = true
-            val r = route.getAndSet(null) ?: return@withContext false
+            val r = route.getAndSet(null)
+            if (r == null) {
+                switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = false, reason = "当前未运行在副屏")
+                return@withContext false
+            }
             revoked.set(true)
             generation.incrementAndGet()
             ControlBorder.registerDisplayGlow(r.displayId, false)
@@ -755,16 +794,33 @@ internal class SecondarySession(
                 visible.value = false
                 activeDisplayFlow.value = null
             }
+            var handoffResult = SecondaryPolicy.Handoff.NOT_BOUND
             try {
-                destroy(r.helper, r.displayId, r.output, r.target, move = true, task = r.task)
+                handoffResult = destroy(r.helper, r.displayId, r.output, r.target, move = true, task = r.task)
             } finally {
                 ControlBorder.releaseSecondary(r.displayId, app.cloud.plans.progress.value?.takeIf {
                     it.taskId == taskId && it.running
                 })
                 revoked.set(false)
             }
-            DevTraceLog.i("MikaSideDisplay", "switchToMainDisplay route=MAIN display=0 task=${r.task} pkg=${r.target.pkg}")
-            true
+            var postCheckOnMain = false
+            if (handoffResult != SecondaryPolicy.Handoff.CONFIRMED) {
+                delay(140L)
+                postCheckOnMain = runCatching {
+                    val top = r.helper.topTaskId(Display.DEFAULT_DISPLAY)
+                    top == r.task && r.helper.packageOfTask(top) == r.target.pkg
+                }.getOrDefault(false)
+            }
+            val (confirmed, reason) = DisplaySwitchPolicy.evaluateMainHandoff(handoffResult, postCheckOnMain)
+            if (confirmed) {
+                switchStateFlow.value = DisplaySwitchState.Succeeded(onSecondary = false, displayId = Display.DEFAULT_DISPLAY)
+                DevTraceLog.i("MikaSideDisplay", "switchToMainDisplay route=MAIN confirmed=true handoff=$handoffResult postCheck=$postCheckOnMain task=${r.task} pkg=${r.target.pkg}")
+                true
+            } else {
+                switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = false, reason = reason)
+                DevTraceLog.i("MikaSideDisplay", "switchToMainDisplay route=MAIN confirmed=false handoff=$handoffResult task=${r.task} pkg=${r.target.pkg}")
+                false
+            }
         } finally {
             switching.set(false)
         }
@@ -790,12 +846,30 @@ internal class SecondarySession(
         if (DevPrivacyFence.enabled) android.util.Log.i("MikaSideDisplay", "route_closed handoff_requested=$handoff")
     }
 
+    internal sealed interface DisplaySwitchState {
+        data object Idle : DisplaySwitchState
+        data class Switching(val toSecondary: Boolean) : DisplaySwitchState
+        data class Succeeded(val onSecondary: Boolean, val displayId: Int) : DisplaySwitchState
+        data class Failed(val toSecondary: Boolean, val reason: String) : DisplaySwitchState
+    }
+
     companion object {
         private val owner = AtomicReference<SecondarySession?>()
         private val visible = MutableStateFlow(false)
         private val activeDisplayFlow = MutableStateFlow<Int?>(null)
+        private val switchStateFlow = MutableStateFlow<DisplaySwitchState>(DisplaySwitchState.Idle)
         val active = visible.asStateFlow()
         val activeDisplayId = activeDisplayFlow.asStateFlow()
+        val switchState = switchStateFlow.asStateFlow()
+        internal fun reportPendingSwitch(toSecondary: Boolean) {
+            switchStateFlow.value = DisplaySwitchState.Switching(toSecondary = toSecondary)
+        }
+        internal fun reportSwitchFailed(toSecondary: Boolean, reason: String) {
+            switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = toSecondary, reason = reason)
+        }
+        internal fun clearSwitchState() {
+            switchStateFlow.value = DisplaySwitchState.Idle
+        }
         internal fun toggleDisplayLabel(onSecondary: Boolean): String = if (onSecondary) "切到主屏" else "切到副屏"
         fun requestPrimary() { owner.get()?.handBack() }
         fun changed(id: Int, type: Int, password: Boolean) { owner.get()?.event(id, type, password) }
@@ -810,6 +884,31 @@ internal class SecondarySession(
         }
 
         fun unbindPreview(surface: Surface) { owner.get()?.route?.get()?.output?.detach(surface) }
+    }
+}
+
+/** Pure policy helpers for confirmed main/secondary display transitions (unit-testable). */
+internal object DisplaySwitchPolicy {
+    fun evaluateMainHandoff(
+        handoff: SecondaryPolicy.Handoff,
+        postCheckOnMain: Boolean,
+    ): Pair<Boolean, String> = when {
+        handoff == SecondaryPolicy.Handoff.CONFIRMED || postCheckOnMain -> true to ""
+        handoff == SecondaryPolicy.Handoff.NOT_BOUND -> false to "副屏任务已不在绑定状态，未能迁回主屏"
+        else -> false to "系统未确认应用已回到主屏，请手动打开目标应用或重试"
+    }
+
+    fun evaluateSecondaryPrecheck(
+        shellReady: Boolean,
+        sensitiveBlocked: Boolean,
+        supported: Boolean,
+        alreadySwitching: Boolean,
+    ): String? = when {
+        alreadySwitching -> "正在切换屏幕，请稍候"
+        sensitiveBlocked -> "敏感应用不允许切入副屏"
+        !shellReady -> "内置 Shell 通道未就绪"
+        !supported -> "当前设备不支持副屏活动"
+        else -> null
     }
 }
 

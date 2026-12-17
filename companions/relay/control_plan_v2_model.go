@@ -112,6 +112,39 @@ func isLoginGateScreen(in *planV2Input) bool {
 	return strongCTA && signals >= 2
 }
 
+func isRiskControlText(raw string) bool {
+	txt := strings.ToLower(strings.TrimSpace(raw))
+	if txt == "" {
+		return false
+	}
+	// Long JD / article paragraphs (> 60 runes) or explicit negation/job-duty mentions
+	// must NOT false-positive as a live platform risk-control modal.
+	if len([]rune(txt)) > 60 {
+		return false
+	}
+	for _, benign := range []string{
+		"没有发现账号异常", "未发现账号异常", "无账号异常", "非账号异常", "没有账号异常",
+		"岗位职责", "职位描述", "任职要求", "工作内容", "工单", "申诉工单", "负责账号异常", "处理账号异常", "排查账号异常",
+	} {
+		if strings.Contains(txt, benign) {
+			return false
+		}
+	}
+	if strings.Contains(txt, "账号异常") || strings.Contains(txt, "账号存在异常") ||
+		strings.Contains(txt, "操作过于频繁") || strings.Contains(txt, "操作太频繁") ||
+		strings.Contains(txt, "访问受限") || strings.Contains(txt, "账号已被限制") ||
+		strings.Contains(txt, "账号已被冻结") || strings.Contains(txt, "拖动滑块") ||
+		strings.Contains(txt, "滑块验证") ||
+		strings.Contains(txt, "向右滑动完成验证") || strings.Contains(txt, "拼图验证") ||
+		strings.Contains(txt, "人机验证") || strings.Contains(txt, "安全验证") ||
+		strings.Contains(txt, "请完成验证") || strings.Contains(txt, "异常登录") ||
+		strings.Contains(txt, "风险提示") || strings.Contains(txt, "captcha") ||
+		strings.Contains(txt, "geetest") {
+		return true
+	}
+	return false
+}
+
 // isRiskControlScreen detects anti-bot / account-abnormal / captcha / rate-limit
 // screens on high-risk apps and triggers an immediate clean stop so Mika never
 // blindly retries into a permanent account ban.
@@ -120,20 +153,7 @@ func isRiskControlScreen(in *planV2Input) bool {
 		return false
 	}
 	for _, n := range in.Controls {
-		txt := strings.ToLower(strings.TrimSpace(n.Text + " " + n.Hint + " " + n.Resource))
-		if txt == "" {
-			continue
-		}
-		if strings.Contains(txt, "账号异常") || strings.Contains(txt, "账号存在异常") ||
-			strings.Contains(txt, "操作过于频繁") || strings.Contains(txt, "操作太频繁") ||
-			strings.Contains(txt, "访问受限") || strings.Contains(txt, "账号已被限制") ||
-			strings.Contains(txt, "账号已被冻结") || strings.Contains(txt, "拖动滑块") ||
-			strings.Contains(txt, "滑块验证") ||
-			strings.Contains(txt, "向右滑动完成验证") || strings.Contains(txt, "拼图验证") ||
-			strings.Contains(txt, "人机验证") || strings.Contains(txt, "安全验证") ||
-			strings.Contains(txt, "请完成验证") || strings.Contains(txt, "异常登录") ||
-			strings.Contains(txt, "风险提示") || strings.Contains(txt, "captcha") ||
-			strings.Contains(txt, "geetest") {
+		if isRiskControlText(n.Text) || isRiskControlText(n.Hint) || isRiskControlText(n.Resource) {
 			return true
 		}
 	}
@@ -933,12 +953,27 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				return empty, planV2Error{502, stepFailureCode(err)}
 			}
 		}
-		if a.Type == "wait" && run.Trace.ConsecutiveWaits >= 3 {
-			// P0-3 hard cap: enforce Wait <= 3 in code, not just prompt.
+		maxConsecutiveWaits := currentPlanV2RuntimeConfig().MaxConsecutiveWaits
+		if maxConsecutiveWaits < 1 {
+			maxConsecutiveWaits = 3
+		}
+		loadingScreen := false
+		for _, n := range in.Controls {
+			l := strings.ToLower(n.Role + " " + n.Text)
+			if strings.Contains(l, "progressbar") || strings.Contains(l, "加载中") || strings.Contains(l, "loading") {
+				loadingScreen = true
+				break
+			}
+		}
+		if loadingScreen {
+			maxConsecutiveWaits++ // Allow one extra bounded wait while page actively displays a loading indicator.
+		}
+		if a.Type == "wait" && run.Trace.ConsecutiveWaits >= maxConsecutiveWaits {
+			// Enforce bounded consecutive waits in code, respecting live loading state.
 			markDecision("wait_limit_rejected")
 			if canRetry && !loopRejected && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
 				loopRejected = true
-				run.Trace.reflectionAdvice = "已连续 wait 达 3 次上限，禁止继续 wait！请立即点击关闭/返回、滑动页面或换用其他入口。"
+				run.Trace.reflectionAdvice = "已连续 wait 达上限，禁止继续 wait！请立即点击关闭/返回、滑动页面或换用其他入口。"
 				if e := planV2BuildContext(&spec, in, run); e != nil {
 					return empty, e
 				}
@@ -947,7 +982,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			if slices.Contains(in.Capabilities, "back") && !planV2Dashboard(in.Package) {
 				return planV2Action{
 					Type:         "back",
-					summary:      "页面连续等待 3 次仍无变化，尝试返回上一页重新进入。",
+					summary:      "页面连续等待仍无变化，尝试返回上一页重新进入。",
 					progressNote: run.Trace.ProgressNote,
 				}, nil
 			}

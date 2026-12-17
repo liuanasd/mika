@@ -53,14 +53,19 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     }
     private val archive = V2PlanHistory(app)
     val history = archive.entries
-    fun restoreHistory(scope: String) = archive.bind(scope) { scope == app.cloud.consentScope }
-    private class Session(val scope: String, val goal: String, val folder: SafFolderTree?) {
+    internal val conversations = CloudConversationStore(app)
+    fun restoreHistory(scope: String) {
+        archive.bind(scope) { scope == app.cloud.consentScope }
+        conversations.bind(scope) { scope == app.cloud.consentScope }
+    }
+    private class Session(val scope: String, val goal: String, val folder: SafFolderTree?, val conversationId: String) {
         val id = "task_" + newPlanId()
         val started = System.currentTimeMillis()
         val stopped = AtomicBoolean()
         @Volatile var paused = false
         @Volatile var nextNote: String? = null
         @Volatile var engine: V2PlanEngine? = null
+        @Volatile var pendingDisplayTarget: String? = null
         var note = ""
         var transcript = goal
         var displayTurns = emptyList<PlanTurnBoundary>()
@@ -70,7 +75,10 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         var attempted = false
         var folderWindow: FolderEditWindow? = null
         fun project(state: PlanStatus) = state.copy(
-            goal = CloudDisplay.text(transcript, ""), startedAt = started, turnBoundaries = displayTurns,
+            goal = CloudDisplay.text(transcript, ""),
+            startedAt = started,
+            turnBoundaries = displayTurns,
+            conversationId = conversationId,
         )
     }
     private val active = AtomicReference<Session?>()
@@ -130,7 +138,10 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     suspend fun start(goal: String, scope: String, source: ScreenAccessibility?, api: CloudApi,
                       ticket: String, selected: InputSelection, folder: SafFolderTree? = null,
                       bindingCurrent: () -> Boolean): String? {
-        val run = Session(scope, goal, folder)
+        val convId = withContext(Dispatchers.IO) {
+            conversations.ensureActive(scope) { scope == app.cloud.consentScope }.conversationId
+        }
+        val run = Session(scope, goal, folder, convId)
         synchronized(modeLock) {
             if (!selected.canStart(coord.selection.value)) return "TASK_CHANGED"
             if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
@@ -262,6 +273,17 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             val runner = V2PlanEngine(app, source, run.scope, run.id, run.goal, apps, api,
                 journal, ::valid) { show(run, it) }
             run.engine = runner
+            run.pendingDisplayTarget?.let { requested ->
+                run.pendingDisplayTarget = null
+                app.appScope.launch(Dispatchers.IO) {
+                    val wantSecondary = requested == "SECONDARY"
+                    if (wantSecondary != runner.secondary.running) {
+                        runCatching { runner.toggleDisplay() }
+                    } else {
+                        SecondarySession.clearSwitchState()
+                    }
+                }
+            }
             val note = run.note
             run.note = ""
             runner.execute(note, resuming = run.resuming)
@@ -359,6 +381,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             if (run.scope == app.cloud.consentScope && !run.retired) mutable.value = result
         }
         archive.record(result) { !run.retired && run.scope == app.cloud.consentScope }
+        conversations.attachTaskOutcome(run.conversationId, result) { !run.retired && run.scope == app.cloud.consentScope }
         return false
     }
 
@@ -414,6 +437,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             val state = mutable.value?.takeIf { it.taskId == id && it.running } ?: return
             if (run.stopped.get() || run.paused || run.retired || active.get() !== run) return
             run.paused = true
+            run.engine?.wakeForControl("pause")
             run.engine?.secondary?.revoke()
             run.job?.cancel()
             mutable.value = if (securityHold) state.copy(state = "PAUSED_FOR_HUMAN",
@@ -448,6 +472,24 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                     !PlanPrivacy.validGoal(addition) || addition.codePointCount(0, addition.length) > 512 ||
                     run.transcript.codePointCount(0, run.transcript.length) + addition.codePointCount(0, addition.length) > 3072))
                 return false
+            if (state.running && addition != null && run.engine != null) {
+                // Live steering without pausing or tearing down VirtualDisplay:
+                // client NEVER pre-increments goal_revision_id; Relay increments it cleanly.
+                if (run.engine!!.submitLiveRevision(addition)) {
+                    val after = state.timeline.lastOrNull { it.result.isNotBlank() }?.step ?: state.step
+                    run.displayTurns += PlanTurnBoundary(run.transcript.length, after)
+                    run.transcript += DISPLAY_AMENDMENT + addition
+                    mutable.value = state.copy(
+                        goal = run.transcript,
+                        turnBoundaries = run.displayTurns,
+                        message = "已收到补充，正在切换方向…",
+                        stageLabel = "更新目标",
+                        thoughtSummary = "已收到补充，正在切换方向…",
+                        modelSummaryStep = 0,
+                    )
+                    return true
+                }
+            }
             if (state.running) pause(id)
             run.nextNote = addition.orEmpty()
             return true
@@ -455,11 +497,36 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     }
 
     fun toggleDisplay(id: String) {
-        val run = active.get()?.takeIf { it.id == id } ?: return
-        val engine = run.engine ?: return
-        if (run.stopped.get() || run.retired) return
+        val run = active.get()?.takeIf { it.id == id } ?: run {
+            SecondarySession.reportSwitchFailed(toSecondary = !SecondarySession.active.value, reason = "当前没有运行中的任务")
+            return
+        }
+        if (run.stopped.get() || run.retired) {
+            SecondarySession.reportSwitchFailed(toSecondary = !SecondarySession.active.value, reason = "任务已停止")
+            return
+        }
+        val engine = run.engine
+        if (engine == null) {
+            val wantSecondary = !SecondarySession.active.value
+            run.pendingDisplayTarget = if (wantSecondary) "SECONDARY" else "MAIN"
+            SecondarySession.reportPendingSwitch(toSecondary = wantSecondary)
+            synchronized(run) {
+                val cur = mutable.value?.takeIf { it.taskId == id && it.running }
+                if (cur != null) {
+                    mutable.value = cur.copy(
+                        message = if (wantSecondary) "任务初始化中，就绪后自动切到副屏…" else "任务初始化中，就绪后自动切到主屏…",
+                    )
+                }
+            }
+            return
+        }
         app.appScope.launch(Dispatchers.IO) {
-            runCatching { engine.toggleDisplay() }
+            runCatching { engine.toggleDisplay() }.onFailure { err ->
+                SecondarySession.reportSwitchFailed(
+                    toSecondary = !engine.secondary.running,
+                    reason = "切换屏幕异常（${err.javaClass.simpleName}）",
+                )
+            }
         }
     }
 
@@ -469,6 +536,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         synchronized(run) {
             if (active.get() !== run || !run.stopped.compareAndSet(false, true)) return
             run.nextNote = null
+            run.engine?.wakeForControl("stop")
             run.engine?.secondary?.revoke()
             V2PlanService.release(id)
             val state = mutable.value?.takeIf { it.taskId == id && (it.running || it.held) }
@@ -483,6 +551,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         active.get()?.let { it.retired = true; stop(it.id) }
         mutable.value = null
         archive.unbind()
+        conversations.unbind()
     }
 
 }
